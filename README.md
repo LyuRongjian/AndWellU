@@ -1,47 +1,36 @@
-# **Cemu - Wii U emulator**
+# WellYou — Android Wii U emulator
 
-[![Build Process](https://github.com/cemu-project/Cemu/actions/workflows/build.yml/badge.svg)](https://github.com/cemu-project/Cemu/actions/workflows/build.yml)
-[![Discord](https://img.shields.io/discord/286429969104764928?label=Cemu&logo=discord&logoColor=FFFFFF)](https://discord.gg/5psYsup)
+WellYou 是 [Cemu](https://github.com/cemu-project/Cemu) 的独立 Android 分支，只做 HLE（High Level Emulation），不做 LLE，也不提供桌面平台构建。
 
-This is the code repository of Cemu, a Wii U emulator that is able to run most Wii U games and homebrew in a playable state.
-It's written in C/C++ and is being actively developed with new features and fixes.
+- 包名：`dev.wellyou.emulator`
+- 平台：Android，`arm64-v8a`，minSdk 30，targetSdk 35
+- 状态：早期开发阶段，当前只保证 debug APK 可编译；运行时兼容性仍在验证
+- 分支基线：`SSimco/Cemu` 的 Android 移植 + Cemu 上游 `main`（2026-11-20）
 
-Cemu is currently only available for 64-bit Windows, Linux & macOS devices.
+## 范围
 
-### Links:
- - [Open Source Announcement](https://www.reddit.com/r/cemu/comments/wwa22c/cemu_20_announcement_linux_builds_opensource_and/)
- - [Official Website](https://cemu.info)
- - [Compatibility List/Wiki](https://wiki.cemu.info/wiki/Main_Page)
- - [Official Subreddit](https://reddit.com/r/Cemu)
- - [Official Discord](https://discord.gg/5psYsup)
- - [Setup Guide](https://cemu.cfw.guide)
+- 只维护 Android 前端与 HLE 路径；不引入 LLE、不引入 GPL/decaf 代码。
+- 不内置任天堂固件、title key、游戏 ROM 或系统字体；用户需自行提供合法 dump。
+- 不保证桌面端可构建；`BUILD.md` 中与 Windows/Linux/macOS 相关的内容仅作上游参考。
 
-#### Other relevant repositories:
- - [Cemu-Language](https://github.com/cemu-project/Cemu-Language)
- - [Cemu's Community Graphic Packs](https://github.com/cemu-project/cemu_graphic_packs)
+## 构建
 
-## Download
+Android 构建步骤、WSL 环境依赖和已知合并冲突记录见
+[`docs/android-port-baseline.md`](docs/android-port-baseline.md)。
 
-You can download the latest Cemu releases for Windows, Linux and Mac from the [GitHub Releases](https://github.com/cemu-project/Cemu/releases/). For Linux you can also find Cemu on [Flathub](https://flathub.org/apps/info.cemu.Cemu).
+## 许可证与合规
 
-On Windows, Cemu is available both as an installer and in a portable format, where no installation is required besides extracting it in a safe place.
+- 代码以 **MPL-2.0** 发布，全文见 [`LICENSE.txt`](LICENSE.txt)。
+- 上游归属、源码获取方式与商标声明见 [`NOTICE.md`](NOTICE.md)。
+- 第三方组件清单见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)，许可证全文在 `LICENSES/`，并随 APK 打包到 `assets/licenses/`。
+- 发布前检查表见 [`docs/compliance.md`](docs/compliance.md)。
 
-The native macOS build is currently purely experimental and should not be considered stable or ready for issue-free gameplay. There are also known issues with degraded performance due to the use of MoltenVK and Rosetta for ARM Macs. We appreciate your patience while we improve Cemu for macOS.
+## 上游与商标
 
-Pre-2.0 releases can be found on Cemu's [changelog page](https://cemu.info/changelog.html).
+WellYou 基于 Cemu（Copyright (C) 2016-2026 Cemu contributors，MPL-2.0）与 SSimco/Cemu Android 移植（MPL-2.0）。修改过的上游文件继续以 MPL-2.0 提供。
 
-## Build Instructions
+“Cemu”仅用于事实性说明来源；WellYou 与 Cemu 项目、任天堂均无隶属或背书关系。Wii 与 Wii U 是任天堂商标。
 
-To compile Cemu yourself on Windows, Linux or macOS, view [BUILD.md](/BUILD.md).
+## 问题与贡献
 
-## Issues
-
-Issues with the emulator should be filed using [GitHub Issues](https://github.com/cemu-project/Cemu/issues).  
-The old bug tracker can be found at [bugs.cemu.info](https://bugs.cemu.info) and still contains relevant issues and feature suggestions.
-
-## Contributing
-
-If you want to contribute you can take a look at our [contribution guidelines](/CONTRIBUTING.md).
-
-## License
-Cemu is licensed under [Mozilla Public License 2.0](/LICENSE.txt). Exempt from this are all files in the dependencies directory for which the licenses of the original code apply as well as some individual files in the src folder, as specified in those file headers respectively.
+当前为本地开发分支，尚未建立公开 issue 流程。提交前请先阅读 [`docs/compliance.md`](docs/compliance.md)，避免引入不兼容许可证的代码。
