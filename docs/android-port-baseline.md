@@ -58,7 +58,26 @@ d2c6d4e0  Merge upstream main (2f49c079) into Android port base
 
 ## 5. 待办
 
-1. 初始化子模块（vcpkg、imgui、cubeb、ZArchive、Vulkan-Headers、libadrenotools、xbyak_aarch64），在 Ubuntu 环境跑 `./gradlew assembleDebug`，验证合并后的核心代码能编译（重点：FileStream、GameProfile、Vulkan Android surface 这几处上游改动密集区）。
+1. ~~初始化子模块，在 Ubuntu 环境跑 `./gradlew assembleDebug`，验证合并后的核心代码能编译。~~ 已于 2026-11-27 在 WSL2 Ubuntu 24.04 完成，详见第 6 节。
 2. 改名 WellYou：`info.cemu.cemu` → `dev.wellyou.emulator`，替换应用名/图标/关于页/URL，保留 MPL 版权与来源声明。
 3. 移除与 Android 无关的 wxWidgets 前端依赖，收缩 APK。
 4. 建立与上游的固定同步节奏：以上游 `main` 为上游、每两周合并一次，而不是长期分叉。
+
+## 6. 构建结果（2026-11-27，WSL2 Ubuntu 24.04）
+
+环境：JDK 21（Temurin 21.0.13.1）、Android SDK Platform 36 / Build Tools 36.0.0 / NDK 29.0.14206865 / CMake 3.31.6、Gradle 9.4.1、vcpkg Android arm64 triplet。
+
+产物：`dist/wellyou-android-debug-20261127.apk`，77,373,864 字节（约 73.8 MB），`arm64-v8a`，含 `lib/arm64-v8a/libCemuAndroid.so`，包名仍为 `info.cemu.cemu.debug`（改名待办 #2）。
+
+SHA-256：`7F849A99B1C9C5450A0E49B8D47ABEC80FCADE9066122527A7EB2967B7E38150`
+
+合并到最新上游 `main` 后，Android 构建额外暴露并修复了 4 处移植与上游重构的语义冲突（均为移植代码引用了上游已删除的旧符号）：
+
+| 文件 | 问题 | 修复 |
+|---|---|---|
+| `src/Common/unix/FileStream_unix.cpp` | 上游新增 `FileStream::WriteFileAtomic`，Android 下 `FileStream` 宏别名指向 `FileStreamAndroid`，定义与声明不匹配 | 用真实类名 `FileStreamUnix::` 限定定义与 `createFile2` 调用 |
+| `src/input/api/Device/DeviceController.h` | 上游收紧了头文件包含，`WiiUMotionHandler` 不再被间接引入 | 显式 `#include "input/motion/MotionHandler.h"` |
+| `src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp` | 移植的 `SuspendActiveThreads/ResumeActiveThreads` 仍引用上游已删除的 `activeThread[]/activeThreadCount` 全局变量 | 改为在 `s_activeThreadListSRWLock` 下快照 `s_activeThreads` 后遍历 |
+| `src/Cafe/OS/libs/swkbd/{swkbd.h,swkbd.cpp}` + `LatteRenderTarget.cpp` + `NativeSwkbd.cpp` + wx GUI | 上游把 `swkbd::render/keyInput/hasKeyboardInputHook` 改成全局自由函数，移植的 JNI 与调用点仍用旧命名空间 | 头文件同时保留 Android 回调/常量命名空间并导出自由函数；所有调用点改用 `swkbd_*` |
+
+结论：`assembleDebug` 通过，说明「SSimco 移植 + 上游 2026-11-20 main」的组合在 Android arm64 上可编译、可链接。下一阶段先做改名与最小运行验证（安装到真机，确认能进入 UI、加载 disc 前不崩溃），再做 HLE 行为修正。
