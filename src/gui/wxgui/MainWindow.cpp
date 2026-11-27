@@ -1466,7 +1466,7 @@ void MainWindow::OnKeyUp(wxKeyEvent& event)
 {
 	event.Skip();
 
-	if (swkbd::hasKeyboardInputHook())
+	if (swkbd_hasKeyboardInputHook())
 		return;
 
 	HotkeySettings::CaptureInput(event);
@@ -1495,8 +1495,8 @@ void MainWindow::OnKeyDown(wxKeyEvent& event)
 
 void MainWindow::OnChar(wxKeyEvent& event)
 {
-	if (swkbd::hasKeyboardInputHook())
-		swkbd::keyInput(event.GetUnicodeKey());
+	if (swkbd_hasKeyboardInputHook())
+		swkbd_keyInput(event.GetUnicodeKey());
 
 	// event.Skip();
 }

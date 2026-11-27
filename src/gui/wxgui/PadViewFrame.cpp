@@ -163,7 +163,7 @@ void PadViewFrame::OnKeyUp(wxKeyEvent& event)
 {
 	event.Skip();
 
-	if (swkbd::hasKeyboardInputHook())
+	if (swkbd_hasKeyboardInputHook())
 		return;
 
 	const auto code = event.GetKeyCode();
@@ -187,8 +187,8 @@ void PadViewFrame::OnGesturePan(wxPanGestureEvent& event)
 
 void PadViewFrame::OnChar(wxKeyEvent& event)
 {
-	if (swkbd::hasKeyboardInputHook())
-		swkbd::keyInput(event.GetUnicodeKey());
+	if (swkbd_hasKeyboardInputHook())
+		swkbd_keyInput(event.GetUnicodeKey());
 
 	event.Skip();
 }

@@ -83,9 +83,9 @@ Java_info_cemu_cemu_nativeinterface_NativeSwkbd_onTextChanged([[maybe_unused]] J
 	std::string text = JNIUtils::FromJString(env, j_text);
 	auto stringDiff = NativeSwkbd::GetStringDiffs(text, NativeSwkbd::s_currentInputText);
 	for (size_t i = 0; i < stringDiff.numberOfCharacterToDelete; i++)
-		swkbd::keyInput(swkbd::BACKSPACE_KEYCODE);
+		swkbd_keyInput(swkbd::BACKSPACE_KEYCODE);
 	for (size_t i = stringDiff.newTextStartIndex; i < text.length(); i++)
-		swkbd::keyInput(text.at(i));
+		swkbd_keyInput(text.at(i));
 	NativeSwkbd::s_currentInputText = std::move(text);
 }
 
@@ -95,5 +95,5 @@ Java_info_cemu_cemu_nativeinterface_NativeSwkbd_onFinishedInputEdit([[maybe_unus
 	if (!NativeSwkbd::s_isOpen)
 		return;
 
-	swkbd::keyInput(swkbd::RETURN_KEYCODE);
+	swkbd_keyInput(swkbd::RETURN_KEYCODE);
 }

@@ -2,6 +2,10 @@
 
 #include "Cafe/OS/RPL/COSModule.h"
 
+void swkbd_render(bool mainWindow);
+bool swkbd_hasKeyboardInputHook();
+void swkbd_keyInput(uint32 keyCode);
+
 namespace swkbd
 {
 	constexpr uint32 BACKSPACE_KEYCODE = 8;
@@ -17,10 +21,6 @@ namespace swkbd
 	};
 
 	void setSwkbdCallbacks(std::shared_ptr<swkbdCallbacks> callbacks);
-
-	void render(bool mainWindow);
-	bool hasKeyboardInputHook();
-	void keyInput(uint32 keyCode);
 
 	COSModule* GetModule();
 } // namespace swkbd
