@@ -92,36 +92,36 @@ namespace coreinit
 
 	void SuspendActiveThreads()
 	{
-		if (activeThreadCount == 0)
-		{
+		std::vector<OSThread_t*> threads;
+		s_activeThreadListSRWLock.LockRead();
+		threads = s_activeThreads;
+		s_activeThreadListSRWLock.UnlockRead();
+
+		if (threads.empty())
 			return;
-		}
 
 		__OSLockScheduler();
 
-		for (sint32 i = 0; i < activeThreadCount; i++)
-		{
-			auto thread = reinterpret_cast<OSThread_t*>(memory_getPointerFromVirtualOffset(activeThread[i]));
+		for (auto* thread : threads)
 			__OSSuspendThreadNolock(thread);
-		}
 
 		__OSUnlockScheduler();
 	}
 
 	void ResumeActiveThreads()
 	{
-		if (activeThreadCount == 0)
-		{
+		std::vector<OSThread_t*> threads;
+		s_activeThreadListSRWLock.LockRead();
+		threads = s_activeThreads;
+		s_activeThreadListSRWLock.UnlockRead();
+
+		if (threads.empty())
 			return;
-		}
 
 		__OSLockScheduler();
 
-		for (sint32 i = 0; i < activeThreadCount; i++)
-		{
-			auto thread = reinterpret_cast<OSThread_t*>(memory_getPointerFromVirtualOffset(activeThread[i]));
+		for (auto* thread : threads)
 			__OSResumeThreadInternal(thread, 1);
-		}
 
 		__OSUnlockScheduler();
 	}
