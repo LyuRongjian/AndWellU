@@ -81,3 +81,22 @@ SHA-256：`7F849A99B1C9C5450A0E49B8D47ABEC80FCADE9066122527A7EB2967B7E38150`
 | `src/Cafe/OS/libs/swkbd/{swkbd.h,swkbd.cpp}` + `LatteRenderTarget.cpp` + `NativeSwkbd.cpp` + wx GUI | 上游把 `swkbd::render/keyInput/hasKeyboardInputHook` 改成全局自由函数，移植的 JNI 与调用点仍用旧命名空间 | 头文件同时保留 Android 回调/常量命名空间并导出自由函数；所有调用点改用 `swkbd_*` |
 
 结论：`assembleDebug` 通过，说明「SSimco 移植 + 上游 2026-11-20 main」的组合在 Android arm64 上可编译、可链接。下一阶段先做改名与最小运行验证（安装到真机，确认能进入 UI、加载 disc 前不崩溃），再做 HLE 行为修正。
+
+## 7. 商标与许可证合规改造（2026-11-27）
+
+在保持代码功能不变的前提下完成产品层去 Cemu 化：
+
+| 项目 | 改造前 | 改造后 |
+|---|---|---|
+| applicationId / namespace | `info.cemu.cemu` | `dev.wellyou.emulator`（debug 变体加 `.debug`） |
+| Kotlin 包 | `info.cemu.cemu.*` | `dev.wellyou.emulator.*` |
+| JNI 符号 | `Java_info_cemu_cemu_*` | `Java_dev_wellyou_emulator_*` |
+| 应用类 | `CemuApplication` | `WellYouApplication` |
+| native 库 | `libCemuAndroid.so` | `libWellYouAndroid.so` |
+| 应用名 | `Cemu` | `WellYou` |
+| 启动图标 | Cemu 图标 | 新绘制的 W 字标（`scripts/make_android_icons.py`） |
+| 关于页 | About Cemu / cemu.info | About WellYou、源码与 MPL-2.0 链接、上游归属与任天堂声明 |
+
+许可证文件：`LICENSE.txt` 保留；新增 `NOTICE.md`、`THIRD_PARTY_NOTICES.md`、`docs/compliance.md`、`LICENSES/`，并把许可证文本与声明打包进 APK 的 `assets/licenses/`。关于页由 AboutLibraries 生成 Kotlin/AndroidX 依赖许可证列表。发布前仍需按 `docs/compliance.md` 打 tag 并提供对应源码压缩包；当前未推送远端，仅本地测试。
+
+验证结果：`assembleDebug` 成功，产物包名 `dev.wellyou.emulator.debug`、应用名 `WellYou debug`、native 库 `libWellYouAndroid.so`，APK 内含 `assets/licenses/`。
