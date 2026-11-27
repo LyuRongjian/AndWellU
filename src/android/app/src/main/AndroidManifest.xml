@@ -11,7 +11,7 @@
         android:version="0x401000" />
 
     <application
-        android:name=".CemuApplication"
+        android:name=".WellYouApplication"
         android:allowBackup="true"
         android:appCategory="game"
         android:dataExtractionRules="@xml/data_extraction_rules"

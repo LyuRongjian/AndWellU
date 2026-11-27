@@ -1,4 +1,4 @@
-add_library(CemuAndroid SHARED
+add_library(WellYouAndroid SHARED
         AndroidFilesystemCallbacks.cpp
         AndroidInputHelpers.cpp
         CompressTitleCallbacks.cpp
@@ -20,9 +20,9 @@ add_library(CemuAndroid SHARED
         WuaConverter.cpp
 )
 
-cemu_use_precompiled_header(CemuAndroid)
+cemu_use_precompiled_header(WellYouAndroid)
 
-target_link_libraries(CemuAndroid PRIVATE
+target_link_libraries(WellYouAndroid PRIVATE
         -landroid
         CemuCommon
         CemuAudio

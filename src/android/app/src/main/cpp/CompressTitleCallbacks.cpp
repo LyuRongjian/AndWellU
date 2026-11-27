@@ -4,7 +4,7 @@ CompressTitleCallbacks::CompressTitleCallbacks(jobject compressTitleCallbacks)
 	: m_compressTitleCallbacks{compressTitleCallbacks}
 {
 	JNIEnv* env = JNIUtils::GetEnv();
-	JNIUtils::Scopedjclass compressTitleCallbacksClass("info/cemu/cemu/nativeinterface/NativeGameTitles$TitleCompressCallbacks");
+	JNIUtils::Scopedjclass compressTitleCallbacksClass("dev/wellyou/emulator/nativeinterface/NativeGameTitles$TitleCompressCallbacks");
 	m_onFinishedMID = env->GetMethodID(*compressTitleCallbacksClass, "onFinished", "()V");
 	m_onErrorMID = env->GetMethodID(*compressTitleCallbacksClass, "onError", "()V");
 }
