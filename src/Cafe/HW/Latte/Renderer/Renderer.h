@@ -123,8 +123,6 @@ public:
 
 	virtual LatteTextureReadbackInfo* texture_createReadback(LatteTextureView* textureView) = 0;
 
-	// WellYou diagnostic: one-shot GPU readback into a raw RGBA file (no-op by default)
-	virtual void debug_dumpTextureRGBA(LatteTextureView* texView, const char* path) {}
 
 	// surface copy
 	virtual void surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* sourceTexture, sint32 srcMip, sint32 srcSlice, LatteTexture* destinationTexture, sint32 dstMip, sint32 dstSlice, sint32 width, sint32 height) = 0;

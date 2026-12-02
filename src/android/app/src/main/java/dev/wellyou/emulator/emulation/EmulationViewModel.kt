@@ -126,6 +126,16 @@ class EmulationViewModel(
         _sideMenuState.value = sideMenuState
     }
 
+    // OE329: persist the overlay visibility toggle so it survives process restarts
+    fun setOverlayEnabled(enabled: Boolean) {
+        _sideMenuState.update { it.copy(isInputOverlayVisible = enabled) }
+        viewModelScope.launch {
+            dataStore.updateData {
+                it.copy(inputOverlaySettings = it.inputOverlaySettings.copy(isOverlayEnabled = enabled))
+            }
+        }
+    }
+
     val gamePadPosition = dataStore.data.map { it.emulationSettings.gamePadPosition }
         .stateIn(
             viewModelScope,

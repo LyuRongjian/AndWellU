@@ -534,21 +534,6 @@ void LatteTexture_SyncSlice(LatteTexture* srcTexture, sint32 srcSliceIndex, sint
 
 	LatteTexture_CopySlice(srcTexture, srcSliceIndex, srcMipIndex, dstTexture, dstSliceIndex, dstMipIndex, 0, 0, 0, 0, copyWidth, copyHeight);
 
-	// OE319 diagnostic (read-only): capture the direction that carries composed atlas content into the
-	// sampled alias (1024x468 RT -> 1024x512 linear), right after the copy.
-	if (srcTexture->physAddress == 0x144c2b00 && srcTexture->height == 468 && dstTexture->height == 512)
-	{
-		static std::atomic<uint32> s_wyAliasUpDumps{0};
-		if (s_wyAliasUpDumps.fetch_add(1) < 2 && g_renderer)
-		{
-			const uint32 n = s_wyAliasUpDumps.load();
-			char p[160];
-			snprintf(p, sizeof(p), "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_up_src144_%u.rgba", n);
-			g_renderer->debug_dumpTextureRGBA(srcTexture->GetOrCreateView(0, 1, 0, 1), p);
-			snprintf(p, sizeof(p), "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_up_dst144_%u.rgba", n);
-			g_renderer->debug_dumpTextureRGBA(dstTexture->GetOrCreateView(0, 1, 0, 1), p);
-		}
-	}
 }
 
 void LatteTexture_UpdateTextureFromDynamicChanges(LatteTexture* texture)

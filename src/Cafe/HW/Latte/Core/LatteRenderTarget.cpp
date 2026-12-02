@@ -659,68 +659,6 @@ bool LatteMRT::UpdateCurrentFBO()
 	{
 		SetDepthAndStencilAttachment(nullptr, false);
 	}
-	// WellYou diagnostic (read-only): log render pass boundaries as seen by FBO assembly
-	{
-		static uint32 s_prevColor0Phys = 0xFFFFFFFF;
-		static uint32 s_prevDepthPhys = 0xFFFFFFFF;
-		static sint32 s_prevDepthSlice = -1;
-		static void* s_prevDepthTexObj = nullptr;
-		static uint32 s_switchLogCount = 0;
-		static LatteTextureView* s_prevColor0View = nullptr;
-		LatteTextureView* curColor0 = sLatteCurrentRendertargets.colorBuffer[0].view;
-		LatteTextureView* curDepth = sLatteCurrentRendertargets.depthBuffer.view;
-		uint32 curColor0Phys = curColor0 ? curColor0->baseTexture->physAddress : 0;
-		uint32 curDepthPhys = curDepth ? curDepth->baseTexture->physAddress : 0;
-		sint32 curDepthSlice = curDepth ? (sint32)curDepth->firstSlice : -1;
-		void* curDepthTexObj = curDepth ? (void*)curDepth->baseTexture : nullptr;
-		sint32 curDepthFirstMip = curDepth ? (sint32)curDepth->firstMip : -1;
-		// WellYou: atlas RT sessions (Isaac room atlas compose) are logged unconditionally with dims
-		const bool isAtlasRT = (curColor0Phys == 0x144c2b00 || curColor0Phys == 0x1a24dc00 || curColor0Phys == 0x13de4600 || curColor0Phys == 0x19f4db00 || curColor0Phys == 0x146c2c00);
-		const bool prevWasAtlasRT = (s_prevColor0Phys == 0x144c2b00 || s_prevColor0Phys == 0x1a24dc00 || s_prevColor0Phys == 0x13de4600 || s_prevColor0Phys == 0x19f4db00 || s_prevColor0Phys == 0x146c2c00);
-		if (curColor0Phys != s_prevColor0Phys || curDepthPhys != s_prevDepthPhys || curDepthSlice != s_prevDepthSlice || curDepthTexObj != s_prevDepthTexObj)
-		{
-			bool doLog = (s_switchLogCount < 2000 || (s_switchLogCount % 10) == 0 || LatteGPUState.frameCounter % 90 == 0 || isAtlasRT || prevWasAtlasRT);
-			if (doLog)
-			{
-				sint32 ew = 0, eh = 0;
-				if (curColor0)
-					curColor0->baseTexture->GetEffectiveSize(ew, eh, 0);
-				cemuLog_log(LogType::Force, "FBOSwitch #{}: f={} rt0={:08x} {}x{} depth={:08x} slice={} mip={} texObj={:p} (prev rt0={:08x} slice={} texObj={:p}) colorObj={:p} {}x{} rld={}",
-					s_switchLogCount, LatteGPUState.frameCounter, curColor0Phys, ew, eh, curDepthPhys, curDepthSlice, curDepthFirstMip, curDepthTexObj,
-					s_prevColor0Phys, s_prevDepthSlice, s_prevDepthTexObj,
-					curColor0 ? (void*)curColor0->baseTexture : nullptr,
-					curColor0 ? curColor0->baseTexture->width : 0, curColor0 ? curColor0->baseTexture->height : 0,
-					curColor0 ? curColor0->baseTexture->reloadCount : 0);
-			}
-			s_switchLogCount++;
-			// WellYou: one-shot content dump when an atlas RT session ends
-			if (prevWasAtlasRT && s_prevColor0View && curColor0Phys != s_prevColor0Phys)
-			{
-				static std::atomic<bool> s_dumpedEnd144{false}, s_dumpedEnd1a2{false}, s_dumpedEnd13d{false}, s_dumpedEnd19f{false}, s_dumpedEnd146{false};
-				std::atomic<bool>* flag = nullptr;
-				char name[128];
-				switch (s_prevColor0Phys)
-				{
-				case 0x144c2b00: flag = &s_dumpedEnd144; snprintf(name, sizeof(name), "wy_rtend_144c2b00"); break;
-				case 0x1a24dc00: flag = &s_dumpedEnd1a2; snprintf(name, sizeof(name), "wy_rtend_1a24dc00"); break;
-				case 0x13de4600: flag = &s_dumpedEnd13d; snprintf(name, sizeof(name), "wy_rtend_13de4600"); break;
-				case 0x19f4db00: flag = &s_dumpedEnd19f; snprintf(name, sizeof(name), "wy_rtend_19f4db00"); break;
-				case 0x146c2c00: flag = &s_dumpedEnd146; snprintf(name, sizeof(name), "wy_rtend_146c2c00"); break;
-				}
-				if (flag && !flag->exchange(true))
-				{
-					char path[192];
-					snprintf(path, sizeof(path), "/sdcard/Android/data/dev.wellyou.emulator.debug/files/%s.rgba", name);
-					g_renderer->debug_dumpTextureRGBA(s_prevColor0View, path);
-				}
-			}
-			s_prevColor0View = curColor0;
-			s_prevColor0Phys = curColor0Phys;
-			s_prevDepthPhys = curDepthPhys;
-			s_prevDepthSlice = curDepthSlice;
-			s_prevDepthTexObj = curDepthTexObj;
-		}
-	}
 	catchOpenGLError();
 	if (colorBufferMask || depthBufferMask)
 	{

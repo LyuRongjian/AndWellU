@@ -169,6 +169,10 @@ fun EmulationScreen(
                             NativeEmulation.setReplaceTVWithPadView(it.isTVReplacedWithPad)
                             closeDrawer()
                         },
+                        onSetInputOverlayEnabled = {
+                            viewModel.setOverlayEnabled(it)
+                            closeDrawer()
+                        },
                         onEditInputOverlay = {
                             snackbarHostState.showMessage(scope, tr("Edit input positions"))
                             inputOverlayInputMode = EDIT_POSITION
@@ -300,6 +304,7 @@ private fun EditInputsLayout(
 private fun EmulationSideMenuContent(
     sideMenuState: SideMenuState,
     updateState: (SideMenuState) -> Unit,
+    onSetInputOverlayEnabled: (Boolean) -> Unit,
     onShowEmulatedUSBDevices: () -> Unit,
     onEditInputOverlay: () -> Unit,
     onResetInputOverlay: () -> Unit,
@@ -331,7 +336,7 @@ private fun EmulationSideMenuContent(
     CheckboxItem(
         label = tr("Show input overlay"),
         checked = sideMenuState.isInputOverlayVisible,
-        onCheckedChange = { updateState(sideMenuState.copy(isInputOverlayVisible = it)) },
+        onCheckedChange = { onSetInputOverlayEnabled(it) },
     )
 
     TextButtonItem(
