@@ -1469,6 +1469,37 @@ void VulkanRenderer::draw_setRenderPass()
 			}
 		}
 	}
+	// OE326: one-shot in-pass magenta clear on the atlas RT (renderpass/attachment/store chain discriminator).
+	// If the compose RT dumps show magenta afterwards, the pass chain works and the DRAW is at fault;
+	// if they stay black, the renderpass/framebuffer/store chain itself is broken.
+	{
+		static std::atomic<bool> s_wyMagentaTried{false};
+		if (!s_wyMagentaTried.exchange(true))
+		{
+			LatteTextureView* c0 = LatteMRT::GetColorAttachment(0);
+			if (c0 && c0->baseTexture->physAddress == 0x144c2b00)
+			{
+				VkClearAttachment magenta{};
+				magenta.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+				magenta.colorAttachment = 0;
+				magenta.clearValue.color.float32[0] = 1.0f;
+				magenta.clearValue.color.float32[1] = 0.0f;
+				magenta.clearValue.color.float32[2] = 1.0f;
+				magenta.clearValue.color.float32[3] = 1.0f;
+				VkClearRect clearRect{};
+				clearRect.rect.offset = { 0, 0 };
+				clearRect.rect.extent = { (uint32)c0->baseTexture->width, (uint32)c0->baseTexture->height };
+				clearRect.baseArrayLayer = 0;
+				clearRect.layerCount = 1;
+				vkCmdClearAttachments(m_state.currentCommandBuffer, 1, &magenta, 1, &clearRect);
+				cemuLog_log(LogType::Force, "OE326Magenta: in-pass clear recorded on 144c2b00 f={}", LatteGPUState.frameCounter);
+			}
+			else
+			{
+				s_wyMagentaTried.store(false); // not the atlas pass - retry on the next pass
+			}
+		}
+	}
 	if (UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.GetAspectMask() != m_state.feedbackLoopImageAspect)
 	{
 		m_state.feedbackLoopImageAspect = currentSelfDependencyInfo.GetAspectMask();
@@ -1715,6 +1746,12 @@ static std::string DebugDescribeView(LatteTextureView* v)
 	return buf;
 }
 
+// OE326: stash of the live index allocation of the draw currently being processed
+// (filled in draw_execute_first, consumed by the GPU-side dump probe in debug_logDrawState)
+static VkBuffer s_wyIdxVkBuffer = VK_NULL_HANDLE;
+static uint32 s_wyIdxOffset = 0;
+static uint32 s_wyIdxSize = 0;
+
 void VulkanRenderer::debug_logDrawState(PipelineInfo* pipeline_info, uint32 count, uint32 instanceCount, uint32 baseVertex, uint32 baseInstance, LattePrimitiveMode primitiveMode, MPTR indexDataMPTR, LatteIndexType indexType)
 {
 	LatteTextureView* rt0 = LatteMRT::GetColorAttachment(0);
@@ -1933,6 +1970,46 @@ void VulkanRenderer::debug_logDrawState(PipelineInfo* pipeline_info, uint32 coun
 							(count == 24) ? "pre" : "post", depthView->baseTexture->physAddress);
 						debug_dumpDepthRaw(depthView, p);
 					}
+				}
+			}
+			// OE326: GPU-side byte truth for the compose draw (one-shot, count==24 only).
+			// Dumps what the GPU will actually consume: vertex-cache bytes at the snapshot bind
+			// offset, index-buffer bytes, and the uniform-ring floats at the live VS dynamic offset.
+			{
+				static std::atomic<bool> s_wyGpuTruth{false};
+				if (rt0 && count == 24 && !s_wyGpuTruth.exchange(true))
+				{
+					char p[160];
+					const uint32 vsOff = dynamicOffsetInfo.uniformVarBufferOffset[VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX];
+					// vertex cache bytes around the snapshot serve offset
+					if (g_wySnapAddr != 0)
+					{
+						const uint32 lo = g_wySnapOff >= 0x40 ? g_wySnapOff - 0x40 : 0;
+						snprintf(p, sizeof(p), "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_vc_%08x.bin", g_wySnapAddr);
+						debug_dumpBufferRange(m_bufferCache, lo, g_wySnapSize + 0x80, p);
+					}
+					// index buffer bytes as bound
+					if (s_wyIdxVkBuffer != VK_NULL_HANDLE && s_wyIdxSize > 0)
+					{
+						snprintf(p, sizeof(p), "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_idx_%u.bin", count);
+						debug_dumpBufferRange(s_wyIdxVkBuffer, s_wyIdxOffset, s_wyIdxSize, p);
+					}
+					// uniform ring floats at the live dynamic offset (host-mapped: direct read)
+					if (m_uniformVarBufferPtr)
+					{
+						float m16[16];
+						memcpy(m16, m_uniformVarBufferPtr + vsOff, sizeof(m16));
+						cemuLog_log(LogType::Force, "OE326Uni: vsOff={:06x} m=[{:.6g} {:.6g} {:.6g} {:.6g} | {:.6g} {:.6g} {:.6g} {:.6g} | {:.6g} {:.6g} {:.6g} {:.6g} | {:.6g} {:.6g} {:.6g} {:.6g}]",
+							vsOff,
+							(double)m16[0], (double)m16[1], (double)m16[2], (double)m16[3],
+							(double)m16[4], (double)m16[5], (double)m16[6], (double)m16[7],
+							(double)m16[8], (double)m16[9], (double)m16[10], (double)m16[11],
+							(double)m16[12], (double)m16[13], (double)m16[14], (double)m16[15]);
+						snprintf(p, sizeof(p), "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_uni_%06x.bin", vsOff);
+						debug_dumpBufferRange(m_uniformVarBuffer, vsOff, 1024, p);
+					}
+					cemuLog_log(LogType::Force, "OE326: snap addr={:08x} off={:05x} size={} | idx off={} size={} | vsOff={:06x}",
+						g_wySnapAddr, g_wySnapOff, g_wySnapSize, s_wyIdxOffset, s_wyIdxSize, vsOff);
 				}
 			}
 			// OE321: one-shot dump of the uniform blocks the compose draws actually consume
@@ -2383,6 +2460,10 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 				cemu_assert(false);
 			vkCmdBindIndexBuffer(m_state.currentCommandBuffer, indexReservation->vkBuffer, indexBufferOffset, vkType);
 		}
+		// OE326: stash the live index allocation for the GPU-side dump probe (read back in debug_logDrawState)
+		s_wyIdxVkBuffer = indexReservation->vkBuffer;
+		s_wyIdxOffset = indexReservation->bufferOffset;
+		s_wyIdxSize = hostIndexCount * ((hostIndexType == INDEX_TYPE::U16) ? 2 : 4);
 	}
 
 	if (m_useHostMemoryForCache)

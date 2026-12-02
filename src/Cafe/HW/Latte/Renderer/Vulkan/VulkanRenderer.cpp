@@ -4038,6 +4038,44 @@ void VulkanRenderer::debug_dumpDepthRaw(LatteTextureView* texView, const char* p
 	vkDestroyBuffer(m_logicalDevice, buffer, nullptr);
 }
 
+// WellYou OE326 diagnostic: synchronous GPU readback of a byte range of any VkBuffer.
+// Reads what the GPU would actually consume at bind time (unlike CPU-side RAM snapshots).
+void VulkanRenderer::debug_dumpBufferRange(VkBuffer srcBuffer, VkDeviceSize offset, VkDeviceSize size, const char* path)
+{
+	if (srcBuffer == VK_NULL_HANDLE || size == 0)
+		return;
+	draw_endRenderPass();
+
+	void* bufferPtr = nullptr;
+	VkBuffer dstBuffer = VK_NULL_HANDLE;
+	VkDeviceMemory dstMemory = VK_NULL_HANDLE;
+	memoryManager->CreateBuffer((uint32)size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, dstBuffer, dstMemory);
+	vkMapMemory(m_logicalDevice, dstMemory, 0, VK_WHOLE_SIZE, 0, &bufferPtr);
+
+	VkBufferCopy region{};
+	region.srcOffset = offset;
+	region.dstOffset = 0;
+	region.size = size;
+	vkCmdCopyBuffer(m_state.currentCommandBuffer, srcBuffer, dstBuffer, 1, &region);
+
+	SubmitCommandBuffer();
+	WaitCommandBufferFinished(GetCurrentCommandBufferId());
+
+	FILE* dumpFile = fopen(path, "wb");
+	if (dumpFile)
+	{
+		fwrite(bufferPtr, 1, size, dumpFile);
+		fclose(dumpFile);
+		cemuLog_log(LogType::Force, "WellYouDump: wrote {} ({} bytes @ buf offset {})", path, (uint32)size, (uint32)offset);
+	}
+	else
+		cemuLog_log(LogType::Force, "WellYouDump: failed to open {}", path);
+
+	vkUnmapMemory(m_logicalDevice, dstMemory);
+	vkFreeMemory(m_logicalDevice, dstMemory, nullptr);
+	vkDestroyBuffer(m_logicalDevice, dstBuffer, nullptr);
+}
+
 // WellYou diagnostic: track the frame counter of the last depth clear per depth texture
 namespace WellYouDepthClearTrace
 {

@@ -27,3 +27,9 @@ void LatteBufferCache_notifySwapTVScanBuffer();
 void LatteBufferCache_WyCaptureAttribSnapshot(MPTR physAddress, const void* data, uint32 size);
 bool LatteBufferCache_WyTryGetSnapshot(MPTR physAddress, uint32 size, std::vector<uint8>& dataOut);
 uint32 LatteBufferCache_WyUploadSnapshot(MPTR physAddress, uint32 size, const void* snapshotData);
+
+// WellYou OE326: latest compose-arena snapshot serve (address, cache-buffer offset, size)
+// consumed by the GPU-side vertex-cache dump probe in VulkanRendererCore
+extern uint32 g_wySnapAddr;
+extern uint32 g_wySnapOff;
+extern uint32 g_wySnapSize;

@@ -731,6 +731,8 @@ private:
 	void debug_dumpTextureRGBA(LatteTextureView* texView, const char* path) override;
 	// WellYou OE325 diagnostic: synchronous GPU readback of a depth texture's mip0 (D32 raw floats)
 	void debug_dumpDepthRaw(LatteTextureView* texView, const char* path);
+	// WellYou OE326 diagnostic: synchronous GPU readback of a byte range of any VkBuffer
+	void debug_dumpBufferRange(VkBuffer srcBuffer, VkDeviceSize offset, VkDeviceSize size, const char* path);
 	// WellYou diagnostic: read-only dump of the full GX2/Vulkan draw state of the current drawcall (never modifies state)
 	void debug_logDrawState(PipelineInfo* pipeline_info, uint32 count, uint32 instanceCount, uint32 baseVertex, uint32 baseInstance, LattePrimitiveMode primitiveMode, MPTR indexDataMPTR, LatteIndexType indexType);
 

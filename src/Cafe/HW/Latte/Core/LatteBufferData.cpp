@@ -11,6 +11,11 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #endif
 
+// WellYou OE326: latest compose-arena snapshot serve info (see LatteBufferCache.h)
+uint32 g_wySnapAddr = 0;
+uint32 g_wySnapOff = 0;
+uint32 g_wySnapSize = 0;
+
 template<int vectorLen>
 void rectGenerate4thVertex(uint32be* output, uint32be* input0, uint32be* input1, uint32be* input2)
 {
@@ -330,6 +335,10 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 				bindOffset = LatteBufferCache_WyUploadSnapshot(bufferAddress, (uint32)wySnap.size(), wySnap.data());
 				if (wyIsComposeAddr && s_wySnapLog.fetch_add(1) < 1000000)
 					cemuLog_log(LogType::Force, "WellYouSnap: HIT addr={:08x} snapSize={} lookupSize={} off={:05x} first={:02x} {:02x} {:02x} {:02x}", bufferAddress, (uint32)wySnap.size(), lookupRangeSize, bindOffset, wySnap.size() > 0 ? wySnap.data()[0] : 0, wySnap.size() > 1 ? wySnap.data()[1] : 0, wySnap.size() > 2 ? wySnap.data()[2] : 0, wySnap.size() > 3 ? wySnap.data()[3] : 0);
+				// OE326: expose the latest compose-arena snapshot serve for the GPU-side dump probe
+				g_wySnapAddr = bufferAddress;
+				g_wySnapOff = bindOffset;
+				g_wySnapSize = (uint32)wySnap.size();
 			}
 			else
 			{
