@@ -4380,7 +4380,7 @@ void VulkanRenderer::buffer_wyRebindIfOrphaned()
 {
 	if (m_useHostMemoryForCache)
 		return; // host-memory path reads vertex data via descriptors, not bound buffers
-	if (m_state.wyVertexBindValid && m_state.wyVertexBindGen != m_state.wyBindGeneration)
+	if (m_state.wyVertexBindGen != 0 && m_state.wyVertexBindGen != m_state.wyBindGeneration)
 	{
 		for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS; i++)
 		{
