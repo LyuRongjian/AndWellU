@@ -3837,6 +3837,13 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 				clearIndex, LatteGPUState.frameCounter, hostTexture->physAddress, hostTexture->width, hostTexture->height, hostTexture->depth,
 				(uint32)hostTexture->format, mipIndex, sliceIndex, (const void*)hostTexture, clearDepth ? 1 : 0, (double)depthValue, (double)effectiveDepthValue, clearStencil ? 1 : 0, stencilValue);
 	}
+	// OE325: unconditional windowed log (rate limiter hides the compose-frame clears)
+	{
+		const uint32 fNow = LatteGPUState.frameCounter;
+		if (fNow >= 7000 && fNow <= 8200)
+			cemuLog_log(LogType::Force, "VKDepthClearW: f={} phys={:08x} val={:.6g} clamped={:.6g} d={} s={}",
+				fNow, hostTexture->physAddress, (double)depthValue, (double)effectiveDepthValue, clearDepth ? 1 : 0, clearStencil ? 1 : 0);
+	}
 
 	VkImageAspectFlags imageAspect = vkTexture->GetImageAspect();
 
@@ -3971,6 +3978,60 @@ void VulkanRenderer::debug_dumpTextureRGBA(LatteTextureView* texView, const char
 			cemuLog_log(LogType::Force, "WellYouDump: wrote {} (phys={:08x} {}x{})", ramPath, physBase, width, height);
 		}
 	}
+
+	vkUnmapMemory(m_logicalDevice, bufferMemory);
+	vkFreeMemory(m_logicalDevice, bufferMemory, nullptr);
+	vkDestroyBuffer(m_logicalDevice, buffer, nullptr);
+}
+
+// WellYou OE325 diagnostic: synchronous GPU readback of a depth texture's mip0 into raw f32 (4B/px).
+// Discriminates "fragments rejected by depth test" (uniform stale/cleared depth) vs
+// "fragments rasterized but color write broken" (depth shows written tile z pattern).
+void VulkanRenderer::debug_dumpDepthRaw(LatteTextureView* texView, const char* path)
+{
+	auto texViewVk = (LatteTextureViewVk*)texView;
+	auto baseImageTex = texViewVk->GetBaseImage();
+	auto textureVk = baseImageTex->GetImageObj();
+	textureVk->flagForCurrentCommandBuffer();
+
+	int width, height;
+	baseImageTex->GetEffectiveSize(width, height, 0);
+	const uint32 size = 4 * width * height;
+
+	VkBufferImageCopy region{};
+	region.bufferRowLength = width;
+	region.bufferImageHeight = height;
+	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+	region.imageSubresource.baseArrayLayer = texViewVk->firstSlice;
+	region.imageSubresource.layerCount = 1;
+	region.imageSubresource.mipLevel = 0;
+	region.imageOffset = { 0,0,0 };
+	region.imageExtent = { (uint32)width,(uint32)height,1 };
+
+	draw_endRenderPass();
+
+	void* bufferPtr = nullptr;
+	VkBuffer buffer = nullptr;
+	VkDeviceMemory bufferMemory = nullptr;
+	memoryManager->CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, buffer, bufferMemory);
+	vkMapMemory(m_logicalDevice, bufferMemory, 0, VK_WHOLE_SIZE, 0, &bufferPtr);
+
+	barrier_image<IMAGE_WRITE | TRANSFER_WRITE, TRANSFER_READ>(baseImageTex, region.imageSubresource, VK_IMAGE_LAYOUT_GENERAL);
+	vkCmdCopyImageToBuffer(m_state.currentCommandBuffer, textureVk->m_image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &region);
+	barrier_image<TRANSFER_READ, TRANSFER_WRITE | IMAGE_WRITE>(baseImageTex, region.imageSubresource, baseImageTex->GetDefaultLayout());
+
+	SubmitCommandBuffer();
+	WaitCommandBufferFinished(GetCurrentCommandBufferId());
+
+	FILE* dumpFile = fopen(path, "wb");
+	if (dumpFile)
+	{
+		fwrite(bufferPtr, 1, size, dumpFile);
+		fclose(dumpFile);
+		cemuLog_log(LogType::Force, "WellYouDump: wrote {} ({}x{} DEPTH f32)", path, width, height);
+	}
+	else
+		cemuLog_log(LogType::Force, "WellYouDump: failed to open {}", path);
 
 	vkUnmapMemory(m_logicalDevice, bufferMemory);
 	vkFreeMemory(m_logicalDevice, bufferMemory, nullptr);

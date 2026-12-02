@@ -1459,6 +1459,13 @@ void VulkanRenderer::draw_setRenderPass()
 				if (logIdx < 40 || (logIdx % 500) == 0)
 					cemuLog_log(LogType::Force, "VKInPassDepthClear #{}: f={} phys={:08x} depth={:.6g} stencil={}",
 						logIdx, LatteGPUState.frameCounter, pendingDepthView->baseTexture->physAddress, (double)pendingDepthValue, pendingStencilValue);
+				// OE325: unconditional windowed log (rate limiter hides the compose-frame clears)
+				{
+					const uint32 fNow = LatteGPUState.frameCounter;
+					if (fNow >= 7000 && fNow <= 8200)
+						cemuLog_log(LogType::Force, "VKInPassDepthClearW: f={} phys={:08x} depth={:.6g} stencil={}",
+							fNow, pendingDepthView->baseTexture->physAddress, (double)pendingDepthValue, pendingStencilValue);
+				}
 			}
 		}
 	}
@@ -1907,6 +1914,25 @@ void VulkanRenderer::debug_logDrawState(PipelineInfo* pipeline_info, uint32 coun
 					char p[160];
 					snprintf(p, sizeof(p), "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_comppre_%08x_%u.rgba", rt0Phys, count);
 					debug_dumpTextureRGBA(rt0, p);
+				}
+			}
+			// OE325: one-shot GPU-side DEPTH dumps at the compose draw (depth-rejection discriminator).
+			// pre = depth state after the renderpass' in-pass clear, before the compose fragments;
+			// post = after the compose renderpass ended - a tile-z pattern proves fragments PASSED depth
+			// (then the bug is in color write), a flat buffer proves they were rejected or never rasterized.
+			{
+				static std::atomic<bool> s_compDepthPre{false}, s_compDepthPost{false};
+				std::atomic<bool>* dFlag = (count == 24) ? &s_compDepthPre : &s_compDepthPost;
+				if (rt0 && !dFlag->exchange(true))
+				{
+					LatteTextureView* depthView = LatteMRT::GetDepthAttachment();
+					if (depthView)
+					{
+						char p[160];
+						snprintf(p, sizeof(p), "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_depth_%s_%08x.rgba",
+							(count == 24) ? "pre" : "post", depthView->baseTexture->physAddress);
+						debug_dumpDepthRaw(depthView, p);
+					}
 				}
 			}
 			// OE321: one-shot dump of the uniform blocks the compose draws actually consume
