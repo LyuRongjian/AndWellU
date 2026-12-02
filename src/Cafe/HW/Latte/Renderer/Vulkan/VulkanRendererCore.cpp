@@ -2459,6 +2459,13 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 			else
 				cemu_assert(false);
 			vkCmdBindIndexBuffer(m_state.currentCommandBuffer, indexReservation->vkBuffer, indexBufferOffset, vkType);
+			// WellYou: shadow-record for buffer_wyRebindIfOrphaned() (mid-draw submit repair)
+			m_state.wyIndexBoundBuffer = indexReservation->vkBuffer;
+			m_state.wyIndexBoundOffset = indexBufferOffset;
+			m_state.wyIndexBoundBufferIndex = indexBufferIndex;
+			m_state.wyIndexBoundType = vkType;
+			m_state.wyIndexBindGen = m_state.wyBindGeneration;
+			m_state.wyIndexBindValid = true;
 		}
 		// OE326: stash the live index allocation for the GPU-side dump probe (read back in debug_logDrawState)
 		s_wyIdxVkBuffer = indexReservation->vkBuffer;
@@ -2590,6 +2597,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 2, 1, &geometryDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsets, dynamicOffsets);
 	}
 	// draw
+	buffer_wyRebindIfOrphaned(); // WellYou: repair vertex/index binds orphaned by a mid-draw submit
 	if (hostIndexType != INDEX_TYPE::NONE)
 		vkCmdDrawIndexed(m_state.currentCommandBuffer, hostIndexCount, instanceCount, 0, baseVertex, baseInstance);
 	else
@@ -2662,6 +2670,13 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 			else
 				cemu_assert(false);
 			vkCmdBindIndexBuffer(m_state.currentCommandBuffer, indexReservation->vkBuffer, indexBufferOffset, vkType);
+			// WellYou: shadow-record for buffer_wyRebindIfOrphaned() (mid-draw submit repair)
+			m_state.wyIndexBoundBuffer = indexReservation->vkBuffer;
+			m_state.wyIndexBoundOffset = indexBufferOffset;
+			m_state.wyIndexBoundBufferIndex = indexBufferIndex;
+			m_state.wyIndexBoundType = vkType;
+			m_state.wyIndexBindGen = m_state.wyBindGeneration;
+			m_state.wyIndexBindValid = true;
 		}
 	}
 
@@ -2813,6 +2828,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	}
 
 	// draw
+	buffer_wyRebindIfOrphaned(); // WellYou: repair vertex/index binds orphaned by a mid-draw submit
 	if (hostIndexType != INDEX_TYPE::NONE)
 		vkCmdDrawIndexed(m_state.currentCommandBuffer, hostIndexCount, instanceCount, 0, baseVertex, baseInstance);
 	else

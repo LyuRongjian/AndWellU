@@ -4361,6 +4361,46 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 		VkDeviceSize bindOffset = binding.bindOffset;
 		vkCmdBindVertexBuffers(m_state.currentCommandBuffer, binding.index, 1, &buffer, &bindOffset);
 	}
+	// WellYou: shadow-record the live bindings so a mid-draw submit (which begins a new command
+	// buffer and resets the dedup state without re-running this function) can be detected and
+	// repaired by buffer_wyRebindIfOrphaned() right before the draw
+	m_state.wyVertexBindGen = m_state.wyBindGeneration;
+	for (auto& binding : bindings)
+	{
+		m_state.wyVertexBoundValid[binding.index] = true;
+		m_state.wyVertexBoundOffset[binding.index] = binding.bindOffset;
+	}
+}
+
+// WellYou: if a command buffer submit happened between the vertex/index binds and the draw,
+// the draw would otherwise execute in a fresh command buffer with no vertex/index buffer
+// bound (undefined behavior; Adreno silently rasterizes nothing). Re-record the shadowed
+// bindings into the current command buffer.
+void VulkanRenderer::buffer_wyRebindIfOrphaned()
+{
+	if (m_useHostMemoryForCache)
+		return; // host-memory path reads vertex data via descriptors, not bound buffers
+	if (m_state.wyVertexBindValid && m_state.wyVertexBindGen != m_state.wyBindGeneration)
+	{
+		for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS; i++)
+		{
+			if (!m_state.wyVertexBoundValid[i])
+				continue;
+			VkBuffer buffer = m_bufferCache;
+			VkDeviceSize offset = m_state.wyVertexBoundOffset[i];
+			vkCmdBindVertexBuffers(m_state.currentCommandBuffer, i, 1, &buffer, &offset);
+			m_state.currentVertexBinding[i].offset = m_state.wyVertexBoundOffset[i];
+		}
+		m_state.wyVertexBindGen = m_state.wyBindGeneration;
+	}
+	if (m_state.wyIndexBindValid && m_state.wyIndexBindGen != m_state.wyBindGeneration)
+	{
+		vkCmdBindIndexBuffer(m_state.currentCommandBuffer, m_state.wyIndexBoundBuffer, m_state.wyIndexBoundOffset, m_state.wyIndexBoundType);
+		m_state.activeIndexType = (m_state.wyIndexBoundType == VK_INDEX_TYPE_UINT16) ? INDEX_TYPE::U16 : INDEX_TYPE::U32;
+		m_state.activeIndexBufferOffset = m_state.wyIndexBoundOffset;
+		m_state.activeIndexBufferIndex = m_state.wyIndexBoundBufferIndex;
+		m_state.wyIndexBindGen = m_state.wyBindGeneration;
+	}
 }
 
 void VulkanRenderer::buffer_bindVertexStrideWorkaroundBuffer(VkBuffer fixedBuffer, uint32 offset, uint32 bufferIndex, uint32 size)

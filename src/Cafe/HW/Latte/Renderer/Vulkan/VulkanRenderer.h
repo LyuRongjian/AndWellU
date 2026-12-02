@@ -349,6 +349,7 @@ public:
 	void bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size) override;
 
 	void buffer_bindVertexBuffers(std::span<BindBufferParam> bindings) override;
+	void buffer_wyRebindIfOrphaned(); // WellYou: re-record vertex/index binds orphaned by a mid-draw submit
 	void buffer_bindVertexStrideWorkaroundBuffer(VkBuffer fixedBuffer, uint32 offset, uint32 bufferIndex, uint32 size);
 	std::pair<VkBuffer, uint32> buffer_genStrideWorkaroundVertexBuffer(MPTR buffer, uint32 size, uint32 oldStride);
 	void buffer_bindUniformBuffer(LatteConst::ShaderType shaderType, uint32 bufferIndex, uint32 offset, uint32 size) override;
@@ -408,6 +409,22 @@ private:
 		uint32 activeIndexBufferIndex{};
 		uint32 activeIndexBufferOffset{};
 
+		// WellYou: mid-draw-submit orphan detection. Any SubmitCommandBuffer between the
+		// vertex/index binds and the draw begins a new command buffer and resetCommandBufferState()
+		// clears the dedup state, so those binds are never re-recorded -> Adreno silently produces
+		// no fragments for the affected draw. The generation counter is bumped on every reset and
+		// shadow copies let the draw path force a rebind right before vkCmdDrawIndexed.
+		uint64 wyBindGeneration{ 0 };
+		uint64 wyVertexBindGen{ 0 };
+		bool wyVertexBoundValid[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
+		uint32 wyVertexBoundOffset[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
+		uint64 wyIndexBindGen{ 0 };
+		bool wyIndexBindValid{ false };
+		VkBuffer wyIndexBoundBuffer{ VK_NULL_HANDLE };
+		uint32 wyIndexBoundOffset{ 0 };
+		uint32 wyIndexBoundBufferIndex{ 0 };
+		VkIndexType wyIndexBoundType{ VK_INDEX_TYPE_MAX_ENUM };
+
 		// polygon offset
 		uint32 prevPolygonFrontOffsetU32{ 0xFFFFFFFF };
 		uint32 prevPolygonFrontScaleU32{ 0xFFFFFFFF };
@@ -427,6 +444,7 @@ private:
 			activeIndexBufferIndex = std::numeric_limits<uint32>::max();
 			activeIndexBufferOffset = std::numeric_limits<uint32>::max();
 			feedbackLoopImageAspect = 0xFFFFFFFF;
+			wyBindGeneration++; // WellYou: bindings recorded before this reset are orphaned
 		}
 
 		// invalidation / flushing
