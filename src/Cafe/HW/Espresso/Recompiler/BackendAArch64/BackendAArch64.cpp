@@ -1237,7 +1237,17 @@ bool AArch64GenContext_t::fpr_store(IMLInstruction* imlInstruction, bool indexed
 			ubfx(TEMP_GPR1.XReg, TEMP_GPR2.XReg, 52, 11);
 			sub(TEMP_GPR1.WReg, TEMP_GPR1.WReg, 874);
 			cmp(TEMP_GPR1.WReg, 23);
-			blo(denormal);
+			// WY-JIT-1 fix: blo(denormal) is a +-1MB b.cond, but the denormal label is
+			// bound in cold code emitted after the whole function body. In huge
+			// recompiled functions (>1MB of host code, e.g. Isaac's giant dispatch
+			// functions) this distance exceeds the b.cond window and Xbyak throws
+			// ERR_LABEL_IS_TOO_FAR. Invert the branch: take a near bhs to the normal
+			// path and use an unconditional b (+-128MB) for the far jump to the cold
+			// denormal fixup.
+			Label normalPath;
+			bhs(normalPath);
+			b(denormal);
+			L(normalPath);
 			lsr(TEMP_GPR1.XReg, TEMP_GPR2.XReg, 62);
 			ubfx(TEMP_GPR2.XReg, TEMP_GPR2.XReg, 29, 30);
 			orr(TEMP_GPR2.WReg, TEMP_GPR2.WReg, TEMP_GPR1.WReg, ShMod::LSL, 30);
