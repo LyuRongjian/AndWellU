@@ -7,14 +7,153 @@
 
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
+#include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LatteIndices.h"
+#include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/OS/libs/gx2/GX2.h"
 #include "imgui/imgui_impl_vulkan.h"
 #include "Cafe/GameProfile/GameProfile.h"
+#include "config/ActiveSettings.h"
 #include "util/helpers/helpers.h"
 
+#include <atomic>
+#include <chrono>
+
 extern bool hasValidFramebufferAttached;
+
+static std::atomic<uint32> s_currentDrawIndex{0};
+static std::atomic<uint32> s_padContentDrawIndex{0};
+static std::atomic<uint32> s_lastTVDrawIndex{0};
+static std::atomic<bool> s_padProbeRequested{false};
+static std::atomic<bool> s_padProbeValid{false};
+static std::atomic<bool> s_padContentVisible{false};
+static std::atomic<uint64> s_padProbeTimeMs{0};
+static std::atomic<uint32> s_padSurfacePhys{0xF4FF1800};
+
+static uint64 PadProbeNowMs()
+{
+	return (uint64)std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// The DRC draw-count heuristic is not enough: many games clear or cover the
+// GamePad with a fullscreen black quad every frame. Only a pixel-level probe of
+// the real DRC surface can tell a black Pad from actual UI content.
+bool LatteRenderTarget_isPadContentActive()
+{
+	if (!s_padProbeValid.load())
+		return false;
+	if (!s_padContentVisible.load())
+		return false;
+	uint64 now = PadProbeNowMs();
+	uint64 last = s_padProbeTimeMs.load();
+	return last != 0 && now >= last && (now - last) < 3000;
+}
+
+void LatteRenderTarget_requestPadContentProbe()
+{
+	static std::atomic<uint32> s_requestLogCount{0};
+	if (s_requestLogCount.fetch_add(1) < 5)
+		cemuLog_log(LogType::Force, "PadProbe: request");
+	s_padProbeRequested.store(true);
+}
+
+void LatteRenderTarget_setPadSurfacePhys(uint32 physAddress)
+{
+	s_padSurfacePhys.store(physAddress);
+}
+
+uint32 LatteRenderTarget_getPadSurfacePhys()
+{
+	return s_padSurfacePhys.load();
+}
+
+void LatteRenderTarget_probePadContentFromDRCSurface()
+{
+	static std::atomic<uint32> s_probeEntryLogCount{0};
+	if (s_probeEntryLogCount.fetch_add(1) < 5)
+		cemuLog_log(LogType::Force, "PadProbe: swap entry requested={}", s_padProbeRequested.load() ? "yes" : "no");
+	if (!s_padProbeRequested.exchange(false))
+		return;
+	uint32 padPhys = s_padSurfacePhys.load();
+	if (padPhys == 0)
+	{
+		s_padContentVisible.store(false);
+		s_padProbeValid.store(true);
+		s_padProbeTimeMs.store(PadProbeNowMs());
+		return;
+	}
+	std::vector<LatteTexture*> textures;
+	LatteTC_LookupTexturesByPhysAddr(padPhys, textures);
+	LatteTextureView* drcView = nullptr;
+	for (auto* tex : textures)
+	{
+		if (tex->baseView && (uint32)tex->format == 0x1A && tex->width >= 640 && tex->height >= 360)
+		{
+			drcView = tex->baseView;
+			break;
+		}
+	}
+	static std::atomic<uint32> s_probeLogCount{0};
+	if (s_probeLogCount.fetch_add(1) < 5)
+		cemuLog_log(LogType::Force, "PadProbe: enter phys={:08x} textures={} view={}", padPhys, textures.size(), drcView ? "yes" : "no");
+	if (!drcView)
+	{
+		s_padContentVisible.store(false);
+		s_padProbeValid.store(true);
+		s_padProbeTimeMs.store(PadProbeNowMs());
+		return;
+	}
+	s_padContentDrawIndex.store(s_currentDrawIndex.load());
+	uint32 width = drcView->baseTexture->width;
+	uint32 height = drcView->baseTexture->height;
+	static std::atomic<uint32> s_probeResultLogCount{0};
+	bool logThisResult = s_probeResultLogCount.fetch_add(1) < 5;
+	if (logThisResult)
+		cemuLog_log(LogType::Force, "PadProbe: view phys={:08x} {}x{} fmt={:04x} bits={} overwrite={}", padPhys, width, height, (uint32)drcView->baseTexture->format, Latte::GetFormatBits(drcView->baseTexture->format), drcView->baseTexture->overwriteInfo.hasResolutionOverwrite ? "yes" : "no");
+	if (Latte::GetFormatBits(drcView->baseTexture->format) != 32)
+	{
+		s_padContentVisible.store(false);
+		s_padProbeValid.store(true);
+		s_padProbeTimeMs.store(PadProbeNowMs());
+		return;
+	}
+	static std::vector<uint8> pixels;
+	pixels.resize((size_t)width * height * 4);
+	bool readbackOk = LatteTextureReadback_ReadbackToLinearBlocking(drcView, pixels.data(), width, height, width);
+	bool hasVisiblePixel = false;
+	if (readbackOk)
+	{
+		uint32 nonBlackCount = 0;
+		for (size_t i = 0; i + 3 < pixels.size(); i += 4)
+		{
+			// DRC surfaces are commonly cleared to opaque black. Ignore alpha and
+			// require a few non-black pixels so isolated compression noise does not
+			// make an otherwise black Pad window appear.
+			if (pixels[i] > 12 || pixels[i + 1] > 12 || pixels[i + 2] > 12)
+			{
+				if (++nonBlackCount >= 8)
+				{
+					hasVisiblePixel = true;
+					break;
+				}
+			}
+		}
+	}
+	if (logThisResult || s_padContentVisible.load() != hasVisiblePixel || !s_padProbeValid.load())
+		cemuLog_log(LogType::Force, "PadProbe: phys={:08x} {}x{} readback={} visible={}", padPhys, width, height, readbackOk ? "ok" : "failed", hasVisiblePixel ? "yes" : "no");
+	s_padContentVisible.store(hasVisiblePixel);
+	s_padProbeValid.store(true);
+	s_padProbeTimeMs.store(PadProbeNowMs());
+}
+
+bool LatteRenderTarget_isLastTVContentActive()
+{
+	uint32 current = s_currentDrawIndex.load();
+	uint32 last = s_lastTVDrawIndex.load();
+	return last != 0 && current >= last && (current - last) < 180;
+}
 
 // includes only states that may change during minimal drawcalls
 uint64 VulkanRenderer::draw_calculateMinimalGraphicsPipelineHash(const LatteFetchShader* fetchShader, const LatteContextRegister& lcr)
@@ -837,6 +976,11 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 
 			samplerInfo.mipLodBias = (float)iLodBias / 64.0f;
 
+			// Adreno can hang/device-lost when implicit-LOD sampling selects a mip level beyond the view's mip range.
+			// Clamp the sampler's maxLod to the number of mips actually present in the view.
+			if (textureView->numMip > 0)
+				samplerInfo.maxLod = std::min(samplerInfo.maxLod, (float)(textureView->numMip - 1));
+
 			// depth compare
 			uint8 depthCompareMode = shader->textureUsesDepthCompare[relative_textureUnit] ? 1 : 0;
 			static const VkCompareOp s_vkCompareOps[]
@@ -899,6 +1043,27 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 			}
 		}
 
+		// Compatibility fallback for formats which cannot be sampled with linear filtering.
+		// Some Adreno drivers additionally hang when RGBA32F is sampled with linear filtering even though
+		// the format advertises support, so force nearest filtering for that format on Adreno.
+		{
+			const VkFormat sampleFormat = textureView->GetFormat();
+			static std::array<int8_t, 256> s_formatLinearSupport{};
+			int8_t& support = s_formatLinearSupport[(uint32)sampleFormat & 0xFF];
+			if (support == 0)
+			{
+				VkFormatProperties formatProperties{};
+				vkGetPhysicalDeviceFormatProperties(m_physicalDevice, sampleFormat, &formatProperties);
+				support = (formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? 1 : -1;
+			}
+			if (support == -1 || (ActiveSettings::IsAdrenoVulkan() && sampleFormat == VK_FORMAT_R32G32B32A32_SFLOAT))
+			{
+				samplerInfo.minFilter = VK_FILTER_NEAREST;
+				samplerInfo.magFilter = VK_FILTER_NEAREST;
+				samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+				samplerInfo.anisotropyEnable = VK_FALSE;
+			}
+		}
 		VKRObjectSampler* samplerObj = VKRObjectSampler::GetOrCreateSampler(&samplerInfo);
 		vkObjDS->addRef(samplerObj);
 		info.sampler = samplerObj->GetSampler();
@@ -1270,6 +1435,33 @@ void VulkanRenderer::draw_setRenderPass()
 	}
 
 	m_state.activeRenderpassFBO = fboVk;
+	// WellYou fix: vkCmdClearDepthStencilImage issued between renderpasses is not reliably
+	// observed by the next renderpass on Adreno 650 (tiled depth). If the depth texture that
+	// was just bound has a pending GX2 clear, re-issue it as an in-pass attachment clear,
+	// which every driver orders strictly before the draws of this pass.
+	{
+		LatteTextureView* pendingDepthView = LatteMRT::GetDepthAttachment();
+		if (pendingDepthView)
+		{
+			float pendingDepthValue = 0.0f;
+			uint32 pendingStencilValue = 0;
+			if (texture_takePendingDepthClear(pendingDepthView->baseTexture, pendingDepthValue, pendingStencilValue))
+			{
+				VkClearAttachment clearAttachment{};
+				clearAttachment.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+				if (pendingDepthView->baseTexture->hasStencil)
+					clearAttachment.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+				clearAttachment.clearValue.depthStencil.depth = pendingDepthValue;
+				clearAttachment.clearValue.depthStencil.stencil = pendingStencilValue;
+				vkCmdClearAttachments(m_state.currentCommandBuffer, 1, &clearAttachment, 0, nullptr);
+				static std::atomic<uint32> s_inPassDepthClearCount{0};
+				uint32 logIdx = s_inPassDepthClearCount.fetch_add(1);
+				if (logIdx < 40 || (logIdx % 500) == 0)
+					cemuLog_log(LogType::Force, "VKInPassDepthClear #{}: f={} phys={:08x} depth={:.6g} stencil={}",
+						logIdx, LatteGPUState.frameCounter, pendingDepthView->baseTexture->physAddress, (double)pendingDepthValue, pendingStencilValue);
+			}
+		}
+	}
 	if (UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.GetAspectMask() != m_state.feedbackLoopImageAspect)
 	{
 		m_state.feedbackLoopImageAspect = currentSelfDependencyInfo.GetAspectMask();
@@ -1373,6 +1565,745 @@ void VulkanRenderer::draw_beginSequence()
 		m_state.drawSequenceSkip = true;
 }
 
+// ---- WellYou diagnostic: read-only draw-state logger -----------------------------------------------
+// Everything in this section only *reads* GX2 registers, emulated memory and already-bound
+// renderer objects, then writes to the log. It never modifies pipeline state, bindings, caches,
+// command buffers, GPU synchronization or any game-visible behaviour.
+static bool DebugPhysReadable(uint32 physAddr, uint32 size)
+{
+	// Wii U physical map: MEM1 0x00000000+0x02000000, MEM2 0x10000000+0x40000000,
+	// FGBUCKET/TILINGAPERTURE 0xE0000000+0x0A000000, MEM1 aperture 0xF4000000+0x02000000
+	auto inRange = [](uint32 a, uint32 base, uint32 len) -> bool { return a >= base && (a - base) < len; };
+	const uint32 end = physAddr + size;
+	if (end < physAddr)
+		return false;
+	if (inRange(physAddr, 0x00000000, 0x02000000) && inRange(end, 0x00000000, 0x02000000)) return true;
+	if (inRange(physAddr, 0x10000000, 0x40000000) && inRange(end, 0x10000000, 0x40000000)) return true;
+	if (inRange(physAddr, 0xE0000000, 0x0A000000) && inRange(end, 0xE0000000, 0x0A000000)) return true;
+	if (inRange(physAddr, 0xF4000000, 0x02000000) && inRange(end, 0xF4000000, 0x02000000)) return true;
+	return false;
+}
+
+static float DebugBitsToFloat(uint32 x)
+{
+	float f;
+	memcpy(&f, &x, 4);
+	return f;
+}
+
+static float DebugHalfToFloat(uint16 h)
+{
+	const uint32 sign = ((uint32)(h >> 15)) << 31;
+	uint32 exp = (h >> 10) & 0x1F;
+	uint32 man = h & 0x3FF;
+	uint32 out;
+	if (exp == 0)
+	{
+		if (man == 0)
+			out = sign;
+		else
+		{
+			exp = 127 - 15 + 1;
+			while ((man & 0x400) == 0)
+			{
+				man <<= 1;
+				exp--;
+			}
+			man &= 0x3FF;
+			out = sign | (exp << 23) | (man << 13);
+		}
+	}
+	else if (exp == 31)
+		out = sign | 0x7F800000 | (man << 13);
+	else
+		out = sign | ((exp - 15 + 127) << 23) | (man << 13);
+	return DebugBitsToFloat(out);
+}
+
+static std::string DebugDecodeAttr(const uint8* p, const LatteParsedFetchShaderAttribute* a)
+{
+	const uint32 fmt = (uint32)a->format;
+	const uint32 endian = (uint32)a->endianSwap;
+	auto rd32 = [&](uint32 k) -> uint32 { uint32 x; memcpy(&x, p + k * 4, 4); return endian == 2 ? _swapEndianU32(x) : x; };
+	auto rd16 = [&](uint32 k) -> uint16 { uint16 x; memcpy(&x, p + k * 2, 2); return (endian == 1 || endian == 2) ? _swapEndianU16(x) : x; };
+	char buf[192];
+	std::string s;
+	switch (fmt)
+	{
+	case 0x0E: // 32_FLOAT
+		snprintf(buf, sizeof(buf), "f(%.4g)", DebugBitsToFloat(rd32(0)));
+		s = buf;
+		break;
+	case 0x1E: // 32_32_FLOAT
+		snprintf(buf, sizeof(buf), "f(%.4g,%.4g)", DebugBitsToFloat(rd32(0)), DebugBitsToFloat(rd32(1)));
+		s = buf;
+		break;
+	case 0x30: // 32_32_32_FLOAT
+		snprintf(buf, sizeof(buf), "f(%.4g,%.4g,%.4g)", DebugBitsToFloat(rd32(0)), DebugBitsToFloat(rd32(1)), DebugBitsToFloat(rd32(2)));
+		s = buf;
+		break;
+	case 0x23: // 32_32_32_32_FLOAT
+		snprintf(buf, sizeof(buf), "f(%.4g,%.4g,%.4g,%.4g)", DebugBitsToFloat(rd32(0)), DebugBitsToFloat(rd32(1)), DebugBitsToFloat(rd32(2)), DebugBitsToFloat(rd32(3)));
+		s = buf;
+		break;
+	case 0x1A: // 8_8_8_8
+	{
+		const uint8* b = p;
+		if (a->nfa == 0 && a->isSigned)
+			snprintf(buf, sizeof(buf), "sn8(%d,%d,%d,%d)->(%.3f,%.3f,%.3f,%.3f)", (sint8)b[0], (sint8)b[1], (sint8)b[2], (sint8)b[3], (sint8)b[0] / 127.0f, (sint8)b[1] / 127.0f, (sint8)b[2] / 127.0f, (sint8)b[3] / 127.0f);
+		else if (a->nfa == 0)
+			snprintf(buf, sizeof(buf), "un8(%u,%u,%u,%u)->(%.3f,%.3f,%.3f,%.3f)", b[0], b[1], b[2], b[3], b[0] / 255.0f, b[1] / 255.0f, b[2] / 255.0f, b[3] / 255.0f);
+		else
+			snprintf(buf, sizeof(buf), "%s8(%u,%u,%u,%u)", a->isSigned ? "s" : "u", b[0], b[1], b[2], b[3]);
+		s = buf;
+		break;
+	}
+	case 0x19: // 2_10_10_10
+	{
+		const uint32 x = rd32(0);
+		snprintf(buf, sizeof(buf), "2_10_10_10 raw=%08x -> (%u,%u,%u,%u) / (%.3f,%.3f,%.3f,%.3f)", x, x & 0x3FF, (x >> 10) & 0x3FF, (x >> 20) & 0x3FF, (x >> 30) & 0x3FF,
+			(x & 0x3FF) / 1023.0f, ((x >> 10) & 0x3FF) / 1023.0f, ((x >> 20) & 0x3FF) / 1023.0f, ((x >> 30) & 0x3FF) / 3.0f);
+		s = buf;
+		break;
+	}
+	case 0x1F: // 16_16_16_16
+		snprintf(buf, sizeof(buf), "un16(%u,%u,%u,%u)->(%.4f,%.4f,%.4f,%.4f)", rd16(0), rd16(1), rd16(2), rd16(3), rd16(0) / 65535.0f, rd16(1) / 65535.0f, rd16(2) / 65535.0f, rd16(3) / 65535.0f);
+		s = buf;
+		break;
+	case 0x20: // 16_16_16_16_FLOAT
+		snprintf(buf, sizeof(buf), "hf(%.4g,%.4g,%.4g,%.4g)", DebugHalfToFloat(rd16(0)), DebugHalfToFloat(rd16(1)), DebugHalfToFloat(rd16(2)), DebugHalfToFloat(rd16(3)));
+		s = buf;
+		break;
+	default:
+		snprintf(buf, sizeof(buf), "raw(%08x %08x %08x %08x)", rd32(0), rd32(1), rd32(2), rd32(3));
+		s = buf;
+		break;
+	}
+	return s;
+}
+
+static std::string DebugFloats(const float* f, uint32 n)
+{
+	std::string s;
+	char buf[48];
+	for (uint32 i = 0; i < n; i++)
+	{
+		uint32 bits;
+		memcpy(&bits, f + i, 4);
+		snprintf(buf, sizeof(buf), "%s%.4g@%08x", i ? " " : "", (double)f[i], bits);
+		s += buf;
+	}
+	return s;
+}
+
+static std::string DebugDescribeView(LatteTextureView* v)
+{
+	if (!v)
+		return "none";
+	LatteTexture* t = v->baseTexture;
+	char buf[160];
+	snprintf(buf, sizeof(buf), "%08x %dx%dx%d fmt=%04x dim=%d mip=%d/%d slice=%d/%d depth=%d gpuUpd=%d updFrame=%u",
+		t->physAddress, t->width, t->height, t->depth, (uint32)t->format, (uint32)t->dim,
+		v->firstMip, v->numMip, v->firstSlice, v->numSlice, t->isDepth ? 1 : 0, t->isUpdatedOnGPU ? 1 : 0, t->lastDataUpdateFrameCounter);
+	return buf;
+}
+
+void VulkanRenderer::debug_logDrawState(PipelineInfo* pipeline_info, uint32 count, uint32 instanceCount, uint32 baseVertex, uint32 baseInstance, LattePrimitiveMode primitiveMode, MPTR indexDataMPTR, LatteIndexType indexType)
+{
+	LatteTextureView* rt0 = LatteMRT::GetColorAttachment(0);
+	LatteTextureView* depthView = LatteMRT::GetDepthAttachment();
+	const uint32 rt0Phys = rt0 ? rt0->baseTexture->physAddress : 0;
+	const uint64 psHash = pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0;
+	const uint64 vsHash = pipeline_info->vertexShader ? pipeline_info->vertexShader->baseHash : 0;
+	const uint32 frame = LatteGPUState.frameCounter;
+
+	// Gating: Isaac room render target (1974EB00) and TV target (F4000800). Log the first three
+	// frames after the room shader (5badd) is first seen on the room target, then every 90th
+	// frame; additionally log the three room-related pixel shaders wherever they are drawn
+	// during those first frames. Rate limited per frame to keep the log readable.
+	static std::atomic<uint32> s_roomEntryFrame{0xFFFFFFFF};
+	static std::atomic<bool> s_roomSeen{false};
+	static std::atomic<uint32> s_loggedFrame{0xFFFFFFFF};
+	static std::atomic<uint32> s_loggedInFrame{0};
+	if (rt0Phys == 0x1974EB00 && psHash == 0x5badd66a69a7aa72ULL && !s_roomSeen.exchange(true))
+		s_roomEntryFrame.store(frame);
+	const uint32 sinceEntry = s_roomSeen.load() ? (frame - s_roomEntryFrame.load()) : 0xFFFFFFFFu;
+	const bool isRoomOrTV = (rt0Phys == 0x1974EB00 || rt0Phys == 0xF4000800);
+	// WellYou: draws into the Isaac atlas surfaces are always logged (compose sessions are short)
+	const bool isAtlasRT = (rt0Phys == 0x144c2b00 || rt0Phys == 0x1a24dc00 || rt0Phys == 0x13de4600 || rt0Phys == 0x19f4db00 || rt0Phys == 0x146c2c00);
+	const bool psInteresting = (psHash == 0x5badd66a69a7aa72ULL || psHash == 0x035d46aa14a37ab0ULL || psHash == 0x448e2fc307f6841fULL);
+	const bool doLog = (((isRoomOrTV || psInteresting || isAtlasRT) && sinceEntry < 3) || (frame % 90) == 0 || isAtlasRT);
+	if (!doLog)
+		return;
+	uint32 loggedFrame = s_loggedFrame.load();
+	if (loggedFrame != frame && s_loggedFrame.compare_exchange_strong(loggedFrame, frame))
+		s_loggedInFrame.store(0);
+	if (s_loggedInFrame.fetch_add(1) >= 400)
+		return;
+
+	const auto& lcr = LatteGPUState.contextNew;
+	const uint32 drawId = s_currentDrawIndex.load();
+	char tag[48];
+	snprintf(tag, sizeof(tag), "DS#%u f=%u", drawId, frame);
+	const bool halfZ = lcr.PA_CL_CLIP_CNTL.get_DX_CLIP_SPACE_DEF() != 0;
+
+	// render targets, shaders, draw parameters
+	const VkExtent2D fboExt = m_state.activeFBO ? m_state.activeFBO->GetExtend() : VkExtent2D{0, 0};
+	const uint32 depthLastClear = depthView ? debug_lookupDepthClearFrame(depthView->baseTexture->physAddress) : 0xFFFFFFFF;
+	cemuLog_log(LogType::Force, "{} rt0=[{}] depth=[{}] depthLastClear={} fbo={}x{} vs={:016x} ps={:016x} gs={:016x} count={} inst={} prim={} idxType={} idxMPTR={:08x} baseV={} baseI={}",
+		tag, DebugDescribeView(rt0), DebugDescribeView(depthView), depthLastClear, fboExt.width, fboExt.height, vsHash, psHash,
+		pipeline_info->geometryShader ? pipeline_info->geometryShader->baseHash : 0,
+		count, instanceCount, (uint32)primitiveMode, (uint32)indexType, indexDataMPTR, baseVertex, baseInstance);
+	// WellYou diagnostic: one-shot GPU-content dumps for the room-blit investigation.
+	// Dumps the failing room blit's bound atlases (GPU content) on room draws, and the
+	// room render target on the composite draw that samples it.
+	if (frame > 6800 && pipeline_info->pixelShader)
+	{
+		static std::atomic<bool> s_dumpedBgAtlas{false};
+		static std::atomic<bool> s_dumpedAtlas144{false};
+		static std::atomic<bool> s_dumpedRoomRT{false};
+		static std::atomic<bool> s_dumpedWallAtlas{false};
+		static std::atomic<bool> s_dumpedFloorAtlas{false};
+		LatteTextureView* tex0View = nullptr;
+		for (sint32 unit = 0; unit < LATTE_NUM_MAX_TEX_UNITS; unit++)
+		{
+			if (!pipeline_info->pixelShader->textureUnitMask2[unit])
+				continue;
+			tex0View = m_state.boundTexture[LATTE_CEMU_PS_TEX_UNIT_BASE + unit];
+			break;
+		}
+		if (tex0View && rt0Phys == 0x1974EB00 && psHash == 0x5badd66a69a7aa72ULL)
+		{
+			const uint32 texPhys = tex0View->baseTexture->physAddress;
+			if (texPhys == 0x1a24dc00 && !s_dumpedBgAtlas.exchange(true))
+				debug_dumpTextureRGBA(tex0View, "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_dump_1a24dc00.rgba");
+			else if (texPhys == 0x144c2b00 && !s_dumpedAtlas144.exchange(true))
+				debug_dumpTextureRGBA(tex0View, "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_dump_144c2b00.rgba");
+			else if (texPhys == 0x13de4600 && !s_dumpedWallAtlas.exchange(true))
+				debug_dumpTextureRGBA(tex0View, "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_dump_13de4600.rgba");
+			else if (texPhys == 0x1a44dd00 && !s_dumpedFloorAtlas.exchange(true))
+				debug_dumpTextureRGBA(tex0View, "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_dump_1a44dd00.rgba");
+		}
+		else if (tex0View && rt0Phys == 0x1984EC00 && tex0View->baseTexture->physAddress == 0x1974eb00 && !s_dumpedRoomRT.exchange(true))
+		{
+			// only in the room era, shortly after the room entry so the title screen cannot consume the one-shot
+			const uint32 roomEntryFrame = s_roomSeen.load() ? s_roomEntryFrame.load() : 0xFFFFFFFFu;
+			if (roomEntryFrame != 0xFFFFFFFFu && frame > roomEntryFrame + 30)
+				debug_dumpTextureRGBA(tex0View, "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_dump_room_1974eb00.rgba");
+			else
+				s_dumpedRoomRT.store(false);
+		}
+		// WellYou: do the 5badd draws actually produce content in the pad-scan / TV passes?
+		else if (rt0 && psHash == 0x5badd66a69a7aa72ULL)
+		{
+			static std::atomic<bool> s_dumpedPadScan{false};
+			static std::atomic<bool> s_dumpedTV{false};
+			const uint32 roomEntryFrame = s_roomSeen.load() ? s_roomEntryFrame.load() : 0xFFFFFFFFu;
+			if (roomEntryFrame != 0xFFFFFFFFu && frame > roomEntryFrame + 30)
+			{
+				if (rt0Phys == 0xF4FF1800 && !s_dumpedPadScan.exchange(true))
+					debug_dumpTextureRGBA(rt0, "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_dump_padscan_f4ff1800.rgba");
+				else if (rt0Phys == 0xF4000800 && !s_dumpedTV.exchange(true))
+					debug_dumpTextureRGBA(rt0, "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_dump_tv_f4000800.rgba");
+			}
+		}
+	}
+	// WellYou: per-draw truth for the atlas compose passes (floor+wall tiles)
+	if (psHash == 0x5badd66a69a7aa72ULL && (rt0Phys == 0x144c2b00 || rt0Phys == 0x146c2c00) && pipeline_info->pixelShader)
+	{
+		static std::atomic<uint64> s_compLastDraw{0};
+		static std::atomic<uint32> s_compLogCount{0};
+		static std::atomic<bool> s_compSrcDumped146{false};
+		static std::atomic<bool> s_compSrcDumped144{false};
+		const uint64 dc = LatteGPUState.drawCallCounter;
+		if (s_compLastDraw.load() != dc && s_compLogCount.load() < 60)
+		{
+			s_compLastDraw.store(dc);
+			s_compLogCount.fetch_add(1);
+			std::string texList;
+			char tbuf[256];
+			for (sint32 unit = 0; unit < LATTE_NUM_MAX_TEX_UNITS; unit++)
+			{
+				if (!pipeline_info->pixelShader->textureUnitMask2[unit])
+					continue;
+				LatteTextureView* v = m_state.boundTexture[LATTE_CEMU_PS_TEX_UNIT_BASE + unit];
+				if (!v) { snprintf(tbuf, sizeof(tbuf), " u%d=null;", unit); texList += tbuf; continue; }
+				snprintf(tbuf, sizeof(tbuf), " u%d=[%08x %dx%d obj=%p gpu=%d reloads=%d]", unit,
+					v->baseTexture->physAddress, v->baseTexture->width, v->baseTexture->height, (void*)v->baseTexture,
+					v->baseTexture->isUpdatedOnGPU ? 1 : 0,
+					v->baseTexture->reloadCount);
+				texList += tbuf;
+				// one-shot: dump the sources the wall-atlas compose samples
+				if (rt0Phys == 0x146c2c00 && !s_compSrcDumped146.exchange(true))
+				{
+					char p[160];
+					snprintf(p, sizeof(p), "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_compsrc146_u%d.rgba", unit);
+					debug_dumpTextureRGBA(v, p);
+				}
+				// OE321: same for the 144c2b00 compose (its u0=1a04dc00 was never captured)
+				if (rt0Phys == 0x144c2b00 && !s_compSrcDumped144.exchange(true))
+				{
+					char p2[160];
+					snprintf(p2, sizeof(p2), "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_compsrc144_u%d.rgba", unit);
+					debug_dumpTextureRGBA(v, p2);
+				}
+			}
+			const float vpX = lcr.PA_CL_VPORT_XOFFSET.get_OFFSET() - lcr.PA_CL_VPORT_XSCALE.get_SCALE();
+			const float vpW = lcr.PA_CL_VPORT_XSCALE.get_SCALE() * 2.0f;
+			const float vpY = lcr.PA_CL_VPORT_YOFFSET.get_OFFSET() - lcr.PA_CL_VPORT_YSCALE.get_SCALE();
+			const float vpH = lcr.PA_CL_VPORT_YSCALE.get_SCALE() * 2.0f;
+			const uint32 sx = lcr.PA_SC_GENERIC_SCISSOR_TL.get_TL_X();
+			const uint32 sy = lcr.PA_SC_GENERIC_SCISSOR_TL.get_TL_Y();
+			const uint32 sbrx = lcr.PA_SC_GENERIC_SCISSOR_BR.get_BR_X();
+			const uint32 sbry = lcr.PA_SC_GENERIC_SCISSOR_BR.get_BR_Y();
+			const VkViewport& vp = m_state.currentViewport;
+			const VkRect2D& sc = m_state.currentScissorRect;
+			const bool atEnable = lcr.SX_ALPHA_TEST_CONTROL.get_ALPHA_TEST_ENABLE();
+			const float atRef = lcr.SX_ALPHA_REF.get_ALPHA_TEST_REF();
+			const bool zEnable = lcr.DB_DEPTH_CONTROL.get_Z_ENABLE();
+			const bool zWrite = lcr.DB_DEPTH_CONTROL.get_Z_WRITE_ENABLE();
+			const uint32 zFunc = static_cast<uint32>(lcr.DB_DEPTH_CONTROL.get_Z_FUNC());
+			const uint32 atFunc = static_cast<uint32>(lcr.SX_ALPHA_TEST_CONTROL.get_ALPHA_FUNC());
+			const uint32 specialOp = static_cast<uint32>(lcr.CB_COLOR_CONTROL.get_SPECIAL_OP());
+			// WellYou: dump first indices (U16_BE view) to expose in-place arena rewrites / stale cache effects
+			char idxStr[128] = "";
+			if (indexDataMPTR != 0 && count >= 2 && memory_isAddressRangeAccessible(indexDataMPTR, count * 2))
+			{
+				const uint16be* idxPtr = (const uint16be*)memory_getPointerFromVirtualOffset(indexDataMPTR);
+				char* p = idxStr;
+				p += snprintf(p, sizeof(idxStr) - 1, " idx=");
+				for (uint32 i = 0; i < 8 && i < count; i++)
+					p += snprintf(p, 8, "%u,", (uint32)*idxPtr++);
+			}
+			cemuLog_log(LogType::Force, "WellYouComp rt0={:08x} count={} | gx2vp=({:.2f},{:.2f},{:.2f},{:.2f}) vkvp=({:.1f},{:.1f},{:.1f},{:.1f}) gx2sc=({},{})-({},{}) vks=({},{},{},{}) | at={} func={} ref={:.3f} zEn={} zw={} zf={} sop={}{}{}",
+				rt0Phys, count,
+				vpX, vpY, vpW, vpH, (double)vp.x, (double)vp.y, (double)vp.width, (double)vp.height,
+				sx, sy, sbrx, sbry, sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height,
+				atEnable ? 1 : 0, atFunc, (double)atRef, zEnable ? 1 : 0, zWrite ? 1 : 0, zFunc, specialOp, idxStr, texList);
+			// OE318 diagnostic: HLE special-state trigger values decide whether this draw is consumed as a
+			// depth->color resolve (state 5) or clear-as-depth (state 8) instead of a normal draw.
+			{
+				const uint32* ss = LatteGPUState.contextNew.GetSpecialStateValues();
+				cemuLog_log(LogType::Force, "DS#{} ss=[{} {} {} {} {} {} {} {} {}] skip={}",
+					LatteGPUState.drawCallCounter, ss[0], ss[1], ss[2], ss[3], ss[4], ss[5], ss[6], ss[7], ss[8],
+					m_state.drawSequenceSkip ? 1 : 0);
+			}
+			// one-shot: capture RT content right after each distinct compose draw
+			{
+				static std::atomic<bool> s_compOutA{false}, s_compOutB{false}, s_compOutC{false};
+				std::atomic<bool>* flag = (count == 24) ? &s_compOutA : (count == 6 ? &s_compOutB : &s_compOutC);
+				if (rt0 && !flag->exchange(true))
+				{
+					char p[160];
+					snprintf(p, sizeof(p), "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_compout_%08x_%u.rgba", rt0Phys, count);
+					debug_dumpTextureRGBA(rt0, p);
+				}
+			}
+			// one-shot: capture RT content right BEFORE the compose draw (does the upload/sync chain populate it?)
+			{
+				static std::atomic<bool> s_compPreDumped{false};
+				if (rt0 && !s_compPreDumped.exchange(true))
+				{
+					char p[160];
+					snprintf(p, sizeof(p), "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_comppre_%08x_%u.rgba", rt0Phys, count);
+					debug_dumpTextureRGBA(rt0, p);
+				}
+			}
+			// OE321: one-shot dump of the uniform blocks the compose draws actually consume
+			// (uniform upload reads live RAM at draw time - same arena-reuse hazard as attribs)
+			{
+				static std::atomic<bool> s_compUniDumped{false};
+				if (!s_compUniDumped.exchange(true))
+				{
+					auto dumpUni = [&](LatteDecompilerShader* sh, const char* tag, uint32 regStart)
+					{
+						if (!sh || sh->uniformMode != LATTE_DECOMPILER_UNIFORM_MODE_FULL_CBANK)
+							return;
+						for (const auto& qb : sh->list_quickBufferList)
+						{
+							const uint32 regBase = regStart + qb.index * 7;
+							const uint32 physAddr = LatteGPUState.contextRegister[regBase + 0];
+							const uint32 uniSize = LatteGPUState.contextRegister[regBase + 1] + 1;
+							cemuLog_log(LogType::Force, "{}: buf={} phys={:08x} size={}", tag, qb.index, physAddr, uniSize);
+							if (physAddr == MPTR_NULL || !memory_isAddressRangeAccessible(physAddr, uniSize))
+								continue;
+							const uint8* rp = (const uint8*)memory_getPointerFromPhysicalOffset(physAddr);
+							const uint32 nFloat = std::min<uint32>(uniSize / 4, 64);
+							std::string hex;
+							char hb[16];
+							for (uint32 k = 0; k < nFloat; k++)
+							{
+								uint32 raw;
+								memcpy(&raw, rp + k * 4, 4);
+								raw = _swapEndianU32(raw);
+								float fv;
+								memcpy(&fv, &raw, 4);
+								snprintf(hb, sizeof(hb), "%s%.4g", k ? " " : "", (double)fv);
+								hex += hb;
+							}
+							cemuLog_log(LogType::Force, "{}: f[0..{}] = {}", tag, nFloat - 1, hex);
+						}
+					};
+					dumpUni(LatteSHRC_GetActiveVertexShader(), "WellYouUniVS", mmSQ_VTX_UNIFORM_BLOCK_START);
+					dumpUni(LatteSHRC_GetActivePixelShader(), "WellYouUniPS", mmSQ_PS_UNIFORM_BLOCK_START);
+				}
+			}
+		}
+	}
+	// WellYou: object-level truth for the failing room blit (always log, 1 per frame, session-capped)
+	if (psHash == 0x5badd66a69a7aa72ULL && rt0Phys == 0x1974EB00 && frame > 2000 && pipeline_info->pixelShader)
+	{
+		static std::atomic<uint32> s_blitLogFrame{0xFFFFFFFF};
+		static std::atomic<uint32> s_blitLogCount{0};
+		static std::atomic<bool> s_blitSrcDumped{false};
+		const uint32 roomEntryFrame = s_roomSeen.load() ? s_roomEntryFrame.load() : 0xFFFFFFFFu;
+		if (roomEntryFrame != 0xFFFFFFFFu && s_blitLogFrame.load() != frame && s_blitLogCount.load() < 80)
+		{
+			s_blitLogFrame.store(frame);
+			s_blitLogCount.fetch_add(1);
+			LatteTextureView* btex0 = nullptr;
+			for (sint32 unit = 0; unit < LATTE_NUM_MAX_TEX_UNITS; unit++)
+			{
+				if (!pipeline_info->pixelShader->textureUnitMask2[unit])
+					continue;
+				btex0 = m_state.boundTexture[LATTE_CEMU_PS_TEX_UNIT_BASE + unit];
+				break;
+			}
+			if (btex0)
+			{
+				// OE312: the FBO-cache bypasses GetColorAttachmentTexture for the compose RT, so the
+				// attachment-side reload never runs; this blit is the consumer of the CPU-composited
+				// result - reload it here, immediately before sampling.
+				LatteTexture* btPre = btex0->baseTexture;
+				static std::atomic<uint32> s_wyBlitTexProbe{0};
+				(void)btPre;
+				if (s_wyBlitTexProbe.fetch_add(1) < 5)
+					cemuLog_log(LogType::Force, "WellYouBlitTex#{}: {:08x} {}x{} tile {} fmt {:04x} depth {} mips {} | TM1D={} fmtRGBA={} match {}", s_wyBlitTexProbe.load(), btPre->physAddress, btPre->width, btPre->height, (uint32)btPre->tileMode, (uint32)btPre->format, btPre->depth, btPre->mipLevels, (uint32)Latte::E_HWTILEMODE::TM_1D_TILED_THIN1, (uint32)Latte::E_GX2SURFFMT::R8_G8_B8_A8_UNORM, btPre->tileMode == Latte::E_HWTILEMODE::TM_1D_TILED_THIN1 && btPre->format == Latte::E_GX2SURFFMT::R8_G8_B8_A8_UNORM && btPre->width == 1024 && btPre->height >= 256 && btPre->height <= 512 && btPre->depth == 1 && btPre->mipLevels == 1);
+				// OE312's reload here was wrong: this texture is GPU-updated (gpuUpd=1) and its RAM
+				// mirror is not a copy of the composed image (it reads back as zeros), so reloading
+				// from RAM erased the freshly composed room background before it was sampled.
+				// The compose chain is GPU -> GPU (RT 144c2b00 1024x468 -> alias 1024x512 via
+				// LatteTexture_SyncSlice), so no RAM reload belongs on this path.
+				// LatteTexture_UpdateDataToLatest(btex0->baseTexture);
+				LatteTexture* bt = btex0->baseTexture;
+				std::string texList;
+				char tbuf[256];
+				for (sint32 unit = 0; unit < LATTE_NUM_MAX_TEX_UNITS; unit++)
+				{
+					if (!pipeline_info->pixelShader->textureUnitMask2[unit])
+						continue;
+					LatteTextureView* v = m_state.boundTexture[LATTE_CEMU_PS_TEX_UNIT_BASE + unit];
+					if (!v) { snprintf(tbuf, sizeof(tbuf), " u%d=null;", unit); texList += tbuf; continue; }
+					snprintf(tbuf, sizeof(tbuf), " u%d=[%08x %dx%d obj=%p gpu=%d reloads=%d]", unit,
+						v->baseTexture->physAddress, v->baseTexture->width, v->baseTexture->height, (void*)v->baseTexture,
+						v->baseTexture->isUpdatedOnGPU ? 1 : 0,
+						v->baseTexture->reloadCount);
+					texList += tbuf;
+				}
+				const float vpX = lcr.PA_CL_VPORT_XOFFSET.get_OFFSET() - lcr.PA_CL_VPORT_XSCALE.get_SCALE();
+				const float vpW = lcr.PA_CL_VPORT_XSCALE.get_SCALE() * 2.0f;
+				const float vpY = lcr.PA_CL_VPORT_YOFFSET.get_OFFSET() - lcr.PA_CL_VPORT_YSCALE.get_SCALE();
+				const float vpH = lcr.PA_CL_VPORT_YSCALE.get_SCALE() * 2.0f;
+				const uint32 sx = lcr.PA_SC_GENERIC_SCISSOR_TL.get_TL_X();
+				const uint32 sy = lcr.PA_SC_GENERIC_SCISSOR_TL.get_TL_Y();
+				const uint32 sbrx = lcr.PA_SC_GENERIC_SCISSOR_BR.get_BR_X();
+				const uint32 sbry = lcr.PA_SC_GENERIC_SCISSOR_BR.get_BR_Y();
+				const VkViewport& vp = m_state.currentViewport;
+				const VkRect2D& sc = m_state.currentScissorRect;
+				cemuLog_log(LogType::Force, "WellYouBlit f={} entry={} rt0=[{}] rt0obj={:p} tex0phys={:08x} base={}x{} obj={:p} gpuUpd={} hash2={:08x}{} | gx2vp=({:.2f},{:.2f},{:.2f},{:.2f}) vkvp=({:.1f},{:.1f},{:.1f},{:.1f}) gx2sc=({},{})-({},{}) vks=({},{},{},{})",
+					frame, roomEntryFrame, DebugDescribeView(rt0), (void*)rt0->baseTexture,
+					bt->physAddress,
+					bt->width, bt->height, (void*)bt, bt->isUpdatedOnGPU ? 1 : 0, bt->texDataHash2, texList,
+					vpX, vpY, vpW, vpH, (double)vp.x, (double)vp.y, (double)vp.width, (double)vp.height,
+					sx, sy, sbrx, sbry, sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height);
+				// one-shot dump of what the blit actually samples (after the deletes era)
+				if (!s_blitSrcDumped.exchange(true) && frame > roomEntryFrame + 400)
+					debug_dumpTextureRGBA(btex0, "/sdcard/Android/data/dev.wellyou.emulator.debug/files/wy_blitsrc_tex0.rgba");
+			}
+		}
+	}
+	// detail lines are only needed for the first frames after room entry; skip for periodic frames
+	// WellYou: atlas compose draws always get full detail (fetch/attr/verts/uniforms) for debugging
+	// OE324: the menu fullscreen quads use the SAME vs+ps pair and RENDER - log the first 40 of
+	// them in full detail as the working differential against the failing compose draws
+	static std::atomic<uint32> s_wyMenuPairDetail{0};
+	const bool isMenuPairDraw = (psHash == 0x5badd66a69a7aa72ULL && (rt0Phys == 0xF4FF1800 || rt0Phys == 0xF4000800));
+	if (sinceEntry >= 3 && !isAtlasRT && !(isMenuPairDraw && s_wyMenuPairDetail.fetch_add(1) < 40))
+		return;
+
+	// viewport / scissor: GX2 register values plus the Vulkan values that were actually recorded
+	{
+		const float zs = lcr.PA_CL_VPORT_ZSCALE.get_SCALE();
+		const float zo = lcr.PA_CL_VPORT_ZOFFSET.get_OFFSET();
+		const float vpX = lcr.PA_CL_VPORT_XOFFSET.get_OFFSET() - lcr.PA_CL_VPORT_XSCALE.get_SCALE();
+		const float vpW = lcr.PA_CL_VPORT_XSCALE.get_SCALE() * 2.0f;
+		const float vpY = lcr.PA_CL_VPORT_YOFFSET.get_OFFSET() - lcr.PA_CL_VPORT_YSCALE.get_SCALE();
+		const float vpH = lcr.PA_CL_VPORT_YSCALE.get_SCALE() * 2.0f;
+		const float nearZ = halfZ ? zo : (zo - zs);
+		const float farZ = halfZ ? (zo + zs) : (zo + zs);
+		const uint32 sx = lcr.PA_SC_GENERIC_SCISSOR_TL.get_TL_X();
+		const uint32 sy = lcr.PA_SC_GENERIC_SCISSOR_TL.get_TL_Y();
+		const uint32 sbrx = lcr.PA_SC_GENERIC_SCISSOR_BR.get_BR_X();
+		const uint32 sbry = lcr.PA_SC_GENERIC_SCISSOR_BR.get_BR_Y();
+		const VkViewport& vp = m_state.currentViewport;
+		const VkRect2D& sc = m_state.currentScissorRect;
+		cemuLog_log(LogType::Force, "{} gx2vp=({:.2f},{:.2f},{:.2f},{:.2f}) z=[{:.4g}..{:.4g}] halfZ={} gx2scissor=({},{})-({},{}) | vkvp=({:.1f},{:.1f},{:.1f},{:.1f}) z=[{:.3g}..{:.3g}] vkscissor=({},{},{},{})",
+			tag, vpX, vpY, vpW, vpH, nearZ, farZ, halfZ ? 1 : 0, sx, sy, sbrx, sbry,
+			(double)vp.x, (double)vp.y, (double)vp.width, (double)vp.height, (double)vp.minDepth, (double)vp.maxDepth,
+			sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height);
+	}
+
+	// depth / color / blend / alpha test / rasterizer / clip state
+	{
+		const uint32 depthCtl = lcr.DB_DEPTH_CONTROL.getRawValue();
+		const uint32 colorCtl = lcr.CB_COLOR_CONTROL.getRawValue();
+		const uint32 targetMask = lcr.CB_TARGET_MASK.getRawValue();
+		const uint32 alphaCtl = lcr.SX_ALPHA_TEST_CONTROL.getRawValue();
+		const uint32 alphaRef = lcr.SX_ALPHA_REF.get_ALPHA_TEST_REF();
+		const uint32 polyCtl = lcr.PA_SU_SC_MODE_CNTL.getRawValue();
+		const uint32 clipCtl = lcr.PA_CL_CLIP_CNTL.getRawValue();
+		const float* bc = (const float*)(LatteGPUState.contextRegister + Latte::REGADDR::CB_BLEND_RED);
+		const uint32 blendMask = lcr.CB_COLOR_CONTROL.get_BLEND_MASK();
+		cemuLog_log(LogType::Force, "{} depthCtl={:08x} [zEn={} zWrite={} zFunc={} stEn={}] colorCtl={:08x} [blendMask={:02x} rop={} specialOp={}] targetMask={:08x} alphaTest={:08x} [en={} func={} ref={}] polyCtl={:08x} [cullF={} cullB={}] clipCtl={:08x} [halfZ={} rastKill={} clipDis={}] blendConst=({:.3f},{:.3f},{:.3f},{:.3f})",
+			tag, depthCtl, lcr.DB_DEPTH_CONTROL.get_Z_ENABLE(), lcr.DB_DEPTH_CONTROL.get_Z_WRITE_ENABLE(), (uint32)lcr.DB_DEPTH_CONTROL.get_Z_FUNC(), lcr.DB_DEPTH_CONTROL.get_STENCIL_ENABLE(),
+			colorCtl, blendMask, (uint32)lcr.CB_COLOR_CONTROL.get_ROP(), (uint32)lcr.CB_COLOR_CONTROL.get_SPECIAL_OP(), targetMask,
+			alphaCtl, lcr.SX_ALPHA_TEST_CONTROL.get_ALPHA_TEST_ENABLE(), (uint32)lcr.SX_ALPHA_TEST_CONTROL.get_ALPHA_FUNC(), alphaRef,
+			polyCtl, lcr.PA_SU_SC_MODE_CNTL.get_CULL_FRONT(), lcr.PA_SU_SC_MODE_CNTL.get_CULL_BACK(),
+			clipCtl, halfZ ? 1 : 0, lcr.PA_CL_CLIP_CNTL.get_DX_RASTERIZATION_KILL(), lcr.PA_CL_CLIP_CNTL.get_CLIP_DISABLE(),
+			(double)bc[0], (double)bc[1], (double)bc[2], (double)bc[3]);
+		std::string blends;
+		for (uint32 i = 0; i < 8; i++)
+		{
+			if ((blendMask & (1u << i)) == 0)
+				continue;
+			const auto& b = lcr.CB_BLENDN_CONTROL[i];
+			char buf[200];
+			snprintf(buf, sizeof(buf), " b%u: col src=%u fn=%u dst=%u | alpha src=%u fn=%u dst=%u sep=%u | raw=%08x",
+				i, b.get_COLOR_SRCBLEND(), b.get_COLOR_COMB_FCN(), b.get_COLOR_DSTBLEND(),
+				b.get_ALPHA_SRCBLEND(), b.get_ALPHA_COMB_FCN(), b.get_ALPHA_DSTBLEND(), b.get_SEPARATE_ALPHA_BLEND(), b.getRawValue());
+			blends += buf;
+		}
+		if (!blends.empty())
+			cemuLog_log(LogType::Force, "{} blend:{}", tag, blends);
+	}
+
+	// texture units + samplers (PS, then VS)
+	auto logTextures = [&](LatteDecompilerShader* shader, const char* stageName, uint32 texUnitBase, uint32 resRegBase)
+	{
+		if (!shader)
+			return;
+		const sint32 samplerBase = LatteDecompiler_getTextureSamplerBaseIndex(shader->shaderType);
+		for (sint32 unit = 0; unit < LATTE_NUM_MAX_TEX_UNITS; unit++)
+		{
+			if (!shader->textureUnitMask2[unit])
+				continue;
+			uint32 words[7];
+			for (int k = 0; k < 7; k++)
+				words[k] = LatteGPUState.contextRegister[resRegBase + unit * 7 + k];
+			const uint16 smp = shader->textureUnitSamplerAssignment[unit];
+			uint32 smpWords[3] = {0, 0, 0};
+			bool hasSampler = false;
+			if (smp != LATTE_DECOMPILER_SAMPLER_NONE)
+			{
+				const uint32 sidx = (uint32)smp + (uint32)samplerBase;
+				if (sidx < 18 * 3)
+				{
+					smpWords[0] = lcr.SQ_TEX_SAMPLER[sidx].WORD0.getRawValue();
+					smpWords[1] = lcr.SQ_TEX_SAMPLER[sidx].WORD1.getRawValue();
+					smpWords[2] = lcr.SQ_TEX_SAMPLER[sidx].WORD2.getRawValue();
+					hasSampler = true;
+				}
+			}
+			LatteTextureView* v = (texUnitBase + unit < 128) ? m_state.boundTexture[texUnitBase + unit] : nullptr;
+			cemuLog_log(LogType::Force, "{} {}tex{}: bound=[{}] res=w0:{:08x} w1:{:08x} w2:{:08x} w3:{:08x} w4:{:08x} w5:{:08x} w6:{:08x} smp={} sw0={:08x} sw1={:08x} sw2={:08x}",
+				tag, stageName, unit, DebugDescribeView(v),
+				words[0], words[1], words[2], words[3], words[4], words[5], words[6],
+				hasSampler ? (uint32)smp : 0xFFFFFFFFu, smpWords[0], smpWords[1], smpWords[2]);
+		}
+	};
+	logTextures(pipeline_info->pixelShader, "ps", LATTE_CEMU_PS_TEX_UNIT_BASE, Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS);
+	logTextures(pipeline_info->vertexShader, "vs", LATTE_CEMU_VS_TEX_UNIT_BASE, Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS);
+
+	// fetch shader: attribute layout and the first vertices actually consumed by this draw
+	LatteFetchShader* fs = pipeline_info->fetchShader;
+	if (fs)
+	{
+		const bool indexed = (indexType != LatteIndexType::AUTO) && (indexDataMPTR != MPTR_NULL);
+		uint32 idxVal[40] = {0, 0, 0, 0, 0, 0, 0, 0};
+		uint32 idxN = 0;
+		if (indexed)
+		{
+			if (!memory_isAddressRangeAccessible(indexDataMPTR, count * ((indexType == LatteIndexType::U32_BE || indexType == LatteIndexType::U32_LE) ? 4 : 2)))
+				cemuLog_log(LogType::Force, "{} index buffer {:08x} not accessible", tag, indexDataMPTR);
+			else
+			{
+				const uint8* ib = memory_getPointerFromVirtualOffset(indexDataMPTR);
+				const uint32 n = std::min<uint32>(count, isAtlasRT ? 40u : 8u);
+				for (uint32 i = 0; i < n; i++)
+				{
+					switch (indexType)
+					{
+					case LatteIndexType::U16_BE: { uint16 x; memcpy(&x, ib + i * 2, 2); idxVal[idxN++] = _swapEndianU16(x); break; }
+					case LatteIndexType::U32_BE: { uint32 x; memcpy(&x, ib + i * 4, 4); idxVal[idxN++] = _swapEndianU32(x); break; }
+					case LatteIndexType::U16_LE: { uint16 x; memcpy(&x, ib + i * 2, 2); idxVal[idxN++] = x; break; }
+					case LatteIndexType::U32_LE: { uint32 x; memcpy(&x, ib + i * 4, 4); idxVal[idxN++] = x; break; }
+					default: break;
+					}
+				}
+			}
+		}
+		std::string idxStr;
+		for (uint32 i = 0; i < idxN; i++)
+		{
+			char buf[16];
+			snprintf(buf, sizeof(buf), "%s%u", i ? " " : "", idxVal[i]);
+			idxStr += buf;
+		}
+		cemuLog_log(LogType::Force, "{} fetch: groups={} indexed={} idx=[{}]", tag, (uint32)fs->bufferGroups.size(), indexed ? 1 : 0, idxStr);
+		// OE324: dump the ACTIVE pipeline's Vulkan vertex input state - proves/disproves pipeline
+		// reuse with a stale baked stride (compose draws bind stride-36 buffers)
+		{
+			std::string vistr;
+			for (auto& b : pipeline_info->vertexInputBindingDescription)
+			{
+				char t[96];
+				snprintf(t, sizeof(t), " bind%u stride=%u rate=%u", b.binding, b.stride, (uint32)b.inputRate);
+				vistr += t;
+			}
+			for (auto& a : pipeline_info->vertexInputAttributeDescription)
+			{
+				char t[96];
+				snprintf(t, sizeof(t), " | loc%u bind%u off=%u fmt=%d", a.location, a.binding, a.offset, (int)a.format);
+				vistr += t;
+			}
+			cemuLog_log(LogType::Force, "{} vinp:{}", tag, vistr);
+		}
+		const uint32 nVerts = std::min<uint32>(indexed ? idxN : count, isAtlasRT ? 40u : 4u);
+		for (auto& bg : fs->bufferGroups)
+		{
+			for (sint32 f = 0; f < bg.attribCount; f++)
+			{
+				LatteParsedFetchShaderAttribute* a = bg.attrib + f;
+				const uint32 bufIdx = a->attributeBufferIndex;
+				if (bufIdx >= 0x10)
+					continue;
+				const uint32 rbase = mmSQ_VTX_ATTRIBUTE_BLOCK_START + bufIdx * 7;
+				const uint32 bufAddr = LatteGPUState.contextRegister[rbase + 0];
+				const uint32 bufSize = LatteGPUState.contextRegister[rbase + 1] + 1;
+				const uint32 stride = (LatteGPUState.contextRegister[rbase + 2] >> 11) & 0xFFFF;
+				uint32 vsIn = 0xFFFFFFFF;
+				for (uint32 sIdx = 0; sIdx < 32; sIdx++)
+				{
+					if (LatteGPUState.contextRegister[mmSQ_VTX_SEMANTIC_0 + sIdx] == a->semanticId)
+					{
+						vsIn = sIdx;
+						break;
+					}
+				}
+				cemuLog_log(LogType::Force, "{} attr sem={} -> vsIn={} buf={} fmt={:02x} nfa={} sgn={} end={} type={} ds={}{}{}{} off={} div={} | bufBase={:08x} bufSize={} stride={}",
+					tag, a->semanticId, vsIn, bufIdx, (uint32)a->format, a->nfa, a->isSigned, (uint32)a->endianSwap, (uint32)a->fetchType,
+					a->ds[0], a->ds[1], a->ds[2], a->ds[3], a->offset, a->GetInstanceDivisor(LatteGPUState.contextRegister), bufAddr, bufSize, stride);
+				if (bufAddr == MPTR_NULL || nVerts == 0)
+					continue;
+				std::string verts;
+				for (uint32 i = 0; i < nVerts; i++)
+				{
+					uint32 element = indexed ? (idxVal[i] + baseVertex) : (i + baseVertex);
+					if (a->fetchType != LatteConst::VERTEX_DATA)
+						element = baseInstance;
+					const uint32 ea = bufAddr + element * stride + a->offset;
+					char vb[24];
+					if (!DebugPhysReadable(ea, 16))
+					{
+						snprintf(vb, sizeof(vb), " v%u:unrd@%08x", i, ea);
+						verts += vb;
+						continue;
+					}
+					verts += " v";
+					snprintf(vb, sizeof(vb), "%u:", i);
+					verts += vb;
+					verts += DebugDecodeAttr(memory_getPointerFromPhysicalOffset(ea), a);
+				}
+				cemuLog_log(LogType::Force, "{} attr sem={} verts:{}", tag, a->semanticId, verts);
+				// OE320 probe: decode the same vertices from the SNAPSHOT the GPU actually consumes
+				// (the RAM decode above may show garbage from the game's arena reuse while the
+				// snapshot still holds the freshly-setup data - or vice versa)
+				if (isAtlasRT)
+				{
+					std::vector<uint8> wySnapDbg;
+					if (LatteBufferCache_WyTryGetSnapshot(bufAddr, 4096, wySnapDbg))
+					{
+						std::string sverts;
+						for (uint32 i = 0; i < nVerts; i++)
+						{
+							uint32 element = indexed ? (idxVal[i] + baseVertex) : (i + baseVertex);
+							if (a->fetchType != LatteConst::VERTEX_DATA)
+								element = baseInstance;
+							const uint32 ea = element * stride + a->offset;
+							if (ea + 16 > wySnapDbg.size())
+							{
+								char vb2[48];
+								snprintf(vb2, sizeof(vb2), " v%u:oob(ea=%u snap=%u)", i, ea, (uint32)wySnapDbg.size());
+								sverts += vb2;
+								continue;
+							}
+							sverts += " v";
+							char vb3[8];
+							snprintf(vb3, sizeof(vb3), "%u:", i);
+							sverts += vb3;
+							sverts += DebugDecodeAttr(wySnapDbg.data() + ea, a);
+						}
+						cemuLog_log(LogType::Force, "{} attr sem={} snap(size={}) verts:{}", tag, a->semanticId, (uint32)wySnapDbg.size(), sverts);
+					}
+					else
+						cemuLog_log(LogType::Force, "{} attr sem={} snap: none", tag, a->semanticId);
+				}
+				// WellYou: raw hex of the first 32 bytes at the first vertex, to compare with WellYouAttribMem at setup time
+				if (isAtlasRT && a->offset == 0 && DebugPhysReadable(bufAddr, 32))
+				{
+					const uint8* rp = (const uint8*)memory_getPointerFromPhysicalOffset(bufAddr);
+					std::string hex;
+					char hb[8];
+					for (uint32 i = 0; i < 32; i++)
+					{
+						snprintf(hb, sizeof(hb), "%s%02x", i ? " " : "", (uint32)rp[i]);
+						hex += hb;
+					}
+					cemuLog_log(LogType::Force, "{} attrRaw: {}", tag, hex);
+					// WellYou: coverage map - dump 64B before the buffer and compare with the index buffer content
+					if (DebugPhysReadable(bufAddr - 0x40, 0x40))
+					{
+						const uint8* rp2 = (const uint8*)memory_getPointerFromPhysicalOffset(bufAddr - 0x40);
+						std::string hex2;
+						for (uint32 i = 0; i < 0x40; i++)
+						{
+							snprintf(hb, sizeof(hb), "%s%02x", i ? " " : "", (uint32)rp2[i]);
+							hex2 += hb;
+						}
+						cemuLog_log(LogType::Force, "{} attrBefore64: {}", tag, hex2);
+					}
+					if (DebugPhysReadable(indexDataMPTR, 32) && indexDataMPTR != MPTR_NULL)
+					{
+						const uint8* rp3 = (const uint8*)memory_getPointerFromPhysicalOffset(indexDataMPTR);
+						std::string hex3;
+						for (uint32 i = 0; i < 32; i++)
+						{
+							snprintf(hb, sizeof(hb), "%s%02x", i ? " " : "", (uint32)rp3[i]);
+							hex3 += hb;
+						}
+						cemuLog_log(LogType::Force, "{} idxRaw@{:08x}: {}", tag, indexDataMPTR, hex3);
+					}
+				}
+			}
+		}
+	}
+
+	// uniform variables (first 16 floats each stage)
+	if (pipeline_info->vertexShader)
+		cemuLog_log(LogType::Force, "{} uniVS size={}: {}", tag, pipeline_info->vertexShader->uniform.uniformRangeSize, DebugFloats(s_vkUniformDataVS, 16));
+	if (pipeline_info->pixelShader)
+		cemuLog_log(LogType::Force, "{} uniPS size={}: {}", tag, pipeline_info->pixelShader->uniform.uniformRangeSize, DebugFloats(s_vkUniformDataPS, 16));
+}
 void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext)
 {
 	if (m_state.drawSequenceSkip)
@@ -1463,6 +2394,36 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 
 	PipelineInfo* pipeline_info = draw_getOrCreateGraphicsPipeline(count);
 	m_state.activePipelineInfo = pipeline_info;
+	debug_recordDrawcall();
+	debug_logDrawState(pipeline_info, count, instanceCount, baseVertex, baseInstance, primitiveMode, indexDataMPTR, indexType);
+	{
+		static std::atomic<uint32> s_drawLogCount{0};
+		uint32 drawIndex = s_drawLogCount.fetch_add(1);
+		s_currentDrawIndex.store(drawIndex);
+		LatteTextureView* trackC0 = LatteMRT::GetColorAttachment(0);
+		bool padHasPixelShader = pipeline_info->pixelShader != nullptr;
+		bool padClearShader = padHasPixelShader && pipeline_info->pixelShader->baseHash == 0xd2a97b2fb99411a5ULL;
+		if (trackC0 && trackC0->baseTexture->physAddress == 0xF4FF1800 && (count > 3 || (padHasPixelShader && !padClearShader)))
+			s_padContentDrawIndex.store(drawIndex);
+		if (trackC0 && trackC0->baseTexture->physAddress == 0xF4FF1800)
+			LatteRenderTarget_setPadSurfacePhys(0xF4FF1800);
+		if (trackC0 && trackC0->baseTexture->width >= 1920 && trackC0->baseTexture->height >= 1080 &&
+			(uint32)trackC0->baseTexture->format == 0x001A && trackC0->baseTexture->physAddress != 0xF4000800 &&
+			!trackC0->baseTexture->isDepth && !padClearShader)
+		{
+			LatteRenderTarget_setLastTVColorPhys(trackC0->baseTexture->physAddress);
+			s_lastTVDrawIndex.store(drawIndex);
+			LatteTC_MarkTextureStillInUse(trackC0->baseTexture);
+		}
+		DebugLastDrawcall& rec = m_lastDrawcalls[(m_lastDrawcallIndex + (uint32)m_lastDrawcalls.size() - 1) % (uint32)m_lastDrawcalls.size()];
+		rec.vertexShaderHash = pipeline_info->vertexShader ? pipeline_info->vertexShader->baseHash : 0;
+		rec.pixelShaderHash = pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0;
+		rec.vertexCount = count;
+		rec.instanceCount = instanceCount;
+		rec.baseVertex = (sint32)baseVertex;
+		rec.baseInstance = (sint32)baseInstance;
+		rec.primitiveMode = (uint32)primitiveMode;
+	}
 
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
 	if (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE)
@@ -1842,6 +2803,20 @@ void VulkanRenderer::draw_updateUniformBuffersDirectAccess(LatteDecompilerShader
 	}
 }
 
+void VulkanRenderer::debug_recordDrawcall()
+{
+	if (!m_state.activePipelineInfo)
+		return;
+	DebugLastDrawcall& rec = m_lastDrawcalls[m_lastDrawcallIndex];
+	rec.stateHash = m_state.activePipelineInfo->stateHash;
+	rec.minimalStateHash = m_state.activePipelineInfo->minimalStateHash;
+	rec.viewportX = m_state.currentViewport.x;
+	rec.viewportY = m_state.currentViewport.y;
+	rec.viewportWidth = m_state.currentViewport.width;
+	rec.viewportHeight = m_state.currentViewport.height;
+	m_lastDrawcallIndex = (m_lastDrawcallIndex + 1) % (uint32)m_lastDrawcalls.size();
+}
+
 void VulkanRenderer::draw_endSequence()
 {
 	LatteDecompilerShader* pixelShader = LatteSHRC_GetActivePixelShader();
@@ -1849,6 +2824,7 @@ void VulkanRenderer::draw_endSequence()
 	if (pixelShader)
 		LatteRenderTarget_trackUpdates();
 	bool hasReadback = LatteTextureReadback_Update();
+	debug_recordDrawcall();
 	m_recordedDrawcalls++;
 	if (m_recordedDrawcalls >= m_submitThreshold || hasReadback)
 	{

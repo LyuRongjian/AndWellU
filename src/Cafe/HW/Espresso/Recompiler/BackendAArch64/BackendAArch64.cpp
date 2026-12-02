@@ -1458,6 +1458,14 @@ Cond ImlFPCondToArm64Cond(IMLCondition cond)
 		return Cond::EQ;
 	case IMLCondition::UNORDERED_U:
 		return Cond::VS;
+	case IMLCondition::ORDERED_GT:
+		return Cond::GT;
+	case IMLCondition::ORDERED_LT:
+		return Cond::MI;
+	case IMLCondition::ORDERED_EQ:
+		return Cond::EQ;
+	case IMLCondition::ORDERED_U:
+		return Cond::VC;
 	default:
 	{
 		cemu_assert_suspicious();

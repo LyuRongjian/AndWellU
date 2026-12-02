@@ -9,6 +9,8 @@
 
 #include "GX2_Command.h"
 #include "GX2_Draw.h"
+#include "Cafe/HW/Latte/Core/LatteBufferCache.h"
+#include <atomic>
 
 namespace GX2
 {
@@ -16,6 +18,32 @@ namespace GX2
 	{
 		GX2ReserveCmdSpace(9);
 		MPTR physicalAddress = memory_virtualToPhysical(memory_getVirtualOffsetFromPointer(data));
+		// WellYou: capture the freshly written attrib data before the game can reuse its arena
+		// (the deferred GPU consumer may otherwise read overwritten memory at draw time)
+		LatteBufferCache_WyCaptureAttribSnapshot(physicalAddress, memory_getPointerFromPhysicalOffset(physicalAddress), sizeInBytes);
+		// WellYou: trace attrib buffer setups, compare against registers seen at draw time
+		// OE320: count only bufferIndex==0 calls and raise the cap from 60000 to 600000 -
+		// the old cap was exhausted during menu load, hiding all in-room setups (the compose
+		// vertex arena setups happen exactly there).
+		static std::atomic<uint32> s_wyAttribLogCount{0};
+		bool wyLogAttrib = (bufferIndex == 0) && (s_wyAttribLogCount.fetch_add(1) < 600000);
+		if (wyLogAttrib)
+		{
+			cemuLog_log(LogType::Force, "WellYouAttrib: idx={} size={} stride={} va={:08x} pa={:08x}", bufferIndex, sizeInBytes, stride, memory_getVirtualOffsetFromPointer(data), physicalAddress);
+			// WellYou: dump first 32 bytes so we can compare RAM content at setup vs at draw time
+			if (sizeInBytes >= 32)
+			{
+				const uint8be* p = (const uint8be*)data;
+				std::string hex;
+				char buf[8];
+				for (uint32 i = 0; i < 32; i++)
+				{
+					snprintf(buf, sizeof(buf), "%s%02x", i ? " " : "", (uint32)p[i]);
+					hex += buf;
+				}
+				cemuLog_log(LogType::Force, "WellYouAttribMem: {}", hex);
+			}
+		}
 		// write PM4 command
 		gx2WriteGather_submit(
 			pm4HeaderType3(IT_SET_RESOURCE, 8),
@@ -29,8 +57,40 @@ namespace GX2
 			0xC0000000); // ukn
 	}
 
+	// WellYou OE322: capture what the game stages into the Isaac command-arena index pools.
+	// The GPU thread reads index data from live RAM at draw time (LatteIndices_decode) without
+	// any snapshot protection, while the arena is known to be reused by later batches.
+	// Comparing staged values vs consumed values proves/disproves arena-overwrite corruption.
+	static void wyLogIndexStage(uint32 count, uint32 indexType, void* indexData)
+	{
+		if (!indexData || count == 0)
+			return;
+		const uint32 pa = memory_virtualToPhysical(memory_getVirtualOffsetFromPointer(indexData));
+		if (pa < 0x13ce2800 || pa > 0x13ce28ff)
+			return;
+		static std::atomic<uint32> s_wyIdxStageLog{0};
+		if (s_wyIdxStageLog.fetch_add(1) >= 80)
+			return;
+		char hex[360];
+		uint32 off = 0;
+		hex[0] = '\0';
+		const uint32 n = count < 24 ? count : 24;
+		const uint8* p = (const uint8*)indexData;
+		for (uint32 i = 0; i < n && off < sizeof(hex) - 16; i++)
+		{
+			uint32 v;
+			if (indexType == 1 || indexType == 9) // U32_LE / U32_BE
+				v = indexType == 9 ? ((p[i*4]<<24) | (p[i*4+1]<<16) | (p[i*4+2]<<8) | p[i*4+3]) : (*(const uint32*)(p + i*4));
+			else // U16_LE / U16_BE (and AUTO never reaches here)
+				v = indexType == 4 ? ((p[i*2]<<8) | p[i*2+1]) : (*(const uint16*)(p + i*2));
+			off += (uint32)snprintf(hex + off, sizeof(hex) - off, "%u ", v);
+		}
+		cemuLog_log(LogType::Force, "WyIdxStage: pa={:08x} count={} type={} vals=[{}]", pa, count, indexType, hex);
+	}
+
 	void GX2DrawIndexedEx(GX2PrimitiveMode2 primitiveMode, uint32 count, GX2IndexType indexType, void* indexData, uint32 baseVertex, uint32 numInstances)
 	{
+		wyLogIndexStage(count, (uint32)indexType, indexData);
 		GX2ReserveCmdSpace(3 + 3 + 2 + 2 + 6);
 		gx2WriteGather_submit(
 			// IT_SET_CTL_CONST
@@ -56,6 +116,7 @@ namespace GX2
 
 	void GX2DrawIndexedEx2(GX2PrimitiveMode2 primitiveMode, uint32 count, GX2IndexType indexType, void* indexData, uint32 baseVertex, uint32 numInstances, uint32 baseInstance)
 	{
+		wyLogIndexStage(count, (uint32)indexType, indexData);
 		GX2ReserveCmdSpace(3 + 3 + 3 + 2 + 2 + 6 + 3);
 		gx2WriteGather_submit(
 			// IT_SET_CTL_CONST

@@ -126,6 +126,18 @@ sint32 osLib_getFunctionIndex(const char* libraryName, const char* functionName)
 	return -1;
 }
 
+const char* osLib_getHleName(sint32 index)
+{
+	if (!s_osFunctionTable)
+		return "(no-table)";
+	for (auto& it : *s_osFunctionTable)
+	{
+		if ((sint32)it.hleFunc == index)
+			return it.name.c_str();
+	}
+	return "(unknown)";
+}
+
 void osLib_addVirtualPointer(const char* libraryName, const char* functionName, uint32 vPtr)
 {
 	// calculate hash

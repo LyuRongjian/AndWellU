@@ -117,6 +117,8 @@ private fun createIntentForGame(context: Context, game: Game): Intent {
 private fun startGame(context: Context, game: Game) {
     NativeSettings.saveSettings()
 
+    android.util.Log.d("WellYouLaunch", "title=${game.titleId} path=${game.path}")
+
     val intent = createIntentForGame(context, game)
     context.startActivity(intent)
 }

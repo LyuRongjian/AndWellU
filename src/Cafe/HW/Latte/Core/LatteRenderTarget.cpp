@@ -7,6 +7,7 @@
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
 #include "Cafe/HW/Latte/Core/LatteCachedFBO.h"
+#include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "util/highresolutiontimer/HighResolutionTimer.h"
@@ -24,6 +25,22 @@ uint32 prevScissorWidth = 0;
 uint32 prevScissorHeight = 0;
 
 bool hasValidFramebufferAttached = false;
+
+static std::atomic<uint32> s_lastTVColorPhys{0};
+
+void LatteRenderTarget_setLastTVColorPhys(uint32 phys)
+{
+	static std::atomic<uint32> s_log{0};
+	uint32 n = s_log.fetch_add(1);
+	if (n < 20 || (n % 1000) == 0)
+		cemuLog_log(LogType::Force, "SetLastTVColor#{} phys={:08x}", n, phys);
+	s_lastTVColorPhys.store(phys);
+}
+
+uint32 LatteRenderTarget_getLastTVColorPhys()
+{
+	return s_lastTVColorPhys.load();
+}
 
 struct LatteMRTQuad
 {
@@ -315,7 +332,13 @@ LatteTextureView* LatteMRT::GetColorAttachmentTexture(uint32 index, bool createN
 
 	// check for texture changes
 	if (checkForTextureChanges)
+	{
+		// WellYou: one-shot trace of the RT-attachment reload entry (is the compose RT ever seen here?)
+		static std::atomic<uint32> s_wyRtEntryLog{0};
+		if (s_wyRtEntryLog.fetch_add(1) < 6)
+			cemuLog_log(LogType::Force, "WellYouRTEntry#{}: GetColorAttachmentTexture addr {:08x} {}x{} tile {} rb {} dyn {}", s_wyRtEntryLog.load(), colorBufferView->baseTexture->physAddress, colorBufferView->baseTexture->width, colorBufferView->baseTexture->height, (uint32)colorBufferView->baseTexture->tileMode, colorBufferView->baseTexture->enableReadback, colorBufferView->baseTexture->wyDynSynced);
 		LatteTexture_UpdateDataToLatest(colorBufferView->baseTexture);
+	}
 	// mark as used
 	LatteTC_MarkTextureStillInUse(colorBufferView->baseTexture);
 	return colorBufferView;
@@ -636,6 +659,68 @@ bool LatteMRT::UpdateCurrentFBO()
 	{
 		SetDepthAndStencilAttachment(nullptr, false);
 	}
+	// WellYou diagnostic (read-only): log render pass boundaries as seen by FBO assembly
+	{
+		static uint32 s_prevColor0Phys = 0xFFFFFFFF;
+		static uint32 s_prevDepthPhys = 0xFFFFFFFF;
+		static sint32 s_prevDepthSlice = -1;
+		static void* s_prevDepthTexObj = nullptr;
+		static uint32 s_switchLogCount = 0;
+		static LatteTextureView* s_prevColor0View = nullptr;
+		LatteTextureView* curColor0 = sLatteCurrentRendertargets.colorBuffer[0].view;
+		LatteTextureView* curDepth = sLatteCurrentRendertargets.depthBuffer.view;
+		uint32 curColor0Phys = curColor0 ? curColor0->baseTexture->physAddress : 0;
+		uint32 curDepthPhys = curDepth ? curDepth->baseTexture->physAddress : 0;
+		sint32 curDepthSlice = curDepth ? (sint32)curDepth->firstSlice : -1;
+		void* curDepthTexObj = curDepth ? (void*)curDepth->baseTexture : nullptr;
+		sint32 curDepthFirstMip = curDepth ? (sint32)curDepth->firstMip : -1;
+		// WellYou: atlas RT sessions (Isaac room atlas compose) are logged unconditionally with dims
+		const bool isAtlasRT = (curColor0Phys == 0x144c2b00 || curColor0Phys == 0x1a24dc00 || curColor0Phys == 0x13de4600 || curColor0Phys == 0x19f4db00 || curColor0Phys == 0x146c2c00);
+		const bool prevWasAtlasRT = (s_prevColor0Phys == 0x144c2b00 || s_prevColor0Phys == 0x1a24dc00 || s_prevColor0Phys == 0x13de4600 || s_prevColor0Phys == 0x19f4db00 || s_prevColor0Phys == 0x146c2c00);
+		if (curColor0Phys != s_prevColor0Phys || curDepthPhys != s_prevDepthPhys || curDepthSlice != s_prevDepthSlice || curDepthTexObj != s_prevDepthTexObj)
+		{
+			bool doLog = (s_switchLogCount < 2000 || (s_switchLogCount % 10) == 0 || LatteGPUState.frameCounter % 90 == 0 || isAtlasRT || prevWasAtlasRT);
+			if (doLog)
+			{
+				sint32 ew = 0, eh = 0;
+				if (curColor0)
+					curColor0->baseTexture->GetEffectiveSize(ew, eh, 0);
+				cemuLog_log(LogType::Force, "FBOSwitch #{}: f={} rt0={:08x} {}x{} depth={:08x} slice={} mip={} texObj={:p} (prev rt0={:08x} slice={} texObj={:p}) colorObj={:p} {}x{} rld={}",
+					s_switchLogCount, LatteGPUState.frameCounter, curColor0Phys, ew, eh, curDepthPhys, curDepthSlice, curDepthFirstMip, curDepthTexObj,
+					s_prevColor0Phys, s_prevDepthSlice, s_prevDepthTexObj,
+					curColor0 ? (void*)curColor0->baseTexture : nullptr,
+					curColor0 ? curColor0->baseTexture->width : 0, curColor0 ? curColor0->baseTexture->height : 0,
+					curColor0 ? curColor0->baseTexture->reloadCount : 0);
+			}
+			s_switchLogCount++;
+			// WellYou: one-shot content dump when an atlas RT session ends
+			if (prevWasAtlasRT && s_prevColor0View && curColor0Phys != s_prevColor0Phys)
+			{
+				static std::atomic<bool> s_dumpedEnd144{false}, s_dumpedEnd1a2{false}, s_dumpedEnd13d{false}, s_dumpedEnd19f{false}, s_dumpedEnd146{false};
+				std::atomic<bool>* flag = nullptr;
+				char name[128];
+				switch (s_prevColor0Phys)
+				{
+				case 0x144c2b00: flag = &s_dumpedEnd144; snprintf(name, sizeof(name), "wy_rtend_144c2b00"); break;
+				case 0x1a24dc00: flag = &s_dumpedEnd1a2; snprintf(name, sizeof(name), "wy_rtend_1a24dc00"); break;
+				case 0x13de4600: flag = &s_dumpedEnd13d; snprintf(name, sizeof(name), "wy_rtend_13de4600"); break;
+				case 0x19f4db00: flag = &s_dumpedEnd19f; snprintf(name, sizeof(name), "wy_rtend_19f4db00"); break;
+				case 0x146c2c00: flag = &s_dumpedEnd146; snprintf(name, sizeof(name), "wy_rtend_146c2c00"); break;
+				}
+				if (flag && !flag->exchange(true))
+				{
+					char path[192];
+					snprintf(path, sizeof(path), "/sdcard/Android/data/dev.wellyou.emulator.debug/files/%s.rgba", name);
+					g_renderer->debug_dumpTextureRGBA(s_prevColor0View, path);
+				}
+			}
+			s_prevColor0View = curColor0;
+			s_prevColor0Phys = curColor0Phys;
+			s_prevDepthPhys = curDepthPhys;
+			s_prevDepthSlice = curDepthSlice;
+			s_prevDepthTexObj = curDepthTexObj;
+		}
+	}
 	catchOpenGLError();
 	if (colorBufferMask || depthBufferMask)
 	{
@@ -853,6 +938,11 @@ void LatteRenderTarget_itHLEClearColorDepthStencil(uint32 clearMask,
 sint32 _currentOutputImageWidth = 0;
 sint32 _currentOutputImageHeight = 0;
 
+// The present heuristics (lastTV / activeC0 substitution) can lock onto a stale
+// or UI-only render target. Keep them available for diagnosis but present the
+// exact source requested by the game by default.
+static constexpr bool kUsePresentHeuristics = false;
+
 void LatteRenderTarget_getScreenImageArea(sint32* x, sint32* y, sint32* width, sint32* height, sint32* fullWidth, sint32* fullHeight, bool padView)
 {
 	int w, h;
@@ -892,13 +982,47 @@ void LatteRenderTarget_getScreenImageArea(sint32* x, sint32* y, sint32* width, s
 
 void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPadView)
 {
+	if (kUsePresentHeuristics && !isPadView && textureView->baseTexture->physAddress == 0xF4000800 && LatteRenderTarget_isLastTVContentActive())
+	{
+		uint32 lastTVPhys = s_lastTVColorPhys.load();
+		cemuLog_log(LogType::Force, "BackbufferTVCheck: srcPhys={:08x} lastTV={:08x} lastTVActive=1", textureView->baseTexture->physAddress, lastTVPhys);
+		if (lastTVPhys != 0 && lastTVPhys != 0xF4000800)
+		{
+			std::vector<LatteTexture*> lastTVTextures;
+			LatteTC_LookupTexturesByPhysAddr(lastTVPhys, lastTVTextures);
+			if (!lastTVTextures.empty() && lastTVTextures[0]->baseView)
+			{
+				textureView = lastTVTextures[0]->baseView;
+				cemuLog_log(LogType::Force, "BackbufferUseLastTV: lastTVPhys={:08x} {}x{}", lastTVPhys, textureView->baseTexture->width, textureView->baseTexture->height);
+			}
+		}
+	}
 	// make sure texture is updated to latest data in cache
-	LatteTexture_UpdateDataToLatest(textureView->baseTexture);
+	if (textureView->baseTexture->physAddress == 0xF4000800)
+		LatteTexture_UpdateDataToLatest(textureView->baseTexture);
+	if (isPadView)
+		LatteRenderTarget_setPadSurfacePhys(textureView->baseTexture->physAddress);
 	// mark source texture as still in use
 	LatteTC_MarkTextureStillInUse(textureView->baseTexture);
 
 	sint32 effectiveWidth, effectiveHeight;
 	textureView->baseTexture->GetEffectiveSize(effectiveWidth, effectiveHeight, 0);
+	{
+		static std::atomic<uint32> s_copyLog{0};
+	uint32 copyIndex = s_copyLog.fetch_add(1);
+		if (copyIndex < 20 || (copyIndex % 300) == 0)
+			cemuLog_log(LogType::Force, "BackbufferCopy#{} pad={} phys={:08x} fmt={:04x} {}x{} lastUpdate={} tile={}", copyIndex, isPadView, textureView->baseTexture->physAddress, (uint32)textureView->baseTexture->format, effectiveWidth, effectiveHeight, textureView->baseTexture->lastUpdateEventCounter, (uint32)textureView->baseTexture->tileMode);
+		if (!isPadView && copyIndex == 1500 && textureView->baseTexture->physAddress == 0xf4000800)
+		{
+			FILE* dumpFile = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/screenbuf_1500.rgba", "wb");
+			if (dumpFile)
+			{
+				fwrite(memory_getPointerFromVirtualOffset(0xf4000800), 1, effectiveWidth * effectiveHeight * 4, dumpFile);
+				fclose(dumpFile);
+				cemuLog_log(LogType::Force, "ScreenbufDump: wrote {}x{} at copyIndex {}", effectiveWidth, effectiveHeight, copyIndex);
+			}
+		}
+	}
 	_currentOutputImageWidth = effectiveWidth;
 	_currentOutputImageHeight = effectiveHeight;
 
@@ -912,7 +1036,13 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 	if (imageWidth != fullscreenWidth || imageHeight != fullscreenHeight)
 		clearBackground = true;
 
-	const bool renderUpsideDown = ActiveSettings::RenderUpsideDownEnabled();
+	bool renderUpsideDown = ActiveSettings::RenderUpsideDownEnabled();
+	// Android uses a positive-height viewport for the final blit (Adreno cannot handle negative height here).
+	// The scanout source is already stored in the normal PC orientation, so no extra
+	// UV flip is needed here. Flipping only the shader produced a 180-degree image.
+#ifdef __ANDROID__
+	renderUpsideDown = false;
+#endif
 	// force disable bicubic scaling if output resolution is equal/smaller than input resolution
 	const bool downscaling = (imageWidth <= effectiveWidth || imageHeight <= effectiveHeight);
 	// check for graphic pack shaders
@@ -1001,11 +1131,44 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 
 void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uint32 colorBufferWidth, uint32 colorBufferHeight, uint32 colorBufferSliceIndex, uint32 colorBufferFormat, uint32 colorBufferPitch, Latte::E_HWTILEMODE colorBufferTilemode, uint32 colorBufferSwizzle, uint32 renderTarget)
 {
+	{
+		static std::atomic<uint32> s_scanCopyLog{0};
+		uint32 callIndex = s_scanCopyLog.fetch_add(1);
+		if (callIndex < 40 || colorBufferWidth >= 1920 || colorBufferHeight >= 1080 || colorBufferPtr == 0xF4000800)
+			cemuLog_log(LogType::Force, "CopyColorBufferToScanBuffer#{} phys={:08x} {}x{} fmt={:04x} rt={:08x}", callIndex, colorBufferPtr, colorBufferWidth, colorBufferHeight, colorBufferFormat, renderTarget);
+	}
 	cemu_assert_debug(colorBufferSliceIndex == 0); // todo - support for non-zero slice
 	LatteTextureView* texView = LatteTC_GetTextureSliceViewOrTryCreate(colorBufferPtr, MPTR_NULL, (Latte::E_GX2SURFFMT)colorBufferFormat, colorBufferTilemode, colorBufferWidth, colorBufferHeight, 1, colorBufferPitch, colorBufferSwizzle, 0, 0, true);
 	if (!texView)
 	{
 		return;
+	}
+	LatteTextureView* activeC0 = LatteMRT::GetColorAttachment(0);
+	if (kUsePresentHeuristics && activeC0)
+	{
+		cemuLog_log(LogType::Force, "ScanActiveC0: copyPhys={:08x} activePhys={:08x} activeFmt={:04x} active={}x{}", colorBufferPtr, activeC0->baseTexture->physAddress, (uint32)activeC0->baseTexture->format, activeC0->baseTexture->width, activeC0->baseTexture->height);
+		if (activeC0->baseTexture->physAddress != colorBufferPtr &&
+			activeC0->baseTexture->width == (sint32)colorBufferWidth &&
+			activeC0->baseTexture->height == (sint32)colorBufferHeight &&
+			activeC0->baseTexture->format == (Latte::E_GX2SURFFMT)colorBufferFormat &&
+			!activeC0->baseTexture->isDepth)
+		{
+			texView = activeC0;
+		}
+	}
+	if (kUsePresentHeuristics && colorBufferPtr == 0xF4000800 && colorBufferWidth == 1920 && colorBufferHeight == 1080 && LatteRenderTarget_isLastTVContentActive())
+	{
+		uint32 lastTVPhys = s_lastTVColorPhys.load();
+		if (lastTVPhys != 0 && lastTVPhys != colorBufferPtr)
+		{
+			std::vector<LatteTexture*> lastTVTextures;
+			LatteTC_LookupTexturesByPhysAddr(lastTVPhys, lastTVTextures);
+			if (!lastTVTextures.empty() && lastTVTextures[0]->baseView)
+			{
+				texView = lastTVTextures[0]->baseView;
+				cemuLog_log(LogType::Force, "ScanPresentLastTV: copyPhys={:08x} lastTVPhys={:08x} {}x{}", colorBufferPtr, lastTVPhys, texView->baseTexture->width, texView->baseTexture->height);
+			}
+		}
 	}
 
 	auto getVPADScreenActive = [](size_t n) -> std::pair<bool, bool> {
@@ -1034,8 +1197,15 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 
 	bool showDRC = swkbd_hasKeyboardInputHook() == false && (isDRCPrimary ^ altScreenRequested);
 
-	if ((renderTarget & RENDER_TARGET_DRC) && g_renderer->IsPadWindowActive())
-		LatteRenderTarget_copyToBackbuffer(texView, true);
+	if (renderTarget & RENDER_TARGET_DRC)
+	{
+		// Record the DRC source even when the Pad window is not open yet. The
+		// pixel probe needs this address to decide whether a Pad window should be
+		// created at all; gating the copy on IsPadWindowActive() would deadlock.
+		LatteRenderTarget_setPadSurfacePhys(texView->baseTexture->physAddress);
+		if (g_renderer->IsPadWindowActive())
+			LatteRenderTarget_copyToBackbuffer(texView, true);
+	}
 	if (((renderTarget & RENDER_TARGET_TV) && !showDRC) || ((renderTarget & RENDER_TARGET_DRC) && showDRC))
 		LatteRenderTarget_copyToBackbuffer(texView, false);
 }

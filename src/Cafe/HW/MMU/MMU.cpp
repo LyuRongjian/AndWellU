@@ -138,6 +138,7 @@ void memory_init()
 		WindowSystem::ShowErrorDialog(_tr("Unable to reserve 4GB of memory"), _tr("Error"));
 		exit(-1);
 	}
+	cemuLog_log(LogType::Force, "MMU: memory_base={:p}", (void*)memory_base);
 	for (auto& itr : g_mmuRanges)
 	{
 		if (itr->isMappedEarly() && !itr->isMapped())

@@ -1,6 +1,7 @@
 #include "../PPCState.h"
 #include "PPCInterpreterInternal.h"
 #include "PPCInterpreterHelper.h"
+#include "Cafe/OS/common/OSCommon.h"
 
 std::unordered_set<std::string> s_unsupportedHLECalls;
 
@@ -52,10 +53,45 @@ HLECALL PPCInterpreter_getHLECall(HLEIDX funcIndex)
 }
 
 std::mutex s_hleLogMutex;
+std::mutex s_hleStubMutex;
+std::unordered_map<uint32, std::string> s_hleStubNames;
+
+std::string PPCInterpreter_getHLENameForStub(uint32 stubAddress)
+{
+	std::lock_guard _l(s_hleStubMutex);
+	auto it = s_hleStubNames.find(stubAddress);
+	if (it != s_hleStubNames.end())
+		return it->second;
+	it = s_hleStubNames.find(stubAddress - 4);
+	if (it != s_hleStubNames.end())
+		return it->second;
+	return {};
+}
 
 void PPCInterpreter_virtualHLE(PPCInterpreter_t* hCPU, unsigned int opcode)
 {
 	uint32 hleFuncId = opcode & 0xFFFF;
+	{
+		static thread_local uint32 tlsLastStub = 0xFFFFFFFF;
+		static thread_local std::string tlsLastName;
+		uint32 stubAddress = hCPU->instructionPointer;
+		if (stubAddress != tlsLastStub)
+		{
+			std::lock_guard _l(s_hleStubMutex);
+			auto it = s_hleStubNames.find(stubAddress);
+			if (it == s_hleStubNames.end())
+			{
+				std::string name = osLib_getHleName(hleFuncId);
+				s_hleStubNames[stubAddress] = name;
+				tlsLastName = name;
+			}
+			else
+			{
+				tlsLastName = it->second;
+			}
+			tlsLastStub = stubAddress;
+		}
+	}
 	if (hleFuncId == 0xFFD0) [[unlikely]]
 	{
 		s_hleLogMutex.lock();
@@ -67,6 +103,12 @@ void PPCInterpreter_virtualHLE(PPCInterpreter_t* hCPU, unsigned int opcode)
 		// os lib function
 		auto hleCall = PPCInterpreter_getHLECall(hleFuncId);
 		cemu_assert(hleCall);
+		static int s_hleTraceCount = 0;
+		if (s_hleTraceCount < 400)
+		{
+			cemuLog_log(LogType::Force, "HLE {} {}", (uint32)hleFuncId, osLib_getHleName(hleFuncId));
+			s_hleTraceCount++;
+		}
 		hleCall(hCPU);
 	}
 }

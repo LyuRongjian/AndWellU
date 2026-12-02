@@ -141,11 +141,14 @@ public:
 	[[nodiscard]] static bool FlushGPUCacheOnSwap();
 	[[nodiscard]] static bool ForceSamplerRoundToPrecision();
 	[[nodiscard]] static bool AlphaTestBias();
+	[[nodiscard]] static bool IsAdrenoVulkan() { return s_isAdrenoVulkan; }
+	static void SetAdrenoVulkan(bool value) { s_isAdrenoVulkan = value; }
 
 private:
 	inline static bool s_setPathsCalled = false;
 	// dump options
 	inline static bool s_dump_shaders = false;
+	inline static bool s_isAdrenoVulkan = false;
 	inline static bool s_dump_textures = false;
 	inline static bool s_dump_recompiler_functions = false;
 	inline static bool s_dump_libcurl_requests = false;

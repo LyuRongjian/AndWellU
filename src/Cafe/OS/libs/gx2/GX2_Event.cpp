@@ -210,13 +210,24 @@ namespace GX2
 	{
 		if ((sint32)(_swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) == _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE)))
 			return; // dont wait if no flip is requested
+		static std::atomic<uint32> s_flipWaitLog{0};
+		uint32 idx = s_flipWaitLog.fetch_add(1);
+		if (idx < 20 || (idx % 500) == 0)
+			cemuLog_log(LogType::Force, "GX2WaitForFlip: wait #{}", idx);
 		__OSLockScheduler();
 		g_flipThreadQueue.GetPtr()->queueAndWait(coreinit::OSGetCurrentThread());
 		__OSUnlockScheduler();
+		if (idx < 20 || (idx % 500) == 0)
+			cemuLog_log(LogType::Force, "GX2WaitForFlip: woke #{}", idx);
 	}
 
 	bool GX2DrawDone()
 	{
+		static std::atomic<uint32> s_drawDoneLog{0};
+		uint32 ddIdx = s_drawDoneLog.fetch_add(1);
+		bool ddLog = ddIdx < 20 || (ddIdx % 100) == 0;
+		if (ddLog)
+			cemuLog_log(LogType::Force, "GX2DrawDone: enter #{}", ddIdx);
 		// optional force full sync (texture readback and occlusion queries)
 		bool forceFullSync = false;
 		if (g_renderer && g_renderer->GetType() == RendererAPI::Vulkan)
@@ -232,7 +243,12 @@ namespace GX2
 		GX2Command_Flush(0x100, true);
 
 		uint64 ts = GX2GetLastSubmittedTimeStamp();
-		return GX2WaitTimeStamp(ts);
+		if (ddLog)
+			cemuLog_log(LogType::Force, "GX2DrawDone: waiting ts={} #{}", ts, ddIdx);
+		bool result = GX2WaitTimeStamp(ts);
+		if (ddLog)
+			cemuLog_log(LogType::Force, "GX2DrawDone: done result={} #{}", result, ddIdx);
+		return result;
 	}
 
 	void GX2Init_event()

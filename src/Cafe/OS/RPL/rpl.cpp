@@ -772,6 +772,8 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 	}
 	// find import in list of known exports
 	sint32 functionIndex = osLib_getFunctionIndex(libName, funcName);
+	if (strstr(funcName, "Amiibo") != nullptr)
+		cemuLog_log(LogType::Force, "HLE lookup {}.{} -> index {}", libName, funcName, functionIndex);
 	if (functionIndex >= 0)
 	{
 		MPTR codeAddr = memory_getVirtualOffsetFromPointer(RPLLoader_AllocateTrampolineCodeSpace(4));
@@ -1986,6 +1988,7 @@ void RPLLoader_AddDependency(std::string_view name, bool isMainExecutable)
 		cemuLog_log(LogType::Force, "Game tried to load {}.rpl from cafeLibs/ but the necessary MLC data files are not present. Using Cemu's implementation instead", moduleName);
 	if (!rplExistsInCafeLibs || isBlacklisted)
 		newDependency->rplHLEModule = RPLLoader_GetHLECafeOSModule(moduleName);
+	cemuLog_log(LogType::Force, "RPL dependency {} (known={}, cafeLibs={}, hle={})", moduleName, newDependency->isCafeOSModule, rplExistsInCafeLibs, newDependency->rplHLEModule != nullptr);
 	s_rplDependencyList.push_back(newDependency);
 }
 

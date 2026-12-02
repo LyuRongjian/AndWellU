@@ -38,6 +38,17 @@ void LatteSurfaceCopy_CopyInRAM(const LatteSurfaceCopyParam& src, const LatteSur
 
 void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect)
 {
+	static std::atomic<uint32> s_surfaceCopyLog{0};
+	const uint32 surfaceCopyIndex = s_surfaceCopyLog.fetch_add(1);
+	const bool logSurfaceCopy = surfaceCopyIndex < 60 || (surfaceCopyIndex % 100) == 0;
+	if (logSurfaceCopy)
+	{
+		cemuLog_log(LogType::Force, "SurfaceCopy#{} src={:08x} fmt={:04x} {}x{} pitch={} slice={} dim={} tile={} -> dst={:08x} fmt={:04x} {}x{} pitch={} slice={} dim={} tile={} rect={}x{}+{},{}",
+			surfaceCopyIndex, src.physDataAddr, (uint32)src.surfaceFormat, rect.width, rect.height, src.pitch, src.sliceIndex, (uint32)src.dim, (uint32)src.tilemode,
+			dst.physDataAddr, (uint32)dst.surfaceFormat, rect.width, rect.height, dst.pitch, dst.sliceIndex, (uint32)dst.dim, (uint32)dst.tilemode,
+			rect.width, rect.height, rect.x, rect.y);
+	}
+
 	cemu_assert_debug(rect.x == 0 && rect.y == 0); // origin offset not yet supported
 
 	cemu_assert_debug((rect.x + rect.width) <= dst.pitch * (Latte::IsCompressedFormat(dst.surfaceFormat)?4:1));
@@ -77,6 +88,8 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
 	{
 		// source texture doesn't exist (yet) in texture cache
 		// operate on RAM instead
+		if (logSurfaceCopy)
+			cemuLog_log(LogType::Force, "SurfaceCopy#{} -> RAM fallback (source texture not cached)", surfaceCopyIndex);
 		LatteSurfaceCopy_CopyInRAM(src, dst, rect);
 		return;
 	}
@@ -132,6 +145,8 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
 			sint32 effectiveCopyHeight = copyHeight;
 			LatteTexture_scaleToEffectiveSize(sourceTexture, &effectiveCopyWidth, &effectiveCopyHeight, 0);
 			// copy slice
+			if (logSurfaceCopy)
+				cemuLog_log(LogType::Force, "SurfaceCopy#{} -> GPU copy srcPhys={:08x} dstPhys={:08x} formatConv={}", surfaceCopyIndex, sourceTexture->physAddress, destinationTexture->physAddress, sourceView->baseTexture->isDepth != destinationView->baseTexture->isDepth ? 1 : 0);
 			if (sourceView->baseTexture->isDepth != destinationView->baseTexture->isDepth)
 				g_renderer->surfaceCopy_copySurfaceWithFormatConversion(sourceTexture, sourceView->firstMip, sourceView->firstSlice, destinationTexture, destinationView->firstMip, destinationView->firstSlice, copyWidth, copyHeight);
 			else

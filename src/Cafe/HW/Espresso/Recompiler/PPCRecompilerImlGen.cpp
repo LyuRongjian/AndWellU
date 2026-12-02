@@ -8,6 +8,7 @@
 #include "PPCFunctionBoundaryTracker.h"
 
 bool PPCRecompiler_decodePPCInstruction(ppcImlGenContext_t* ppcImlGenContext);
+static uint32 s_lastDecodedOpcode = 0;
 
 struct PPCBasicBlockInfo
 {
@@ -431,7 +432,7 @@ bool PPCRecompilerImlGen_MFSPR(ppcImlGenContext_t* ppcImlGenContext, uint32 opco
 	PPC_OPC_TEMPL_XO(opcode, rD, spr1, spr2);
 	spr = spr1 | (spr2<<5);
 	IMLReg gprReg = _GetRegGPR(ppcImlGenContext, rD);
-	if (spr == SPR_LR || spr == SPR_CTR)
+	if (spr == SPR_LR || spr == SPR_CTR || spr == SPR_XER)
 	{
 		IMLReg sprReg = PPCRecompilerImlGen_loadRegister(ppcImlGenContext, PPCREC_NAME_SPR0 + spr);
 		ppcImlGenContext->emitInst().make_r_r(IMLOperation::OP_ASSIGN, gprReg, sprReg);
@@ -644,12 +645,24 @@ bool PPCRecompilerImlGen_BC(ppcImlGenContext_t* ppcImlGenContext, uint32 opcode)
 	// generate iml instructions depending on flags
 	if( useDecrementer )
 	{
-		if( ignoreCondition == false )
-			return false; // not supported for the moment
 		IMLReg ctrRegister = PPCRecompilerImlGen_loadRegister(ppcImlGenContext, PPCREC_NAME_SPR0+SPR_CTR);
 		IMLReg tmpBoolReg = _GetRegTemporaryS8(ppcImlGenContext, 1);
 		ppcImlGenContext->emitInst().make_r_r_s32(IMLOperation::OP_SUB, ctrRegister, ctrRegister, 1);
 		ppcImlGenContext->emitInst().make_compare_s32(ctrRegister, 0, tmpBoolReg, decrementerMustBeZero ? IMLCondition::EQ : IMLCondition::NEQ);
+		if( ignoreCondition )
+		{
+			ppcImlGenContext->emitInst().make_conditional_jump(tmpBoolReg, true);
+			return true;
+		}
+		// Combine the decrementer result with the CR bit condition.
+		IMLReg tmpCondReg = _GetRegTemporaryS8(ppcImlGenContext, 2);
+		if( conditionMustBeTrue )
+			ppcImlGenContext->emitInst().make_r_r_r(IMLOperation::OP_AND, tmpBoolReg, tmpBoolReg, regCRBit);
+		else
+		{
+			ppcImlGenContext->emitInst().make_r_r_s32(IMLOperation::OP_XOR, tmpCondReg, regCRBit, 1);
+			ppcImlGenContext->emitInst().make_r_r_r(IMLOperation::OP_AND, tmpBoolReg, tmpBoolReg, tmpCondReg);
+		}
 		ppcImlGenContext->emitInst().make_conditional_jump(tmpBoolReg, true);
 		return true;
 	}
@@ -1910,12 +1923,19 @@ bool PPCRecompiler_decodePPCInstruction(ppcImlGenContext_t* ppcImlGenContext)
 	bool unsupportedInstructionFound = false;
 
 	uint32 opcode = PPCRecompiler_iterateCurrentInstruction(ppcImlGenContext);
+	s_lastDecodedOpcode = opcode;
 	switch ((opcode >> 26))
 	{
 	case 1:
 		if (PPCRecompilerImlGen_HLE(ppcImlGenContext, opcode) == false)
 			unsupportedInstructionFound = true;
 		ppcImlGenContext->hasFPUInstruction = true;
+		break;
+	case 3: // TWI
+		// The interpreter already treats TWI as a non-fatal, unsupported
+		// instruction. Games commonly use it for runtime assertions; there is
+		// no PPC exception handler in Cemu, so compile it as a no-op instead
+		// of aborting the whole function and falling back to the interpreter.
 		break;
 	case 4: // opcode category - paired single
 		switch (PPC_getBits(opcode, 30, 5))
@@ -2023,6 +2043,16 @@ bool PPCRecompiler_decodePPCInstruction(ppcImlGenContext_t* ppcImlGenContext)
 				unsupportedInstructionFound = true;
 				break;
 			}
+			break;
+		case 6: // PSQ_LX
+			if (PPCRecompilerImlGen_PSQ_LX(ppcImlGenContext, opcode) == false)
+				unsupportedInstructionFound = true;
+			ppcImlGenContext->hasFPUInstruction = true;
+			break;
+		case 7: // PSQ_STX
+			if (PPCRecompilerImlGen_PSQ_STX(ppcImlGenContext, opcode) == false)
+				unsupportedInstructionFound = true;
+			ppcImlGenContext->hasFPUInstruction = true;
 			break;
 		case 18: // divide paired
 			if (PPCRecompilerImlGen_PS_DIV(ppcImlGenContext, opcode) == false)
@@ -2227,6 +2257,14 @@ bool PPCRecompiler_decodePPCInstruction(ppcImlGenContext_t* ppcImlGenContext)
 			if (PPCRecompilerImlGen_ADDC(ppcImlGenContext, opcode) == false)
 				unsupportedInstructionFound = true;
 			break;
+		case 520: // SUBFCO (subfc with OE)
+			if (PPCRecompilerImlGen_SUBFC(ppcImlGenContext, opcode) == false)
+				unsupportedInstructionFound = true;
+			break;
+		case 522: // ADDCO (addc with OE)
+			if (PPCRecompilerImlGen_ADDC(ppcImlGenContext, opcode) == false)
+				unsupportedInstructionFound = true;
+			break;
 		case 11:
 			if (PPCRecompilerImlGen_MULHWU(ppcImlGenContext, opcode) == false)
 				unsupportedInstructionFound = true;
@@ -2258,6 +2296,10 @@ bool PPCRecompiler_decodePPCInstruction(ppcImlGenContext_t* ppcImlGenContext)
 			PPCRecompilerImlGen_CMP(ppcImlGenContext, opcode, true); // CMPL
 			break;
 		case 40:
+			if (PPCRecompilerImlGen_SUBF(ppcImlGenContext, opcode) == false)
+				unsupportedInstructionFound = true;
+			break;
+		case 552: // SUBFO (subf with OE)
 			if (PPCRecompilerImlGen_SUBF(ppcImlGenContext, opcode) == false)
 				unsupportedInstructionFound = true;
 			break;
@@ -2297,6 +2339,14 @@ bool PPCRecompiler_decodePPCInstruction(ppcImlGenContext_t* ppcImlGenContext)
 				unsupportedInstructionFound = true;
 			break;
 		case 138:
+			if (PPCRecompilerImlGen_ADDE(ppcImlGenContext, opcode) == false)
+				unsupportedInstructionFound = true;
+			break;
+		case 648: // SUBFEO
+			if (PPCRecompilerImlGen_SUBFE(ppcImlGenContext, opcode) == false)
+				unsupportedInstructionFound = true;
+			break;
+		case 650: // ADDEO
 			if (PPCRecompilerImlGen_ADDE(ppcImlGenContext, opcode) == false)
 				unsupportedInstructionFound = true;
 			break;
@@ -2403,6 +2453,14 @@ bool PPCRecompiler_decodePPCInstruction(ppcImlGenContext_t* ppcImlGenContext)
 			if (PPCRecompilerImlGen_DIVW(ppcImlGenContext, opcode) == false)
 				unsupportedInstructionFound = true;
 			break;
+		case 971: // DIVWUO (divwu with OE)
+			if (PPCRecompilerImlGen_DIVWU(ppcImlGenContext, opcode) == false)
+				unsupportedInstructionFound = true;
+			break;
+		case 1003: // DIVWO (divw with OE)
+			if (PPCRecompilerImlGen_DIVW(ppcImlGenContext, opcode) == false)
+				unsupportedInstructionFound = true;
+			break;
 		case 534: // LWBRX
 			PPCRecompilerImlGen_LOAD_INDEXED(ppcImlGenContext, opcode, 32, false, false, false);
 			break;
@@ -2426,6 +2484,9 @@ bool PPCRecompiler_decodePPCInstruction(ppcImlGenContext_t* ppcImlGenContext)
 			break;
 		case 598:
 			PPCRecompilerImlGen_SYNC(ppcImlGenContext, opcode);
+			break;
+		case 854: // EIEIO
+			// Enforce memory ordering; the JIT already emits ordered host accesses for Espresso memory.
 			break;
 		case 599: // LFDX
 			if (PPCRecompilerImlGen_LFSX_LFSUX_LFDX_LFDUX(ppcImlGenContext, opcode, false, true) == false)
@@ -2947,7 +3008,10 @@ bool PPCIMLGen_FillBasicBlock(ppcImlGenContext_t& ppcImlGenContext, PPCBasicBloc
 
 		if (PPCRecompiler_decodePPCInstruction(&ppcImlGenContext))
 		{
-			cemuLog_logDebug(LogType::Force, "PPCRecompiler: Unsupported instruction at 0x{:08x}", addressOfCurrentInstruction);
+			cemuLog_logDebug(LogType::Force, "PPCRecompiler: Unsupported instruction at 0x{:08x} opcode=0x{:08x}", addressOfCurrentInstruction, s_lastDecodedOpcode);
+			// Abort code generation for the entire function. The caller falls back to
+			// the interpreter, which keeps semantics correct instead of emitting a
+			// partial block that would trap at runtime.
 			ppcImlGenContext.currentOutputSegment = nullptr;
 			return false;
 		}

@@ -3,6 +3,10 @@ package dev.wellyou.emulator.emulation.inputoverlay
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Rect
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.util.DisplayMetrics
@@ -53,8 +57,16 @@ class InputOverlaySurfaceView(context: Context) : SurfaceView(context), OnTouchL
     private var overlyButtonToNativeButton: (OverlayInput) -> Int = { _ -> -1 }
     private var inputs: MutableList<Pair<OverlayInput, Input>> = mutableListOf()
     private val vibrator: Vibrator = context.getDeviceVibrator()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val buttonPressStart = mutableMapOf<Int, Long>()
+    private val pendingButtonReleases = mutableMapOf<Int, Runnable>()
     private val buttonTouchVibrationEffect =
-        VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
+        } else {
+            @Suppress("DEPRECATION")
+            VibrationEffect.createOneShot(20, VibrationEffect.DEFAULT_AMPLITUDE)
+        }
     private val inputsMinSize: Int
     private val isVisible: Boolean
         get() = visibility == VISIBLE
@@ -218,7 +230,30 @@ class InputOverlaySurfaceView(context: Context) : SurfaceView(context), OnTouchL
             vibrator.vibrate(buttonTouchVibrationEffect)
         }
 
-        onOverlayButton(controllerIndex, nativeButtonId, state)
+        if (state) {
+            pendingButtonReleases.remove(nativeButtonId)?.let(mainHandler::removeCallbacks)
+            buttonPressStart[nativeButtonId] = SystemClock.uptimeMillis()
+            onOverlayButton(controllerIndex, nativeButtonId, true)
+            return
+        }
+
+        val pressStart = buttonPressStart.remove(nativeButtonId)
+        val heldMs = if (pressStart != null) SystemClock.uptimeMillis() - pressStart else MIN_BUTTON_PRESS_MS
+        val remainingMs = (MIN_BUTTON_PRESS_MS - heldMs).coerceAtLeast(0)
+
+        if (remainingMs == 0L) {
+            onOverlayButton(controllerIndex, nativeButtonId, false)
+            return
+        }
+
+        // A very short tap can fall entirely between two emulated input polls.
+        // Keep the virtual button held for a minimum duration so taps are not lost.
+        val releaseRunnable = Runnable {
+            pendingButtonReleases.remove(nativeButtonId)
+            onOverlayButton(controllerIndex, nativeButtonId, false)
+        }
+        pendingButtonReleases[nativeButtonId] = releaseRunnable
+        mainHandler.postDelayed(releaseRunnable, remainingMs)
     }
 
     private fun onOverlayAxis(axis: Int, value: Float) {
@@ -561,6 +596,7 @@ class InputOverlaySurfaceView(context: Context) : SurfaceView(context), OnTouchL
 
     companion object {
         private const val INPUTS_MIN_SIZE_DP = 20
+        private const val MIN_BUTTON_PRESS_MS = 220L
     }
 }
 

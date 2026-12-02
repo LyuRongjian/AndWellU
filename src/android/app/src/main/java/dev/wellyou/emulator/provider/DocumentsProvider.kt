@@ -22,12 +22,14 @@ import java.io.IOException
 import java.util.Objects
 
 class DocumentsProvider : DocumentsProvider() {
+    private val providerContext get() = requireNotNull(context) { "DocumentsProvider has no context" }
+
     private val baseDirectory: File by lazy {
-        requireContext().internalFolder()
+        providerContext.internalFolder()
     }
 
     private val applicationName: String by lazy {
-        var context = requireContext().applicationContext
+        val context = providerContext.applicationContext
         context.applicationInfo.loadLabel(context.packageManager).toString()
     }
 

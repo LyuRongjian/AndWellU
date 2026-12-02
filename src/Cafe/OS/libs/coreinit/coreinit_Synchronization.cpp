@@ -4,9 +4,50 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "util/helpers/fspinlock.h"
+#include <atomic>
+#include <array>
+#include <cstring>
 
 namespace coreinit
 {
+	static std::array<std::atomic<uint32>, 4> g_watchedSemaphores{};
+	static std::atomic<uint32> g_watchedSemaphoreNext{0};
+	static std::atomic<uint32> g_unityPreloadEvent{0};
+
+	static bool _isSyncDiagThread(const char* name)
+	{
+		if (!name)
+			return false;
+		return strcmp(name, "UnityPreload") == 0 ||
+			strcmp(name, "AsyncReadManager") == 0 ||
+			strcmp(name, "UnityGfxDeviceWorker") == 0 ||
+			strcmp(name, "BatchDeleteObjects") == 0;
+	}
+
+	static bool _watchSemaphore(OSSemaphore* semaphore)
+	{
+		uint32 addr = memory_getVirtualOffsetFromPointer(semaphore);
+		for (auto& entry : g_watchedSemaphores)
+		{
+			if (entry.load() == addr)
+				return false;
+		}
+		uint32 index = g_watchedSemaphoreNext.fetch_add(1) % g_watchedSemaphores.size();
+		g_watchedSemaphores[index].store(addr);
+		return true;
+	}
+
+	static bool _isWatchedSemaphore(OSSemaphore* semaphore)
+	{
+		uint32 addr = memory_getVirtualOffsetFromPointer(semaphore);
+		for (auto& entry : g_watchedSemaphores)
+		{
+			if (entry.load() == addr)
+				return true;
+		}
+		return false;
+	}
+
 	/************* OSEvent ************/
 
 	void OSInitEvent(OSEvent* event, OSEvent::EVENT_STATE initialState, OSEvent::EVENT_MODE mode)
@@ -76,6 +117,13 @@ namespace coreinit
 	bool OSWaitEventWithTimeout(OSEvent* event, uint64 timeout)
 	{
 		__OSLockScheduler();
+		const char* waitingThreadName = OSGetThreadName(OSGetCurrentThread());
+		if (waitingThreadName && strcmp(waitingThreadName, "UnityPreload") == 0)
+		{
+			uint32 eventAddr = memory_getVirtualOffsetFromPointer(event);
+			g_unityPreloadEvent.store(eventAddr);
+			cemuLog_log(LogType::Force, "EVWAIT UnityPreload event={:08x} state={} mode={} timeout={}", eventAddr, event->state.value(), event->mode.value(), timeout);
+		}
 		if (event->state == OSEvent::EVENT_STATE::STATE_SIGNALED)
 		{
 			if (event->mode == OSEvent::EVENT_MODE::MODE_AUTO)
@@ -116,6 +164,9 @@ namespace coreinit
 	void OSSignalEventInternal(OSEvent* event)
 	{
 		cemu_assert_debug(__OSHasSchedulerLock());
+		uint32 eventAddr = memory_getVirtualOffsetFromPointer(event);
+		if (eventAddr == g_unityPreloadEvent.load())
+			cemuLog_log(LogType::Force, "EVSIGNAL event={:08x} by={} state={} waiters={}", eventAddr, OSGetThreadName(OSGetCurrentThread()), event->state.value(), event->threadQueue.isEmpty() ? 0 : 1);
 		if (event->state == OSEvent::EVENT_STATE::STATE_SIGNALED)
 		{
 			return;
@@ -400,6 +451,12 @@ namespace coreinit
 				semaphore->count = prevCount - 1;
 				return prevCount;
 			}
+			const char* waitingThreadName = OSGetThreadName(OSGetCurrentThread());
+			if (_isSyncDiagThread(waitingThreadName) && _watchSemaphore(semaphore))
+			{
+				uint32 semAddr = memory_getVirtualOffsetFromPointer(semaphore);
+				cemuLog_log(LogType::Force, "SEMWAIT {} sem={:08x} count={} waiters={}", waitingThreadName, semAddr, prevCount, semaphore->threadQueue.isEmpty() ? 0 : 1);
+			}
 			semaphore->threadQueue.queueAndWait(OSGetCurrentThread());
 		}
 	}
@@ -428,6 +485,11 @@ namespace coreinit
 	{
 		cemu_assert_debug(__OSHasSchedulerLock());
 		sint32 prevCount = semaphore->count;
+		if (_isWatchedSemaphore(semaphore))
+		{
+			uint32 semAddr = memory_getVirtualOffsetFromPointer(semaphore);
+			cemuLog_log(LogType::Force, "SEMSIGNAL sem={:08x} by={} countBefore={} waiters={}", semAddr, OSGetThreadName(OSGetCurrentThread()), prevCount, semaphore->threadQueue.isEmpty() ? 0 : 1);
+		}
 		semaphore->count = prevCount + 1;
 		semaphore->threadQueue.wakeupEntireWaitQueue(reschedule);
 		return prevCount;

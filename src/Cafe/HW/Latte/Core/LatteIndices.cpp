@@ -2,6 +2,8 @@
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
+#include "Cafe/HW/MMU/MMU.h"
+#include <atomic>
 #include "Common/cpu_features.h"
 
 #if defined(ARCH_X86_64) && defined(__GNUC__)
@@ -18,6 +20,9 @@ struct
 		const void* lastPtr;
 		uint32 lastCount;
 		LattePrimitiveMode lastPrimitiveMode;
+		// WellYou: the game rewrites index arrays in its command-buffer arena in-place; without content
+		// verification the cache would serve stale indices for draws whose (ptr,count,type) did not change
+		uint64 lastInputHash;
 		LatteIndexType lastIndexType;
 		uint64 lastUsed;
 		// output
@@ -58,6 +63,26 @@ void LatteIndices_invalidateAll()
 uint64 LatteIndices_GetNextUsageIndex()
 {
 	return LatteIndexCache.currentUsageCounter++;
+}
+
+// WellYou: content hash of the raw index input, used to detect in-place rewrites of index arrays
+static uint64 LatteIndices_HashInput(const void* indexData, LatteIndexType indexType, uint32 count)
+{
+	uint32 bytes = 0;
+	if (indexType == LatteIndexType::U16_BE || indexType == LatteIndexType::U16_LE)
+		bytes = count * 2u;
+	else if (indexType == LatteIndexType::U32_BE || indexType == LatteIndexType::U32_LE)
+		bytes = count * 4u;
+	else
+		return 0; // AUTO indices are generated, input content is irrelevant
+	uint64 h = 1469598103934665603ULL;
+	const uint8* p = (const uint8*)indexData;
+	for (uint32 i = 0; i < bytes; i++)
+	{
+		h ^= p[i];
+		h *= 1099511628211ULL;
+	}
+	return h;
 }
 
 uint32 LatteIndices_calculateIndexOutputSize(LattePrimitiveMode primitiveMode, LatteIndexType indexType, uint32 count)
@@ -662,7 +687,9 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
 	// [ ] better cache implementation, allow to cache across frames
 
 	// reuse from cache if data didn't change
-	auto cacheEntry = std::find_if(LatteIndexCache.entry.begin(), LatteIndexCache.entry.end(), [indexData, count, primitiveMode, indexType](const auto& entry)
+	// WellYou: content-hash verification DISABLED for differential test OE292 (hash verification regressed the room floor)
+	const uint64 wyInputHash = 0;
+	auto cacheEntry = std::find_if(LatteIndexCache.entry.begin(), LatteIndexCache.entry.end(), [indexData, count, primitiveMode, indexType, wyInputHash](const auto& entry)
 	{
 		return entry.lastPtr == indexData && entry.lastCount == count && entry.lastPrimitiveMode == primitiveMode && entry.lastIndexType == indexType;
 	});
@@ -674,6 +701,37 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
 		indexAllocation = cacheEntry->indexAllocation;
 		cacheEntry->lastUsed = LatteIndices_GetNextUsageIndex();
 		return;
+	}
+
+	// WellYou OE322: dump what the GPU consume path actually reads for the Isaac command-arena
+	// index pools. Compare against WyIdxStage (captured fresh at GX2DrawIndexedEx time):
+	// if consumed values differ from staged values, the arena was overwritten before the draw.
+	{
+		const MPTR wyIdxPa = indexData ? memory_virtualToPhysical(memory_getVirtualOffsetFromPointer((void*)(uint64)indexData)) : 0;
+		if (wyIdxPa >= 0x13ce2800 && wyIdxPa <= 0x13ce28ff)
+		{
+			static std::atomic<uint32> s_wyIdxUseLog{0};
+			if (s_wyIdxUseLog.fetch_add(1) < 80)
+			{
+				char hex[360];
+				uint32 off = 0;
+				hex[0] = '\0';
+				const uint32 n = count < 24 ? count : 24;
+				const uint8* p = (const uint8*)indexData;
+				for (uint32 i = 0; i < n && off < sizeof(hex) - 16; i++)
+				{
+					uint32 v;
+					if (indexType == LatteIndexType::U32_BE || indexType == LatteIndexType::U32_LE)
+						v = indexType == LatteIndexType::U32_BE ? ((p[i*4]<<24) | (p[i*4+1]<<16) | (p[i*4+2]<<8) | p[i*4+3]) : (*(const uint32*)(p + i*4));
+					else if (indexType == LatteIndexType::U16_BE || indexType == LatteIndexType::U16_LE)
+						v = indexType == LatteIndexType::U16_BE ? ((p[i*2]<<8) | p[i*2+1]) : (*(const uint16*)(p + i*2));
+					else
+						break; // AUTO: no RAM data
+					off += (uint32)snprintf(hex + off, sizeof(hex) - off, "%u ", v);
+				}
+				cemuLog_log(LogType::Force, "WyIdxUse: pa={:08x} count={} type={} miss vals=[{}]", wyIdxPa, count, (uint32)indexType, hex);
+			}
+		}
 	}
 
 	outputCount = 0;
@@ -882,6 +940,7 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
 	lruEntry->lastCount = count;
 	lruEntry->lastPrimitiveMode = primitiveMode;
 	lruEntry->lastIndexType = indexType;
+	lruEntry->lastInputHash = wyInputHash;
 	lruEntry->indexMax = indexMax;
 	lruEntry->renderIndexType = renderIndexType;
 	lruEntry->outputCount = outputCount;

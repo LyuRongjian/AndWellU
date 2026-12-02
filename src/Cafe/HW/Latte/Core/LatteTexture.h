@@ -152,6 +152,7 @@ public:
 	// state
 	bool isUpdatedOnGPU{ false }; // set if any GPU-side operation modified this texture and strict one-way RAM->VRAM memory mirroring no longer applies
 	bool enableReadback{ false }; // if true, texture will be mirrored back to CPU RAM under specific circumstances
+	bool wyDynSynced{ false }; // WellYou: set when content was populated via relation-sync from a GPU-written same-phys counterpart; RAM copy is stale by design and must not be reloaded over it
 	// invalidation
 	bool forceInvalidate{};
 	// cache control

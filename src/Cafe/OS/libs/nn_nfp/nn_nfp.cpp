@@ -226,6 +226,7 @@ void nnNfpExport_SetDeactivateEvent(PPCInterpreter_t* hCPU)
 
 void nnNfpExport_Initialize(PPCInterpreter_t* hCPU)
 {
+	cemuLog_log(LogType::Force, "nn::nfp::Initialize()");
 	nfp_data.nfpIsInitialized = true;
 	nfp_data.isDetecting = false;
 	nfp_data.hasActiveAmiibo = false;
@@ -725,6 +726,25 @@ static_assert(offsetof(AmiiboSettingsArgs_t, isRegistered) == 0x68);
 static_assert(offsetof(AmiiboSettingsArgs_t, registerInfo) == 0x6C);
 static_assert(offsetof(AmiiboSettingsArgs_t, commonInfo) == 0x114);
 
+// AmiiboSettingsArgsIn is the input half of AmiiboSettingsArgs (without the
+// leading SYSStandardArgs). Layout follows the public nn::nfp header.
+struct AmiiboSettingsArgsIn_t
+{
+	/* +0x000 */ uint32be mode;
+	/* +0x004 */ uint8 tagInfo[0x54];
+	/* +0x058 */ uint8 isRegistered;
+	/* +0x059 */ uint8 padding[3];
+	/* +0x05C */ uint8 registerInfo[0xA8];
+	/* +0x104 */ uint8 commonInfo[0x40];
+	/* +0x144 */ uint8 reserved[0x20];
+};
+static_assert(sizeof(AmiiboSettingsArgsIn_t) == 0x164);
+static_assert(offsetof(AmiiboSettingsArgsIn_t, tagInfo) == 0x4);
+static_assert(offsetof(AmiiboSettingsArgsIn_t, isRegistered) == 0x58);
+static_assert(offsetof(AmiiboSettingsArgsIn_t, registerInfo) == 0x5C);
+static_assert(offsetof(AmiiboSettingsArgsIn_t, commonInfo) == 0x104);
+static_assert(offsetof(AmiiboSettingsArgsIn_t, reserved) == 0x144);
+
 void nnNfpExport_GetAmiiboSettingsArgs(PPCInterpreter_t* hCPU)
 {
 	cemuLog_log(LogType::NN_NFP, "GetAmiiboSettingsArgs(0x{:08x})", hCPU->gpr[3]);
@@ -739,6 +759,30 @@ void nnNfpExport_GetAmiiboSettingsArgs(PPCInterpreter_t* hCPU)
 	settingsArg->mode = 0x64;
 
 	osLib_returnFromFunction(hCPU, BUILD_NN_RESULT(NN_RESULT_LEVEL_SUCCESS, NN_RESULT_MODULE_NN_NFP, 0));
+}
+
+void nnNfpExport_InitializeAmiiboSettingsArgsIn(PPCInterpreter_t* hCPU)
+{
+	cemuLog_log(LogType::Force, "InitializeAmiiboSettingsArgsIn(0x{:08x})", hCPU->gpr[3]);
+	if (hCPU->gpr[3] == 0)
+	{
+		osLib_returnFromFunction(hCPU, NN_RESULT_PLACEHOLDER_ERROR);
+		return;
+	}
+	AmiiboSettingsArgsIn_t* args = (AmiiboSettingsArgsIn_t*)memory_getPointerFromVirtualOffset(hCPU->gpr[3]);
+	memset(args, 0, sizeof(AmiiboSettingsArgsIn_t));
+	args->mode = 0; // Register owner / nickname
+	osLib_returnFromFunction(hCPU, BUILD_NN_RESULT(NN_RESULT_LEVEL_SUCCESS, NN_RESULT_MODULE_NN_NFP, 0));
+}
+
+// Cemu has no way to switch to the separate Amiibo Settings system application.
+// Returning success here makes callers believe the switch happened and can
+// leave them waiting for an applet that never starts. Report an explicit failure
+// instead so the caller can take its normal error path.
+void nnNfpExport_SwitchToAmiiboSettings(PPCInterpreter_t* hCPU)
+{
+	cemuLog_log(LogType::Force, "SwitchToAmiiboSettings(0x{:08x}) -> unsupported", hCPU->gpr[3]);
+	osLib_returnFromFunction(hCPU, NN_RESULT_PLACEHOLDER_ERROR);
 }
 
 void nnNfp_unloadAmiibo()
@@ -1009,6 +1053,7 @@ namespace nn::nfp
 
 	void nnNfp_load()
 	{
+		cemuLog_log(LogType::Force, "nnNfp_load: registering HLE exports");
 		osLib_addFunction("nn_nfp", "SetActivateEvent__Q2_2nn3nfpFP7OSEvent", nnNfpExport_SetActivateEvent);
 		osLib_addFunction("nn_nfp", "SetDeactivateEvent__Q2_2nn3nfpFP7OSEvent", nnNfpExport_SetDeactivateEvent);
 		osLib_addFunction("nn_nfp", "StartDetection__Q2_2nn3nfpFv", nnNfpExport_StartDetection);
@@ -1037,6 +1082,8 @@ namespace nn::nfp
 		osLib_addFunction("nn_nfp", "GetNfpState__Q2_2nn3nfpFv", nnNfpExport_GetNfpState);
 
 		osLib_addFunction("nn_nfp", "GetAmiiboSettingsArgs__Q2_2nn3nfpFPQ3_2nn3nfp18AmiiboSettingsArgs", nnNfpExport_GetAmiiboSettingsArgs);
+		osLib_addFunction("nn_nfp", "InitializeAmiiboSettingsArgsIn__Q2_2nn3nfpFPQ3_2nn3nfp20AmiiboSettingsArgsIn", nnNfpExport_InitializeAmiiboSettingsArgsIn);
+		osLib_addFunction("nn_nfp", "SwitchToAmiiboSettings__Q2_2nn3nfpFRCQ3_2nn3nfp20AmiiboSettingsArgsIn", nnNfpExport_SwitchToAmiiboSettings);
 	}
 
 	class : public COSModule

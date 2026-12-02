@@ -4,16 +4,23 @@ import android.annotation.SuppressLint
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.wrapContentSize
@@ -39,6 +46,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,8 +55,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -68,7 +80,9 @@ import dev.wellyou.emulator.emulation.inputoverlay.InputOverlaySurfaceView.Input
 import dev.wellyou.emulator.emulation.inputoverlay.InputOverlaySurfaceView.InputMode.EDIT_POSITION
 import dev.wellyou.emulator.emulation.inputoverlay.InputOverlaySurfaceView.InputMode.EDIT_SIZE
 import dev.wellyou.emulator.nativeinterface.NativeEmulation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
 fun EmulationScreen(
@@ -400,61 +414,82 @@ private fun EmulationSurfaces(
         return
     }
 
-    val isVertical = gamePadPosition.isVertical()
-    val appearsAfterTV = gamePadPosition.appearsAfterTV()
-    val isPadVisible = sideMenuState.isPadVisible
+    var padHasContent by remember { mutableStateOf(false) }
+    LaunchedEffect(sideMenuState.isPadVisible) {
+        var probeTick = 0
+        while (true) {
+            // The native side samples the real DRC surface on the render thread.
+            // Requesting at 1 Hz is enough to hide/show the floating Pad without
+            // paying a full-surface readback every frame.
+            if (sideMenuState.isPadVisible && probeTick % 2 == 0) {
+                NativeEmulation.requestPadContentProbe()
+            }
+            padHasContent = NativeEmulation.isPadContentActive()
+            probeTick++
+            delay(500)
+        }
+    }
 
-    @Composable
-    fun MainSurface(modifier: Modifier) {
+    Box(modifier = Modifier.fillMaxSize()) {
         EmulationSurface(
-            modifier = modifier,
+            modifier = Modifier.fillMaxSize(),
             isTV = true,
             holderCallback = mainHolderCallback,
             afterInit = { onInitializeEmulation() },
         )
-    }
-
-    @Composable
-    fun PadSurface(modifier: Modifier) {
-        if (isPadVisible) {
-            EmulationSurface(
-                modifier = modifier,
-                isTV = false,
-                holderCallback = padHolderCallback,
+        if (sideMenuState.isPadVisible && padHasContent) {
+            FloatingPadSurface(
+                gamePadPosition = gamePadPosition,
+                padHolderCallback = padHolderCallback,
             )
         }
-    }
-
-    @Composable
-    fun SurfacesInOrder(itemModifier: Modifier) {
-        if (appearsAfterTV) {
-            MainSurface(itemModifier)
-            PadSurface(itemModifier)
-        } else {
-            PadSurface(itemModifier)
-            MainSurface(itemModifier)
-        }
-    }
-
-    LinearLayout(isVertical) { itemModifier ->
-        SurfacesInOrder(itemModifier)
     }
 }
 
 @Composable
-private fun LinearLayout(
-    isVertical: Boolean,
-    content: @Composable (Modifier) -> Unit,
+private fun FloatingPadSurface(
+    gamePadPosition: GamePadPosition,
+    padHolderCallback: SurfaceHolder.Callback,
 ) {
-    if (isVertical) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            content(Modifier.weight(1f))
-        }
-    } else {
-        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-            Row(modifier = Modifier.fillMaxSize()) {
-                content(Modifier.weight(1f))
-            }
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val density = LocalDensity.current
+        val padWidth = maxWidth * 0.34f
+        val padHeight = padWidth * 9f / 16f
+        val maxOffsetX = with(density) { (maxWidth - padWidth).toPx() }
+        val maxOffsetY = with(density) { (maxHeight - padHeight).toPx() }
+        val startOnLeft = gamePadPosition == GamePadPosition.LEFT || gamePadPosition == GamePadPosition.ABOVE
+        var offsetX by remember { mutableFloatStateOf(if (startOnLeft) 0f else maxOffsetX) }
+        var offsetY by remember { mutableFloatStateOf(maxOffsetY * 0.62f) }
+
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+                .size(padWidth, padHeight)
+                .border(1.dp, Color.White.copy(alpha = 0.55f))
+        ) {
+            EmulationSurface(
+                modifier = Modifier.fillMaxSize(),
+                isTV = false,
+                holderCallback = padHolderCallback,
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(10.dp)
+                    .align(Alignment.TopCenter)
+                    .pointerInput(maxOffsetX, maxOffsetY) {
+                        detectDragGestures(
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                offsetX = (offsetX + dragAmount.x).coerceIn(0f, maxOffsetX)
+                                offsetY = (offsetY + dragAmount.y).coerceIn(0f, maxOffsetY)
+                            },
+                            onDragEnd = {
+                                offsetX = if (offsetX < maxOffsetX / 2f) 0f else maxOffsetX
+                            },
+                        )
+                    },
+            )
         }
     }
 }

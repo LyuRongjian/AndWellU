@@ -1,8 +1,12 @@
 #include "Cafe/HW/Latte/Core/LatteTextureLoader.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
+#include "Cafe/HW/MMU/MMU.h"
 #include "config/ActiveSettings.h"
 #include "Cafe/CafeSystem.h"
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
 
 //#define BENCHMARK_TEXTURE_DECODING		// if defined, time it takes to decode textures will be measured and logged to log.txt
 
@@ -590,6 +594,23 @@ void LatteTextureLoader_loadTextureDataIntoSlice(LatteTexture* hostTexture, sint
 	}
 }
 
+static bool LatteTextureLoader_IsSourceInRam(uint32 offset, uint32 size, uint32& regionEnd)
+{
+	// Texture data may live in MEM2, MEM1 or the GPU-visible bucket/aperture
+	// aliases. Anything else (low code caves, module text, the MEM1/MEM2 hole)
+	// is not backed texture storage even if the MMU has a mapping for it.
+	if (offset == 0)
+	{
+		regionEnd = 0x02000000;
+		return false; // MPTR_NULL: no backing storage, keep the host texture untouched
+	}
+	// MEM2 is 0x10000000..0x50000000 (1 GiB), not just its first 256 MiB
+	if (offset >= 0x10000000 && offset < 0x50000000) { regionEnd = 0x50000000; return true; }
+	if (offset >= 0xF4000000 && offset < 0xF6000000) { regionEnd = 0xF6000000; return true; }
+	if (offset >= 0xE0000000 && offset < 0xEA000000) { regionEnd = 0xEA000000; return true; }
+	return false;
+}
+
 void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIndex, uint32 mipIndex, MPTR physImagePtr, MPTR physMipPtr, Latte::E_DIM dim, uint32 width, uint32 height, uint32 depth, uint32 mipLevels, uint32 pitch, Latte::E_HWTILEMODE tileMode, uint32 swizzle, bool dumpTex)
 {
 	LatteTextureLoaderCtx textureLoader = { 0 };
@@ -633,6 +654,39 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 
 	// allocate memory for decoded texture
 	uint32 imageSize = texDecoder->calculateImageSize(&textureLoader);
+	// Reject textures whose source range is not backed by guest RAM. Some games
+	// (and some uninitialised GX2 state) hand us addresses in the reserved hole
+	// between MEM1 and MEM2; reading them would take down the Latte thread.
+	uint32 sourceOffset = memory_getVirtualOffsetFromPointer(textureLoader.inputData);
+	uint32 sourceSize = (uint32)std::max<sint32>(0, textureLoader.maxOffsetOutdated);
+	// Rate limited upload log (per texture address): first 4 uploads, then every 300th
+	{
+		static std::unordered_map<uint32, uint32> s_uploadCount;
+		static std::mutex s_uploadCountMtx;
+		uint32 idx;
+		{
+			std::lock_guard<std::mutex> lock(s_uploadCountMtx);
+			idx = s_uploadCount[physImagePtr]++;
+		}
+		if (idx < 4 || (idx % 300) == 0)
+			cemuLog_log(LogType::Force, "TexUpload #{}: f={} {}x{} fmt={:04x} tile={:02x} pitch={} phys={:08x} mip={} slice={} srcOff={:08x} srcSize={} imgSize={} gpuUpdated={} obj={:p}",
+				idx, LatteGPUState.frameCounter, width, height, (uint32)format, (uint32)tileMode, textureLoader.pitch, physImagePtr, mipIndex, sliceIndex, sourceOffset, sourceSize, imageSize, (int)tex->isUpdatedOnGPU, (void*)tex);
+	}
+	// A physical address of zero is a valid "texture not yet written" case in
+	// several games; only reject non-zero ranges that are outside backed RAM.
+	// Module text, low code caves and the MEM1/MEM2 hole can be MMU-mapped but
+	// are not texture storage; a stale pointer there must not reach the decoder.
+	uint32 sourceRegionEnd = 0;
+	bool inTextureRam = LatteTextureLoader_IsSourceInRam(sourceOffset, sourceSize, sourceRegionEnd);
+	bool sourceRangeOverflows = sourceOffset != 0 && sourceSize > sourceRegionEnd - std::min(sourceOffset, sourceRegionEnd);
+	if (!inTextureRam || sourceRangeOverflows || !memory_isAddressRangeAccessible(sourceOffset, sourceSize))
+	{
+		static std::atomic<uint32> s_invalidTextureCount{0};
+		uint32 invalidIndex = s_invalidTextureCount.fetch_add(1);
+		cemuLog_log(LogType::Force, "TexUpload: skipping unbacked source #{} {}x{} fmt={:04x} tile={:02x} phys={:08x} srcOff={:08x} size={} ({} bytes)", invalidIndex, width, height, (uint32)format, (uint32)tileMode, physImagePtr, sourceOffset, sourceSize, imageSize);
+		// Keep whatever the host texture already contains.
+		return;
+	}
 
 	uint8* pixelData = (uint8*)g_renderer->texture_acquireTextureUploadBuffer(imageSize);
 	// decode texture (if data is required)

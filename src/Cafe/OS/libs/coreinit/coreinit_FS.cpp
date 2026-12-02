@@ -300,9 +300,11 @@ namespace coreinit
 		}
 		if (__FSIsClientRegistered(__FSGetClientBody(fsClient)))
 		{
+			// Some titles (e.g. Mario Kart 8) call FSAddClient twice on the same client during init.
+			// Real FS tolerates this; blocking here deadlocks the title before its first frame.
 			FSUnlockMutex();
-			__FSErrorAndBlock("Called FSAddClient(Ex) on client that was already added");
-			return FS_RESULT::FATAL_ERROR;
+			cemuLog_log(LogType::Force, "FSAddClientEx: client already registered, treating as success");
+			return FS_RESULT::SUCCESS;
 		}
 		FSClientBody_t* fsClientBody = __FSGetClientBody(fsClient);
 		__FSInitCmdQueue(&fsClientBody->fsCmdQueue, MPTR_NULL, 1);
@@ -927,7 +929,9 @@ namespace coreinit
 		StackAllocator<FSAsyncParams, 1> asyncParams;
 		__FSAsyncToSyncInit(fsClient, fsCmdBlock, &asyncParams);
 		sint32 fsAsyncRet = FSOpenFileAsync(fsClient, fsCmdBlock, path, mode, outFileHandle, errHandling, &asyncParams);
-		return __FSProcessAsyncResult(fsClient, fsCmdBlock, fsAsyncRet, errHandling);
+		sint32 result = __FSProcessAsyncResult(fsClient, fsCmdBlock, fsAsyncRet, errHandling);
+		cemuLog_log(LogType::Force, "FSOpenFile '{}' mode '{}' -> 0x{:x}", path ? path : "(null)", mode ? mode : "(null)", (uint32)result);
+		return result;
 	}
 
 	sint32 FSOpenFileExAsync(FSClient_t* fsClient, FSCmdBlock_t* fsCmdBlock, char* path, char* mode, uint32 createMode, uint32 openFlag, uint32 preallocSize, FSFileHandlePtr outFileHandle, uint32 errorMask, FSAsyncParams* fsAsyncParams)

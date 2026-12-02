@@ -1,6 +1,7 @@
 #include "AndroidFilesystemCallbacks.h"
 #include "AndroidInputHelpers.h"
 #include "Cafe/CafeSystem.h"
+#include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
@@ -303,6 +304,18 @@ Java_dev_wellyou_emulator_nativeinterface_NativeEmulation_initializeSurface(JNIE
 
 		VulkanRenderer::GetInstance()->InitializeSurface({width, height}, isMainCanvas);
 	});
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT jboolean JNICALL
+Java_dev_wellyou_emulator_nativeinterface_NativeEmulation_isPadContentActive(JNIEnv* env, [[maybe_unused]] jclass clazz)
+{
+	return LatteRenderTarget_isPadContentActive() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
+Java_dev_wellyou_emulator_nativeinterface_NativeEmulation_requestPadContentProbe(JNIEnv* env, [[maybe_unused]] jclass clazz)
+{
+	LatteRenderTarget_requestPadContentProbe();
 }
 
 extern "C" [[maybe_unused]] JNIEXPORT void JNICALL

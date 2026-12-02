@@ -1,3 +1,6 @@
+#include <unordered_map>
+#include <cstring>
+#include <atomic>
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "util/ChunkedHeap/ChunkedHeap.h"
 #include "util/helpers/fspinlock.h"
@@ -1768,4 +1771,87 @@ void LatteBufferCache_incrementalCleanup()
 		g_gpuBufferCache.RemoveRange(range->GetRangeBegin(), range->GetRangeEnd());
 		delete range;
 	}
+}
+
+// ==================================================================================================
+// WellYou: attrib buffer snapshots
+//
+// Isaac composes room backgrounds via short-lived vertex batches allocated from a command-arena.
+// While the deferred GPU consumer is behind the game thread, the game reuses arena memory for the
+// next batch's index pool, overwriting the vertex data of a draw that has not been consumed yet.
+// The snapshot below is captured in GX2SetAttribBuffer (game thread - data freshly written) and
+// is preferred at consume time over re-syncing from the (possibly overwritten) RAM.
+// ==================================================================================================
+struct WyAttribSnapshotEntry
+{
+	std::vector<uint8> data;
+};
+
+static std::unordered_map<MPTR, WyAttribSnapshotEntry> s_wyAttribSnapshots;
+static FSpinlock s_wyAttribSnapshotLock;
+
+void LatteBufferCache_WyCaptureAttribSnapshot(MPTR physAddress, const void* data, uint32 size)
+{
+	if (physAddress == MPTR_NULL || data == nullptr || size == 0 || size > 0x100000)
+		return;
+	s_wyAttribSnapshotLock.lock();
+	// guard against unbounded growth when a game's arena allocator drifts across many addresses
+	if (s_wyAttribSnapshots.size() > 512)
+	{
+		// OE320 probe: log wholesale resets - they wipe the compose snapshot until the next setup
+		static std::atomic<uint32> s_wySnapClearLog{0};
+		if (s_wySnapClearLog.fetch_add(1) < 200)
+			cemuLog_log(LogType::Force, "WySnapClear: map reset (size>512)");
+		s_wyAttribSnapshots.clear();
+	}
+	auto& entry = s_wyAttribSnapshots[physAddress];
+	entry.data.resize(size);
+	memcpy(entry.data.data(), data, size);
+	s_wyAttribSnapshotLock.unlock();
+}
+
+bool LatteBufferCache_WyTryGetSnapshot(MPTR physAddress, uint32 size, std::vector<uint8>& dataOut)
+{
+	s_wyAttribSnapshotLock.lock();
+	auto it = s_wyAttribSnapshots.find(physAddress);
+	// accept a snapshot even if it is smaller than the lookup range: the game sets the buffer size
+	// to the actual vertex data extent, while lookupRangeSize is padded up (alignment + extra range)
+	if (it == s_wyAttribSnapshots.end() || it->second.data.empty())
+	{
+		s_wyAttribSnapshotLock.unlock();
+		return false;
+	}
+	dataOut = it->second.data;
+	s_wyAttribSnapshotLock.unlock();
+	return true;
+}
+
+// upload snapshot data into the cache buffer without consulting RAM (which may hold overwritten arena data)
+uint32 LatteBufferCache_WyUploadSnapshot(MPTR physAddress, uint32 size, const void* snapshotData)
+{
+	auto range = LatteBufferCache_reserveRange(physAddress, size);
+	range->flagInUse();
+	// OE320 probe: which upload branch actually feeds the GPU for the Isaac vertex arena
+	auto wyIsArenaProbe = [](MPTR a) {
+		return (a >= 0x13ce2800 && a <= 0x13cea400) || (a >= 0x13d01b80 && a <= 0x13d04600) || a == 0x13d85c80;
+	};
+	// WellYou: ranges holding GPU-written streamout data cannot be restored from RAM (or from our
+	// snapshot, which was taken before the GPU wrote them) - use the normal sync path for those.
+	if (!range->isRAMOnly())
+	{
+		range->checkAndSyncModificationsIfChrononChanged(physAddress, size);
+		static std::atomic<uint32> s_wySnapUpLog{0};
+		if (wyIsArenaProbe(physAddress) && s_wySnapUpLog.fetch_add(1) < 300000)
+			cemuLog_log(LogType::Force, "WySnapUp: addr={:08x} size={} mode=ramsync (snapshot ignored)", physAddress, size);
+	}
+	else
+	{
+		// intentionally skip checkAndSyncModificationsIfChrononChanged: RAM content is stale for this draw
+		g_renderer->bufferCache_upload((uint8*)snapshotData, (sint32)size, range->getBufferOffset(physAddress));
+		static std::atomic<uint32> s_wySnapUpLog{0};
+		if (wyIsArenaProbe(physAddress) && s_wySnapUpLog.fetch_add(1) < 300000)
+			cemuLog_log(LogType::Force, "WySnapUp: addr={:08x} size={} mode=snapdata first={:02x} {:02x} {:02x} {:02x}", physAddress, size,
+				((const uint8*)snapshotData)[0], ((const uint8*)snapshotData)[1], ((const uint8*)snapshotData)[2], ((const uint8*)snapshotData)[3]);
+	}
+	return range->getBufferOffset(physAddress);
 }

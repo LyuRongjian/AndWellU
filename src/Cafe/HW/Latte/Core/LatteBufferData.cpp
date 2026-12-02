@@ -315,7 +315,28 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 			}
 #endif
 
-			uint32 bindOffset = LatteBufferCache_retrieveDataInCache(bufferAddress, lookupRangeSize);
+			// WellYou: prefer the snapshot captured at GX2SetAttribBuffer time; RAM content of this
+			// buffer may already have been overwritten by the game's arena reuse before consumption
+			std::vector<uint8> wySnap;
+			uint32 bindOffset;
+			static std::atomic<uint32> s_wySnapLog{0};
+			// OE320: widen the probe window - the compose vertex arena also covers 13ce2800..13cea400
+			// and the 13d01b80..13d04600 family; 13ce4780 (compose buffer seen at draw time) must log
+			bool wyIsComposeAddr = (bufferAddress >= 0x13ce2800 && bufferAddress <= 0x13cea400)
+				|| (bufferAddress >= 0x13d01b80 && bufferAddress <= 0x13d04600)
+				|| bufferAddress == 0x13d85c80;
+			if (LatteBufferCache_WyTryGetSnapshot(bufferAddress, lookupRangeSize, wySnap))
+			{
+				bindOffset = LatteBufferCache_WyUploadSnapshot(bufferAddress, (uint32)wySnap.size(), wySnap.data());
+				if (wyIsComposeAddr && s_wySnapLog.fetch_add(1) < 1000000)
+					cemuLog_log(LogType::Force, "WellYouSnap: HIT addr={:08x} snapSize={} lookupSize={} off={:05x} first={:02x} {:02x} {:02x} {:02x}", bufferAddress, (uint32)wySnap.size(), lookupRangeSize, bindOffset, wySnap.size() > 0 ? wySnap.data()[0] : 0, wySnap.size() > 1 ? wySnap.data()[1] : 0, wySnap.size() > 2 ? wySnap.data()[2] : 0, wySnap.size() > 3 ? wySnap.data()[3] : 0);
+			}
+			else
+			{
+				bindOffset = LatteBufferCache_retrieveDataInCache(bufferAddress, lookupRangeSize);
+				if (wyIsComposeAddr && s_wySnapLog.fetch_add(1) < 1000000)
+					cemuLog_log(LogType::Force, "WellYouSnap: MISS addr={:08x} lookupSize={}", bufferAddress, lookupRangeSize);
+			}
 			bindBufferArray[bindBufferArraySize].index = bufferIndex;
 			bindBufferArray[bindBufferArraySize].bindOffset = bindOffset;
 			bindBufferArray[bindBufferArraySize].bindSize = fixedBufferSize;

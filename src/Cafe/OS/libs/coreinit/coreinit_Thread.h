@@ -630,6 +630,9 @@ namespace coreinit
 	bool OSTryLockActiveThreadList(std::span<OSThread_t*>& threadList);
 	void OSUnlockActiveThreadList();
 
+	// diagnostic guest PC sampler (WellYou Android)
+	void coreinitDebug_StartPCWatchdog();
+
 	// internal
 	void __OSAddReadyThreadToRunQueue(OSThread_t* thread);
 	bool __OSCoreShouldSwitchToThread(OSThread_t* currentThread, OSThread_t* newThread, bool sharedPriorityAndAffinityWorkaround);

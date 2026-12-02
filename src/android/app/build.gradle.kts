@@ -46,7 +46,7 @@ android {
     ndkVersion = "29.0.14206865"
     defaultConfig {
         applicationId = "dev.wellyou.emulator"
-        minSdk = 30
+        minSdk = 28
         targetSdk = 35
         versionName = getVersionName()
         versionCode = 1
@@ -131,8 +131,7 @@ android {
                         )
                     )
                 }
-                // abiFilters("arm64-v8a", "x86_64")
-                abiFilters("arm64-v8a")
+                abiFilters("arm64-v8a", "x86_64")
             }
         }
     }

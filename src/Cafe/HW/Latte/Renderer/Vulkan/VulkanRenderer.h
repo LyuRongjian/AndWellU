@@ -249,6 +249,7 @@ public:
 	void SwapBuffers(bool swapTV = true, bool swapDRC = true) override;
 
 	void Flush(bool waitIdle = false) override;
+	void WaitForGPUIdle() override { WaitDeviceIdle(); }
 	void NotifyLatteCommandProcessorIdle() override;
 	void SurfaceSync(Latte::E_COHER_CNTL coher, MPTR address, uint32 size) override;
 
@@ -481,6 +482,7 @@ private:
 			bool vertex_attribute_divisor = false; // VK_KHR_vertex_attribute_divisor (with supportsNonZeroFirstInstance, vertexAttributeInstanceRateDivisor and maxVertexAttribDivisor >= 0xFFFF)
 			bool attachment_feedback_loop_layout = false; // VK_EXT_attachment_feedback_loop_layout
 			bool attachment_feedback_loop_dynamic_state = false; // VK_EXT_attachment_feedback_loop_dynamic_state (this is forced to false if VK_EXT_attachment_feedback_loop_layout is not supported)
+			bool device_fault = false; // VK_EXT_device_fault
 		}deviceExtensions;
 
 		struct
@@ -691,9 +693,44 @@ private:
 	uint32 m_submitThreshold{}; // submit current buffer if recordedDrawcalls exceeds this number
 	bool m_submitOnIdle{}; // submit current buffer if Latte command processor goes into idle state (no more commands or waiting for externally signaled condition)
 
+	// Diagnostic ring buffer for the last draw calls submitted. Used when vkQueueSubmit fails.
+	struct DebugLastDrawcall
+	{
+		uint64 stateHash{};
+		uint64 minimalStateHash{};
+		uint64 vertexShaderHash{};
+		uint64 pixelShaderHash{};
+		uint32 vertexCount{};
+		uint32 instanceCount{};
+		sint32 baseVertex{};
+		sint32 baseInstance{};
+		uint32 primitiveMode{};
+		float viewportX{};
+		float viewportY{};
+		float viewportWidth{};
+		float viewportHeight{};
+	};
+	std::array<DebugLastDrawcall, 16> m_lastDrawcalls{};
+	uint32 m_lastDrawcallIndex{};
+
 	// drawcall handling
 	void draw_execute_first(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext);
 	void draw_execute_continued(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext);
+	void debug_recordDrawcall();
+	// WellYou diagnostic: frame counter of the last depth clear per depth texture phys address
+	uint32 debug_lookupDepthClearFrame(uint32 physAddress);
+	void debug_noteDepthClearFrame(uint32 physAddress);
+	// WellYou fix: pending depth clears re-issued as in-pass vkCmdClearAttachments.
+	// vkCmdClearDepthStencilImage between renderpasses is not reliably observed by the
+	// next renderpass on Adreno 650 (tiled depth attachment + transfer-stage hazard),
+	// so each cleared depth texture stores its pending clear value and the next
+	// renderpass that binds it clears the attachment inside the pass.
+	void texture_setPendingDepthClear(LatteTexture* hostTexture, float depthValue, uint32 stencilValue);
+	bool texture_takePendingDepthClear(LatteTexture* hostTexture, float& depthValue, uint32& stencilValue);
+	// WellYou diagnostic: one-shot GPU readback of a texture's mip0 into a raw RGBA file
+	void debug_dumpTextureRGBA(LatteTextureView* texView, const char* path) override;
+	// WellYou diagnostic: read-only dump of the full GX2/Vulkan draw state of the current drawcall (never modifies state)
+	void debug_logDrawState(PipelineInfo* pipeline_info, uint32 count, uint32 instanceCount, uint32 baseVertex, uint32 baseInstance, LattePrimitiveMode primitiveMode, MPTR indexDataMPTR, LatteIndexType indexType);
 
 	// tracking for dynamic offsets
 	struct

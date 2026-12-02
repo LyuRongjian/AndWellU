@@ -1,7 +1,9 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "Cafe/OS/RPL/rpl.h"
+#include "Cafe/OS/RPL/rpl_structs.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
+#include "Cafe/OS/libs/coreinit/coreinit_Scheduler.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "Cafe/OS/libs/coreinit/coreinit_GHS.h"
@@ -439,10 +441,12 @@ namespace coreinit
 
 	bool __OSCreateThreadInternal2(OSThread_t* thread, MEMPTR<void> entrypoint, uint32 argInt, MEMPTR<void> argPtr, MEMPTR<void> stackBase, uint32 stackSize, sint32 priority, uint32 attrBits, OSThread_t::THREAD_TYPE threadType)
 	{
+		cemuLog_log(LogType::Force, "OSCreateThreadInternal2 thread={} entry={:08x} stack={:08x} size={:x} prio={} attr={:x} type={}", (void*)thread, entrypoint.GetMPTR(), stackBase.GetMPTR(), stackSize, priority, attrBits, (uint32)threadType);
 		__OSCreateThreadOnActiveThreadWorkaround(thread);
 		OSThread_t* currentThread = OSGetCurrentThread();
 		if (priority < 0 || priority >= 32)
 		{
+			cemuLog_log(LogType::Force, "OSCreateThreadInternal2 FAIL priority {}", priority);
 			cemuLog_log(LogType::APIErrors, "OSCreateThreadInternal: Thread priority must be in range 0-31");
 			return false;
 		}
@@ -456,6 +460,7 @@ namespace coreinit
 		}
 		if(attrBits >= 0x20 || stackBase == nullptr || stackSize == 0)
 		{
+			cemuLog_log(LogType::Force, "OSCreateThreadInternal2 FAIL attr={:x} stack={:08x} size={:x}", attrBits, stackBase.GetMPTR(), stackSize);
 			cemuLog_logDebug(LogType::APIErrors, "OSCreateThreadInternal: Invalid attributes, stack base or size");
 			return false;
 		}
@@ -1610,6 +1615,64 @@ namespace coreinit
 	void OSUnlockActiveThreadList()
 	{
 		s_activeThreadListSRWLock.UnlockWrite();
+	}
+
+	void coreinitDebug_StartPCWatchdog()
+	{
+		static std::atomic<bool> started{ false };
+		bool expected = false;
+		if (!started.compare_exchange_strong(expected, true))
+			return;
+		std::thread([]()
+		{
+			std::this_thread::sleep_for(std::chrono::seconds(25));
+			while (true)
+			{
+				if (!__OSTryLockScheduler())
+				{
+					std::this_thread::sleep_for(std::chrono::seconds(5));
+					continue;
+				}
+				std::span<OSThread_t*> threads;
+				if (OSTryLockActiveThreadList(threads))
+				{
+					cemuLog_log(LogType::Force, "PCWatch: begin");
+					for (auto* thread : threads)
+					{
+						if (!thread || !thread->IsValidMagic())
+							continue;
+						uint32 pc = thread->context.srr0;
+						uint32 sp = _swapEndianU32(thread->context.gpr[1]);
+						uint32 lr = _swapEndianU32(thread->context.lr);
+						uint32 r3 = _swapEndianU32(thread->context.gpr[3]);
+						if (thread->state.value() == OSThread_t::THREAD_STATE::STATE_RUNNING)
+						{
+							auto it = s_threadToFiber.find(thread);
+							if (it != s_threadToFiber.end())
+							{
+								PPCInterpreter_t* instance = &it->second->ppcInstance;
+								pc = instance->instructionPointer;
+								sp = instance->gpr[1];
+								lr = instance->spr.LR;
+								r3 = instance->gpr[3];
+							}
+						}
+						RPLModule* module = RPLLoader_FindModuleByCodeAddr(pc);
+						uint32 base = module ? module->regionMappingBase_text.GetMPTR() : 0;
+						const char* name = "?";
+						if (!thread->threadName.IsNull() && memory_isAddressRangeAccessible(thread->threadName.GetMPTR(), 32))
+							name = thread->threadName.GetPtr();
+						cemuLog_log(LogType::Force, "PCWatch tid={} state={} name={} pc={:08X} lr={:08X} sp={:08X} r3={:08X} mod={} off={:08X} hle={}",
+							(uint32)(uint16)thread->id, (uint32)thread->state.value(), name, pc, lr, sp, r3,
+							module ? module->moduleName.c_str() : "?", module ? pc - base : 0,
+							PPCInterpreter_getHLENameForStub(pc));
+					}
+					OSUnlockActiveThreadList();
+				}
+				__OSUnlockScheduler();
+				std::this_thread::sleep_for(std::chrono::seconds(5));
+			}
+		}).detach();
 	}
 
 	void MapThreadExports()

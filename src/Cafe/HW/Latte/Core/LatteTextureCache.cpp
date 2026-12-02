@@ -326,6 +326,13 @@ bool LatteTC_IsTextureDataOverwritten(LatteTexture* texture)
 
 void LatteTexture_Delete(LatteTexture* texture)
 {
+	// WellYou: track lifecycle of the Isaac atlas surfaces (GPU-only RT content would be lost here)
+	{
+		const uint32 phys = texture->physAddress;
+		if (phys == 0x144c2b00 || phys == 0x1a24dc00 || phys == 0x13de4600 || phys == 0x19f4db00 || phys == 0x146c2c00)
+			cemuLog_log(LogType::Force, "WellYouTexDelete: phys={:08x} {}x{} fmt={:04x} gpuUpdated={} frame={}",
+				phys, texture->width, texture->height, (uint32)texture->format, texture->isUpdatedOnGPU ? 1 : 0, LatteGPUState.frameCounter);
+	}
 	LatteTC_UnregisterTexture(texture);
 	LatteMRT::NotifyTextureDeletion(texture);
 	LatteTextureReadback_NotifyTextureDeletion(texture);

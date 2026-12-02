@@ -6,6 +6,7 @@
 #include "Cafe/HW/Latte/Core/LattePM4.h"
 #include "Cafe/OS/common/OSCommon.h"
 #include "GX2_Resource.h"
+#include <atomic>
 
 namespace GX2
 {
@@ -131,6 +132,16 @@ namespace GX2
 			depthPitch = depthBuffer->surface.pitch;
 			depthFirstSlice = depthBuffer->viewFirstSlice;
 			depthNumSlices = depthBuffer->viewNumSlices;
+		}
+		// WellYou diagnostic (read-only): rate limited log of every HLE clear operation
+		{
+			static std::atomic<uint32> s_clearLogCount{0};
+			uint32 clearIndex = s_clearLogCount.fetch_add(1);
+			if (clearIndex < 40 || (clearIndex % 200) == 0)
+				cemuLog_log(LogType::Force, "HLEClear #{}: flags={} color={:08x} {}x{} fmt={:04x} rgba=({:.3f},{:.3f},{:.3f},{:.3f}) depth={:08x} {}x{} depthVal={:.4g} stencil={}",
+					clearIndex, hleClearFlags, colorPhysAddr, colorWidth, colorHeight, colorFormat,
+					(double)colorRGBA[0], (double)colorRGBA[1], (double)colorRGBA[2], (double)colorRGBA[3],
+					depthPhysAddr, depthWidth, depthHeight, (double)depthClearValue, stencilClearValue);
 		}
 		gx2WriteGather_submit(pm4HeaderType3(IT_HLE_CLEAR_COLOR_DEPTH_STENCIL, 23),
 		hleClearFlags,

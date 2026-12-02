@@ -72,7 +72,9 @@ bool LatteHandleOSScreen_TV()
 	const uint32 bufferIndexTV = (bufferDisplayTV);
 	const uint32 bufferIndexDRC = bufferDisplayDRC;
 
-	LatteTexture_ReloadData(osScreenTVTex[bufferIndexTV]->baseTexture);
+	// The OS screen buffer is a GPU render target on this platform. Reloading it from
+	// guest RAM every flip overwrites the freshly rendered frame with stale zeros.
+	// LatteTexture_ReloadData(osScreenTVTex[bufferIndexTV]->baseTexture);
 
 	// TV screen
 	LatteRenderTarget_copyToBackbuffer(osScreenTVTex[bufferIndexTV]->baseTexture->baseView, false);
@@ -94,7 +96,7 @@ bool LatteHandleOSScreen_DRC()
 
 	const uint32 bufferIndexDRC = bufferDisplayDRC;
 
-	LatteTexture_ReloadData(osScreenDRCTex[bufferIndexDRC]->baseTexture);
+	// LatteTexture_ReloadData(osScreenDRCTex[bufferIndexDRC]->baseTexture);
 
 	// GamePad screen
 	LatteRenderTarget_copyToBackbuffer(osScreenDRCTex[bufferIndexDRC]->baseTexture->baseView, true);
@@ -108,6 +110,16 @@ void LatteThread_HandleOSScreen()
 {
 	bool swapTV = LatteHandleOSScreen_TV();
 	bool swapDRC = LatteHandleOSScreen_DRC();
+	if (!swapDRC && swapTV && g_renderer->IsPadWindowActive())
+	{
+		// GamePad screen is not being flipped by the game (TV-only scene).
+		// Mirror the TV OS screen into the pad surface so the single-window
+		// dual-screen layout keeps both views alive.
+		LatteHandleOSScreen_prepareTextures();
+		sint32 bufferDisplayTV = (LatteGPUState.osScreen.screen[0].flipRequestCount & 1) ^ 1;
+		LatteRenderTarget_copyToBackbuffer(osScreenTVTex[bufferDisplayTV]->baseTexture->baseView, true);
+		swapDRC = true;
+	}
 	if(swapTV || swapDRC)
 		g_renderer->SwapBuffers(swapTV, swapDRC);
 }

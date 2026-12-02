@@ -8,9 +8,9 @@
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerInternal.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerInstructions.h"
+#include "config/ActiveSettings.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
-#include "config/ActiveSettings.h"
 #include "util/helpers/StringBuf.h"
 
 #include <bitset>
@@ -3869,6 +3869,16 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 	src->add("#version 430" _CRLF); // 430 is required for shader storage (Vulkan alternative TF path)
 	src->add("#extension GL_ARB_texture_gather : enable" _CRLF);
 	src->add("#extension GL_ARB_separate_shader_objects : enable" _CRLF);
+#ifdef ENABLE_VULKAN
+	// Adreno's stock Vulkan driver hangs when the full-screen copy shader samples a
+	// 1920x1080 RGBA32F texture through the sampler. Redirect that one texture fetch
+	// to texelFetch to bypass the filtering/LOD path.
+	if (ActiveSettings::IsAdrenoVulkan() && shaderContext->shaderBaseHash == 0xd2a97b2fb99411a5ULL)
+	{
+		cemuLog_log(LogType::Force, "WellYou: texelFetch macro for pixel shader d2a97b2fb99411a5");
+		src->add("#define texture(s, uv) texelFetch(s, ivec2(clamp(uv, 0.0, 1.0) * vec2(max(textureSize(s, 0) - 1, 1))), 0)" _CRLF);
+	}
+#endif
 
 	if (shaderContext->analyzer.hasStreamoutWrite || shaderContext->options->usesGeometryShader )
 		src->add("#extension GL_ARB_enhanced_layouts : enable" _CRLF);

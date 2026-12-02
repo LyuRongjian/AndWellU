@@ -6,7 +6,12 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/CocoaSurface.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
 
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
+
 #include "Cafe/HW/Latte/Core/LatteTextureLoader.h"
+
 #if BOOST_OS_WINDOWS
 #include "util/DXGIWrapper/DXGIWrapper.h"
 #endif
@@ -58,7 +63,8 @@ const  std::vector<const char*> kOptionalDeviceExtensions =
 	VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME,
 	VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
 	VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME,
-	VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME
+	VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME,
+	VK_EXT_DEVICE_FAULT_EXTENSION_NAME
 };
 
 const std::vector<const char*> kRequiredDeviceExtensions =
@@ -1031,6 +1037,10 @@ SwapchainInfoVk& VulkanRenderer::GetChainInfo(bool mainWindow) const
 
 void VulkanRenderer::StopUsingPadAndWait()
 {
+#if BOOST_PLAT_ANDROID
+	if (!m_padSwapchainInfo)
+		return;
+#endif
 	m_destroyPadSwapchainNextAcquire.test_and_set();
 	m_destroyPadSwapchainNextAcquire.wait(true);
 }
@@ -1366,6 +1376,8 @@ VkDeviceCreateInfo VulkanRenderer::CreateDeviceCreateInfo(const std::vector<VkDe
 		used_extensions.emplace_back(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
 	if (m_featureControl.deviceExtensions.vertex_attribute_divisor)
 		used_extensions.emplace_back(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+	if (m_featureControl.deviceExtensions.device_fault)
+		used_extensions.emplace_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
 	if (UseAttachmentFeedbackLoop())
 	{
 		used_extensions.emplace_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
@@ -1471,6 +1483,7 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 	info.deviceExtensions.vertex_attribute_divisor = isExtensionAvailable(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
 	info.deviceExtensions.attachment_feedback_loop_layout = isExtensionAvailable(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
 	info.deviceExtensions.attachment_feedback_loop_dynamic_state = isExtensionAvailable(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+	info.deviceExtensions.device_fault = isExtensionAvailable(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
 	// dynamic rendering doesn't provide any benefits for us right now. Driver implementations are very unoptimized as of Feb 2022
 	info.deviceExtensions.present_wait = isExtensionAvailable(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && isExtensionAvailable(VK_KHR_PRESENT_ID_EXTENSION_NAME);
 
@@ -1577,24 +1590,40 @@ std::vector<const char*> VulkanRenderer::CheckInstanceExtensionSupport(FeatureCo
 
 bool VulkanRenderer::IsDeviceSuitable(VkSurfaceKHR surface, const VkPhysicalDevice& device)
 {
-	if (!FindQueueFamilies(surface, device).IsComplete())
-		return false;
-
-	// check API version (using Vulkan 1.0 way of querying properties)
 	VkPhysicalDeviceProperties properties{};
 	vkGetPhysicalDeviceProperties(device, &properties);
+	if (!FindQueueFamilies(surface, device).IsComplete())
+	{
+		cemuLog_log(LogType::Force, "Vulkan device '{}' rejected: incomplete queue families", properties.deviceName);
+		return false;
+	}
+
+	// check API version (using Vulkan 1.0 way of querying properties)
 	uint32 vkVersionMajor = VK_API_VERSION_MAJOR(properties.apiVersion);
 	uint32 vkVersionMinor = VK_API_VERSION_MINOR(properties.apiVersion);
 	if (vkVersionMajor < 1 || (vkVersionMajor == 1 && vkVersionMinor < 1))
+	{
+		cemuLog_log(LogType::Force, "Vulkan device '{}' rejected: API {}.{} (requires 1.1)", properties.deviceName, vkVersionMajor, vkVersionMinor);
 		return false; // minimum required version is Vulkan 1.1
+	}
 
 	FeatureControl info;
 	if (!CheckDeviceExtensionSupport(device, info))
+	{
+		cemuLog_log(LogType::Force, "Vulkan device '{}' rejected: missing required extensions", properties.deviceName);
 		return false;
+	}
 
 	const auto swapchainSupport = SwapchainInfoVk::QuerySwapchainSupport(surface, device);
+	if (swapchainSupport.formats.empty() || swapchainSupport.presentModes.empty())
+	{
+		cemuLog_log(LogType::Force, "Vulkan device '{}' rejected: no swapchain formats ({}) or present modes ({})", properties.deviceName, swapchainSupport.formats.size(), swapchainSupport.presentModes.size());
+		return false;
+	}
 
-	return !swapchainSupport.formats.empty() && !swapchainSupport.presentModes.empty();
+	cemuLog_log(LogType::Force, "Vulkan device '{}' is suitable (API {}.{})", properties.deviceName, vkVersionMajor, vkVersionMinor);
+	ActiveSettings::SetAdrenoVulkan(properties.vendorID == 0x5143 || strstr(properties.deviceName, "Adreno") != nullptr);
+	return true;
 }
 
 #if BOOST_OS_WINDOWS
@@ -2301,7 +2330,49 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 
 	const VkResult result = vkQueueSubmit(m_graphicsQueue, 1, &submitInfo, m_cmdBufferFences[m_commandBufferIndex]);
 	if (result != VK_SUCCESS)
+	{
+		cemuLog_log(LogType::Force, "VkQueueSubmit failed: result={} cmdBufferIndex={} syncIndex={} submitted={} recorded={} activePipeline={} viewport={}x{} signalSem={} waitSem={}",
+			(sint32)result, m_commandBufferIndex, m_commandBufferSyncIndex, m_numSubmittedCmdBuffers, m_recordedDrawcalls,
+			m_state.activePipelineInfo ? m_state.activePipelineInfo->stateHash : 0,
+			m_state.currentViewport.width, m_state.currentViewport.height,
+            (void*)signalSemaphore, (void*)waitSemaphore);
+
+		// Dump the last recorded draw calls (oldest first, then newest).
+		for (uint32 i = 0; i < m_lastDrawcalls.size(); i++)
+		{
+			const DebugLastDrawcall& rec = m_lastDrawcalls[(m_lastDrawcallIndex + i) % m_lastDrawcalls.size()];
+			if (rec.stateHash == 0)
+				continue;
+			cemuLog_log(LogType::Force, "  lastDraw[{}] stateHash={:016x} minimalStateHash={:016x} vs={:016x} ps={:016x} count={} instances={} baseVertex={} baseInstance={} prim={} viewport=({},{}) {}x{}",
+				i, rec.stateHash, rec.minimalStateHash, rec.vertexShaderHash, rec.pixelShaderHash,
+				rec.vertexCount, rec.instanceCount, rec.baseVertex, rec.baseInstance, rec.primitiveMode,
+				rec.viewportX, rec.viewportY, rec.viewportWidth, rec.viewportHeight);
+		}
+
+		if (m_featureControl.deviceExtensions.device_fault)
+		{
+			PFN_vkGetDeviceFaultInfoEXT getDeviceFaultInfo = (PFN_vkGetDeviceFaultInfoEXT)vkGetDeviceProcAddr(m_logicalDevice, "vkGetDeviceFaultInfoEXT");
+			if (getDeviceFaultInfo)
+			{
+				VkDeviceFaultCountsEXT faultCounts{};
+				faultCounts.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT;
+				VkDeviceFaultInfoEXT faultInfo{};
+				faultInfo.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT;
+				VkDeviceFaultAddressInfoEXT addressInfos[8]{};
+				VkDeviceFaultVendorInfoEXT vendorInfos[8]{};
+				faultCounts.addressInfoCount = 8;
+				faultCounts.vendorInfoCount = 8;
+				faultInfo.pAddressInfos = addressInfos;
+				faultInfo.pVendorInfos = vendorInfos;
+				VkResult faultResult = getDeviceFaultInfo(m_logicalDevice, &faultCounts, &faultInfo);
+				cemuLog_log(LogType::Force, "VK_EXT_device_fault result={} description='{}' addressInfoCount={} vendorInfoCount={}",
+					(sint32)faultResult, faultInfo.description, faultCounts.addressInfoCount, faultCounts.vendorInfoCount);
+				for (uint32 i = 0; i < faultCounts.addressInfoCount && i < 8; i++)
+					cemuLog_log(LogType::Force, "  faultAddress[{}] type={} address={:016x} precision={}", i, (sint32)addressInfos[i].addressType, addressInfos[i].reportedAddress, addressInfos[i].addressPrecision);
+			}
+		}
 		UnrecoverableError(fmt::format("failed to submit command buffer. Error {}", result).c_str());
+	}
 	m_numSubmittedCmdBuffers++;
 
 	// check if any previously submitted command buffers have finished execution
@@ -2375,6 +2446,8 @@ void VulkanRenderer::WaitCommandBufferFinished(uint64 commandBufferId)
 		WaitForNextFinishedCommandBuffer();
 }
 
+static const uint64 s_pipelineCacheBuildSalt = (uint64)std::hash<std::string>{}(std::string(__DATE__ " " __TIME__));
+
 void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 {
 	SetThreadName("vkDriverPlCache");
@@ -2392,7 +2465,7 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 		}
 	}
 
-	const auto filename = dir / fmt::format(L"{:016x}.bin", CafeSystem::GetForegroundTitleId());
+	const auto filename = dir / fmt::format(L"{:016x}_{:016x}.bin", CafeSystem::GetForegroundTitleId(), s_pipelineCacheBuildSalt);
 
 	while (true)
 	{
@@ -2458,7 +2531,7 @@ void VulkanRenderer::CreatePipelineCache()
 	const auto dir = ActiveSettings::GetCachePath("shaderCache/driver/vk");
 	if (fs::exists(dir))
 	{
-		const auto filename = dir / fmt::format("{:016x}.bin", CafeSystem::GetForegroundTitleId());
+		const auto filename = dir / fmt::format("{:016x}_{:016x}.bin", CafeSystem::GetForegroundTitleId(), s_pipelineCacheBuildSalt);
 		auto file = std::ifstream(filename, std::ios::in | std::ios::binary | std::ios::ate);
 		if (file.is_open())
 		{
@@ -3276,6 +3349,60 @@ void VulkanBenchmarkPrintResults();
 
 void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 {
+#if BOOST_PLAT_ANDROID
+	// Present exactly what the game copied to the TV scan buffer. The lastTV
+	// heuristic selects UI-only or stale intermediates on some scenes.
+	static constexpr bool kUseLastTVPresentation = false;
+	LatteTextureView* tvPresentationView = nullptr;
+	if (kUseLastTVPresentation && swapTV)
+	{
+		uint32 lastTVPhys = LatteRenderTarget_getLastTVColorPhys();
+		if (lastTVPhys != 0 && lastTVPhys != 0xF4000800)
+		{
+			std::vector<LatteTexture*> textures;
+			LatteTC_LookupTexturesByPhysAddr(lastTVPhys, textures);
+			if (!textures.empty() && textures[0]->baseView)
+			{
+				static std::atomic<uint32> s_log{0};
+				if (s_log.fetch_add(1) < 3)
+					cemuLog_log(LogType::Force, "SwapPresentLastTV: phys={:08x}", lastTVPhys);
+				tvPresentationView = textures[0]->baseView;
+				LatteRenderTarget_copyToBackbuffer(tvPresentationView, false);
+			}
+		}
+	}
+	if (!swapDRC && tvPresentationView && IsSwapchainInfoValid(false))
+	{
+		// GamePad is not producing a frame (TV-only scene). Mirror the final TV image
+		// so the single-window dual-screen layout still shows both displays.
+		LatteRenderTarget_copyToBackbuffer(tvPresentationView, true);
+		swapDRC = true;
+	}
+	// Pixel-probe the actual DRC surface before checking whether a Pad
+	// swapchain exists. The Pad surface is only created after the floating window
+	// appears, so gating the probe on swapDRC would deadlock: no probe -> no window
+	// -> no Pad surface -> no DRC swap.
+	LatteRenderTarget_probePadContentFromDRCSurface();
+	// Some titles stop issuing GX2CopySurface for the DRC once the Pad is no
+	// longer TV-only, even though they keep drawing the DRC texture. Present the
+	// probed DRC texture directly so the floating Pad window is not left black.
+	if (IsSwapchainInfoValid(false) && LatteRenderTarget_isPadContentActive())
+	{
+		uint32 padPhys = LatteRenderTarget_getPadSurfacePhys();
+		if (padPhys != 0)
+		{
+			std::vector<LatteTexture*> padTextures;
+			LatteTC_LookupTexturesByPhysAddr(padPhys, padTextures);
+			if (!padTextures.empty() && padTextures[0]->baseView)
+			{
+				LatteRenderTarget_copyToBackbuffer(padTextures[0]->baseView, true);
+				swapDRC = true;
+			}
+		}
+	}
+	if (swapDRC && !IsSwapchainInfoValid(false))
+		swapDRC = false;
+#endif
 	SubmitCommandBuffer();
 
 	if (swapTV && IsSwapchainInfoValid(true))
@@ -3396,9 +3523,15 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	VkViewport viewport{};
 	viewport.x = imageX;
+#ifdef __ANDROID__
+	// Adreno: negative viewport height on the final backbuffer blit can produce a black output.
 	viewport.y = imageY;
-	viewport.width = imageWidth;
 	viewport.height = imageHeight;
+#else
+	viewport.y = imageY + imageHeight;
+	viewport.height = -imageHeight;
+#endif
+	viewport.width = imageWidth;
 	viewport.minDepth = 0.0f;
 	viewport.maxDepth = 1.0f;
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &viewport);
@@ -3533,6 +3666,15 @@ void VulkanRenderer::renderTarget_setViewport(float x, float y, float width, flo
 	float vpNewY = y + height;
 	float vpNewWidth = width;
 	float vpNewHeight = -height;
+#ifdef __ANDROID__
+	// Adreno 650 hangs on tiny negative-height viewports used for font/icon
+	// atlases (e.g. 16x16 glyph draws). Keep normal Y-flip for scene targets.
+	if (width <= 32.0f && height <= 32.0f)
+	{
+		vpNewY = y;
+		vpNewHeight = height;
+	}
+#endif
 
 	if (m_state.currentViewport.x == vpNewX && m_state.currentViewport.y == vpNewY && m_state.currentViewport.width == vpNewWidth && m_state.currentViewport.height == vpNewHeight && m_state.currentViewport.minDepth == nearZ && m_state.currentViewport.maxDepth == farZ)
 		return; // viewport did not change
@@ -3654,6 +3796,15 @@ void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceI
 void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex, float r, float g, float b, float a)
 {
 	auto vkTexture = (LatteTextureVk*)hostTexture;
+	// WellYou diagnostic (read-only): rate limited log of color clears reaching the backend
+	{
+		static std::atomic<uint32> s_colorClearLogCount{0};
+		uint32 clearIndex = s_colorClearLogCount.fetch_add(1);
+		if (clearIndex < 40 || (clearIndex % 100) == 0)
+			cemuLog_log(LogType::Force, "VKColorClear #{}: f={} phys={:08x} {}x{}x{} fmt={:04x} mip={} slice={} rgba=({:.3f},{:.3f},{:.3f},{:.3f})",
+				clearIndex, LatteGPUState.frameCounter, hostTexture->physAddress, hostTexture->width, hostTexture->height, hostTexture->depth,
+				(uint32)hostTexture->format, mipIndex, sliceIndex, (double)r, (double)g, (double)b, (double)a);
+	}
 	if(vkTexture->dim == Latte::E_DIM::DIM_3D)
 	{
 		cemu_assert_unimplemented();
@@ -3666,6 +3817,26 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 	draw_endRenderPass(); // vkCmdClearDepthStencilImage must not be inside renderpass
 
 	auto vkTexture = (LatteTextureVk*)hostTexture;
+
+	// WellYou: GX2 games may pass depth clear values outside [0,1]
+	// (The Binding of Isaac clears every depth buffer with depthClear=-1000.0).
+	// vkCmdClearDepthStencilImage requires depth in [0,1]; passing -1000 through
+	// caused Adreno to misbehave (entire scene lost). Clamp to the nearest representable value.
+	float effectiveDepthValue = depthValue;
+	if (effectiveDepthValue < 0.0f)
+		effectiveDepthValue = 0.0f;
+	else if (effectiveDepthValue > 1.0f)
+		effectiveDepthValue = 1.0f;
+
+	// WellYou diagnostic (read-only): rate limited log of every depth clear reaching the backend
+	{
+		static std::atomic<uint32> s_depthClearLogCount{0};
+		uint32 clearIndex = s_depthClearLogCount.fetch_add(1);
+		if (clearIndex < 2000 || (clearIndex % 200) == 0)
+			cemuLog_log(LogType::Force, "VKDepthClear #{}: f={} phys={:08x} {}x{}x{} fmt={:04x} mip={} slice={} texObj={:p} depth={} val={:.6g} clamped={:.6g} stencil={} val={}",
+				clearIndex, LatteGPUState.frameCounter, hostTexture->physAddress, hostTexture->width, hostTexture->height, hostTexture->depth,
+				(uint32)hostTexture->format, mipIndex, sliceIndex, (const void*)hostTexture, clearDepth ? 1 : 0, (double)depthValue, (double)effectiveDepthValue, clearStencil ? 1 : 0, stencilValue);
+	}
 
 	VkImageAspectFlags imageAspect = vkTexture->GetImageAspect();
 
@@ -3686,7 +3857,7 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 	barrier_image<ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE, ANY_TRANSFER>(vkTexture, subresourceRange, VK_IMAGE_LAYOUT_GENERAL);
 
 	VkClearDepthStencilValue depthStencilValue{};
-	depthStencilValue.depth = depthValue;
+	depthStencilValue.depth = effectiveDepthValue;
 	depthStencilValue.stencil = stencilValue;
 
 	VkImageSubresourceRange range{};
@@ -3700,6 +3871,132 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 	vkCmdClearDepthStencilImage(m_state.currentCommandBuffer, imageObj->m_image, VK_IMAGE_LAYOUT_GENERAL, &depthStencilValue, 1, &range);
 
 	barrier_image<ANY_TRANSFER, ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE>(vkTexture, subresourceRange, vkTexture->GetDefaultLayout());
+
+	// WellYou fix: record pending clear for in-pass re-issue (see texture_setPendingDepthClear)
+	texture_setPendingDepthClear(hostTexture, effectiveDepthValue, stencilValue);
+
+	debug_noteDepthClearFrame(hostTexture->physAddress);
+}
+
+// WellYou fix: pending depth clears re-issued as in-pass vkCmdClearAttachments
+namespace WellYouPendingDepthClear
+{
+static std::mutex s_mutex;
+static std::unordered_map<LatteTexture*, std::pair<float, uint32>> s_map;
+}
+
+void VulkanRenderer::texture_setPendingDepthClear(LatteTexture* hostTexture, float depthValue, uint32 stencilValue)
+{
+	std::lock_guard<std::mutex> lock(WellYouPendingDepthClear::s_mutex);
+	WellYouPendingDepthClear::s_map[hostTexture] = { depthValue, stencilValue };
+}
+
+bool VulkanRenderer::texture_takePendingDepthClear(LatteTexture* hostTexture, float& depthValue, uint32& stencilValue)
+{
+	std::lock_guard<std::mutex> lock(WellYouPendingDepthClear::s_mutex);
+	auto itr = WellYouPendingDepthClear::s_map.find(hostTexture);
+	if (itr == WellYouPendingDepthClear::s_map.end())
+		return false;
+	depthValue = itr->second.first;
+	stencilValue = itr->second.second;
+	WellYouPendingDepthClear::s_map.erase(itr);
+	return true;
+}
+
+// WellYou diagnostic: one-shot GPU readback of a texture's mip0 slice0 into a raw RGBA file
+void VulkanRenderer::debug_dumpTextureRGBA(LatteTextureView* texView, const char* path)
+{
+	auto texViewVk = (LatteTextureViewVk*)texView;
+	auto baseImageTex = texViewVk->GetBaseImage();
+	auto vkFormat = baseImageTex->GetFormat();
+	if (vkFormat != VK_FORMAT_R8G8B8A8_UNORM && vkFormat != VK_FORMAT_R8G8B8A8_SRGB)
+	{
+		cemuLog_log(LogType::Force, "WellYouDump: unsupported format {:08x} for {}", (uint32)vkFormat, path);
+		return;
+	}
+	auto textureVk = baseImageTex->GetImageObj();
+	textureVk->flagForCurrentCommandBuffer();
+
+	int width, height;
+	baseImageTex->GetEffectiveSize(width, height, 0);
+	const uint32 size = 4 * width * height;
+
+	VkBufferImageCopy region{};
+	region.bufferRowLength = width;
+	region.bufferImageHeight = height;
+	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.imageSubresource.baseArrayLayer = texViewVk->firstSlice;
+	region.imageSubresource.layerCount = 1;
+	region.imageSubresource.mipLevel = 0;
+	region.imageOffset = { 0,0,0 };
+	region.imageExtent = { (uint32)width,(uint32)height,1 };
+
+	draw_endRenderPass();
+
+	void* bufferPtr = nullptr;
+	VkBuffer buffer = nullptr;
+	VkDeviceMemory bufferMemory = nullptr;
+	memoryManager->CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, buffer, bufferMemory);
+	vkMapMemory(m_logicalDevice, bufferMemory, 0, VK_WHOLE_SIZE, 0, &bufferPtr);
+
+	barrier_image<IMAGE_WRITE | TRANSFER_WRITE, TRANSFER_READ>(baseImageTex, region.imageSubresource, VK_IMAGE_LAYOUT_GENERAL);
+	vkCmdCopyImageToBuffer(m_state.currentCommandBuffer, textureVk->m_image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &region);
+	barrier_image<TRANSFER_READ, TRANSFER_WRITE | IMAGE_WRITE>(baseImageTex, region.imageSubresource, baseImageTex->GetDefaultLayout());
+
+	SubmitCommandBuffer();
+	WaitCommandBufferFinished(GetCurrentCommandBufferId());
+
+	FILE* dumpFile = fopen(path, "wb");
+	if (dumpFile)
+	{
+		fwrite(bufferPtr, 1, size, dumpFile);
+		fclose(dumpFile);
+		cemuLog_log(LogType::Force, "WellYouDump: wrote {} ({}x{} fmt={:08x})", path, width, height, (uint32)vkFormat);
+	}
+	else
+		cemuLog_log(LogType::Force, "WellYouDump: failed to open {}", path);
+
+	// companion raw RAM dump of the same region for upload-path comparison
+	{
+		const uint32 physBase = texViewVk->baseTexture->physAddress;
+		std::string ramPath(path);
+		ramPath = ramPath.substr(0, ramPath.size() - 5) + "_ram.rgba"; // replace ".rgba"
+		FILE* ramFile = fopen(ramPath.c_str(), "wb");
+		if (ramFile)
+		{
+			uint8* ramPtr = (uint8*)memory_getPointerFromPhysicalOffset(physBase);
+			if (ramPtr)
+				fwrite(ramPtr, 1, size, ramFile);
+			fclose(ramFile);
+			cemuLog_log(LogType::Force, "WellYouDump: wrote {} (phys={:08x} {}x{})", ramPath, physBase, width, height);
+		}
+	}
+
+	vkUnmapMemory(m_logicalDevice, bufferMemory);
+	vkFreeMemory(m_logicalDevice, bufferMemory, nullptr);
+	vkDestroyBuffer(m_logicalDevice, buffer, nullptr);
+}
+
+// WellYou diagnostic: track the frame counter of the last depth clear per depth texture
+namespace WellYouDepthClearTrace
+{
+static std::mutex s_depthClearFrameMutex;
+static std::unordered_map<uint32, uint32> s_depthClearFrameMap;
+}
+
+uint32 VulkanRenderer::debug_lookupDepthClearFrame(uint32 physAddress)
+{
+	std::lock_guard<std::mutex> lock(WellYouDepthClearTrace::s_depthClearFrameMutex);
+	auto itr = WellYouDepthClearTrace::s_depthClearFrameMap.find(physAddress);
+	if (itr == WellYouDepthClearTrace::s_depthClearFrameMap.end())
+		return 0xFFFFFFFF;
+	return itr->second;
+}
+
+void VulkanRenderer::debug_noteDepthClearFrame(uint32 physAddress)
+{
+	std::lock_guard<std::mutex> lock(WellYouDepthClearTrace::s_depthClearFrameMutex);
+	WellYouDepthClearTrace::s_depthClearFrameMap[physAddress] = LatteGPUState.frameCounter;
 }
 
 void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize)

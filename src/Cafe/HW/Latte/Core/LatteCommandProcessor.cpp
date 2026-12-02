@@ -219,7 +219,13 @@ LatteCMDPtr LatteCP_itSurfaceSync(LatteCMDPtr cmd)
 		g_renderer->SurfaceSync(invalidationFlags, addressPhys, size);
 
 	if (addressPhys == MPTR_NULL || size == 0xFFFFFFFF)
+	{
+		static std::atomic<uint32> s_globalSyncLog{0};
+		uint32 idx = s_globalSyncLog.fetch_add(1);
+		if (idx < 32)
+			cemuLog_log(LogType::Force, "SurfaceSyncGlobal #{}: flags={:08x} size={:08x} addr={:08x}", idx, (uint32)invalidationFlags, size, addressPhys);
 		return cmd; // block global invalidations because they are too expensive
+	}
 
 	// uniform invalidation needs both TC_ACTION_ENA and SH_ACTION_ENA?
 	if (HAS_FLAG(invalidationFlags, Latte::E_COHER_CNTL::TC_ACTION_ENA))
@@ -892,6 +898,19 @@ LatteCMDPtr LatteCP_itHLECopySurfaceNew(LatteCMDPtr cmd, uint32 nWords)
 	dst.tilemode = (Latte::E_GX2TILEMODE)LatteReadCMD();
 	dst.aa = LatteReadCMD();
 
+
+	{
+		static std::atomic<uint32> s_surfaceCopyCmdLog{0};
+		uint32 copyIndex = s_surfaceCopyCmdLog.fetch_add(1);
+		if (copyIndex < 40 || (copyRect.width == 1920 && copyRect.height == 1080) || src.physDataAddr == 0xF4000800 || dst.physDataAddr == 0xF4000800)
+		{
+			cemuLog_log(LogType::Force, "GX2CopySurface#{} src={:08x} fmt={:04x} pitch={} h={} slice={} dim={} tile={} aa={} -> dst={:08x} fmt={:04x} pitch={} h={} slice={} dim={} tile={} aa={} rect={}x{}+{},{}",
+				copyIndex, src.physDataAddr, (uint32)src.surfaceFormat, src.pitch, src.heightInTexels, src.sliceIndex, (uint32)src.dim, (uint32)src.tilemode, src.aa,
+				dst.physDataAddr, (uint32)dst.surfaceFormat, dst.pitch, dst.heightInTexels, dst.sliceIndex, (uint32)dst.dim, (uint32)dst.tilemode, dst.aa,
+				copyRect.width, copyRect.height, copyRect.x, copyRect.y);
+		}
+	}
+
 	LatteSurfaceCopy_copySurfaceNew(src, dst, copyRect);
 	return cmd;
 }
@@ -1050,6 +1069,17 @@ void LatteCP_processCommandBuffer_continuousDrawPass(DrawPassContext& drawPassCt
 				{
 					LatteCP_itSetRegistersGeneric2<LATTE_REG_BASE_RESOURCE>(cmdData, nWords, [&drawPassCtx](uint32 registerStart, uint32 registerEnd, bool regValuesChanged)
 						{
+							// WellYou: vertex buffer slots are always re-marked dirty, even when the
+							// register values are unchanged. The game refills the same arena addresses
+							// every frame and our snapshot-based binding must re-run to pick up the
+							// fresh data instead of keeping a stale binding that points at overwritten
+							// memory content.
+							if (registerStart >= mmSQ_VTX_ATTRIBUTE_BLOCK_START && registerEnd <= mmSQ_VTX_ATTRIBUTE_BLOCK_END)
+							{
+								uint32 bufferIndex = (registerStart - mmSQ_VTX_ATTRIBUTE_BLOCK_START) / 7;
+								drawPassCtx.MarkVertexBufferDirty(bufferIndex);
+								return;
+							}
 							if (!regValuesChanged)
 								return;
 							if ((registerStart >= Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS && registerStart < (Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS + Latte::GPU_LIMITS::NUM_TEXTURES_PER_STAGE * 7)) ||

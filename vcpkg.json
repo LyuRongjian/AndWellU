@@ -1,7 +1,7 @@
 {
   "name": "cemu",
   "version-string": "1.0",
-  "builtin-baseline": "f0fb3ddba5135b80982668de39dbaa139c00d281",
+  "builtin-baseline": "99541cc939bf01ae3c42f928266d648f5acb88fd",
   "dependencies": [
     "pugixml",
     "zlib",
@@ -27,10 +27,6 @@
     "boost-static-string",
     {
       "name": "boost-iostreams",
-      "platform": "android"
-    },
-    {
-      "name": "boost-stacktrace",
       "platform": "android"
     },
     {

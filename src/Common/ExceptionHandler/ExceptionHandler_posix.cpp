@@ -1,5 +1,13 @@
 #include <signal.h>
+#include <dlfcn.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#if !defined(__ANDROID__)
 #include <execinfo.h>
+#else
+#include <unwind.h>
+#include <stdio.h>
+#endif
 #include <string.h>
 #include <string>
 #include "config/CemuConfig.h"
@@ -9,13 +17,33 @@
 #include "Cafe/HW/Espresso/Debugger/GDBStub.h"
 #include "Cafe/HW/Espresso/Debugger/GDBBreakpoints.h"
 
-#if BOOST_OS_LINUX
+#if defined(__ANDROID__)
+struct AndroidBacktraceState { uintptr_t* current; uintptr_t* end; };
+static _Unwind_Reason_Code AndroidBacktraceCallback(_Unwind_Context* context, void* arg) {
+    auto* state = static_cast<AndroidBacktraceState*>(arg);
+    uintptr_t pc = _Unwind_GetIP(context);
+    if (pc) {
+        if (state->current == state->end) return _URC_END_OF_STACK;
+        *state->current++ = pc;
+    }
+    return _URC_NO_REASON;
+}
+static void AndroidPrintBacktrace() {
+    uintptr_t buffer[128];
+    AndroidBacktraceState state{buffer, buffer + 128};
+    _Unwind_Backtrace(AndroidBacktraceCallback, &state);
+    for (uintptr_t* p = buffer; p < state.current; ++p)
+    {
+        fprintf(stderr, "#%03zu %p\n", (size_t)(p - buffer), (void*)*p);
+        CrashLog_WriteLine(fmt::format("#{:03} {:p}", (size_t)(p - buffer), (void*)*p));
+    }
+}
+#endif
+
+#if BOOST_OS_LINUX && !BOOST_PLAT_ANDROID
 #include "ELFSymbolTable.h"
 #endif
 
-#if BOOST_PLAT_ANDROID
-#include <boost/stacktrace.hpp>
-#endif
 
 #if BOOST_OS_LINUX && !BOOST_PLAT_ANDROID
 void DemangleAndPrintBacktrace(char** backtrace, size_t size)
@@ -81,6 +109,23 @@ void handlerDumpingSignal(int sig, siginfo_t *info, void *context)
     if(!CrashLog_Create())
         return; // give up if crashlog was already created
 
+    CrashLog_WriteLine(fmt::format("Fault: addr={:p} code={} tid={}", info->si_addr, info->si_code, (long)syscall(SYS_gettid)));
+#if defined(__ANDROID__)
+    {
+        char comm[64] = {};
+        char path[96];
+        snprintf(path, sizeof(path), "/proc/self/task/%ld/comm", (long)syscall(SYS_gettid));
+        FILE* f = fopen(path, "r");
+        if (f)
+        {
+            if (fgets(comm, sizeof(comm), f))
+                comm[strcspn(comm, "\r\n")] = 0;
+            fclose(f);
+        }
+        CrashLog_WriteLine(fmt::format("Thread: {}", comm));
+    }
+#endif
+
     char* sigName = strsignal(sig);
 	if (sigName)
 	{
@@ -95,7 +140,20 @@ void handlerDumpingSignal(int sig, siginfo_t *info, void *context)
 	}
 
 #if BOOST_PLAT_ANDROID
-    CrashLog_WriteLine(to_string(boost::stacktrace::stacktrace()));
+    {
+        ucontext_t* uc = (ucontext_t*)context;
+#if defined(__aarch64__)
+        CrashLog_WriteLine(fmt::format("PC: {:p} LR: {:p} SP: {:p}", (void*)uc->uc_mcontext.pc, (void*)uc->uc_mcontext.regs[30], (void*)uc->uc_mcontext.sp));
+        {
+            Dl_info dl{};
+            if (dladdr((void*)uc->uc_mcontext.pc, &dl) && dl.dli_fbase)
+                CrashLog_WriteLine(fmt::format("PCMOD: {} base={:p} off=0x{:x}", dl.dli_fname ? dl.dli_fname : "?", (void*)dl.dli_fbase, (uintptr_t)uc->uc_mcontext.pc - (uintptr_t)dl.dli_fbase));
+        }
+#elif defined(__x86_64__)
+        CrashLog_WriteLine(fmt::format("PC: {:p} RSP: {:p}", (void*)uc->uc_mcontext.gregs[REG_RIP], (void*)uc->uc_mcontext.gregs[REG_RSP]));
+#endif
+    }
+    AndroidPrintBacktrace();
 #else
 	void* backtraceArray[128];
 	size_t size;

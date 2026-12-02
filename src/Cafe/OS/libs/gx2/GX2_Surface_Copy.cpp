@@ -175,6 +175,16 @@ void GX2CopySurfaceInternal(GX2Surface* srcSurface, uint32 srcMip, uint32 srcSli
 	sint32 srcMipWidth = std::max(srcWidth>>srcMip, 1);
 	sint32 srcMipHeight = std::max(srcHeight>>srcMip, 1);
 
+	{
+		static std::atomic<uint32> s_internalLog{0};
+		uint32 internalIndex = s_internalLog.fetch_add(1);
+		if (internalIndex < 40 || (uint32)srcSurface->imagePtr == 0xF4000800u || (uint32)dstSurface->imagePtr == 0xF4000800u || srcWidth >= 1920 || dstWidth >= 1920)
+			cemuLog_log(LogType::Force, "GX2CopySurfaceInternal#{} src={:08x} {}x{} mip={} lv={} fmt={:04x} -> dst={:08x} {}x{} mip={} lv={} fmt={:04x} sizeMatch={}",
+				internalIndex, (uint32)srcSurface->imagePtr, srcWidth, srcHeight, srcMip, (uint32)srcSurface->numLevels, (uint32)srcSurface->format.value(),
+				(uint32)dstSurface->imagePtr, dstWidth, dstHeight, dstMip, (uint32)dstSurface->numLevels, (uint32)dstSurface->format.value(),
+				(dstMipWidth == srcMipWidth && dstMipHeight == srcMipHeight));
+	}
+
 	if( dstMipWidth != srcMipWidth || dstMipHeight != srcMipHeight )
 	{
 		cemuLog_logDebugOnce(LogType::Force, "GX2CopySurface: Mismatching mip resolution");
@@ -199,6 +209,8 @@ void GX2CopySurfaceInternal(GX2Surface* srcSurface, uint32 srcMip, uint32 srcSli
 	// make sure formats are compatible
 	if( surfOutSrc.bpp != surfOutDst.bpp )
 	{
+		if ((uint32)srcSurface->imagePtr == 0xF4000800u || (uint32)dstSurface->imagePtr == 0xF4000800u || srcWidth >= 1920 || dstWidth >= 1920)
+			cemuLog_log(LogType::Force, "GX2CopySurfaceInternal: bpp mismatch src={:08x} bpp={} dst={:08x} bpp={}", (uint32)srcSurface->imagePtr, surfOutSrc.bpp, (uint32)dstSurface->imagePtr, surfOutDst.bpp);
 		cemuLog_logDebug(LogType::Force, "GX2CopySurface(): Format bpp mismatch (src=0x{:04x} dst=0x{:04x})", (sint32)srcFormat, (sint32)dstFormat);
 		return;
 	}
@@ -329,6 +341,12 @@ void gx2Export_GX2CopySurface(PPCInterpreter_t* hCPU)
 	GX2Surface* dstSurface = (GX2Surface*)memory_getPointerFromVirtualOffset(hCPU->gpr[6]);
 	uint32 dstMip = hCPU->gpr[7];
 	uint32 dstSlice = hCPU->gpr[8];
+	{
+		static std::atomic<uint32> s_copyCallLog{0};
+		uint32 callIndex = s_copyCallLog.fetch_add(1);
+		if (callIndex < 40 || (uint32)srcSurface->width == 1920 || (uint32)dstSurface->width == 1920 || (uint32)dstSurface->imagePtr == 0xF4000800 || (uint32)srcSurface->imagePtr == 0xF4000800)
+			cemuLog_log(LogType::Force, "GX2CopySurfaceCall#{} src={:08x} {}x{} -> dst={:08x} {}x{}", callIndex, (uint32)srcSurface->imagePtr, (uint32)srcSurface->width, (uint32)srcSurface->height, (uint32)dstSurface->imagePtr, (uint32)dstSurface->width, (uint32)dstSurface->height);
+	}
 	gx2Surface_GX2CopySurface(srcSurface, srcMip, srcSlice, dstSurface, dstMip, dstSlice);
 	osLib_returnFromFunction(hCPU, 0);
 }
@@ -359,6 +377,12 @@ void gx2Export_GX2CopySurfaceEx(PPCInterpreter_t* hCPU)
 	sint32 rectCount = hCPU->gpr[9];
 	MPTR rectSrcArrayMPTR = hCPU->gpr[10];
 	MPTR pointDstArrayMPTR = memory_readU32(hCPU->gpr[1]+0x8);
+	{
+		static std::atomic<uint32> s_copyExCallLog{0};
+		uint32 callIndex = s_copyExCallLog.fetch_add(1);
+		if (callIndex < 40 || (uint32)srcSurface->width == 1920 || (uint32)dstSurface->width == 1920 || (uint32)dstSurface->imagePtr == 0xF4000800 || (uint32)srcSurface->imagePtr == 0xF4000800)
+			cemuLog_log(LogType::Force, "GX2CopySurfaceExCall#{} src={:08x} {}x{} -> dst={:08x} {}x{} rects={}", callIndex, (uint32)srcSurface->imagePtr, (uint32)srcSurface->width, (uint32)srcSurface->height, (uint32)dstSurface->imagePtr, (uint32)dstSurface->width, (uint32)dstSurface->height, rectCount);
+	}
 
 	GX2Rect_t* rectSrc = (GX2Rect_t*)memory_getPointerFromVirtualOffset(rectSrcArrayMPTR);
 	GX2Point_t* rectDst = (GX2Point_t*)memory_getPointerFromVirtualOffset(pointDstArrayMPTR);
@@ -410,6 +434,15 @@ void gx2Export_GX2ResolveAAColorBuffer(PPCInterpreter_t* hCPU)
 	uint32 srcSlice = srcColorBuffer->viewFirstSlice;
 	uint32 dstSlice = hCPU->gpr[6];
 
+	{
+		static std::atomic<uint32> s_resolveLog{0};
+		uint32 resolveIndex = s_resolveLog.fetch_add(1);
+		if (resolveIndex < 40 || (uint32)srcSurface->imagePtr == 0xF4000800u || (uint32)dstSurface->imagePtr == 0xF4000800u || dstSurface->width >= 1920 || srcSurface->width >= 1920)
+			cemuLog_log(LogType::Force, "GX2ResolveAAColorBufferCall#{} cb={:08x} src={:08x} {}x{} fmt={:04x} aa={} -> dst={:08x} {}x{} fmt={:04x}",
+				resolveIndex, hCPU->gpr[3], (uint32)srcSurface->imagePtr, srcSurface->width, srcSurface->height, (uint32)srcSurface->format.value(), (uint32)srcSurface->aa,
+				(uint32)dstSurface->imagePtr, dstSurface->width, dstSurface->height, (uint32)dstSurface->format.value());
+	}
+
 #ifdef CEMU_DEBUG_ASSERT
 	if( srcColorBuffer->viewMip != 0 || srcColorBuffer->viewFirstSlice != 0 )
 		assert_dbg();
@@ -429,6 +462,7 @@ void gx2Export_GX2ResolveAAColorBuffer(PPCInterpreter_t* hCPU)
 	// check if surface properties match
 	if( srcSurface->width != dstSurface->width || srcSurface->height != dstSurface->height )
 	{
+		cemuLog_log(LogType::Force, "GX2ResolveAAColorBuffer: size mismatch src={}x{} dst={}x{}", srcSurface->width, srcSurface->height, dstSurface->width, dstSurface->height);
 		osLib_returnFromFunction(hCPU, 0);
 		return;
 	}

@@ -20,6 +20,12 @@ object NativeEmulation {
     external fun clearPadSurface()
 
     @JvmStatic
+    external fun isPadContentActive(): Boolean
+
+    @JvmStatic
+    external fun requestPadContentProbe()
+
+    @JvmStatic
     external fun setSurfaceSize(width: Int, height: Int, isMainCanvas: Boolean)
 
     @JvmStatic

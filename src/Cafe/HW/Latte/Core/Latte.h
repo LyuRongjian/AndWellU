@@ -109,6 +109,14 @@ void LatteRenderTarget_GetCurrentVirtualViewportSize(sint32* viewportWidth, sint
 void LatteRenderTarget_itHLESwapScanBuffer();
 void LatteRenderTarget_itHLEClearColorDepthStencil(uint32 clearMask, MPTR colorBufferMPTR, Latte::E_GX2SURFFMT colorBufferFormat, Latte::E_HWTILEMODE colorBufferTilemode, uint32 colorBufferWidth, uint32 colorBufferHeight, uint32 colorBufferPitch, uint32 colorBufferViewFirstSlice, uint32 colorBufferViewNumSlice, MPTR depthBufferMPTR, Latte::E_GX2SURFFMT depthBufferFormat, Latte::E_HWTILEMODE depthBufferTileMode, sint32 depthBufferWidth, sint32 depthBufferHeight, sint32 depthBufferPitch, sint32 depthBufferViewFirstSlice, sint32 depthBufferViewNumSlice, float r, float g, float b, float a, float clearDepth, uint32 clearStencil);
 void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uint32 colorBufferWidth, uint32 colorBufferHeight, uint32 colorBufferSliceIndex, uint32 colorBufferFormat, uint32 colorBufferPitch, Latte::E_HWTILEMODE colorBufferTilemode, uint32 colorBufferSwizzle, uint32 renderTarget);
+void LatteRenderTarget_setLastTVColorPhys(uint32 phys);
+uint32 LatteRenderTarget_getLastTVColorPhys();
+bool LatteRenderTarget_isPadContentActive();
+void LatteRenderTarget_requestPadContentProbe();
+void LatteRenderTarget_setPadSurfacePhys(uint32 physAddress);
+uint32 LatteRenderTarget_getPadSurfacePhys();
+void LatteRenderTarget_probePadContentFromDRCSurface();
+bool LatteRenderTarget_isLastTVContentActive();
 
 void LatteRenderTarget_unloadAll();
 

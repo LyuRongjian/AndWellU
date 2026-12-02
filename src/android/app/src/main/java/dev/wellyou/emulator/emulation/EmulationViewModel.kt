@@ -36,7 +36,7 @@ import kotlinx.coroutines.launch
 data class SideMenuState(
     val isMotionEnabled: Boolean = false,
     val isTVReplacedWithPad: Boolean = false,
-    val isPadVisible: Boolean = false,
+    val isPadVisible: Boolean = true,
     val isInputOverlayVisible: Boolean = false,
 )
 
@@ -136,6 +136,12 @@ class EmulationViewModel(
     val destroyedSurfaces = ConditionFlags()
     var setSurfaces = ConditionFlags()
 
+    @Volatile
+    private var rendererInitialized = false
+
+    @Volatile
+    private var padSurfaceInitialized = false
+
     private inner class CanvasSurfaceHolderCallback(val isMainCanvas: Boolean) :
         SurfaceHolder.Callback {
 
@@ -163,9 +169,9 @@ class EmulationViewModel(
 
                 setSurfaces.set(isMainCanvas, true)
 
-                val padSurfaceWasSet = setSurfaces.get(isMain = false)
-                if ((!isMainCanvas && !mainSurfaceWasDestroyed) || (isMainCanvas && padSurfaceWasSet)) {
+                if (!isMainCanvas && rendererInitialized && !padSurfaceInitialized) {
                     NativeEmulation.initializeSurface(isMainCanvas = false)
+                    padSurfaceInitialized = true
                 }
 
                 destroyedSurfaces.set(isMainCanvas, false)
@@ -178,6 +184,7 @@ class EmulationViewModel(
             if (setSurfaces.get(isMain = false)) {
                 NativeEmulation.clearPadSurface()
                 setSurfaces.set(isMain = false, false)
+                padSurfaceInitialized = false
                 destroyedSurfaces.set(isMain = false, true)
             }
 
@@ -200,7 +207,15 @@ class EmulationViewModel(
     private suspend fun initializeRenderer() = attemptWithContext(Dispatchers.IO) {
         NativeEmulation.initializeRenderer()
         NativeEmulation.initializeSurface(isMainCanvas = true)
+        rendererInitialized = true
     }.mapError { NativeError.RendererInitializationError(it) }
+
+    private suspend fun initializePadSurface() = attemptWithContext(Dispatchers.IO) {
+        if (setSurfaces.get(isMain = false) && !padSurfaceInitialized) {
+            NativeEmulation.initializeSurface(isMainCanvas = false)
+            padSurfaceInitialized = true
+        }
+    }.mapError { NativeError.SurfaceCreationError(it) }
 
     private suspend fun prepareTitle(): Either<Unit, NativeError> =
         attemptWithContext(Dispatchers.IO) { NativeEmulation.prepareTitle(launchPath) }
@@ -233,6 +248,7 @@ class EmulationViewModel(
             prepareTitle()
                 .bind { initializeSystems() }
                 .bind { initializeRenderer() }
+                .bind { initializePadSurface() }
                 .bind { launchTitle() }
                 .onError { _emulationError.value = it }
 

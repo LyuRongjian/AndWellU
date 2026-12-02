@@ -189,7 +189,7 @@ void nnAcExport_IsConfigExisting(PPCInterpreter_t* hCPU)
 	ppcDefineParamU32(configId, 0);
 	ppcDefineParamTypePtr(isConfigExisting, uint8, 1);
 	
-	*isConfigExisting = 0;
+	*isConfigExisting = 1;
 
 	osLib_returnFromFunction(hCPU, 0);
 }
