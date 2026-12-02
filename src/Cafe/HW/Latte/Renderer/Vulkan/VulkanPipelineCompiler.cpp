@@ -1028,6 +1028,30 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 	else if (result == VK_SUCCESS)
 	{
 		m_vkrObjPipeline->SetPipeline(pipeline);
+		// OE324: log the baked vertex input state per created pipeline (Adreno/Isaac investigation:
+		// the compose draw must get a stride-36 pipeline; a menu stride-64 pipeline here means reuse)
+		{
+			static std::atomic<uint32> s_wyPipeLog{0};
+			if (s_wyPipeLog.fetch_add(1) < 400)
+			{
+				std::string vi;
+				for (auto& b : vertexInputBindingDescription)
+				{
+					char t[80];
+					snprintf(t, sizeof(t), " bind%u stride=%u rate=%u", b.binding, b.stride, (uint32)b.inputRate);
+					vi += t;
+				}
+				for (auto& a : vertexInputAttributeDescription)
+				{
+					char t[80];
+					snprintf(t, sizeof(t), " | loc%u bind%u off=%u fmt=%d", a.location, a.binding, a.offset, (int)a.format);
+					vi += t;
+				}
+				uint64 vsH = m_vkVertexShader ? m_vkVertexShader->GetBaseHash() : 0;
+				uint64 psH = m_vkPixelShader ? m_vkPixelShader->GetBaseHash() : 0;
+				cemuLog_log(LogType::Force, "VkPipe: vs={:016x} ps={:016x} rp={:016x}{}", vsH, psH, (uint64)m_renderPassObj->m_hashForPipeline, vi);
+			}
+		}
 	}
 	else
 	{

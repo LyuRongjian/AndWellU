@@ -2160,24 +2160,12 @@ void VulkanRenderer::debug_logDrawState(PipelineInfo* pipeline_info, uint32 coun
 			idxStr += buf;
 		}
 		cemuLog_log(LogType::Force, "{} fetch: groups={} indexed={} idx=[{}]", tag, (uint32)fs->bufferGroups.size(), indexed ? 1 : 0, idxStr);
-		// OE324: dump the ACTIVE pipeline's Vulkan vertex input state - proves/disproves pipeline
-		// reuse with a stale baked stride (compose draws bind stride-36 buffers)
-		{
-			std::string vistr;
-			for (auto& b : pipeline_info->vertexInputBindingDescription)
-			{
-				char t[96];
-				snprintf(t, sizeof(t), " bind%u stride=%u rate=%u", b.binding, b.stride, (uint32)b.inputRate);
-				vistr += t;
-			}
-			for (auto& a : pipeline_info->vertexInputAttributeDescription)
-			{
-				char t[96];
-				snprintf(t, sizeof(t), " | loc%u bind%u off=%u fmt=%d", a.location, a.binding, a.offset, (int)a.format);
-				vistr += t;
-			}
-			cemuLog_log(LogType::Force, "{} vinp:{}", tag, vistr);
-		}
+		// OE324: log the active pipeline's hashes - correlate with VkPipe creation lines to detect
+		// a compose draw bound to a pipeline baked for different vertex input (stride collision)
+		cemuLog_log(LogType::Force, "{} pipe: msh={:016x} sh={:016x} vs={:016x} ps={:016x}", tag,
+			pipeline_info->minimalStateHash, pipeline_info->stateHash,
+			pipeline_info->vertexShader ? pipeline_info->vertexShader->baseHash : 0,
+			pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0);
 		const uint32 nVerts = std::min<uint32>(indexed ? idxN : count, isAtlasRT ? 40u : 4u);
 		for (auto& bg : fs->bufferGroups)
 		{
