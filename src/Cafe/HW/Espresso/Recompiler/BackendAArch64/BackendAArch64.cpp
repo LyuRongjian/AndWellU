@@ -53,6 +53,11 @@ struct GPReg
 
 static const XReg HCPU_REG{HCPU_REG_ID}, PPC_REC_INSTANCE_REG{PPC_RECOMPILER_INSTANCE_DATA_REG_ID}, MEM_BASE_REG{MEMORY_BASE_REG_ID};
 static const GPReg TEMP_GPR1{TEMP_GPR_1_ID};
+// M0 JIT profiling temporaries: MUST use x25/x26 (backend temporaries, guaranteed no live values at macro boundaries).
+// x0-x24 are guest-mirror register pool candidates and may hold live guest values!
+static const GPReg PROF_CNT{26};
+static const GPReg PROF_ARG{25};
+static const GPReg PROF_THUNK{26};
 static const GPReg TEMP_GPR2{TEMP_GPR_2_ID};
 static const GPReg LR{TEMP_GPR_2_ID};
 
@@ -912,6 +917,21 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 	{
 		WReg branchDstReg = gpReg<WReg>(imlInstruction->op_macro.paramReg);
 
+		// M0 JIT profile: count + 1/4096 sample (target in branchDstReg; x26 counter, x25 arg, no guest regs touched)
+		ldr(PROF_CNT.WReg, AdrUimm(PPC_REC_INSTANCE_REG, offsetof(PPCRecompilerInstanceData_t, profBranchCount)));
+		add_imm(PROF_CNT.WReg, PROF_CNT.WReg, 1, PROF_ARG.WReg);
+		str(PROF_CNT.WReg, AdrUimm(PPC_REC_INSTANCE_REG, offsetof(PPCRecompilerInstanceData_t, profBranchCount)));
+		{
+			Label profSkip;
+			and_(PROF_ARG.WReg, PROF_CNT.WReg, 0xFF); // 1/256 sampled (avoid tbz - Xbyak_aarch64 tbz+forward-label is broken, see OE-JIT-2)
+		cbnz(PROF_ARG.WReg, profSkip);
+			str(x30, AdrPreImm(sp, -16));
+			mov(PROF_ARG.WReg, branchDstReg);
+			ldr(PROF_THUNK.XReg, AdrUimm(PPC_REC_INSTANCE_REG, offsetof(PPCRecompilerInstanceData_t, profSampleThunk)));
+			blr(PROF_THUNK.XReg);
+			ldr(x30, AdrPostImm(sp, 16));
+			L(profSkip);
+		}
 		mov(TEMP_GPR1.WReg, offsetof(PPCRecompilerInstanceData_t, ppcRecompilerDirectJumpTable));
 		add(TEMP_GPR1.WReg, TEMP_GPR1.WReg, branchDstReg, ShMod::LSL, 1);
 		ldr(TEMP_GPR1.XReg, AdrExt(PPC_REC_INSTANCE_REG, TEMP_GPR1.WReg, ExtMod::UXTW));
@@ -927,6 +947,21 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 		str(TEMP_GPR1.WReg, AdrUimm(HCPU_REG, offsetof(PPCInterpreter_t, spr.LR)));
 
 		uint32 newIP = imlInstruction->op_macro.param2;
+		// M0 JIT profile: count + 1/4096 sample (fixed target; x26 counter, x25 arg, no guest regs touched)
+		ldr(PROF_CNT.WReg, AdrUimm(PPC_REC_INSTANCE_REG, offsetof(PPCRecompilerInstanceData_t, profBranchCount)));
+		add_imm(PROF_CNT.WReg, PROF_CNT.WReg, 1, PROF_ARG.WReg);
+		str(PROF_CNT.WReg, AdrUimm(PPC_REC_INSTANCE_REG, offsetof(PPCRecompilerInstanceData_t, profBranchCount)));
+		{
+			Label profSkip;
+			and_(PROF_ARG.WReg, PROF_CNT.WReg, 0xFF); // 1/256 sampled (avoid tbz - Xbyak_aarch64 tbz+forward-label is broken, see OE-JIT-2)
+		cbnz(PROF_ARG.WReg, profSkip);
+			str(x30, AdrPreImm(sp, -16));
+			mov(PROF_ARG.WReg, (sint32)newIP);
+			ldr(PROF_THUNK.XReg, AdrUimm(PPC_REC_INSTANCE_REG, offsetof(PPCRecompilerInstanceData_t, profSampleThunk)));
+			blr(PROF_THUNK.XReg);
+			ldr(x30, AdrPostImm(sp, 16));
+			L(profSkip);
+		}
 		uint64 lookupOffset = (uint64)offsetof(PPCRecompilerInstanceData_t, ppcRecompilerDirectJumpTable) + (uint64)newIP * 2ULL;
 		mov(TEMP_GPR1.XReg, lookupOffset);
 		ldr(TEMP_GPR1.XReg, AdrReg(PPC_REC_INSTANCE_REG, TEMP_GPR1.XReg));
@@ -937,6 +972,21 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 	else if (imlInstruction->operation == IMLOperation::MACRO_B_FAR)
 	{
 		uint32 newIP = imlInstruction->op_macro.param2;
+		// M0 JIT profile: count + 1/4096 sample (fixed target; x26 counter, x25 arg, no guest regs touched)
+		ldr(PROF_CNT.WReg, AdrUimm(PPC_REC_INSTANCE_REG, offsetof(PPCRecompilerInstanceData_t, profBranchCount)));
+		add_imm(PROF_CNT.WReg, PROF_CNT.WReg, 1, PROF_ARG.WReg);
+		str(PROF_CNT.WReg, AdrUimm(PPC_REC_INSTANCE_REG, offsetof(PPCRecompilerInstanceData_t, profBranchCount)));
+		{
+			Label profSkip;
+			and_(PROF_ARG.WReg, PROF_CNT.WReg, 0xFF); // 1/256 sampled (avoid tbz - Xbyak_aarch64 tbz+forward-label is broken, see OE-JIT-2)
+		cbnz(PROF_ARG.WReg, profSkip);
+			str(x30, AdrPreImm(sp, -16));
+			mov(PROF_ARG.WReg, (sint32)newIP);
+			ldr(PROF_THUNK.XReg, AdrUimm(PPC_REC_INSTANCE_REG, offsetof(PPCRecompilerInstanceData_t, profSampleThunk)));
+			blr(PROF_THUNK.XReg);
+			ldr(x30, AdrPostImm(sp, 16));
+			L(profSkip);
+		}
 		uint64 lookupOffset = (uint64)offsetof(PPCRecompilerInstanceData_t, ppcRecompilerDirectJumpTable) + (uint64)newIP * 2ULL;
 		mov(TEMP_GPR1.XReg, lookupOffset);
 		ldr(TEMP_GPR1.XReg, AdrReg(PPC_REC_INSTANCE_REG, TEMP_GPR1.XReg));

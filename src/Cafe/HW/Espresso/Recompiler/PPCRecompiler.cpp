@@ -1,6 +1,7 @@
 #include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
 #include "PPCFunctionBoundaryTracker.h"
 #include "PPCRecompiler.h"
+#include "Cafe/HW/Espresso/Recompiler/PPCRecompilerProfile.h"
 #include "PPCRecompilerIml.h"
 #include "util/containers/RangeStore.h"
 #include "Cafe/OS/libs/coreinit/coreinit_CodeGen.h"
@@ -170,6 +171,7 @@ void PPCRecompiler_attemptEnter(PPCInterpreter_t* hCPU, uint32 enterAddress)
 	else if (funcPtr != PPCRecompiler_leaveRecompilerCode_visited)
 	{
 		// enter
+		PPCRecompilerProfile_OnAttemptEnter();
 		cemu_assert_debug(ppcRecompilerInstanceData != nullptr);
 		PPCRecompiler_enter(hCPU, funcPtr);
 	}
@@ -283,6 +285,7 @@ PPCRecFunction_t* PPCRecompiler_recompileFunction(PPCFunctionBoundaryTracker::PP
 	cemuLog_log(LogType::Force, "[Recompiler] PPC 0x{:08x} -> x64: 0x{:x} Took {:.4}ms | Size {:04x} CodeHash {:08x}", (uint32)ppcRecFunc->ppcAddress, (uint64)(uintptr_t)ppcRecFunc->x86Code, bt.GetElapsedMilliseconds(), ppcRecFunc->x86Size, codeHash);
 #endif
 
+	PPCRecompilerProfile_OnBlockCompiled(ppcRecFunc->ppcAddress, ppcRecFunc->ppcSize);
 	return ppcRecFunc;
 }
 
@@ -696,6 +699,7 @@ void PPCRecompiler_init()
     PPCRecompiler_allocateRange(mmuRange_CODECAVE.getBase(), mmuRange_CODECAVE.getSize());
 
     PPCRecompiler_initPlatform();
+	PPCRecompilerProfile_InitInstanceData(ppcRecompilerInstanceData);
 
 	cemuLog_log(LogType::Force, "Recompiler initialized");
 
@@ -709,6 +713,7 @@ void PPCRecompiler_init()
 
 void PPCRecompiler_Shutdown()
 {
+	PPCRecompilerProfile_ShutdownDump();
     // shut down recompiler thread
     s_ppcRecompilerState.workerThreadStopSignal = true;
     if(s_ppcRecompilerState.workerThread.joinable())

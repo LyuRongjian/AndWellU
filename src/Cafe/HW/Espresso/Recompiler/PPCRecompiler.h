@@ -127,6 +127,10 @@ typedef void ATTR_MS_ABI (*PPCREC_JUMP_ENTRY)();
 
 typedef struct  
 {
+	// M0 JIT profiling - must stay at low struct offsets (AArch64 imm-offset addressing in generated code)
+	void* profSampleThunk;
+	uint64 profBranchCount;
+	uint8 profAlignPad[4080]; // keep jumpTable page-aligned (MemMapper::AllocateMemory requires page-aligned fixed mmap)
 	PPCREC_JUMP_ENTRY ppcRecompilerDirectJumpTable[PPC_REC_ALIGN_TO_4MB(PPC_REC_CODE_AREA_SIZE/4)]; // lookup table for ppc offset to native code function
 	// x64 data
 	alignas(16) uint64 _x64XMM_xorNegateMaskBottom[2];

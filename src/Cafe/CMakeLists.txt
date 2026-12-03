@@ -66,6 +66,7 @@ add_library(CemuCafe
   HW/Espresso/PPCTimer.cpp
   HW/Espresso/Recompiler/PPCFunctionBoundaryTracker.h
   HW/Espresso/Recompiler/PPCRecompiler.cpp
+  HW/Espresso/Recompiler/PPCRecompilerProfile.cpp
   HW/Espresso/Recompiler/PPCRecompiler.h
   HW/Espresso/Recompiler/IML/IML.h
   HW/Espresso/Recompiler/IML/IMLSegment.cpp
