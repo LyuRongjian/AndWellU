@@ -82,12 +82,13 @@
     （dladdr 非 async-signal-safe）；stderr 重定向到 files/stderr.txt 便于崩溃取证
 - 提交：（本次）
 - 验收： erreula init 全通，swkbd 命名界面正常弹出渲染，进程长期存活（此前 35~90s 必崩/必卡）；
-  探针全量清理（FS/IPC/iosu_kernel PROBE、PCWatchdog、GX2 顶点属性 dump）后复测通过
+  探针全量清理（FS/IPC/iosu_kernel PROBE、PCWatchdog、GX2 顶点属性 dump）后复测通过；
+- Cloudberry Kingdom（云端王国，000500001011C600）：OE330 后实测启动-加载-教程关全程可玩，
+  历史崩溃无法复现（同属 FS 生命周期根因，已顺带治愈）；跳跃/画中画双视图渲染正常
 
 ## 已知未决问题
 
 1. **Unepic 卡死**：游戏调 SAVEGetStat（存档统计 HLE）挂死，方向=coreinit 存档接口补齐
-2. **Cloudberry Kingdom 崩溃**：夜间测试崩溃无现场，需复现 + logcat 抓取
 3. **JIT 性能天花板**：现 JIT 为快速直译型，对 BOTW/异度之刃X 等 CPU 密集游戏不够；
    候选路线=热点函数 LLVM 重编译（保留现 JIT 兜底），未排期
 
