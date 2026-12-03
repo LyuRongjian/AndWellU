@@ -42,9 +42,10 @@ static void ProfileDumpThreadFunc()
 {
 	// dedicated thread: dumping must never stall the PPC emulation threads
 	// (a stalled core changes multi-core timing and can trip upstream races)
+	cemuLog_log(LogType::Force, "[ProfDump] thread started, dumping every 30s");
 	while (!s_dumpStop.load(std::memory_order_relaxed))
 	{
-		for (int i = 0; i < 300 && !s_dumpStop.load(std::memory_order_relaxed); i++)
+		for (int i = 0; i < 100 && !s_dumpStop.load(std::memory_order_relaxed); i++)
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
 		if (!s_dumpStop.load(std::memory_order_relaxed))
 			ProfileDumpToFile(false);
@@ -130,7 +131,11 @@ static void ProfileDumpToFile(bool isFinal)
 	auto path = ActiveSettings::GetUserDataPath("jit_profile.txt");
 	std::ofstream out(path, std::ios::app);
 	if (!out.is_open())
+	{
+		cemuLog_log(LogType::Force, "[ProfDump] open FAILED path={}", path.string());
 		return;
+	}
+	cemuLog_log(LogType::Force, "[ProfDump] writing samples={} macroJumps={} attemptEnters={} blocks={}", totalSamples, macroJumps, attemptEnters, blocks);
 	char buf[256];
 	out << "===== WellYou JIT M0 profile (final=" << (isFinal ? 1 : 0) << ") =====\n";
 	snprintf(buf, sizeof(buf), "macroJumps(cross-block branches): %llu\n", (unsigned long long)macroJumps);
@@ -244,7 +249,6 @@ static void ProfileDumpToFile(bool isFinal)
 extern "C" __attribute__((naked)) void PPCRecompilerProfile_SampleThunk()
 {
 	asm volatile(
-		"mrs x16, nzcv\n"
 		"stp x16, x17, [sp, #-16]!\n"
 		"stp x0, x1, [sp, #-16]!\n"
 		"mov w0, w25\n"
@@ -269,7 +273,6 @@ extern "C" __attribute__((naked)) void PPCRecompilerProfile_SampleThunk()
 		"ldp x2, x3, [sp], #16\n"
 		"ldp x0, x1, [sp], #16\n"
 		"ldp x16, x17, [sp], #16\n"
-		"msr nzcv, x16\n"
 		"ret\n"
 	);
 }
