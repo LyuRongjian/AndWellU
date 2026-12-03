@@ -399,7 +399,13 @@ struct
 uint64 _SYSGetSystemApplicationTitleIdByProdArea(uint32 systemApplicationId, uint32 platformRegion)
 {
 	if (systemApplicationId >= (sizeof(systemApplicationTitleId) / sizeof(systemApplicationTitleId[0])) )
-		assert_dbg();
+	{
+		// SM3DW queries indices outside this table during boot (e.g. Miiverse-related).
+		// Returning 0 makes the game treat the system application as not installed,
+		// which is the correct behavior for an offline emulator. (OE333)
+		cemuLog_log(LogType::Force, "_SYSGetSystemApplicationTitleIdByProdArea: unknown index {}", systemApplicationId);
+		return 0;
+	}
 
 	if (platformRegion == 1)
 	{
