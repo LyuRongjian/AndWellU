@@ -167,6 +167,17 @@ static void ProfileDumpToFile(bool isFinal)
 			0x0281caf8, 0x0281cafc, 0x0281cb00, 0x0281cb50 };
 		for (uint32 a : probeAddrs)
 		{
+			// OE339b (jpt probe guard): probe addresses were chosen for WWHD's audio region; on
+			// other titles the matching jpt block is reserved but never committed
+			// (reserveLookupTableBlock never ran), so reading it segfaults the
+			// dump thread. ppcRecompiler_reservedBlockMask tracks committed
+			// blocks, so only touch the table when its block is committed.
+			if (!PPCRecompiler_isLookupTableBlockReserved(a))
+			{
+				snprintf(buf, sizeof(buf), "OE335f table[0x%08x] = NO-RANGE\n", a);
+				out << buf;
+				continue;
+			}
 			auto v = ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[a / 4];
 			const char* state = "COMPILED";
 			if (v == PPCRecompiler_leaveRecompilerCode_unvisited)

@@ -133,6 +133,15 @@ VkFormat PipelineCompiler::GetVertexFormat(Latte::E_HWFMT format)
 	case Latte::E_HWFMT::HWFMT_32_32_32_32_FLOAT:
 		return VK_FORMAT_R32G32B32A32_UINT;
 	case Latte::E_HWFMT::HWFMT_32_32_32_FLOAT:
+#ifdef __ANDROID__
+		// OE339 (Adreno device lost workaround): 3-component 32-bit vertex input formats are a known
+		// hang trigger on Adreno 5xx/6xx (KGSL GPU_COMMAND submit fails with
+		// EDEADLK -> VK_ERROR_DEVICE_LOST). Serve the attribute through the
+		// 4-component format instead; legal per Vulkan because a vertex input
+		// format may declare more components than the shader attribute consumes
+		// (the extra component is discarded), and the binding stride covers 4 words.
+		return VK_FORMAT_R32G32B32A32_UINT;
+#endif // __ANDROID__
 		return VK_FORMAT_R32G32B32_UINT;
 	case Latte::E_HWFMT::HWFMT_32_32_FLOAT:
 		return VK_FORMAT_R32G32_UINT;
@@ -149,6 +158,15 @@ VkFormat PipelineCompiler::GetVertexFormat(Latte::E_HWFMT format)
 	case Latte::E_HWFMT::HWFMT_32_32_32_32:
 		return VK_FORMAT_R32G32B32A32_UINT;
 	case Latte::E_HWFMT::HWFMT_32_32_32:
+#ifdef __ANDROID__
+		// OE339 (Adreno device lost workaround): 3-component 32-bit vertex input formats are a known
+		// hang trigger on Adreno 5xx/6xx (KGSL GPU_COMMAND submit fails with
+		// EDEADLK -> VK_ERROR_DEVICE_LOST). Serve the attribute through the
+		// 4-component format instead; legal per Vulkan because a vertex input
+		// format may declare more components than the shader attribute consumes
+		// (the extra component is discarded), and the binding stride covers 4 words.
+		return VK_FORMAT_R32G32B32A32_UINT;
+#endif // __ANDROID__
 		return VK_FORMAT_R32G32B32_UINT;
 	case Latte::E_HWFMT::HWFMT_32_32:
 		return VK_FORMAT_R32G32_UINT;

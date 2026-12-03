@@ -544,6 +544,11 @@ void PPCRecompiler_reserveLookupTableBlock(uint32 offset)
 	}
 }
 
+bool PPCRecompiler_isLookupTableBlockReserved(uint32 offset)
+{
+	return ppcRecompiler_reservedBlockMask[offset / PPC_REC_ALLOC_BLOCK_SIZE];
+}
+
 void PPCRecompiler_allocateRange(uint32 startAddress, uint32 size)
 {
 	if (ppcRecompilerInstanceData == nullptr)
