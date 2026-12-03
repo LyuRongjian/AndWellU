@@ -1749,6 +1749,8 @@ void PPCRecompiler_cleanupAArch64Code(void* code, size_t size)
 	allocator.free(static_cast<uint32*>(code));
 }
 
+static size_t s_enterRecoveryOffset = 0;
+
 void AArch64GenContext_t::enterRecompilerCode()
 {
 	constexpr size_t STACK_SIZE = 160 /* x19 .. x30 + v8.d[0] .. v15.d[0] */;
@@ -1769,7 +1771,9 @@ void AArch64GenContext_t::enterRecompilerCode()
 	mov(MEM_BASE_REG, (uint64)memory_base);
 
 	// branch to recFunc
-	blr(x0); // call argument 1
+	// OE333: recovery sequence entry point. The leave trampoline BRs here (x86 backend
+	// does the same via recompilerExit1). Also serves as the path when a block returns.
+	s_enterRecoveryOffset = getSize();
 
 	mov(x9, sp);
 	ldp(x19, x20, AdrPostImm(x9, 16));
@@ -1788,8 +1792,14 @@ void AArch64GenContext_t::enterRecompilerCode()
 
 void AArch64GenContext_t::leaveRecompilerCode()
 {
+	// OE333: reached via `br` from MACRO_LEAVE/MACRO_B_TO_REG, which both overwrite x30 (LR)
+	// with the guest target address right before branching here. A plain `ret` would jump to
+	// that guest address as host code (SM3DW boot crash, Fault addr=0x0 PC=0x0). Mirror the
+	// x86 backend instead: store the new guest IP and BR to the recovery sequence inside
+	// enterRecompilerCode(), which restores x19-x30/v8-v15/sp and returns to C++.
 	str(LR.WReg, AdrUimm(HCPU_REG, offsetof(PPCInterpreter_t, instructionPointer)));
-	ret();
+	mov(x9, (uint64)PPCRecompiler_enterRecompilerCode + s_enterRecoveryOffset);
+	br(x9);
 }
 
 bool initializedInterfaceFunctions = false;

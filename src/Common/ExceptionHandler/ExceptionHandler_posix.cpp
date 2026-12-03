@@ -209,6 +209,12 @@ void handlerDumpingSignal(int sig, siginfo_t *info, void *context)
         ucontext_t* uc = (ucontext_t*)context;
 #if defined(__aarch64__)
         CrashLog_WriteLine(fmt::format("PC: {:p} LR: {:p} SP: {:p}", (void*)uc->uc_mcontext.pc, (void*)uc->uc_mcontext.regs[30], (void*)uc->uc_mcontext.sp));
+        for (int gi = 0; gi < 31; gi += 4)
+        {
+            CrashLog_WriteLine(fmt::format("REGS x{:02d}: {:016x} {:016x} {:016x} {:016x}", gi,
+                (uint64)uc->uc_mcontext.regs[gi], (uint64)uc->uc_mcontext.regs[gi+1],
+                (uint64)uc->uc_mcontext.regs[gi+2], (uint64)uc->uc_mcontext.regs[gi+3]));
+        }
         {
             Dl_info dl{};
             if (dladdr((void*)uc->uc_mcontext.pc, &dl) && dl.dli_fbase)
