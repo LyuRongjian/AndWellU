@@ -171,7 +171,7 @@ void PPCRecompiler_attemptEnter(PPCInterpreter_t* hCPU, uint32 enterAddress)
 	else if (funcPtr != PPCRecompiler_leaveRecompilerCode_visited)
 	{
 		// enter
-		PPCRecompilerProfile_OnAttemptEnter();
+		PPCRecompilerProfile_OnAttemptEnter(enterAddress);
 		cemu_assert_debug(ppcRecompilerInstanceData != nullptr);
 		PPCRecompiler_enter(hCPU, funcPtr);
 	}

@@ -69,10 +69,18 @@ extern "C" void PPCRecompilerProfile_SampleBranchTarget(uint32 targetAddr)
 	s_branchTargetCounts[targetAddr] += 1;
 }
 
-void PPCRecompilerProfile_OnAttemptEnter()
+static std::atomic<uint32> s_attemptEnterSampleCnt{0};
+
+void PPCRecompilerProfile_OnAttemptEnter(uint32 enterAddress)
 {
 	// count only - dumping happens on the dedicated dump thread
 	s_attemptEnterCount.fetch_add(1, std::memory_order_relaxed);
+	// OE333: 1/256 address sampling of interpreter round-trips. On 3D titles most
+	// cross-block jumps are direct `br` chains that never become MACRO_* IML ops, so
+	// profBranchCount stays 0 and the macro-based sampler sees nothing. attemptEnter
+	// (uncompiled target -> interpreter) is the dominant JIT-miss metric for these games.
+	if ((s_attemptEnterSampleCnt.fetch_add(1, std::memory_order_relaxed) & 0xFF) == 0)
+		PPCRecompilerProfile_SampleBranchTarget(enterAddress);
 }
 
 void PPCRecompilerProfile_OnBlockCompiled(uint32 addr, uint32 ppcSizeBytes)
