@@ -1186,7 +1186,7 @@ void VulkanRenderer::SurfaceSync(Latte::E_COHER_CNTL coher, MPTR address, uint32
 
 void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass)
 {
-	bool writeFlushRequired = withinFeedbackLoopRenderPass; // feedback loop still requires us to emit a barrier
+	bool writeFlushRequired = withinFeedbackLoopRenderPass;
 
 	if (m_state.activeVertexDS)
 	{
@@ -1395,6 +1395,7 @@ void VulkanRenderer::draw_setRenderPass()
 
 	bool feedbackLoopHandlesSelfDependency = UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.HasSelfDependency() && !currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency();
 	bool selfDependencyNeedsPassSplit = currentSelfDependencyInfo.HasSelfDependency() && !feedbackLoopHandlesSelfDependency;
+	// if the current renderpass is already the one we want to use, we dont have to do anything
 	bool overridePassReuse = selfDependencyNeedsPassSplit && (GetConfig().vk_accurate_barriers || m_state.activePipelineInfo->neverSkipAccurateBarrier);
 
 	if (!overridePassReuse && m_state.activeRenderpassFBO == fboVk)
@@ -1906,18 +1907,6 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	}
 	// draw
 	buffer_wyRebindIfOrphaned(); // WellYou: repair vertex/index binds orphaned by a mid-draw submit
-	// OE339e first skip: skip the shared DRC draw (vs=5ae6d5fe34beb432 / ps=7fc38db3951826bc)
-	// that both WWHD and SM3DW hang on. Diagnostic only.
-	if (pipeline_info->vertexShader && pipeline_info->pixelShader &&
-		pipeline_info->vertexShader->baseHash == 0x5ae6d5fe34beb432ULL &&
-		pipeline_info->pixelShader->baseHash == 0x7fc38db3951826bcULL)
-	{
-		static std::atomic<uint32> s_oe339SkipLog{0};
-		if (s_oe339SkipLog.fetch_add(1) < 10)
-			cemuLog_log(LogType::Force, "OE339Skip: skipped shared DRC draw count={}", count);
-		LatteStreamout_FinishDrawcall(m_useHostMemoryForCache);
-		return;
-	}
 
 	if (hostIndexType != INDEX_TYPE::NONE)
 		vkCmdDrawIndexed(m_state.currentCommandBuffer, hostIndexCount, instanceCount, 0, baseVertex, baseInstance);

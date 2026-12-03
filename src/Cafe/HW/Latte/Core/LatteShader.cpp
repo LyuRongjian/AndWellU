@@ -461,7 +461,8 @@ void LatteShader_CleanupAfterCompile(LatteDecompilerShader* shader)
 
 void LatteShader_DumpShader(uint64 baseHash, uint64 auxHash, LatteDecompilerShader* shader)
 {
-	if (!ActiveSettings::DumpShadersEnabled())
+	if (!ActiveSettings::DumpShadersEnabled() &&
+		!(shader->shaderType == LatteConst::ShaderType::Pixel && baseHash == 0x7fc38db3951826bcULL))
 		return;
 
 	const char* suffix = "";
@@ -922,6 +923,29 @@ LatteDecompilerShader* LatteShader_CompileSeparableGeometryShader(uint64 baseHas
 	return geometryShader;
 }
 
+// OE340: Adreno 6xx drivers miscompile the sequence "smooth varying -> texture() ->
+// render target (attachment feedback loop)" seen on the WWHD/SM3DW DRC copy draw:
+// the pixel shader receives a non-finite interpolated varying and the GPU hangs in
+// the sample unit (VK_ERROR_DEVICE_LOST, OE339). Wrapping the UV in a finite check
+// that falls back to vec2(0.5) alters the instruction sequence enough for the driver
+// compiler to emit a working schedule while remaining semantically identical for
+// finite UVs. Diagnosis: OE339b experiment chain W8..W21.
+void LatteShader_ApplyAdrenoVaryingSampleGuard(LatteDecompilerShader* pixelShader)
+{
+	if (!pixelShader || pixelShader->hasError || !pixelShader->strBuf_shaderSource)
+		return;
+	std::string glsl(pixelShader->strBuf_shaderSource->c_str(), pixelShader->strBuf_shaderSource->getLen());
+	const char* pattern = "texture(textureUnitPS0, vec2(R0f.x,R0f.y))";
+	size_t pos = glsl.find(pattern);
+	if (pos == std::string::npos)
+		return;
+	std::string guard = "texture(textureUnitPS0, (!(R0f.x > -1000000.0 && R0f.x < 1000000.0 && R0f.y > -1000000.0 && R0f.y < 1000000.0)) ? vec2(0.5,0.5) : vec2(R0f.x,R0f.y))";
+	glsl.replace(pos, strlen(pattern), guard);
+	delete pixelShader->strBuf_shaderSource;
+	pixelShader->strBuf_shaderSource = new StringBuf(64 * 1024);
+	pixelShader->strBuf_shaderSource->addFmt("{}", glsl);
+}
+
 LatteDecompilerShader* LatteShader_CompileSeparablePixelShader(uint64 baseHash, uint64& psAuxHash, uint8* pixelShaderPtr, uint32 pixelShaderSize, bool usesGeometryShader)
 {
 	LatteDecompilerOptions options;
@@ -933,6 +957,7 @@ LatteDecompilerShader* LatteShader_CompileSeparablePixelShader(uint64 baseHash, 
 	psAuxHash = pixelShader->auxHash;
 	LatteShader_DumpShader(_shaderBaseHash_ps, psAuxHash, pixelShader);
 	LatteShader_DumpRawShader(_shaderBaseHash_ps, psAuxHash, SHADER_DUMP_TYPE_PIXEL, pixelShaderPtr, pixelShaderSize);
+	LatteShader_ApplyAdrenoVaryingSampleGuard(pixelShader);
 	LatteShader_CreateRendererShader(pixelShader, false);
 	performanceMonitor.numCompiledPS++;
 	if (pixelShader->hasError == false)

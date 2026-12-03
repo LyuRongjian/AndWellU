@@ -267,7 +267,8 @@ void VulkanPipelineStableCache::LoadPipelineFromCache(std::span<uint8> fileData)
 	// create temporary renderpass
 	if (!pixelShader)
 	{
-		cemu_assert_debug(false);
+		// OE339b: a vs-only pipeline record (e.g. from a diagnostic build) cannot be
+		// rebuilt here; skip it instead of asserting.
 		return;
 	}
 	auto renderPass = __CreateTemporaryRenderPass(pixelShader, *lcr);
