@@ -1,7 +1,11 @@
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <unordered_map>
 #include <cstring>
 #include <atomic>
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "util/ChunkedHeap/ChunkedHeap.h"
 #include "util/helpers/fspinlock.h"
 #include "config/ActiveSettings.h"
@@ -1005,6 +1009,7 @@ public:
 		uint8* pagePtr = memory_getPointerFromPhysicalOffset(rangeBegin);
 		sint32 uploadPageBegin = -1;
 		CachePageInfo* pageInfo = m_pageInfo.data() + basePageIndex;
+		uint64 wyH0 = PPCTimer_getRawTsc(); // OE345
 		for (sint32 i = 0; i < numPages; i++)
 		{
 			if (pageInfo->hasStreamoutData)
@@ -1052,6 +1057,7 @@ public:
 			}
 			pageInfo++;
 		}
+		performanceMonitor.dcSubStageNs[6] += PPCTimer_getRawTsc() - wyH0; // OE345 hash scan (incl uploadPages)
 		if (uploadPageBegin != -1)
 		{
 			if (uploadData)
@@ -1257,6 +1263,7 @@ private:
 
 	void uploadPages(uint32 firstPage, uint32 lastPagePlusOne)
 	{
+		uint64 wyU0 = PPCTimer_getRawTsc(); // OE345
 		cemu_assert_debug(lastPagePlusOne > firstPage);
 		uint32 uploadRangeBegin = m_rangeBegin + firstPage * CACHE_PAGE_SIZE;
 		uint32 uploadRangeEnd = m_rangeBegin + lastPagePlusOne * CACHE_PAGE_SIZE;
@@ -1272,6 +1279,7 @@ private:
 			m_pageInfo[firstPage + i].hash = hashPage(s_pageUploadBuffer.data() + i * CACHE_PAGE_SIZE);
 		}
 		g_renderer->bufferCache_upload(s_pageUploadBuffer.data(), uploadRangeEnd - uploadRangeBegin, getBufferOffset(uploadRangeBegin));
+		performanceMonitor.dcSubStageNs[7] += PPCTimer_getRawTsc() - wyU0; // OE345 uploadPages total
 	}
 
 	// upload only non-streamout data of a single page
@@ -1329,6 +1337,28 @@ private:
 		m_rangeEnd = newRangeEnd;
 	}
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+	static uint64 hashPage(uint8* mem)
+	{
+		// OE345: NEON variant (4 lanes u32 multiply-add + rotate). Output differs from the scalar
+		// version on other platforms but is stable within a platform, which is all that is required.
+		static const uint32_t k[4] = { 0x55F23EADu, 0x185FDC6Du, 0xF7431F49u, 0xA4C7AE9Du };
+		cemu_assert_debug((CACHE_PAGE_SIZE % 32) == 0);
+		uint32x4_t h = vdupq_n_u32(0);
+		const uint32x4_t kv = vld1q_u32(k);
+		const uint32_t* ptr = (const uint32_t*)mem;
+		const uint32_t* end = ptr + (CACHE_PAGE_SIZE / sizeof(uint32_t));
+		while (ptr < end)
+		{
+			h = vorrq_u32(vshlq_n_u32(h, 7), vshrq_n_u32(h, 25));
+			h += vmulq_u32(vld1q_u32(ptr), kv);
+			ptr += 4;
+		}
+		uint32_t out[4];
+		vst1q_u32(out, h);
+		return (uint64)out[0] + ((uint64)out[1] << 16) + ((uint64)out[2] << 32) + ((uint64)out[3] << 48);
+	}
+#else
 	static uint64 hashPage(uint8* mem)
 	{
 		static const uint64 k0 = 0x55F23EAD;
@@ -1360,6 +1390,7 @@ private:
 
 		return h0 + h1 + h2 + h3;
 	}
+#endif
 
 	// flag page as having streamout data, also write streamout signatures to page memory
 	// also incrementally updates the page hash to include the written signatures, this prevents signature writes from triggering a data upload
@@ -1785,6 +1816,13 @@ void LatteBufferCache_incrementalCleanup()
 struct WyAttribSnapshotEntry
 {
 	std::vector<uint8> data;
+	// OE345: per-frame upload dedup. data only changes when a new capture happens (captureGen++),
+	// so re-uploading the same bytes on every drawcall is pure waste.
+	uint32 captureGen{0};
+	uint32 uploadedGen{0};
+	uint32 uploadedFrame{0};
+	uint32 uploadedOffset{0};
+	bool uploadedValid{false};
 };
 
 static std::unordered_map<MPTR, WyAttribSnapshotEntry> s_wyAttribSnapshots;
@@ -1807,7 +1845,66 @@ void LatteBufferCache_WyCaptureAttribSnapshot(MPTR physAddress, const void* data
 	auto& entry = s_wyAttribSnapshots[physAddress];
 	entry.data.resize(size);
 	memcpy(entry.data.data(), data, size);
+	entry.captureGen++;
+	entry.uploadedValid = false; // new content, must be re-uploaded
 	s_wyAttribSnapshotLock.unlock();
+}
+
+// OE345: bind vertex attributes straight from the GX2SetAttribBuffer snapshot, uploading the
+// snapshot bytes at most once per frame per buffer (previous path re-uploaded on every drawcall).
+// Note: capture and draw processing run on the same GPU command thread, so the data pointer
+// obtained under the lock stays valid while we upload outside of it.
+bool LatteBufferCache_WyBindFromSnapshot(MPTR physAddress, uint32 lookupRangeSize, uint32* bindOffsetOut)
+{
+	s_wyAttribSnapshotLock.lock();
+	auto it = s_wyAttribSnapshots.find(physAddress);
+	if (it == s_wyAttribSnapshots.end() || it->second.data.empty())
+	{
+		s_wyAttribSnapshotLock.unlock();
+		return false;
+	}
+	auto& entry = it->second;
+	const uint32 snapSize = (uint32)entry.data.size();
+	const uint32 captureGen = entry.captureGen;
+	const uint32 uploadedOffset = entry.uploadedOffset;
+	const bool canReuse = entry.uploadedValid && entry.uploadedGen == captureGen
+		&& entry.uploadedFrame == LatteGPUState.frameCounter;
+	const uint8* snapDataPtr = entry.data.data();
+	s_wyAttribSnapshotLock.unlock();
+
+	auto range = LatteBufferCache_reserveRange(physAddress, snapSize);
+	range->flagInUse();
+
+	// reuse this frame's upload if the cache range still maps to the same GPU offset
+	if (canReuse && range->getBufferOffset(physAddress) == uploadedOffset)
+	{
+		*bindOffsetOut = uploadedOffset;
+		return true;
+	}
+
+	// ranges holding GPU-written streamout data cannot be restored from the snapshot,
+	// sync them from RAM like the old WyUploadSnapshot path (no dedup: RAM may change)
+	if (!range->isRAMOnly())
+	{
+		range->checkAndSyncModificationsIfChrononChanged(physAddress, snapSize);
+		*bindOffsetOut = range->getBufferOffset(physAddress);
+		return true;
+	}
+
+	g_renderer->bufferCache_upload((uint8*)snapDataPtr, (sint32)snapSize, range->getBufferOffset(physAddress));
+
+	s_wyAttribSnapshotLock.lock();
+	auto it2 = s_wyAttribSnapshots.find(physAddress);
+	if (it2 != s_wyAttribSnapshots.end() && it2->second.captureGen == captureGen)
+	{
+		it2->second.uploadedGen = captureGen;
+		it2->second.uploadedFrame = LatteGPUState.frameCounter;
+		it2->second.uploadedOffset = range->getBufferOffset(physAddress);
+		it2->second.uploadedValid = true;
+	}
+	s_wyAttribSnapshotLock.unlock();
+	*bindOffsetOut = range->getBufferOffset(physAddress);
+	return true;
 }
 
 bool LatteBufferCache_WyTryGetSnapshot(MPTR physAddress, uint32 size, std::vector<uint8>& dataOut)

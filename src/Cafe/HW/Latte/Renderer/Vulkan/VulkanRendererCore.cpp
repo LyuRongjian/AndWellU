@@ -1731,6 +1731,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	// prepare streamout
 	m_streamoutState.verticesPerInstance = count;
 	LatteStreamout_PrepareDrawcall(count, instanceCount);
+	const uint64 wyT0 = PPCTimer_getRawTsc(); // OE345
 
 	// update uniform vars
 	LatteDecompilerShader* vertexShader = LatteSHRC_GetActiveVertexShader();
@@ -1746,6 +1747,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	// store where the read pointer should go after command buffer execution
 	m_cmdBufferUniformRingbufIndices[m_commandBufferIndex] = m_uniformVarBufferWriteIndex;
 
+	const uint64 wyT1 = PPCTimer_getRawTsc();
+	performanceMonitor.dcSubStageNs[0] += wyT1 - wyT0; // OE345 uniform vars
 	// process index data
 	const LattePrimitiveMode primitiveMode = static_cast<LattePrimitiveMode>(LatteGPUState.contextRegister[mmVGT_PRIMITIVE_TYPE]);
 
@@ -1783,6 +1786,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		}
 	}
 
+	const uint64 wyT2 = PPCTimer_getRawTsc();
+	performanceMonitor.dcSubStageNs[1] += wyT2 - wyT1; // OE345 index decode+bind
 	if (m_useHostMemoryForCache)
 	{
 		// direct memory access (Wii U memory space imported as a Vulkan buffer), update buffer bindings
@@ -1804,6 +1809,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		LatteBufferCache_Sync(indexMax + baseVertex, baseInstance, instanceCount, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, stageUniformModifiedMask);
 	}
 
+	const uint64 wyT3 = PPCTimer_getRawTsc();
+	performanceMonitor.dcSubStageNs[2] += wyT3 - wyT2; // OE345 vertex/uniform buffer access
 	PipelineInfo* pipeline_info = draw_getOrCreateGraphicsPipeline(count);
 	m_state.activePipelineInfo = pipeline_info;
 	debug_recordDrawcall();
@@ -1836,6 +1843,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		rec.primitiveMode = (uint32)primitiveMode;
 	}
 
+	const uint64 wyT4 = PPCTimer_getRawTsc();
+	performanceMonitor.dcSubStageNs[3] += wyT4 - wyT3; // OE345 pipeline+debug record+pad track
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
 	if (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE)
 	{
@@ -1913,6 +1922,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	else
 		vkCmdDraw(m_state.currentCommandBuffer, count, instanceCount, baseVertex, baseInstance);
 	LatteStreamout_FinishDrawcall(m_useHostMemoryForCache);
+	performanceMonitor.dcSubStageNs[4] += PPCTimer_getRawTsc() - wyT4; // OE345 descriptor+encode+draw
 }
 
 void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext)
@@ -2149,12 +2159,21 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 
 void VulkanRenderer::draw_execute(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext)
 {
+	// OE345: measure CPU time of the drawcall processing path
+	performanceMonitor.gpuTime_dcSubmitCpu.beginMeasuring();
 	if (drawcallContext.isFirst)
+	{
 		draw_execute_first(baseVertex, baseInstance, instanceCount, count, indexDataMPTR, indexType, drawcallContext);
+		performanceMonitor.dcFirstCount++;
+	}
 	else
+	{
 		draw_execute_continued(baseVertex, baseInstance, instanceCount, count, indexDataMPTR, indexType, drawcallContext);
+		performanceMonitor.dcContinuedCount++;
+	}
 	m_state.colorBufferSyncPending = false;
 	LatteGPUState.drawCallCounter++;
+	performanceMonitor.gpuTime_dcSubmitCpu.endMeasuring();
 }
 
 // used in place of vertex/uniform caching when direct memory access is possible

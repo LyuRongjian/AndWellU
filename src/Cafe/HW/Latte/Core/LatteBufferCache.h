@@ -26,5 +26,6 @@ void LatteBufferCache_notifySwapTVScanBuffer();
 // at consume time instead of re-syncing from overwritten RAM.
 void LatteBufferCache_WyCaptureAttribSnapshot(MPTR physAddress, const void* data, uint32 size);
 bool LatteBufferCache_WyTryGetSnapshot(MPTR physAddress, uint32 size, std::vector<uint8>& dataOut);
+bool LatteBufferCache_WyBindFromSnapshot(MPTR physAddress, uint32 lookupRangeSize, uint32* bindOffsetOut); // OE345
 uint32 LatteBufferCache_WyUploadSnapshot(MPTR physAddress, uint32 size, const void* snapshotData);
 

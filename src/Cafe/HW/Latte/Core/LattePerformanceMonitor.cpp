@@ -53,8 +53,9 @@ static void FPSTrace_RecordFrame()
 	double fenceMs = PPCTimer_tscToMicroseconds(performanceMonitor.gpuTime_fenceTime.getPreviousFrameValue()) / 1000.0;
 	double shdMs = PPCTimer_tscToMicroseconds(performanceMonitor.gpuTime_shaderCreate.getPreviousFrameValue()) / 1000.0;
 	double asyncMs = PPCTimer_tscToMicroseconds(performanceMonitor.gpuTime_waitForAsync.getPreviousFrameValue()) / 1000.0;
-	fprintf(f, "[F] %s frame=%llu ft=%.2f idle=%.2f fence=%.2f shd=%.2f async=%.2f\n",
-		tbuf, (unsigned long long)s_frameId++, ftMs, idleMs, fenceMs, shdMs, asyncMs);
+	double dcCpuMs = PPCTimer_tscToMicroseconds(performanceMonitor.gpuTime_dcSubmitCpu.getPreviousFrameValue()) / 1000.0;
+	fprintf(f, "[F] %s frame=%llu ft=%.2f idle=%.2f fence=%.2f shd=%.2f async=%.2f dcCpu=%.2f\n",
+		tbuf, (unsigned long long)s_frameId++, ftMs, idleMs, fenceMs, shdMs, asyncMs, dcCpuMs);
 	fflush(f);
 }
 
@@ -65,9 +66,21 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		return;
 	char tbuf[32];
 	FPSTrace_GetWallclock(tbuf, sizeof(tbuf));
-	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u\n",
-		tbuf, fps, dcFrame, rlps, tlps, shdBindsPerFrame);
+	double su = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[0]) / 1000.0;
+	double si = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[1]) / 1000.0;
+	double sb = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[2]) / 1000.0;
+	double sp = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[3]) / 1000.0;
+	double sd = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[4]) / 1000.0;
+	double sq = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[5]) / 1000.0;
+	double sh_ = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[6]) / 1000.0;
+	double su_ = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[7]) / 1000.0;
+	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f\n",
+		tbuf, fps, dcFrame, rlps, tlps, shdBindsPerFrame, performanceMonitor.dcFirstCount, performanceMonitor.dcContinuedCount, su, si, sb, sp, sd, sq, sh_, su_);
 	fflush(f);
+	performanceMonitor.dcFirstCount = 0;
+	performanceMonitor.dcContinuedCount = 0;
+	for (int i = 0; i < 8; i++)
+		performanceMonitor.dcSubStageNs[i] = 0;
 }
 
 void LattePerformanceMonitor_frameEnd()
@@ -85,6 +98,7 @@ void LattePerformanceMonitor_frameEnd()
 	performanceMonitor.gpuTime_dcStageMRT.frameFinished();
 	performanceMonitor.gpuTime_dcStageDrawcallAPI.frameFinished();
 	performanceMonitor.gpuTime_waitForAsync.frameFinished();
+	performanceMonitor.gpuTime_dcSubmitCpu.frameFinished();
 
 	FPSTrace_RecordFrame();
 

@@ -1,5 +1,6 @@
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
@@ -254,7 +255,9 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 	}
 	else
 	{
+		uint64 wyQ0 = PPCTimer_getRawTsc();
 		LatteBufferCache_ProcessQueues();
+		performanceMonitor.dcSubStageNs[5] += PPCTimer_getRawTsc() - wyQ0;
 		s_vtxStateMaxIndex = maxVtxIndex;
 		s_vtxStateMaxInstance = maxInstance;
 	}
@@ -318,13 +321,9 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 
 			// WellYou: prefer the snapshot captured at GX2SetAttribBuffer time; RAM content of this
 			// buffer may already have been overwritten by the game's arena reuse before consumption
-			std::vector<uint8> wySnap;
+			// OE345: uploads deduped per frame inside the snapshot bind path
 			uint32 bindOffset;
-			if (LatteBufferCache_WyTryGetSnapshot(bufferAddress, lookupRangeSize, wySnap))
-			{
-				bindOffset = LatteBufferCache_WyUploadSnapshot(bufferAddress, (uint32)wySnap.size(), wySnap.data());
-			}
-			else
+			if (!LatteBufferCache_WyBindFromSnapshot(bufferAddress, lookupRangeSize, &bindOffset))
 			{
 				bindOffset = LatteBufferCache_retrieveDataInCache(bufferAddress, lookupRangeSize);
 			}

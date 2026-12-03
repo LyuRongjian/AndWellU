@@ -108,6 +108,7 @@ typedef struct
 
 	LattePerfStatTimer gpuTime_dcStageDrawcallAPI; // drawcall api call
 	LattePerfStatTimer gpuTime_waitForAsync; // waiting for operations to complete (e.g. GX2DrawDone or force texture readback) Also includes texture readback and occlusion query polling logic
+	LattePerfStatTimer gpuTime_dcSubmitCpu; // OE345: CPU time spent inside draw_execute (Vulkan drawcall processing)
 
 	// generic
 	uint32 numCompiledVS; // number of compiled vertex shader programs
@@ -138,6 +139,14 @@ typedef struct
 	{
 		uint32 indexDataUploadPerFrame;
 	}stats;
+
+	// OE345: drawcall path counters (accumulated, reset by the 1s fps stat cycle)
+	uint32 dcFirstCount{};
+	uint32 dcContinuedCount{};
+	// OE345 substage tsc accumulators (reset by the 1s fps stat cycle)
+	// [0]=uniform [1]=index [2]=bufferaccess [3]=pipeline+track [4]=descriptor+encode+draw
+	// [5]=buffercache ProcessQueues [6]=buffercache hash scan [7]=buffercache uploadPages
+	uint64 dcSubStageNs[8]{};
 }performanceMonitor_t;
 
 extern performanceMonitor_t performanceMonitor;
