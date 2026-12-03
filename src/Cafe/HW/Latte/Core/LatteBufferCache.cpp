@@ -1813,6 +1813,52 @@ void LatteBufferCache_incrementalCleanup()
 // The snapshot below is captured in GX2SetAttribBuffer (game thread - data freshly written) and
 // is preferred at consume time over re-syncing from the (possibly overwritten) RAM.
 // ==================================================================================================
+// OE345b: file-level page hash used by snapshot diffing (same mixing as the buffer cache
+// page hash; kept separate because hashPage is a member of the buffer cache class)
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static uint64 wyHashPage(uint8* mem)
+{
+	static const uint32_t k[4] = { 0x55F23EADu, 0x185FDC6Du, 0xF7431F49u, 0xA4C7AE9Du };
+	uint32x4_t h = vdupq_n_u32(0);
+	const uint32x4_t kv = vld1q_u32(k);
+	const uint32_t* ptr = (const uint32_t*)mem;
+	const uint32_t* end = ptr + (CACHE_PAGE_SIZE / sizeof(uint32_t));
+	while (ptr < end)
+	{
+		h = vorrq_u32(vshlq_n_u32(h, 7), vshrq_n_u32(h, 25));
+		h += vmulq_u32(vld1q_u32(ptr), kv);
+		ptr += 4;
+	}
+	uint32_t out[4];
+	vst1q_u32(out, h);
+	return (uint64)out[0] + ((uint64)out[1] << 16) + ((uint64)out[2] << 32) + ((uint64)out[3] << 48);
+}
+#else
+static uint64 wyHashPage(uint8* mem)
+{
+	static const uint64 k0 = 0x55F23EAD;
+	static const uint64 k1 = 0x185FDC6D;
+	static const uint64 k2 = 0xF7431F49;
+	static const uint64 k3 = 0xA4C7AE9D;
+	const uint64* ptr = (const uint64*)mem;
+	const uint64* end = ptr + (CACHE_PAGE_SIZE / sizeof(uint64));
+	uint64 h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+	while (ptr < end)
+	{
+		h0 = std::rotr(h0, 7);
+		h1 = std::rotr(h1, 7);
+		h2 = std::rotr(h2, 7);
+		h3 = std::rotr(h3, 7);
+		h0 += ptr[0] * k0;
+		h1 += ptr[1] * k1;
+		h2 += ptr[2] * k2;
+		h3 += ptr[3] * k3;
+		ptr += 4;
+	}
+	return h0 + h1 + h2 + h3;
+}
+#endif
+
 struct WyAttribSnapshotEntry
 {
 	std::vector<uint8> data;
@@ -1823,6 +1869,12 @@ struct WyAttribSnapshotEntry
 	uint32 uploadedFrame{0};
 	uint32 uploadedOffset{0};
 	bool uploadedValid{false};
+	// OE345b: page-diff upload. data is page-aligned; pageHashes tracks the page hashes of the
+	// last captured content, changedPages accumulates pages the GPU copy is missing (union of
+	// diffs across captures until the next successful upload).
+	std::vector<uint64> pageHashes;
+	std::vector<uint32> changedPages;
+	bool needFullUpload{true};
 };
 
 static std::unordered_map<MPTR, WyAttribSnapshotEntry> s_wyAttribSnapshots;
@@ -1843,10 +1895,40 @@ void LatteBufferCache_WyCaptureAttribSnapshot(MPTR physAddress, const void* data
 		s_wyAttribSnapshots.clear();
 	}
 	auto& entry = s_wyAttribSnapshots[physAddress];
-	entry.data.resize(size);
-	memcpy(entry.data.data(), data, size);
 	entry.captureGen++;
-	entry.uploadedValid = false; // new content, must be re-uploaded
+	const uint32 alignedSize = (size + CACHE_PAGE_SIZE - 1) & ~(CACHE_PAGE_SIZE - 1);
+	if (entry.data.size() != alignedSize)
+	{
+		// size changed: previous GPU copy geometry is invalid, full upload required
+		entry.data.resize(alignedSize);
+		memcpy(entry.data.data(), data, size);
+		entry.changedPages.clear();
+		entry.needFullUpload = true;
+		s_wyAttribSnapshotLock.unlock();
+		return;
+	}
+	// same size: diff against last capture page by page, union with still-pending pages
+	const uint32 numPages = alignedSize / CACHE_PAGE_SIZE;
+	if (entry.pageHashes.size() != numPages)
+		entry.pageHashes.assign(numPages, 0);
+	std::vector<uint32> diff;
+	diff.reserve(16);
+	for (uint32 p = 0; p < numPages; ++p)
+	{
+		uint64 h = wyHashPage((uint8*)data + p * CACHE_PAGE_SIZE);
+		if (entry.pageHashes[p] != h)
+		{
+			entry.pageHashes[p] = h;
+			diff.push_back(p);
+		}
+	}
+	memcpy(entry.data.data(), data, size);
+	// merge old pending pages (GPU still misses them) with the new diff; both sorted+unique
+	std::vector<uint32> merged;
+	merged.reserve(entry.changedPages.size() + diff.size());
+	std::set_union(entry.changedPages.begin(), entry.changedPages.end(),
+		diff.begin(), diff.end(), std::back_inserter(merged));
+	entry.changedPages = std::move(merged);
 	s_wyAttribSnapshotLock.unlock();
 }
 
@@ -1891,7 +1973,49 @@ bool LatteBufferCache_WyBindFromSnapshot(MPTR physAddress, uint32 lookupRangeSiz
 		return true;
 	}
 
-	g_renderer->bufferCache_upload((uint8*)snapDataPtr, (sint32)snapSize, range->getBufferOffset(physAddress));
+	// OE345b: if the GPU copy already holds the previous capture content at this offset
+	// (validated below) and only some pages changed, upload just the missing page runs.
+	const uint32 baseOffset = range->getBufferOffset(physAddress);
+	bool canPartial = false;
+	std::vector<uint32> changedCopy;
+	std::vector<uint32>* changedPtr = nullptr;
+	s_wyAttribSnapshotLock.lock();
+	auto it3 = s_wyAttribSnapshots.find(physAddress);
+	if (it3 != s_wyAttribSnapshots.end() && it3->second.captureGen == captureGen)
+	{
+		canPartial = it3->second.uploadedValid && !it3->second.needFullUpload
+			&& it3->second.uploadedOffset == baseOffset;
+		if (canPartial && !it3->second.changedPages.empty())
+		{
+			changedCopy = it3->second.changedPages;
+			changedPtr = &changedCopy;
+		}
+	}
+	s_wyAttribSnapshotLock.unlock();
+
+	if (changedPtr != nullptr)
+	{
+		// upload runs of consecutive changed pages
+		size_t i = 0;
+		while (i < changedPtr->size())
+		{
+			uint32 pStart = (*changedPtr)[i];
+			uint32 pEnd = pStart + 1;
+			while (i + 1 < changedPtr->size() && (*changedPtr)[i + 1] == pEnd)
+			{
+				++i;
+				++pEnd;
+			}
+			uint32 byteBegin = pStart * CACHE_PAGE_SIZE;
+			uint32 byteEnd = std::min<uint32>(pEnd * CACHE_PAGE_SIZE, snapSize);
+			g_renderer->bufferCache_upload((uint8*)snapDataPtr + byteBegin, byteEnd - byteBegin, baseOffset + byteBegin);
+			++i;
+		}
+	}
+	else
+	{
+		g_renderer->bufferCache_upload((uint8*)snapDataPtr, (sint32)snapSize, baseOffset);
+	}
 
 	s_wyAttribSnapshotLock.lock();
 	auto it2 = s_wyAttribSnapshots.find(physAddress);
@@ -1899,11 +2023,13 @@ bool LatteBufferCache_WyBindFromSnapshot(MPTR physAddress, uint32 lookupRangeSiz
 	{
 		it2->second.uploadedGen = captureGen;
 		it2->second.uploadedFrame = LatteGPUState.frameCounter;
-		it2->second.uploadedOffset = range->getBufferOffset(physAddress);
+		it2->second.uploadedOffset = baseOffset;
 		it2->second.uploadedValid = true;
+		it2->second.changedPages.clear();
+		it2->second.needFullUpload = false;
 	}
 	s_wyAttribSnapshotLock.unlock();
-	*bindOffsetOut = range->getBufferOffset(physAddress);
+	*bindOffsetOut = baseOffset;
 	return true;
 }
 

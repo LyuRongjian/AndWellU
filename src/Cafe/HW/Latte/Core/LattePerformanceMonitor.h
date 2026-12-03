@@ -147,6 +147,7 @@ typedef struct
 	// [0]=uniform [1]=index [2]=bufferaccess [3]=pipeline+track [4]=descriptor+encode+draw
 	// [5]=buffercache ProcessQueues [6]=buffercache hash scan [7]=buffercache uploadPages
 	uint64 dcSubStageNs[8]{};
+	uint64 gpuExecuteNsAccum{}; // OE345b: GPU time from timestamp queries (accumulated per stat cycle)
 }performanceMonitor_t;
 
 extern performanceMonitor_t performanceMonitor;

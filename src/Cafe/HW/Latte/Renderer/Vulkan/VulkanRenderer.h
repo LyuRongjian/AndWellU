@@ -640,6 +640,9 @@ private:
 	std::unordered_map<uint64, VkDescriptorSet> m_backbufferBlitDescriptorSetCache;
 	VkPipelineLayout m_pipelineLayout{nullptr};
 	VkCommandPool m_commandPool{ nullptr };
+	// OE345b: GPU execution time measurement (one begin/end timestamp pair per command buffer)
+	VkQueryPool m_gpuTsQueryPool{ nullptr };
+	double m_gpuTsPeriodNs{ 1.0 };
 
 	// buffer to cache uniform vars
 	VkBuffer m_uniformVarBuffer = VK_NULL_HANDLE;

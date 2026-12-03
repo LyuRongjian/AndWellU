@@ -208,6 +208,8 @@ VKFUNC_DEVICE(vkWaitForPresentKHR);
 VKFUNC_DEVICE(vkCreateQueryPool);
 VKFUNC_DEVICE(vkDestroyQueryPool);
 VKFUNC_DEVICE(vkCmdResetQueryPool);
+VKFUNC_DEVICE(vkCmdWriteTimestamp); // OE345b
+VKFUNC_DEVICE(vkGetQueryPoolResults); // OE345b
 VKFUNC_DEVICE(vkCmdBeginQuery);
 VKFUNC_DEVICE(vkCmdEndQuery);
 VKFUNC_DEVICE(vkCmdCopyQueryPoolResults);

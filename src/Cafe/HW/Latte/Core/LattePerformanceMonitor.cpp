@@ -72,15 +72,17 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	double sp = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[3]) / 1000.0;
 	double sd = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[4]) / 1000.0;
 	double sq = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[5]) / 1000.0;
+	double gpuMs = performanceMonitor.gpuExecuteNsAccum / 1e6; // OE345b
 	double sh_ = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[6]) / 1000.0;
 	double su_ = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[7]) / 1000.0;
-	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f\n",
-		tbuf, fps, dcFrame, rlps, tlps, shdBindsPerFrame, performanceMonitor.dcFirstCount, performanceMonitor.dcContinuedCount, su, si, sb, sp, sd, sq, sh_, su_);
+	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f gpu=%.2f\n",
+		tbuf, fps, dcFrame, rlps, tlps, shdBindsPerFrame, performanceMonitor.dcFirstCount, performanceMonitor.dcContinuedCount, su, si, sb, sp, sd, sq, sh_, su_, gpuMs);
 	fflush(f);
 	performanceMonitor.dcFirstCount = 0;
 	performanceMonitor.dcContinuedCount = 0;
 	for (int i = 0; i < 8; i++)
 		performanceMonitor.dcSubStageNs[i] = 0;
+	performanceMonitor.gpuExecuteNsAccum = 0;
 }
 
 void LattePerformanceMonitor_frameEnd()

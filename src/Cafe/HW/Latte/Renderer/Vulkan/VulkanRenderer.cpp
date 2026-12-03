@@ -392,6 +392,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	cemuLog_log(LogType::Force, fmt::format("VulkanLimits: UBAlignment {0} nonCoherentAtomSize {1}", prop2.properties.limits.minUniformBufferOffsetAlignment, prop2.properties.limits.nonCoherentAtomSize));
 	// calculate used limits
 	m_featureControl.limits.calcUniformBufferAlignmentM1 = std::max(m_featureControl.limits.minUniformBufferOffsetAlignment, m_featureControl.limits.nonCoherentAtomSize) - 1;
+	m_gpuTsPeriodNs = (double)prop2.properties.limits.timestampPeriod; // OE345b
 }
 
 #if BOOST_OS_LINUX
@@ -1794,6 +1795,18 @@ void VulkanRenderer::CreateCommandBuffers()
 		cemuLog_log(LogType::Force, "Failed to allocate command buffers: {}", result);
 		throw std::runtime_error(fmt::format("Failed to allocate command buffers: {}", result));
 	}
+	// OE345b: timestamp query pool for GPU execution time
+	{
+		VkQueryPoolCreateInfo tsInfo{};
+		tsInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+		tsInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+		tsInfo.queryCount = (uint32_t)m_commandBuffers.size() * 2;
+		if (vkCreateQueryPool(m_logicalDevice, &tsInfo, nullptr, &m_gpuTsQueryPool) != VK_SUCCESS)
+		{
+			cemuLog_log(LogType::Force, "Failed to create GPU timestamp query pool (GPU time stats disabled)");
+			m_gpuTsQueryPool = VK_NULL_HANDLE;
+		}
+	}
 
 	for (auto& semItr : m_commandBufferSemaphores)
 	{
@@ -2236,6 +2249,11 @@ void VulkanRenderer::InitFirstCommandBuffer()
 	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	vkBeginCommandBuffer(m_state.currentCommandBuffer, &beginInfo);
 
+	if (m_gpuTsQueryPool) // OE345b
+	{
+		vkCmdResetQueryPool(m_state.currentCommandBuffer, m_gpuTsQueryPool, m_commandBufferIndex * 2, 2);
+		vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, m_gpuTsQueryPool, m_commandBufferIndex * 2);
+	}
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
 	vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &m_state.currentScissorRect);
 
@@ -2250,6 +2268,16 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 		VkResult fenceStatus = vkGetFenceStatus(m_logicalDevice, m_cmdBufferFences[m_commandBufferSyncIndex]);
 		if (fenceStatus == VK_SUCCESS)
 		{
+			// OE345b: accumulate GPU execution time of this command buffer
+			if (m_gpuTsQueryPool)
+			{
+				uint64 ts[2] = { 0, 0 };
+				if (vkGetQueryPoolResults(m_logicalDevice, m_gpuTsQueryPool, m_commandBufferSyncIndex * 2, 2,
+					sizeof(ts), ts, sizeof(uint64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] > ts[0])
+				{
+					performanceMonitor.gpuExecuteNsAccum += (ts[1] - ts[0]) * (uint64)(m_gpuTsPeriodNs + 0.5);
+				}
+			}
 			ProcessDestructionQueue();
 			m_uniformVarBufferReadIndex = m_cmdBufferUniformRingbufIndices[m_commandBufferSyncIndex];
 			m_commandBufferSyncIndex = (m_commandBufferSyncIndex + 1) % m_commandBuffers.size();
@@ -2293,6 +2321,9 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	draw_endRenderPass();
 
 	occlusionQuery_notifyEndCommandBuffer();
+
+	if (m_gpuTsQueryPool) // OE345b
+		vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, m_gpuTsQueryPool, m_commandBufferIndex * 2 + 1);
 
 	vkEndCommandBuffer(m_state.currentCommandBuffer);
 
@@ -2399,6 +2430,11 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	vkBeginCommandBuffer(m_state.currentCommandBuffer, &beginInfo);
 
+	if (m_gpuTsQueryPool) // OE345b
+	{
+		vkCmdResetQueryPool(m_state.currentCommandBuffer, m_gpuTsQueryPool, m_commandBufferIndex * 2, 2);
+		vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, m_gpuTsQueryPool, m_commandBufferIndex * 2);
+	}
 	// make sure some states are set for this command buffer
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
 	vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &m_state.currentScissorRect);
