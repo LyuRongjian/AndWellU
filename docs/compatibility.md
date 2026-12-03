@@ -12,7 +12,6 @@
 | 游戏 | Title ID | 状态 | 最近验收版本 | 备注 |
 |---|---|---|---|---|
 | The Binding of Isaac: Rebirth | 00050000101C9B00 | ✅ 可玩 | OE329 | 渲染修复(OE327)+JIT崩溃修复(OE328)后全流程可玩；OE329 清理版回归通过 |
-1. **Unepic background.idb 读 0 字节**：日志记录 FSRead 返回 0，游戏仍可正常进行；持续观察
 | Cloudberry Kingdom | — | ❌ 崩溃 | — | 夜间测试崩溃未定位，需复现抓证据 |
 | 其他 eShop 小游戏 | — | ⚪ 未复测 | — | OE160 时代批量测过，基线后未回归 |
 

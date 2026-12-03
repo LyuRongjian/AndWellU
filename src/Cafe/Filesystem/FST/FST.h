@@ -51,6 +51,12 @@ public:
 
 	bool OpenFile(std::string_view path, FSTFileHandle& fileHandleOut, bool openOnlyFiles = false);
 
+	// diagnostic: raw fields of a file entry
+	uint32 GetFileRawSize(const FSTFileHandle& fileHandle) const;
+	uint64 GetFileRawOffset(const FSTFileHandle& fileHandle) const;
+	uint32 GetFileRawClusterIndex(const FSTFileHandle& fileHandle) const;
+	const char* GetFileClusterHashModeName(const FSTFileHandle& fileHandle) const;
+
 	// file and directory functions
 	bool IsDirectory(const FSTFileHandle& fileHandle) const;
 	bool IsFile(const FSTFileHandle& fileHandle) const;

@@ -807,6 +807,37 @@ uint32 FSTVolume::GetFileSize(const FSTFileHandle& fileHandle) const
 	return m_entries[fileHandle.m_fstIndex].fileInfo.fileSize;
 }
 
+uint32 FSTVolume::GetFileRawSize(const FSTFileHandle& fileHandle) const
+{
+	return m_entries[fileHandle.m_fstIndex].fileInfo.fileSize;
+}
+
+uint64 FSTVolume::GetFileRawOffset(const FSTFileHandle& fileHandle) const
+{
+	return m_entries[fileHandle.m_fstIndex].fileInfo.fileOffset;
+}
+
+uint32 FSTVolume::GetFileRawClusterIndex(const FSTFileHandle& fileHandle) const
+{
+	return m_entries[fileHandle.m_fstIndex].fileInfo.clusterIndex;
+}
+
+const char* FSTVolume::GetFileClusterHashModeName(const FSTFileHandle& fileHandle) const
+{
+	auto& cluster = m_cluster[m_entries[fileHandle.m_fstIndex].fileInfo.clusterIndex];
+	switch (cluster.hashMode)
+	{
+	case ClusterHashMode::RAW:
+		return "RAW";
+	case ClusterHashMode::RAW_STREAM:
+		return "RAW_STREAM";
+	case ClusterHashMode::HASH_INTERLEAVED:
+		return "HASH_INTERLEAVED";
+	default:
+		return "?";
+	}
+}
+
 uint32 FSTVolume::ReadFile(FSTFileHandle& fileHandle, uint32 offset, uint32 size, void* dataOut)
 {
 	FSTEntry& entry = m_entries[fileHandle.m_fstIndex];
