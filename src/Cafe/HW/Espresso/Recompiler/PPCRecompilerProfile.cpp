@@ -70,8 +70,12 @@ extern "C" void PPCRecompilerProfile_SampleBranchTarget(uint32 targetAddr)
 }
 
 static std::atomic<uint32> s_attemptEnterSampleCnt{0};
+// OE335b: attemptEnter samples keyed by (callerPath<<32)|targetAddr, guarded by s_profMutex
+static std::unordered_map<uint64, uint64> s_attemptEnterSamples;
+static std::unordered_map<uint64, uint64> s_attemptEnterCallerSamples; // OE335c: (path<<32)|callerIP
+static std::atomic<uint64> s_attemptEnterPathTotals[4] = {};
 
-void PPCRecompilerProfile_OnAttemptEnter(uint32 enterAddress)
+void PPCRecompilerProfile_OnAttemptEnter(uint32 enterAddress, uint32 callerIP, uint32 callerPath)
 {
 	// count only - dumping happens on the dedicated dump thread
 	s_attemptEnterCount.fetch_add(1, std::memory_order_relaxed);
@@ -80,7 +84,14 @@ void PPCRecompilerProfile_OnAttemptEnter(uint32 enterAddress)
 	// profBranchCount stays 0 and the macro-based sampler sees nothing. attemptEnter
 	// (uncompiled target -> interpreter) is the dominant JIT-miss metric for these games.
 	if ((s_attemptEnterSampleCnt.fetch_add(1, std::memory_order_relaxed) & 0xFF) == 0)
-		PPCRecompilerProfile_SampleBranchTarget(enterAddress);
+	{
+		uint32 p = callerPath < 4 ? callerPath : 0;
+		s_attemptEnterPathTotals[p].fetch_add(1, std::memory_order_relaxed);
+		std::lock_guard<std::mutex> lock(s_profMutex);
+		s_attemptEnterSamples[((uint64)p << 32) | enterAddress] += 1;
+		if (p != 0) // OE335c: interpreter paths - histogram the code actually running in the interpreter
+			s_attemptEnterCallerSamples[((uint64)p << 32) | callerIP] += 1;
+	}
 }
 
 void PPCRecompilerProfile_OnBlockCompiled(uint32 addr, uint32 ppcSizeBytes)
@@ -143,6 +154,24 @@ static void ProfileDumpToFile(bool isFinal)
 	out << "\n";
 	snprintf(buf, sizeof(buf), "sampledBranchTargets: totalSamples=%llu distinct=%llu\n", (unsigned long long)totalSamples, (unsigned long long)sorted.size());
 	out << buf;
+	// OE335f: runtime jump-table state of the audio-region hot addresses
+	if (ppcRecompilerInstanceData)
+	{
+		static const uint32 probeAddrs[] = { 0x0281cb18, 0x0281cb1c, 0x0281bf50, 0x0281b0f4, 0x0281adf0, 0x0281cb98, 0x0281b218,
+			0x0281cb04, 0x0281cb08, 0x0281cb0c, 0x0281cb10, 0x0281cb14, 0x0281cb20, 0x0281cb24, 0x0281cb28, 0x0281cb2c, 0x0281cb30, 0x0281cb4c,
+			0x0281caf8, 0x0281cafc, 0x0281cb00, 0x0281cb50 };
+		for (uint32 a : probeAddrs)
+		{
+			auto v = ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[a / 4];
+			const char* state = "COMPILED";
+			if (v == PPCRecompiler_leaveRecompilerCode_unvisited)
+				state = "UNVISITED";
+			else if (v == PPCRecompiler_leaveRecompilerCode_visited)
+				state = "VISITED";
+			snprintf(buf, sizeof(buf), "OE335f table[0x%08x] = %s\n", a, state);
+			out << buf;
+		}
+	}
 	out << "top100 branch targets:\n";
 	size_t n = std::min<size_t>(sorted.size(), 100);
 	for (size_t i = 0; i < n; i++)
@@ -150,6 +179,59 @@ static void ProfileDumpToFile(bool isFinal)
 		double pct = totalSamples > 0 ? 100.0 * (double)sorted[i].second / (double)totalSamples : 0.0;
 		snprintf(buf, sizeof(buf), "  0x%08x: %llu (%.3f%%)\n", sorted[i].first, (unsigned long long)sorted[i].second, pct);
 		out << buf;
+	}
+	// OE335b: attemptEnter samples grouped by caller path
+	static const char* pathNames[4] = { "scheduler", "interp-bl", "interp-bclr", "interp-bctr" };
+	for (int p = 0; p < 4; p++)
+	{
+		std::vector<std::pair<uint32, uint64>> psorted;
+		{
+			std::lock_guard<std::mutex> lock(s_profMutex);
+			for (auto& it : s_attemptEnterSamples)
+			{
+				if ((uint32)(it.first >> 32) == (uint32)p)
+					psorted.emplace_back((uint32)it.first, it.second);
+			}
+		}
+		std::sort(psorted.begin(), psorted.end(), [](const std::pair<uint32, uint64>& a, const std::pair<uint32, uint64>& b) { return a.second > b.second; });
+		uint64 ptotal = s_attemptEnterPathTotals[p].load(std::memory_order_relaxed);
+		snprintf(buf, sizeof(buf), "attemptEnterSamples path=%s: total=%llu distinct=%llu\n", pathNames[p], (unsigned long long)ptotal, (unsigned long long)psorted.size());
+		out << buf;
+		out << "top30 targets:\n";
+		size_t pn = std::min<size_t>(psorted.size(), 30);
+		for (size_t i = 0; i < pn; i++)
+		{
+			double pct = ptotal > 0 ? 100.0 * (double)psorted[i].second / (double)ptotal : 0.0;
+			snprintf(buf, sizeof(buf), "  0x%08x: %llu (%.3f%%)\n", psorted[i].first, (unsigned long long)psorted[i].second, pct);
+			out << buf;
+		}
+	}
+	// OE335c: caller-IP histogram for interpreter paths (which code runs in the interpreter)
+	for (int p = 1; p < 4; p++)
+	{
+		std::vector<std::pair<uint32, uint64>> psorted;
+		{
+			std::lock_guard<std::mutex> lock(s_profMutex);
+			for (auto& it : s_attemptEnterCallerSamples)
+			{
+				if ((uint32)(it.first >> 32) == (uint32)p)
+					psorted.emplace_back((uint32)it.first, it.second);
+			}
+		}
+		std::sort(psorted.begin(), psorted.end(), [](const std::pair<uint32, uint64>& a, const std::pair<uint32, uint64>& b) { return a.second > b.second; });
+		uint64 ptotal = 0;
+		for (auto& it : psorted)
+			ptotal += it.second;
+		snprintf(buf, sizeof(buf), "attemptEnterCallers path=%s: total=%llu distinct=%llu\n", pathNames[p], (unsigned long long)ptotal, (unsigned long long)psorted.size());
+		out << buf;
+		out << "top30 caller IPs (code running in interpreter):\n";
+		size_t pn = std::min<size_t>(psorted.size(), 30);
+		for (size_t i = 0; i < pn; i++)
+		{
+			double pct = ptotal > 0 ? 100.0 * (double)psorted[i].second / (double)ptotal : 0.0;
+			snprintf(buf, sizeof(buf), "  0x%08x: %llu (%.3f%%)\n", psorted[i].first, (unsigned long long)psorted[i].second, pct);
+			out << buf;
+		}
 	}
 	out << "===== end =====\n";
 }

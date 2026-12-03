@@ -104,7 +104,6 @@ void PPCRecompiler_visitAddressNoBlock(uint32 enterAddress)
 	// add to recompilation queue and flag as visited
 	s_ppcRecompilerState.targetQueue.emplace(enterAddress);
 	ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[enterAddress / 4] = PPCRecompiler_leaveRecompilerCode_visited;
-
 	s_ppcRecompilerState.recompilerSpinlock.unlock();
 }
 
@@ -137,10 +136,11 @@ void PPCRecompiler_enter(PPCInterpreter_t* hCPU, PPCREC_JUMP_ENTRY funcPtr)
 	PPCRecompiler_enterRecompilerCode((uint64)funcPtr, (uint64)hCPU);
 #endif
 	// after leaving recompiler prematurely attempt to recompile the code at the new location
-	if (hCPU->remainingCycles > 0)
-	{
-		PPCRecompiler_visitAddressNoBlock(hCPU->instructionPointer);
-	}
+	// OE336: dropped the remainingCycles>0 condition. When a JIT block exits because the quantum is
+	// exhausted, the exit IP is exactly the region the interpreter will grind on next; skipping the
+	// visit here left WWHD's audio mixing loops permanently uncompiled (OE335 root cause). The visit
+	// itself is cheap (lock-free unvisited check first).
+	PPCRecompiler_visitAddressNoBlock(hCPU->instructionPointer);
 }
 
 void PPCRecompiler_attemptEnterWithoutRecompile(PPCInterpreter_t* hCPU, uint32 enterAddress)
@@ -149,14 +149,21 @@ void PPCRecompiler_attemptEnterWithoutRecompile(PPCInterpreter_t* hCPU, uint32 e
 	if (s_ppcRecompilerState.recompilerEnableCount <= 0)
 		return;
 	auto funcPtr = ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[enterAddress / 4];
-	if (funcPtr != PPCRecompiler_leaveRecompilerCode_unvisited && funcPtr != PPCRecompiler_leaveRecompilerCode_visited)
+	if (funcPtr == PPCRecompiler_leaveRecompilerCode_unvisited)
+	{
+		// OE336: quantum-start scheduling never triggers compilation by itself. Queue the address so
+		// interpreter-heavy regions (e.g. WWHD audio mixing loops) eventually get recompiled; until
+		// then they round-trip through PPCRecompiler_enter/leave on every call into compiled code.
+		PPCRecompiler_visitAddressNoBlock(enterAddress);
+	}
+	else if (funcPtr != PPCRecompiler_leaveRecompilerCode_visited)
 	{
 		cemu_assert_debug(ppcRecompilerInstanceData != nullptr);
 		PPCRecompiler_enter(hCPU, funcPtr);
 	}
 }
 
-void PPCRecompiler_attemptEnter(PPCInterpreter_t* hCPU, uint32 enterAddress)
+void PPCRecompiler_attemptEnter(PPCInterpreter_t* hCPU, uint32 enterAddress, uint32 callerIP, uint32 callerPath)
 {
 	cemu_assert_debug(hCPU->instructionPointer == enterAddress);
 	if (s_ppcRecompilerState.recompilerEnableCount <= 0)
@@ -171,7 +178,7 @@ void PPCRecompiler_attemptEnter(PPCInterpreter_t* hCPU, uint32 enterAddress)
 	else if (funcPtr != PPCRecompiler_leaveRecompilerCode_visited)
 	{
 		// enter
-		PPCRecompilerProfile_OnAttemptEnter(enterAddress);
+		PPCRecompilerProfile_OnAttemptEnter(enterAddress, callerIP, callerPath);
 		cemu_assert_debug(ppcRecompilerInstanceData != nullptr);
 		PPCRecompiler_enter(hCPU, funcPtr);
 	}
@@ -453,7 +460,13 @@ void PPCRecompiler_recompileAtAddress(uint32 address)
 	std::vector<std::pair<MPTR, uint32>> functionEntryPoints;
 	PPCRecFunction_t* func = PPCRecompiler_recompileFunction(range, entryAddresses, functionEntryPoints, funcBoundaries);
 	if (!func)
+	{
+		// OE335: rate-limited failure log to find why hot code stays in interpreter
+		static std::set<uint32> s_failedAddresses; // worker thread only (FORCE_SYNCHRONOUS disabled on WellYou)
+		if (s_failedAddresses.insert(address).second)
+			cemuLog_log(LogType::Force, "[Recompiler] OE335 recompile failed at 0x{:08x}", address);
 		return; // recompilation failed
+	}
 	PPCRecompiler_makeRecompiledFunctionActive(address, range, func, functionEntryPoints);
 }
 

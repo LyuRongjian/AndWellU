@@ -1771,6 +1771,9 @@ void AArch64GenContext_t::enterRecompilerCode()
 	mov(MEM_BASE_REG, (uint64)memory_base);
 
 	// branch to recFunc
+	blr(x0); // OE336b: restore JIT dispatch. The OE333 patch dropped this instruction, so
+	         // PPCRecompiler_enter saved+restored C regs and returned without ever entering
+	         // a compiled block - every game silently ran interpreter-only since OE333.
 	// OE333: recovery sequence entry point. The leave trampoline BRs here (x86 backend
 	// does the same via recompilerExit1). Also serves as the path when a block returns.
 	s_enterRecoveryOffset = getSize();

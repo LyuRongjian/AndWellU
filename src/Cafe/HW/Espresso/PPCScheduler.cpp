@@ -80,7 +80,7 @@ PPCInterpreter_t* PPCCore_executeCallbackInternal(uint32 functionMPTR)
 		if (hCPU->remainingCycles > 0)
 		{
 			// try to enter recompiler immediately
-			PPCRecompiler_attemptEnter(hCPU, hCPU->instructionPointer);
+			PPCRecompiler_attemptEnter(hCPU, hCPU->instructionPointer, hCPU->instructionPointer, 0);
 			// execute any remaining instructions in interpreter
 			while ((--hCPU->remainingCycles) >= 0)
 			{

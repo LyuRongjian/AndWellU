@@ -88,6 +88,9 @@ private:
 	bool processInstruction(PPCRange_t* range, MPTR address)
 	{
 		// parse instructions
+		// OE336c: guard against unmapped memory (scan can walk past mapped ranges via bad bl targets)
+		if (!memory_isAddressRangeAccessible(address, 4))
+			return false;
 		uint32 opcode = memory_readU32(address);
 		switch (Espresso::GetPrimaryOpcode(opcode))
 		{

@@ -305,6 +305,9 @@ IMLReg _GetRegTemporaryS8(ppcImlGenContext_t* ppcImlGenContext, uint32 index)
 
 bool PPCRecompiler_canInlineFunction(MPTR functionPtr, sint32* functionInstructionCount)
 {
+	// OE336c: probe target before fetching - bl operands can point into unmapped guest memory
+	if (!memory_isAddressRangeAccessible(functionPtr, 6 * 4))
+		return false;
 	for (sint32 i = 0; i < 6; i++)
 	{
 		uint32 opcode = memory_readU32(functionPtr + i * 4);
@@ -2932,6 +2935,9 @@ void PPCRecompiler_DetermineBasicBlockRange(std::vector<PPCBasicBlockInfo>& basi
 	while (currentAddr <= ppcEnd)
 	{
 		curBlockInfo->lastAddress = currentAddr;
+		// OE336c: stop scanning at unmapped memory instead of faulting
+		if (!memory_isAddressRangeAccessible(currentAddr, 4))
+			break;
 		uint32 opcode = memory_readU32(currentAddr);
 		bool nextInstIsEnterable = false;
 		bool hasBranchTarget = false;

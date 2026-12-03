@@ -161,10 +161,11 @@ void PPCInterpreter_BX(PPCInterpreter_t* hCPU, uint32 Opcode)
 	if (Opcode & PPC_OPC_LK) 
 	{
 		// update LR and IP
-		hCPU->spr.LR = (unsigned int)hCPU->instructionPointer + 4;
+		uint32 callerIP = hCPU->instructionPointer; // OE335b
+		hCPU->spr.LR = (unsigned int)callerIP + 4;
 		hCPU->instructionPointer = li;
 		PPCInterpreter_jumpToInstruction(hCPU, li);
-		PPCRecompiler_attemptEnter(hCPU, li);
+		PPCRecompiler_attemptEnter(hCPU, li, callerIP, 1);
 		return;
 	}
 	PPCInterpreter_jumpToInstruction(hCPU, li);
@@ -225,8 +226,9 @@ void PPCInterpreter_BCLRX(PPCInterpreter_t* hCPU, uint32 Opcode)
 		{
 			hCPU->spr.LR = (unsigned int)hCPU->instructionPointer + 4;
 		}
+		uint32 callerIP = hCPU->instructionPointer; // OE335b
 		PPCInterpreter_jumpToInstruction(hCPU, BD);
-		PPCRecompiler_attemptEnter(hCPU, BD);
+		PPCRecompiler_attemptEnter(hCPU, BD, callerIP, 2);
 		return;
 	}
 	else
@@ -247,16 +249,17 @@ void PPCInterpreter_BCCTR(PPCInterpreter_t* hCPU, uint32 Opcode)
 	bool cr = ppc_getCRBit(hCPU, BI) != 0;
 	if ((BO & 16) || (!(cr ^ bo8)))
 	{
+		uint32 callerIP = hCPU->instructionPointer; // OE335b
 		if (Opcode & PPC_OPC_LK)
 		{
-			hCPU->spr.LR = (unsigned int)hCPU->instructionPointer + 4;
+			hCPU->spr.LR = (unsigned int)callerIP + 4;
 			hCPU->instructionPointer = (unsigned int)(hCPU->spr.CTR & 0xfffffffc);
 		}
 		else
 		{
 			hCPU->instructionPointer = (unsigned int)(hCPU->spr.CTR & 0xfffffffc);
 		}
-		PPCRecompiler_attemptEnter(hCPU, hCPU->instructionPointer);
+		PPCRecompiler_attemptEnter(hCPU, hCPU->instructionPointer, callerIP, 3);
 	}
 	else
 	{

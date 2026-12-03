@@ -6,7 +6,7 @@
 
 void PPCRecompilerProfile_InitInstanceData(void* inst);
 extern "C" void PPCRecompilerProfile_SampleBranchTarget(uint32 targetAddr);
-void PPCRecompilerProfile_OnAttemptEnter(uint32 enterAddress);
+void PPCRecompilerProfile_OnAttemptEnter(uint32 enterAddress, uint32 callerIP, uint32 callerPath);
 void PPCRecompilerProfile_OnBlockCompiled(uint32 addr, uint32 ppcSizeBytes);
 void PPCRecompilerProfile_ShutdownDump();
 extern "C" void PPCRecompilerProfile_SampleThunk();
