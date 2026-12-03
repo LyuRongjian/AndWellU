@@ -1,8 +1,74 @@
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
 #include "WindowSystem.h"
+#include "config/ActiveSettings.h"
+#include "Cemu/Logging/CemuLogging.h"
+#include <cstdio>
+#include <chrono>
+#include <ctime>
 
 performanceMonitor_t performanceMonitor{};
+
+// OE344: per-frame FPS trace - persist per-frame timing breakdown to
+// fps_trace.txt (same dir as log.txt) to diagnose startup stutter.
+// [F] lines: one per frame; [S] lines: one-per-second aggregate.
+static void FPSTrace_GetWallclock(char* buf, size_t bufSize)
+{
+	auto now = std::chrono::system_clock::now();
+	std::time_t tt = std::chrono::system_clock::to_time_t(now);
+	auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
+	std::tm tmv{};
+	localtime_r(&tt, &tmv);
+	snprintf(buf, bufSize, "%02d:%02d:%02d.%03d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (int)ms);
+}
+
+static FILE* FPSTrace_Open()
+{
+	static FILE* s_file = nullptr;
+	static bool s_failed = false;
+	if (s_file)
+		return s_file;
+	if (s_failed)
+		return nullptr;
+	auto path = ActiveSettings::GetUserDataPath("fps_trace.txt");
+	s_file = fopen(path.string().c_str(), "w"); // per-run file, overwrite
+	if (!s_file)
+	{
+		s_failed = true;
+		cemuLog_log(LogType::Force, "[FPSTrace] open FAILED path={}", path.string());
+	}
+	return s_file;
+}
+
+static void FPSTrace_RecordFrame()
+{
+	FILE* f = FPSTrace_Open();
+	if (!f)
+		return;
+	static uint64 s_frameId = 0;
+	char tbuf[32];
+	FPSTrace_GetWallclock(tbuf, sizeof(tbuf));
+	double ftMs = PPCTimer_tscToMicroseconds(performanceMonitor.gpuTime_frameTime.getPreviousFrameValue()) / 1000.0;
+	double idleMs = PPCTimer_tscToMicroseconds(performanceMonitor.gpuTime_idleTime.getPreviousFrameValue()) / 1000.0;
+	double fenceMs = PPCTimer_tscToMicroseconds(performanceMonitor.gpuTime_fenceTime.getPreviousFrameValue()) / 1000.0;
+	double shdMs = PPCTimer_tscToMicroseconds(performanceMonitor.gpuTime_shaderCreate.getPreviousFrameValue()) / 1000.0;
+	double asyncMs = PPCTimer_tscToMicroseconds(performanceMonitor.gpuTime_waitForAsync.getPreviousFrameValue()) / 1000.0;
+	fprintf(f, "[F] %s frame=%llu ft=%.2f idle=%.2f fence=%.2f shd=%.2f async=%.2f\n",
+		tbuf, (unsigned long long)s_frameId++, ftMs, idleMs, fenceMs, shdMs, asyncMs);
+	fflush(f);
+}
+
+static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint32 tlps, uint32 shdBindsPerFrame)
+{
+	FILE* f = FPSTrace_Open();
+	if (!f)
+		return;
+	char tbuf[32];
+	FPSTrace_GetWallclock(tbuf, sizeof(tbuf));
+	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u\n",
+		tbuf, fps, dcFrame, rlps, tlps, shdBindsPerFrame);
+	fflush(f);
+}
 
 void LattePerformanceMonitor_frameEnd()
 {
@@ -19,6 +85,8 @@ void LattePerformanceMonitor_frameEnd()
 	performanceMonitor.gpuTime_dcStageMRT.frameFinished();
 	performanceMonitor.gpuTime_dcStageDrawcallAPI.frameFinished();
 	performanceMonitor.gpuTime_waitForAsync.frameFinished();
+
+	FPSTrace_RecordFrame();
 
 	uint32 elapsedTime = GetTickCount() - performanceMonitor.cycle[performanceMonitor.cycleIndex].lastUpdate;
 	if (elapsedTime >= 1000)
@@ -82,6 +150,7 @@ void LattePerformanceMonitor_frameEnd()
 		uint32 tlps = (uint32)((uint64)threadLeaveCount * 1000ULL / (uint64)totalElapsedTime);
 		// set stats
 		performanceMonitor.stats.indexDataUploadPerFrame = indexDataUploadPerFrame;
+		FPSTrace_RecordSecond(fps, drawCallCounter / elapsedFrames, rlps, tlps, shaderBindsPerFrame);
 		// next counter cycle
 		sint32 nextCycleIndex = (performanceMonitor.cycleIndex + 1) % PERFORMANCE_MONITOR_TRACK_CYCLES;
 		performanceMonitor.cycle[nextCycleIndex].drawCallCounter = 0;
