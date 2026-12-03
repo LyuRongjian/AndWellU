@@ -6,6 +6,8 @@
 #include <execinfo.h>
 #else
 #include <unwind.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <stdio.h>
 #endif
 #include <string.h>
@@ -32,10 +34,73 @@ static void AndroidPrintBacktrace() {
     uintptr_t buffer[128];
     AndroidBacktraceState state{buffer, buffer + 128};
     _Unwind_Backtrace(AndroidBacktraceCallback, &state);
+    // snapshot /proc/self/maps once with raw syscalls (async-signal-safe)
+    static char s_mapsBuf[524288];
+    ssize_t mapsLen = 0;
+    {
+        int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY, 0);
+        if (fd >= 0)
+        {
+            while (mapsLen < (ssize_t)sizeof(s_mapsBuf) - 1)
+            {
+                ssize_t r = syscall(SYS_read, fd, s_mapsBuf + mapsLen, sizeof(s_mapsBuf) - 1 - mapsLen);
+                if (r <= 0) break;
+                mapsLen += r;
+            }
+            syscall(SYS_close, fd);
+            s_mapsBuf[mapsLen] = 0;
+        }
+    }
     for (uintptr_t* p = buffer; p < state.current; ++p)
     {
-        fprintf(stderr, "#%03zu %p\n", (size_t)(p - buffer), (void*)*p);
-        CrashLog_WriteLine(fmt::format("#{:03} {:p}", (size_t)(p - buffer), (void*)*p));
+        size_t __idx = (size_t)(p - buffer);
+        const char* modName = "?";
+        unsigned long modOff = 0;
+        if (__idx >= 2)
+        {
+            // parse maps lines manually: <start>-<end> ... <path>
+            uintptr_t __addr = *p;
+            char* __line = s_mapsBuf;
+            while (__line && *__line)
+            {
+                char* __eol = strchr(__line, 0x0a);
+                if (__eol) *__eol = 0;
+                char* __dash = strchr(__line, 0x2d);
+                if (__dash)
+                {
+                    *__dash = 0;
+                    uintptr_t __start = 0;
+                    for (char* __s = __line; *__s; ++__s)
+                    {
+                        char __c = *__s;
+                        __start = __start * 16 + (unsigned)(__c <= 0x39 ? __c - 0x30 : (__c | 0x20) - 0x61 + 10);
+                    }
+                    const char* __rest = __dash + 1;
+                    uintptr_t __end = 0;
+                    for (const char* __s = __rest; *__s >= 0x30; ++__s)
+                    {
+                        char __c = *__s;
+                        if (__c == 0x20) break;
+                        __end = __end * 16 + (unsigned)(__c <= 0x39 ? __c - 0x30 : (__c | 0x20) - 0x61 + 10);
+                    }
+                    if (__addr >= __start && __addr < __end)
+                    {
+                        const char* __lastSpace = strrchr(__rest, 0x20);
+                        const char* __path = __lastSpace ? __lastSpace + 1 : nullptr;
+                        if (__path && *__path == 0x2f)
+                        {
+                            const char* __slash = strrchr(__path, 0x2f);
+                            modName = __slash + 1;
+                            modOff = (unsigned long)(__addr - __start);
+                        }
+                        break;
+                    }
+                }
+                __line = __eol ? __eol + 1 : nullptr;
+            }
+        }
+    fprintf(stderr, "#%03zu %p %s+0x%lx\n", __idx, (void*)*p, modName, modOff);
+        CrashLog_WriteLine(fmt::format("#{:03} {:p} {}+0x{:x}", __idx, (void*)*p, modName, modOff));
     }
 }
 #endif

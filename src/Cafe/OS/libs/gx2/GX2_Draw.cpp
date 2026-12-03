@@ -25,25 +25,6 @@ namespace GX2
 		// OE320: count only bufferIndex==0 calls and raise the cap from 60000 to 600000 -
 		// the old cap was exhausted during menu load, hiding all in-room setups (the compose
 		// vertex arena setups happen exactly there).
-		static std::atomic<uint32> s_wyAttribLogCount{0};
-		bool wyLogAttrib = (bufferIndex == 0) && (s_wyAttribLogCount.fetch_add(1) < 600000);
-		if (wyLogAttrib)
-		{
-			cemuLog_log(LogType::Force, "WellYouAttrib: idx={} size={} stride={} va={:08x} pa={:08x}", bufferIndex, sizeInBytes, stride, memory_getVirtualOffsetFromPointer(data), physicalAddress);
-			// WellYou: dump first 32 bytes so we can compare RAM content at setup vs at draw time
-			if (sizeInBytes >= 32)
-			{
-				const uint8be* p = (const uint8be*)data;
-				std::string hex;
-				char buf[8];
-				for (uint32 i = 0; i < 32; i++)
-				{
-					snprintf(buf, sizeof(buf), "%s%02x", i ? " " : "", (uint32)p[i]);
-					hex += buf;
-				}
-				cemuLog_log(LogType::Force, "WellYouAttribMem: {}", hex);
-			}
-		}
 		// write PM4 command
 		gx2WriteGather_submit(
 			pm4HeaderType3(IT_SET_RESOURCE, 8),

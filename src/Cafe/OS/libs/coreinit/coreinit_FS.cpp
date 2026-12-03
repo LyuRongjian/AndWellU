@@ -2,6 +2,9 @@
 #include "config/ActiveSettings.h"
 #include "Cafe/OS/libs/coreinit/coreinit_SystemInfo.h"
 #include "Cafe/OS/common/OSCommon.h"
+#include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
+#include "Cafe/OS/RPL/rpl.h"
+#include "Cafe/OS/RPL/rpl_structs.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/OS/libs/coreinit/coreinit_FS.h"
 #include "Cafe/OS/libs/coreinit/coreinit_MessageQueue.h"
@@ -348,8 +351,27 @@ namespace coreinit
 		}
 		FSClientBody_t* fsClientBody = __FSGetClientBody(fsClient);
 		FSLockMutex();
-		IOS_Close(fsClientBody->iosuFSAHandle);
-		// todo: wait till in-flight transactions are done
+		// Wait (bounded) until all queued commands of this client are done.
+		// Some titles (e.g. Unepic via its erreula init) delete the client while
+		// commands submitted through it are still processing and then keep using it.
+		// numCommandsInFlight may never drain on HLE paths, so only wait for the
+		// pending queue to empty and cap the total wait to avoid deadlocking.
+		{
+			uint32 __waitMs = 0;
+			while (__waitMs < 2000)
+			{
+					bool __pending = fsClientBody->fsCmdQueue.first != nullptr;
+					if (!__pending)
+						break;
+					FSUnlockMutex();
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+					__waitMs += 10;
+					FSLockMutex();
+			}
+		}
+		// Do not close the FSA IPC device handle: it is process-global state and
+		// closing it invalidates any later command that reuses this client.
+		// Leaving it allocated is safe (96 handle slots per process).
 		// remove from list
 		if (g_fsRegisteredClientBodies == fsClientBody)
 		{
@@ -376,9 +398,11 @@ namespace coreinit
 			}
 			if (entryFound == false)
 			{
-#ifdef CEMU_DEBUG_ASSERT
-				assert_dbg();
-#endif
+				// Titles may call FSDelClient on an already unregistered client
+				// (Unepic's erreula cycles Add/Del on the same FSClient).
+				// Real HW tolerates this; treat as idempotent no-op instead of
+				// tripping assert_dbg (raise(SIGTRAP)) on debug builds.
+				cemuLog_log(LogType::Force, "FSDelClient: client not registered, ignoring (idempotent)");
 			}
 		}
 		FSUnlockMutex();

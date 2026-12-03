@@ -12,7 +12,7 @@
 | 游戏 | Title ID | 状态 | 最近验收版本 | 备注 |
 |---|---|---|---|---|
 | The Binding of Isaac: Rebirth | 00050000101C9B00 | ✅ 可玩 | OE329 | 渲染修复(OE327)+JIT崩溃修复(OE328)后全流程可玩；OE329 清理版回归通过 |
-| Unepic | — | ❌ 卡死 | — | 调 SAVEGetStat 挂死（存档 HLE），未修 |
+1. **Unepic background.idb 读 0 字节**：日志记录 FSRead 返回 0，游戏仍可正常进行；持续观察
 | Cloudberry Kingdom | — | ❌ 崩溃 | — | 夜间测试崩溃未定位，需复现抓证据 |
 | 其他 eShop 小游戏 | — | ⚪ 未复测 | — | OE160 时代批量测过，基线后未回归 |
 
@@ -62,6 +62,28 @@
   新增 `EmulationViewModel.setOverlayEnabled()` 同时更新内存态 + 写 DataStore
 - 提交：cb5de94f（10 文件 +16/-967）
 - 验收：重启后 overlay 自动显示；Isaac 渲染正常；20 轮 swipe 压测 pid 不变；logcat 零探针日志
+
+### OE330 — Unepic（厕所穿越记）启动链修复：nn_save 并发 + FSDelClient/HLE 生命周期
+- 现象：Unepic 启动后 erreula（swkbd 软件键盘模块）init 阶段概率 SIGABRT（-6）或卡死在 SAVEGetStat
+- 根因（三层）：
+  1. nn_save SAVEGetStat/SAVEGetStatOtherApplication 并发共享同一个 FSCmdBlock，
+     erreula init 并发发起存档查询时命令块被复用导致挂死/数据竞争
+  2. 游戏 PPC 侧（erreula）对同一 FSClient 反复 Add/Del 循环；Cemu 的 FSDelClient
+     直接 IOS_Close 设备 handle（todo: wait till in-flight transactions are done 未实现），
+     Del 后继续使用该 client 的命令派发到已销毁的 resource manager → abort
+  3. 修复 2 后第二次 FSDelClient（client 已注销）踩中 entryFound==false 的 assert_dbg，
+     Android debug 构建 DEBUG_BREAK=raise(SIGTRAP) 经 debuggerd 链最终 SIGABRT
+- 修复：
+  - nn_save：SAVEGetStat 系列改为成员 FSCmdBlock 池（syncBlocks[4] + 原子占用位），并发不再共享
+  - coreinit_FS：FSDelClient 改为有界等待队列清空（≤2s、10ms 步进）+ 不再 IOS_Close（保留
+    handle 供后续复用，96 槽充裕）+ 注销列表照常移除
+  - coreinit_FS：FSDelClient 对未注册 client 幂等处理（记日志替代 assert_dbg），FSAddClient
+    重复注册维持幂等 SUCCESS
+  - ExceptionHandler：Android backtrace 改为 raw-syscall 读 /proc/self/maps 解析模块名+偏移
+    （dladdr 非 async-signal-safe）；stderr 重定向到 files/stderr.txt 便于崩溃取证
+- 提交：（本次）
+- 验收： erreula init 全通，swkbd 命名界面正常弹出渲染，进程长期存活（此前 35~90s 必崩/必卡）；
+  探针全量清理（FS/IPC/iosu_kernel PROBE、PCWatchdog、GX2 顶点属性 dump）后复测通过
 
 ## 已知未决问题
 

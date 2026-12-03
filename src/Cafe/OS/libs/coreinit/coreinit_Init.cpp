@@ -207,7 +207,6 @@ void coreinit_start(PPCInterpreter_t* hCPU)
 	_coreinitTitleEntryPoint = CoreInitEntry(_coreinitInfo->argc, memory_getVirtualOffsetFromPointer(_coreinitInfo->argv));
 	
 	RPLLoader_CallEntrypoints();
-	coreinit::coreinitDebug_StartPCWatchdog();
 
 	// call entry-type callbacks in graphic packs
 	for (const auto gp : GraphicPack2::GetActiveGraphicPacks())

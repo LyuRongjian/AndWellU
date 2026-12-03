@@ -8,6 +8,7 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/OS/libs/coreinit/coreinit_FS.h"
 #include "Cafe/CafeSystem.h"
+#include <mutex>
 #include "Cafe/Filesystem/fsc.h"
 
 
@@ -37,6 +38,12 @@ namespace save
 		coreinit::FSClient_t fsClient;
 		coreinit::FSCmdBlock_t fsCmdBlock;
 		uint32 persistentIdCache[0xC];
+		// per-call command blocks for synchronous wrappers. Unepic (erreula init) calls
+		// SAVEGetStat from multiple threads concurrently; a shared block would be
+		// overwritten while the first command is still in-flight and the first caller
+		// would wait for its completion event forever.
+		coreinit::FSCmdBlock_t syncBlocks[4];
+		std::atomic<uint32> syncBlockInUse{0};
 	}nn_save_t;
 
 	CafeStaticVar<nn_save_t> g_nn_save{s_rplData};
@@ -57,6 +64,30 @@ namespace save
 			return;
 
 		g_nn_save->persistentIdCache[accountSlot] = persistentId;
+	}
+
+	// acquire one of the pooled per-call command blocks, returns nullptr if all are
+	// currently in use (falls back to the game-provided block in that case)
+	coreinit::FSCmdBlock_t* AcquireSyncCmdBlock(uint32& slotOut)
+	{
+		for (uint32 i = 0; i < 4; ++i)
+		{
+			uint32 bit = (1u << i);
+			uint32 prev = g_nn_save->syncBlockInUse.fetch_or(bit);
+			if ((prev & bit) == 0)
+			{
+				slotOut = i;
+				return &g_nn_save->syncBlocks[i];
+			}
+		}
+		slotOut = 0xFFFFFFFF;
+		return nullptr;
+	}
+
+	void ReleaseSyncCmdBlock(uint32 slot)
+	{
+		if (slot != 0xFFFFFFFF)
+			g_nn_save->syncBlockInUse.fetch_and(~(1u << slot));
 	}
 
 	bool GetPersistentIdEx(uint8 accountSlot, uint32* persistentId)
@@ -230,9 +261,12 @@ namespace save
     }
 
 
+	static std::mutex s_saveInitHostMutex;
+
 	SAVEStatus SAVEInit()
 	{
 		const uint64 titleId = CafeSystem::GetForegroundTitleId();
+		std::lock_guard<std::mutex> _initLock(s_saveInitHostMutex);
 
 		if (!g_nn_save->initialized)
 		{
@@ -473,10 +507,19 @@ namespace save
 	SAVEStatus SAVEGetStat(coreinit::FSClient_t* client, coreinit::FSCmdBlock_t* block, uint8 accountSlot, const char* path, FSStat_t* stat, FS_ERROR_MASK errHandling)
 	{
 		StackAllocator<AsyncToSyncWrapper> asyncData;
-		SAVEStatus status = SAVEGetStatAsync(client, block, accountSlot, path, stat, errHandling, asyncData->GetAsyncParams());
+		uint32 slot = 0xFFFFFFFF;
+		coreinit::FSCmdBlock_t* cmdBlock = AcquireSyncCmdBlock(slot);
+		if (!cmdBlock)
+			cmdBlock = block; // pool exhausted, fall back to the game-provided block
+		coreinit::FSInitCmdBlock(cmdBlock);
+		SAVEStatus status = SAVEGetStatAsync(client, cmdBlock, accountSlot, path, stat, errHandling, asyncData->GetAsyncParams());
 		if (status != (FSStatus)FS_RESULT::SUCCESS)
+		{
+			ReleaseSyncCmdBlock(slot);
 			return status;
+		}
 		asyncData->WaitForEvent();
+		ReleaseSyncCmdBlock(slot);
 		return asyncData->GetResult();
 	}
 
@@ -504,10 +547,19 @@ namespace save
 	SAVEStatus SAVEGetStatOtherApplication(coreinit::FSClient_t* client, coreinit::FSCmdBlock_t* block, uint64 titleId, uint8 accountSlot, const char* path, FSStat_t* stat, FS_ERROR_MASK errHandling)
 	{
 		StackAllocator<AsyncToSyncWrapper> asyncData;
-		SAVEStatus status = SAVEGetStatOtherApplicationAsync(client, block, titleId, accountSlot, path, stat, errHandling, asyncData->GetAsyncParams());
+		uint32 slot = 0xFFFFFFFF;
+		coreinit::FSCmdBlock_t* cmdBlock = AcquireSyncCmdBlock(slot);
+		if (!cmdBlock)
+			cmdBlock = block; // pool exhausted, fall back to the game-provided block
+		coreinit::FSInitCmdBlock(cmdBlock);
+		SAVEStatus status = SAVEGetStatOtherApplicationAsync(client, cmdBlock, titleId, accountSlot, path, stat, errHandling, asyncData->GetAsyncParams());
 		if (status != (FSStatus)FS_RESULT::SUCCESS)
+		{
+			ReleaseSyncCmdBlock(slot);
 			return status;
+		}
 		asyncData->WaitForEvent();
+		ReleaseSyncCmdBlock(slot);
 		return asyncData->GetResult();
 	}
 
