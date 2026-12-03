@@ -1,5 +1,7 @@
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompilerProfile.h"
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
+#include "Cafe/OS/RPL/rpl_symbol_storage.h"
+#include "Cafe/HW/MMU/MMU.h"
 #include "config/ActiveSettings.h"
 #include "util/MemMapper/MemMapper.h"
 #include <algorithm>
@@ -218,8 +220,39 @@ static void ProfileDumpToFile(bool isFinal)
 		for (size_t i = 0; i < pn; i++)
 		{
 			double pct = ptotal > 0 ? 100.0 * (double)psorted[i].second / (double)ptotal : 0.0;
-			snprintf(buf, sizeof(buf), "  0x%08x: %llu (%.3f%%)\n", psorted[i].first, (unsigned long long)psorted[i].second, pct);
+			// OE342a: annotate with rpl symbol (HLE trampolines register their lib.function name)
+			const char* symTxt = "";
+			char symBuf[160];
+			RPLStoredSymbol* sym = rplSymbolStorage_getByAddress(psorted[i].first);
+			if (sym == nullptr)
+				sym = rplSymbolStorage_getByClosestAddress(psorted[i].first);
+			if (sym != nullptr)
+			{
+				uint32 symBase = sym->address;
+				snprintf(symBuf, sizeof(symBuf), " [sym %s.%s +0x%x]", (const char*)sym->libName, (const char*)sym->symbolName, psorted[i].first - symBase);
+				symTxt = symBuf;
+			}
+			snprintf(buf, sizeof(buf), "  0x%08x: %llu (%.3f%%)%s\n", psorted[i].first, (unsigned long long)psorted[i].second, pct, symTxt);
 			out << buf;
+			// OE342b: dump 64 bytes of guest code at the target for offline disasm
+			{
+				uint32 dumpAddr = psorted[i].first & ~3u;
+				const uint8* p = (const uint8*)memory_getPointerFromVirtualOffset(dumpAddr);
+				out << "    code:";
+				for (int b = 0; b < 64; b++)
+				{
+					if ((b & 7) == 0)
+					{
+						if (b > 0)
+							out << " |";
+						out << " ";
+					}
+					char hb[4];
+					snprintf(hb, sizeof(hb), "%02x", p[b]);
+					out << hb;
+				}
+				out << "\n";
+			}
 		}
 	}
 	// OE335c: caller-IP histogram for interpreter paths (which code runs in the interpreter)
