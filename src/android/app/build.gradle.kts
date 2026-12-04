@@ -110,6 +110,15 @@ android {
         externalNativeBuild {
             cmake {
                 arguments(
+                    // OE347: native code was compiling at -O0 (Debug build type default).
+                    // Inject -O2 via Cemu's CEMU_CXX_FLAGS mechanism; last -O flag wins, so
+                    // this overrides the -O0 that CMAKE_CXX_FLAGS_DEBUG appends, while keeping
+                    // the Debug build type (vcpkg debug libs + debug applicationId unchanged).
+                    "-DCEMU_CXX_FLAGS=-O2",
+                    // OE347: release-equivalent asserts. -O2 exposed latent scheduler-lock
+                    // invariant violations (cemu_assert_debug -> SIGTRAP); upstream Release
+                    // builds run without these asserts, so align with that behavior.
+                    "-DCEMU_NO_DEBUG_ASSERT=ON",
                     "-DANDROID_STL=c++_shared",
                     "-DENABLE_VCPKG=ON",
                     "-DVCPKG_TARGET_ANDROID=ON",

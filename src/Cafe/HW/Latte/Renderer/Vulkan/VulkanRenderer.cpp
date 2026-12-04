@@ -4348,27 +4348,43 @@ void VulkanRenderer::bufferCache_init(const sint32 bufferSize)
 
 void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 bufferOffset)
 {
+	uint64 wyU0 = PPCTimer_getRawTsc(); // OE347
 	draw_endRenderPass();
+	uint64 wyU1 = PPCTimer_getRawTsc();
 
 	VKRSynchronizedRingAllocator& vkMemAllocator = memoryManager->getStagingAllocator();
 
 	auto uploadResv = vkMemAllocator.AllocateBufferMemory(size, 256);
+	uint64 wyU2 = PPCTimer_getRawTsc();
 	memcpy(uploadResv.memPtr, buffer, size);
+	uint64 wyU3 = PPCTimer_getRawTsc();
 
 	vkMemAllocator.FlushReservation(uploadResv);
+	uint64 wyU4 = PPCTimer_getRawTsc();
 
 	barrier_bufferRange<ANY_TRANSFER | HOST_WRITE, ANY_TRANSFER,
 		BUFFER_SHADER_READ, TRANSFER_WRITE>(
 			uploadResv.vkBuffer, uploadResv.bufferOffset, uploadResv.size, // make sure any in-flight transfers are completed
 			m_bufferCache, bufferOffset, size); // make sure all reads are completed before we overwrite the data
+	uint64 wyU5 = PPCTimer_getRawTsc();
 
 	VkBufferCopy region;
 	region.srcOffset = uploadResv.bufferOffset;
 	region.dstOffset = bufferOffset;
 	region.size = size;
 	vkCmdCopyBuffer(m_state.currentCommandBuffer, uploadResv.vkBuffer, m_bufferCache, 1, &region);
+	uint64 wyU6 = PPCTimer_getRawTsc();
 
-	barrier_sequentializeTransfer();
+	barrier_sequentializeTransfer(); // OE347: removal measured zero gain, restored
+	uint64 wyU7 = PPCTimer_getRawTsc();
+
+	performanceMonitor.dcSubStageNs[10] += wyU1 - wyU0; // OE347 endRenderPass
+	performanceMonitor.dcSubStageNs[11] += wyU2 - wyU1; // OE347 staging alloc
+	performanceMonitor.dcSubStageNs[12] += wyU3 - wyU2; // OE347 memcpy
+	performanceMonitor.dcSubStageNs[13] += wyU4 - wyU3; // OE347 flush reservation
+	performanceMonitor.dcSubStageNs[14] += wyU5 - wyU4; // OE347 barrier bufferRange
+	performanceMonitor.dcSubStageNs[15] += wyU6 - wyU5; // OE347 vkCmdCopyBuffer
+	performanceMonitor.dcSubStageNs[16] += wyU7 - wyU6; // OE347 barrier sequentialize
 }
 
 void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size)

@@ -324,17 +324,28 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 			// buffer may already have been overwritten by the game's arena reuse before consumption
 			// OE345: uploads deduped per frame inside the snapshot bind path
 			uint32 bindOffset;
+			uint64 wyR0 = PPCTimer_getRawTsc(); // OE347
 			if (!LatteBufferCache_WyBindFromSnapshot(bufferAddress, lookupRangeSize, &bindOffset))
 			{
+				uint64 wyR1 = PPCTimer_getRawTsc(); // OE347
 				bindOffset = LatteBufferCache_retrieveDataInCache(bufferAddress, lookupRangeSize);
+				performanceMonitor.dcSubStageNs[18] += PPCTimer_getRawTsc() - wyR1; // OE347 retrieve
+				performanceMonitor.wyRetCnt++; // OE347
 			}
+			else
+			{
+				performanceMonitor.wyBindCnt++; // OE347
+			}
+			performanceMonitor.dcSubStageNs[19] += 0; // OE347 (wyBind+retrieve per-call kept in 17/18)
 			bindBufferArray[bindBufferArraySize].index = bufferIndex;
 			bindBufferArray[bindBufferArraySize].bindOffset = bindOffset;
 			bindBufferArray[bindBufferArraySize].bindSize = fixedBufferSize;
 			bindBufferArraySize++;
 		}
 		// update vertex buffer bindings
+		uint64 wyV0 = PPCTimer_getRawTsc(); // OE347
 		g_renderer->buffer_bindVertexBuffers({bindBufferArray, bindBufferArraySize});
+		performanceMonitor.dcSubStageNs[20] += PPCTimer_getRawTsc() - wyV0; // OE347 bindVertexBuffers
 	}
 	performanceMonitor.dcSubStageNs[8] += PPCTimer_getRawTsc() - wyA0; // OE346 attrib bind stage
 	uint64 wyN0 = PPCTimer_getRawTsc(); // OE346

@@ -12,6 +12,7 @@
 #endif
 #include <string.h>
 #include <string>
+#include <exception>
 #include "config/CemuConfig.h"
 #include "util/helpers/StringHelpers.h"
 #include "ExceptionHandler.h"
@@ -35,7 +36,7 @@ static void AndroidPrintBacktrace() {
     AndroidBacktraceState state{buffer, buffer + 128};
     _Unwind_Backtrace(AndroidBacktraceCallback, &state);
     // snapshot /proc/self/maps once with raw syscalls (async-signal-safe)
-    static char s_mapsBuf[524288];
+    static char s_mapsBuf[2097152];
     ssize_t mapsLen = 0;
     {
         int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY, 0);
@@ -284,6 +285,34 @@ void handler_SIGINT(int sig)
 	_Exit(0);
 }
 
+// OE347diag: std::terminate handler - uncaught C++ exceptions abort with no visible
+// message on Android (stderr is /dev/null); dump exception info into the crash log
+static void handlerTerminate()
+{
+	if (CrashLog_Create())
+	{
+		if (std::current_exception())
+		{
+			try
+			{
+				std::rethrow_exception(std::current_exception());
+			}
+			catch (const std::exception& e)
+			{
+				CrashLog_WriteLine(fmt::format("Terminate: exception what={}", e.what()));
+			}
+			catch (...)
+			{
+				CrashLog_WriteLine("Terminate: non-standard exception");
+			}
+		}
+		else
+			CrashLog_WriteLine("Terminate: no active exception (direct abort)");
+		AndroidPrintBacktrace();
+	}
+	std::abort();
+}
+
 void ExceptionHandler_Init()
 {
 	struct sigaction action;
@@ -306,4 +335,6 @@ void ExceptionHandler_Init()
 	sigaction(SIGSEGV, &action, nullptr);
 	sigaction(SIGSYS, &action, nullptr);
 	sigaction(SIGTRAP, &action, nullptr);
+	// OE347diag: log uncaught C++ exceptions (stderr is lost on Android)
+	std::set_terminate(handlerTerminate);
 }

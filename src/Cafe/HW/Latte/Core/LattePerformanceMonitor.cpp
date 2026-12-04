@@ -79,12 +79,22 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	double sn = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[9]) / 1000.0; // OE346
 	double cmdMs = PPCTimer_tscToMicroseconds(performanceMonitor.cmdParseNsAccum) / 1000.0; // OE346
 	double upMB = performanceMonitor.wySnapUploadBytes / (1024.0 * 1024.0); // OE346
-	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f dcA=%.2f dcN=%.2f cmd=%.2f cmdN=%u upMB=%.2f upCnt=%u upFull=%u upReuse=%u upRam=%u gpu=%.2f\n",
-		tbuf, fps, dcFrame, rlps, tlps, shdBindsPerFrame, performanceMonitor.dcFirstCount, performanceMonitor.dcContinuedCount, su, si, sb, sp, sd, sq, sh_, su_, sa, sn, cmdMs, performanceMonitor.cmdParseCount, upMB, performanceMonitor.wySnapUploadCnt, performanceMonitor.wySnapUploadFullCnt, performanceMonitor.wySnapReuseCnt, performanceMonitor.wySnapRamCnt, gpuMs);
+	double upEnd = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[10]) / 1000.0; // OE347
+	double upAlc = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[11]) / 1000.0; // OE347
+	double upMcp = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[12]) / 1000.0; // OE347
+	double upFls = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[13]) / 1000.0; // OE347
+	double upBr1 = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[14]) / 1000.0; // OE347
+	double upCpy = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[15]) / 1000.0; // OE347
+	double upBr2 = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[16]) / 1000.0; // OE347
+	double wB = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[17]) / 1000.0; // OE347
+	double wR = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[18]) / 1000.0; // OE347
+	double wV = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[20]) / 1000.0; // OE347
+	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f dcA=%.2f dcN=%.2f cmd=%.2f cmdN=%u upMB=%.2f upCnt=%u upFull=%u upReuse=%u upRam=%u upEnd=%.2f upAlc=%.2f upMcp=%.2f upFls=%.2f upBr1=%.2f upCpy=%.2f upBr2=%.2f wB=%.2f wR=%.2f wV=%.2f wBM=%u wBC=%u wRC=%u gpu=%.2f\n",
+		tbuf, fps, dcFrame, rlps, tlps, shdBindsPerFrame, performanceMonitor.dcFirstCount, performanceMonitor.dcContinuedCount, su, si, sb, sp, sd, sq, sh_, su_, sa, sn, cmdMs, performanceMonitor.cmdParseCount, upMB, performanceMonitor.wySnapUploadCnt, performanceMonitor.wySnapUploadFullCnt, performanceMonitor.wySnapReuseCnt, performanceMonitor.wySnapRamCnt, upEnd, upAlc, upMcp, upFls, upBr1, upCpy, upBr2, wB, wR, wV, performanceMonitor.wySnapMissCnt, performanceMonitor.wyBindCnt, performanceMonitor.wyRetCnt, gpuMs);
 	fflush(f);
 	performanceMonitor.dcFirstCount = 0;
 	performanceMonitor.dcContinuedCount = 0;
-	for (int i = 0; i < 10; i++)
+	for (int i = 0; i < 21; i++)
 		performanceMonitor.dcSubStageNs[i] = 0;
 	performanceMonitor.gpuExecuteNsAccum = 0;
 	performanceMonitor.cmdParseNsAccum = 0;
@@ -94,6 +104,9 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wySnapUploadFullCnt = 0;
 	performanceMonitor.wySnapReuseCnt = 0;
 	performanceMonitor.wySnapRamCnt = 0;
+	performanceMonitor.wySnapMissCnt = 0;
+	performanceMonitor.wyBindCnt = 0;
+	performanceMonitor.wyRetCnt = 0;
 }
 
 void LattePerformanceMonitor_frameEnd()

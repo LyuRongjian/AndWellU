@@ -1944,11 +1944,14 @@ void LatteBufferCache_WyCaptureAttribSnapshot(MPTR physAddress, const void* data
 // obtained under the lock stays valid while we upload outside of it.
 bool LatteBufferCache_WyBindFromSnapshot(MPTR physAddress, uint32 lookupRangeSize, uint32* bindOffsetOut)
 {
+	uint64 wyB0 = PPCTimer_getRawTsc(); // OE347
 	s_wyAttribSnapshotLock.lock();
 	auto it = s_wyAttribSnapshots.find(physAddress);
 	if (it == s_wyAttribSnapshots.end() || it->second.data.empty())
 	{
 		s_wyAttribSnapshotLock.unlock();
+		performanceMonitor.wySnapMissCnt++; // OE347
+		performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - wyB0; // OE347
 		return false;
 	}
 	auto& entry = it->second;
@@ -1967,6 +1970,7 @@ bool LatteBufferCache_WyBindFromSnapshot(MPTR physAddress, uint32 lookupRangeSiz
 	if (canReuse && range->getBufferOffset(physAddress) == uploadedOffset)
 	{
 		performanceMonitor.wySnapReuseCnt++; // OE346
+		performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - wyB0; // OE347
 		*bindOffsetOut = uploadedOffset;
 		return true;
 	}
@@ -1978,6 +1982,7 @@ bool LatteBufferCache_WyBindFromSnapshot(MPTR physAddress, uint32 lookupRangeSiz
 		performanceMonitor.wySnapRamCnt++; // OE346
 		range->checkAndSyncModificationsIfChrononChanged(physAddress, snapSize);
 		*bindOffsetOut = range->getBufferOffset(physAddress);
+		performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - wyB0; // OE347
 		return true;
 	}
 
@@ -2049,6 +2054,7 @@ bool LatteBufferCache_WyBindFromSnapshot(MPTR physAddress, uint32 lookupRangeSiz
 	}
 	s_wyAttribSnapshotLock.unlock();
 	*bindOffsetOut = baseOffset;
+	performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - wyB0; // OE347
 	return true;
 }
 

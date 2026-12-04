@@ -147,7 +147,9 @@ typedef struct
 	// [0]=uniform [1]=index [2]=bufferaccess [3]=pipeline+track [4]=descriptor+encode+draw
 	// [5]=buffercache ProcessQueues [6]=buffercache hash scan [7]=buffercache uploadPages
 	// [8]=Sync attrib bind stage [9]=Sync uniform stage (OE346)
-	uint64 dcSubStageNs[10]{};
+	// [10..16]=bufferCache_upload segments (OE347): endRenderPass/alloc/memcpy/flush/barrier1/copy/barrier2
+	// [17]=WyBindFromSnapshot total [18]=retrieveDataInCache [20]=buffer_bindVertexBuffers (OE347)
+	uint64 dcSubStageNs[21]{};
 	uint64 gpuExecuteNsAccum{}; // OE345b: GPU time from timestamp queries (accumulated per stat cycle)
 	// OE346: command parse + snapshot upload counters (accumulated per stat cycle)
 	uint64 cmdParseNsAccum{};
@@ -157,6 +159,9 @@ typedef struct
 	uint32 wySnapUploadFullCnt{};
 	uint32 wySnapReuseCnt{};
 	uint32 wySnapRamCnt{};
+	uint32 wySnapMissCnt{}; // OE347: snapshot map miss -> retrieve fallback
+	uint32 wyBindCnt{}; // OE347: snapshot bind success count
+	uint32 wyRetCnt{}; // OE347: retrieve fallback count
 }performanceMonitor_t;
 
 extern performanceMonitor_t performanceMonitor;

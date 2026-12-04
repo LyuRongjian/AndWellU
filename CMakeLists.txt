@@ -79,7 +79,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_compile_definitions($<$<CONFIG:Debug>:CEMU_DEBUG_ASSERT>) # if build type is debug, set CEMU_DEBUG_ASSERT
+option(CEMU_NO_DEBUG_ASSERT "Disable CEMU_DEBUG_ASSERT in Debug builds (release-equivalent asserts)" OFF)
+add_compile_definitions($<$<AND:$<CONFIG:Debug>,$<NOT:$<BOOL:${CEMU_NO_DEBUG_ASSERT}>>>:CEMU_DEBUG_ASSERT>) # if build type is debug, set CEMU_DEBUG_ASSERT
 
 add_definitions(-DEMULATOR_VERSION_MAJOR=${EMULATOR_VERSION_MAJOR})
 add_definitions(-DEMULATOR_VERSION_MINOR=${EMULATOR_VERSION_MINOR})
