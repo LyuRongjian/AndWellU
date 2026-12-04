@@ -1577,6 +1577,21 @@ void RPLLoader_InitModuleAllocator(RPLModule* rpl)
 RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, std::string_view name)
 {
 	std::string moduleName = _RPLLoader_ExtractModuleNameFromPath(name);
+	// OE349f: dump raw decrypted rplData for offline ELF/import analysis
+	{
+	    static bool oe349f_dumped = false;
+	    if (!oe349f_dumped && size > 0x100000)
+	    {
+	        oe349f_dumped = true;
+	        FILE* oe349f_f = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_rpx.bin", "wb");
+	        if (oe349f_f)
+	        {
+	            fwrite(rplData, 1, size, oe349f_f);
+	            fclose(oe349f_f);
+	            cemuLog_log(LogType::Force, "OE349f: dumped raw rpx size={:08x} name={}", (uint32)size, name);
+	        }
+	    }
+	}
 	RPLModule* rpl = nullptr;
 	if (RPLLoader_ProcessHeaders(moduleName, rplData, size, &rpl) == false)
 	{
@@ -1591,6 +1606,31 @@ RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, std::string_vie
 		return nullptr;
 	}
 	cemuLog_logDebug(LogType::Force, "Load {} Code-Offset: -0x{:x}", name, rpl->regionMappingBase_text.GetMPTR() - 0x02000000);
+	// OE349e: dump module text region for offline disasm (crash ip=03153128 MC / 0358d27c Bayo2)
+	{
+	    static bool oe349e_dumped = false;
+	    if (!oe349e_dumped && rpl->regionSize_text > 0x100000)
+	    {
+	        oe349e_dumped = true;
+	        FILE* oe349e_f = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_text.bin", "wb");
+	        if (oe349e_f)
+	        {
+	            fwrite(memory_base + rpl->regionMappingBase_text.GetMPTR(), 1, rpl->regionSize_text, oe349e_f);
+            if (rpl->regionMappingBase_data && rpl->regionSize_data)
+            {
+                FILE* oe349e_f2 = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_data.bin", "wb");
+                if (oe349e_f2)
+                {
+                    fwrite(memory_base + (uint32)rpl->regionMappingBase_data, 1, rpl->regionSize_data, oe349e_f2);
+                    fclose(oe349e_f2);
+                    cemuLog_log(LogType::Force, "OE349e: dumped data base={:08x} size={:08x}", (uint32)rpl->regionMappingBase_data, rpl->regionSize_data);
+                }
+            }
+	            fclose(oe349e_f);
+	            cemuLog_log(LogType::Force, "OE349e: dumped text base={:08x} size={:08x} name={}", rpl->regionMappingBase_text.GetMPTR(), rpl->regionSize_text, name);
+	        }
+	    }
+	}
 	// sdata (r2/r13)
 	uint32 sdataBaseAddress = rpl->fileInfo.sdataBase1; // base + 0x8000
 	uint32 sdataBaseAddress2 = rpl->fileInfo.sdataBase2; // base + 0x8000
