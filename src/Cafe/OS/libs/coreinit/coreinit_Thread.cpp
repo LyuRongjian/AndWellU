@@ -1176,6 +1176,12 @@ namespace coreinit
 		PPCInterpreter_setCurrentInstance(hCPU);
 		OSSetCurrentThread(OSGetCoreId(), thread);
 		__OSThreadLoadContext(hCPU, thread);
+		if (hCPU->gpr[13] == 0) // OE349b: detect polluted r13 before it can fault
+		{
+			const char* tname = thread->threadName ? thread->threadName.GetPtr() : "(null)";
+			cemuLog_log(LogType::Force, "OE349b: r13=0 on LOAD thread={:08x} entry={:08x} srr0={:08x} state={} name={} core={} wakeUpCount={}",
+				memory_getVirtualOffsetFromPointer(thread), thread->entrypoint.GetMPTR(), thread->context.srr0, (int)thread->state.value(), tname ? tname : "(null)", coreIndex, thread->wakeUpCount);
+		}
 		thread->context.upir = coreIndex;
 		thread->quantumTicks = ppcThreadQuantum;
 		// statistics

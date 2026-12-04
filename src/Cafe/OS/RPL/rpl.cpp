@@ -1594,6 +1594,7 @@ RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, std::string_vie
 	// sdata (r2/r13)
 	uint32 sdataBaseAddress = rpl->fileInfo.sdataBase1; // base + 0x8000
 	uint32 sdataBaseAddress2 = rpl->fileInfo.sdataBase2; // base + 0x8000
+	cemuLog_log(LogType::Force, "OE349c: {} sdataBase1={:08x} sdataBase2={:08x}", name, sdataBaseAddress, sdataBaseAddress2);
 	for (size_t i = 0; i < rpl->sectionTable.size(); i++)
 	{
 		auto& section = rpl->sectionTable[i];
@@ -1621,6 +1622,17 @@ RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, std::string_vie
 		}
 
 	}
+	// OE349c: per-section match can miss (Bayonetta2 PRJ_010.rpx sdataBase1=0x110c48a0 falls
+	// outside every matched section), leaving r13=0 for all threads -> guest writes to the
+	// read-only NULL page fault 90s in. Fall back to a linear translation through the data
+	// mapping region, which is mathematically equivalent to the per-section formula.
+	if (rplLoader_sdataAddr == MPTR_NULL && sdataBaseAddress != 0x00008000 && rpl->regionOrigAddr_data != 0)
+	{
+		uint32 rplLoader_sdataAddrNew = (uint32)rpl->regionMappingBase_data + (sdataBaseAddress - rpl->regionOrigAddr_data);
+		rplLoader_sdataAddr = rplLoader_sdataAddrNew;
+		cemuLog_log(LogType::Force, "OE349c: {} sdata fallback -> {:08x}", name, rplLoader_sdataAddr);
+	}
+	cemuLog_log(LogType::Force, "OE349c: {} sections={} sdataAddr={:08x} sdata2Addr={:08x}", name, (int)rpl->sectionTable.size(), rplLoader_sdataAddr, rplLoader_sdata2Addr);
 	// cancel if error
 	if (rpl->hasError)
 	{

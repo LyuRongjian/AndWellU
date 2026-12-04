@@ -19,6 +19,8 @@
 
 #include "Cafe/HW/Espresso/Debugger/GDBStub.h"
 #include "Cafe/HW/Espresso/Debugger/GDBBreakpoints.h"
+#include "Cafe/HW/Espresso/PPCState.h" // OE349b
+#include "Cafe/OS/libs/coreinit/coreinit_Thread.h" // OE349b
 
 #if defined(__ANDROID__)
 struct AndroidBacktraceState { uintptr_t* current; uintptr_t* end; };
@@ -210,6 +212,8 @@ void handlerDumpingSignal(int sig, siginfo_t *info, void *context)
         ucontext_t* uc = (ucontext_t*)context;
 #if defined(__aarch64__)
         CrashLog_WriteLine(fmt::format("PC: {:p} LR: {:p} SP: {:p}", (void*)uc->uc_mcontext.pc, (void*)uc->uc_mcontext.regs[30], (void*)uc->uc_mcontext.sp));
+        // OE349d: translate fault address into guest VA
+        CrashLog_WriteLine(fmt::format("FAULT: host={:p} memory_base={:p} guestVA={:#x} si_code={}", (void*)uc->uc_mcontext.pc, (void*)memory_base, (uint64)info->si_addr - (uint64)memory_base, (int)info->si_code));
         for (int gi = 0; gi < 31; gi += 4)
         {
             CrashLog_WriteLine(fmt::format("REGS x{:02d}: {:016x} {:016x} {:016x} {:016x}", gi,
@@ -220,6 +224,33 @@ void handlerDumpingSignal(int sig, siginfo_t *info, void *context)
             Dl_info dl{};
             if (dladdr((void*)uc->uc_mcontext.pc, &dl) && dl.dli_fbase)
                 CrashLog_WriteLine(fmt::format("PCMOD: {} base={:p} off=0x{:x}", dl.dli_fname ? dl.dli_fname : "?", (void*)dl.dli_fbase, (uintptr_t)uc->uc_mcontext.pc - (uintptr_t)dl.dli_fbase));
+        }
+        // OE349b: dump emulated PPC state for guest-side crash diagnosis
+        {
+            auto* hCPU = PPCInterpreter_getCurrentInstance();
+            if (hCPU)
+            {
+                CrashLog_WriteLine("GUEST: hCPU present");
+                for (int gi = 0; gi < 32; gi += 4)
+                {
+                    CrashLog_WriteLine(fmt::format("GUEST gpr r{:02d}: {:08x} {:08x} {:08x} {:08x}", gi,
+                        (uint32)hCPU->gpr[gi], (uint32)hCPU->gpr[gi+1],
+                        (uint32)hCPU->gpr[gi+2], (uint32)hCPU->gpr[gi+3]));
+                }
+                CrashLog_WriteLine(fmt::format("GUEST ip: {:08x} lr: {:08x} remainingCycles: {} core: {}",
+                    (uint32)hCPU->instructionPointer, (uint32)hCPU->spr.LR, (sint64)hCPU->remainingCycles, (uint32)hCPU->spr.UPIR));
+                auto* curThread = coreinit::OSGetCurrentThread();
+                if (curThread)
+                {
+                    const char* tname = curThread->threadName ? curThread->threadName.GetPtr() : "(null)";
+                    CrashLog_WriteLine(fmt::format("GUEST thread: {:08x} entry: {:08x} state: {} name: {}",
+                        (uint32)memory_getVirtualOffsetFromPointer(curThread), (uint32)curThread->entrypoint.GetMPTR(), (int)curThread->state.value(), tname ? tname : "(null)"));
+                }
+                else
+                    CrashLog_WriteLine("GUEST thread: none");
+            }
+            else
+                CrashLog_WriteLine("GUEST: no hCPU on this thread");
         }
 #elif defined(__x86_64__)
         CrashLog_WriteLine(fmt::format("PC: {:p} RSP: {:p}", (void*)uc->uc_mcontext.gregs[REG_RIP], (void*)uc->uc_mcontext.gregs[REG_RSP]));
