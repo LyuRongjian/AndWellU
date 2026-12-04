@@ -149,7 +149,7 @@ typedef struct
 	// [8]=Sync attrib bind stage [9]=Sync uniform stage (OE346)
 	// [10..16]=bufferCache_upload segments (OE347): endRenderPass/alloc/memcpy/flush/barrier1/copy/barrier2
 	// [17]=WyBindFromSnapshot total [18]=retrieveDataInCache [20]=buffer_bindVertexBuffers (OE347)
-	uint64 dcSubStageNs[21]{};
+	uint64 dcSubStageNs[25]{};
 	uint64 gpuExecuteNsAccum{}; // OE345b: GPU time from timestamp queries (accumulated per stat cycle)
 	// OE346: command parse + snapshot upload counters (accumulated per stat cycle)
 	uint64 cmdParseNsAccum{};
