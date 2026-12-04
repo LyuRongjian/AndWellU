@@ -1929,6 +1929,12 @@ void LatteBufferCache_WyCaptureAttribSnapshot(MPTR physAddress, const void* data
 	std::set_union(entry.changedPages.begin(), entry.changedPages.end(),
 		diff.begin(), diff.end(), std::back_inserter(merged));
 	entry.changedPages = std::move(merged);
+	// OE346: if the new capture is page-identical to the capture the GPU copy was uploaded
+	// from and nothing is pending, roll captureGen back so the bind-time reuse check hits
+	// and the upload is skipped entirely (identical content needs no second upload).
+	if (entry.changedPages.empty() && !entry.needFullUpload && entry.uploadedValid
+		&& entry.uploadedGen == entry.captureGen - 1)
+		entry.captureGen--;
 	s_wyAttribSnapshotLock.unlock();
 }
 
@@ -1960,6 +1966,7 @@ bool LatteBufferCache_WyBindFromSnapshot(MPTR physAddress, uint32 lookupRangeSiz
 	// reuse this frame's upload if the cache range still maps to the same GPU offset
 	if (canReuse && range->getBufferOffset(physAddress) == uploadedOffset)
 	{
+		performanceMonitor.wySnapReuseCnt++; // OE346
 		*bindOffsetOut = uploadedOffset;
 		return true;
 	}
@@ -1968,6 +1975,7 @@ bool LatteBufferCache_WyBindFromSnapshot(MPTR physAddress, uint32 lookupRangeSiz
 	// sync them from RAM like the old WyUploadSnapshot path (no dedup: RAM may change)
 	if (!range->isRAMOnly())
 	{
+		performanceMonitor.wySnapRamCnt++; // OE346
 		range->checkAndSyncModificationsIfChrononChanged(physAddress, snapSize);
 		*bindOffsetOut = range->getBufferOffset(physAddress);
 		return true;
@@ -2008,12 +2016,23 @@ bool LatteBufferCache_WyBindFromSnapshot(MPTR physAddress, uint32 lookupRangeSiz
 			}
 			uint32 byteBegin = pStart * CACHE_PAGE_SIZE;
 			uint32 byteEnd = std::min<uint32>(pEnd * CACHE_PAGE_SIZE, snapSize);
+			performanceMonitor.wySnapUploadCnt++; // OE346
+			performanceMonitor.wySnapUploadBytes += byteEnd - byteBegin; // OE346
 			g_renderer->bufferCache_upload((uint8*)snapDataPtr + byteBegin, byteEnd - byteBegin, baseOffset + byteBegin);
 			++i;
 		}
 	}
+	else if (canPartial)
+	{
+		// OE346: partial upload is allowed but no page is missing - the GPU copy already
+		// holds exactly this content at this offset, skip the upload entirely. The code
+		// below marks this capture generation as uploaded.
+	}
 	else
 	{
+		performanceMonitor.wySnapUploadCnt++; // OE346
+		performanceMonitor.wySnapUploadFullCnt++; // OE346
+		performanceMonitor.wySnapUploadBytes += snapSize; // OE346
 		g_renderer->bufferCache_upload((uint8*)snapDataPtr, (sint32)snapSize, baseOffset);
 	}
 

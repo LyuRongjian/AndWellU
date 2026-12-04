@@ -146,8 +146,17 @@ typedef struct
 	// OE345 substage tsc accumulators (reset by the 1s fps stat cycle)
 	// [0]=uniform [1]=index [2]=bufferaccess [3]=pipeline+track [4]=descriptor+encode+draw
 	// [5]=buffercache ProcessQueues [6]=buffercache hash scan [7]=buffercache uploadPages
-	uint64 dcSubStageNs[8]{};
+	// [8]=Sync attrib bind stage [9]=Sync uniform stage (OE346)
+	uint64 dcSubStageNs[10]{};
 	uint64 gpuExecuteNsAccum{}; // OE345b: GPU time from timestamp queries (accumulated per stat cycle)
+	// OE346: command parse + snapshot upload counters (accumulated per stat cycle)
+	uint64 cmdParseNsAccum{};
+	uint32 cmdParseCount{};
+	uint64 wySnapUploadBytes{};
+	uint32 wySnapUploadCnt{};
+	uint32 wySnapUploadFullCnt{};
+	uint32 wySnapReuseCnt{};
+	uint32 wySnapRamCnt{};
 }performanceMonitor_t;
 
 extern performanceMonitor_t performanceMonitor;

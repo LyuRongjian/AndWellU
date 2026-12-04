@@ -1487,6 +1487,20 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 	}
 }
 
+namespace wyCmdParse
+{
+	struct Timer // OE346: per-PM4-command parse+execute timing (includes nested draw_execute)
+	{
+		uint64 t0;
+		Timer() : t0(PPCTimer_getRawTsc()) {}
+		~Timer()
+		{
+			performanceMonitor.cmdParseNsAccum += PPCTimer_getRawTsc() - t0;
+			performanceMonitor.cmdParseCount++;
+		}
+	};
+}
+
 void LatteCP_ProcessRingbuffer()
 {
 	sint32 timerRecheck = 0; // estimates how much CP processing time has elapsed based on the executed commands, if the value exceeds CP_TIMER_RECHECK then _handleTimers() is called
@@ -1495,6 +1509,7 @@ void LatteCP_ProcessRingbuffer()
 	{
 		uint32 itHeader = LatteCP_readU32Deprc();
 		uint32 itHeaderType = (itHeader >> 30) & 3;
+		wyCmdParse::Timer wyCmdTimer; // OE346: after blocking read, measures parse+execute only
 		if (itHeaderType == 3)
 		{
 			uint32 itCode = (itHeader >> 8) & 0xFF;

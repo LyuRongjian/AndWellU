@@ -75,14 +75,25 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	double gpuMs = performanceMonitor.gpuExecuteNsAccum / 1e6; // OE345b
 	double sh_ = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[6]) / 1000.0;
 	double su_ = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[7]) / 1000.0;
-	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f gpu=%.2f\n",
-		tbuf, fps, dcFrame, rlps, tlps, shdBindsPerFrame, performanceMonitor.dcFirstCount, performanceMonitor.dcContinuedCount, su, si, sb, sp, sd, sq, sh_, su_, gpuMs);
+	double sa = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[8]) / 1000.0; // OE346
+	double sn = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[9]) / 1000.0; // OE346
+	double cmdMs = PPCTimer_tscToMicroseconds(performanceMonitor.cmdParseNsAccum) / 1000.0; // OE346
+	double upMB = performanceMonitor.wySnapUploadBytes / (1024.0 * 1024.0); // OE346
+	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f dcA=%.2f dcN=%.2f cmd=%.2f cmdN=%u upMB=%.2f upCnt=%u upFull=%u upReuse=%u upRam=%u gpu=%.2f\n",
+		tbuf, fps, dcFrame, rlps, tlps, shdBindsPerFrame, performanceMonitor.dcFirstCount, performanceMonitor.dcContinuedCount, su, si, sb, sp, sd, sq, sh_, su_, sa, sn, cmdMs, performanceMonitor.cmdParseCount, upMB, performanceMonitor.wySnapUploadCnt, performanceMonitor.wySnapUploadFullCnt, performanceMonitor.wySnapReuseCnt, performanceMonitor.wySnapRamCnt, gpuMs);
 	fflush(f);
 	performanceMonitor.dcFirstCount = 0;
 	performanceMonitor.dcContinuedCount = 0;
-	for (int i = 0; i < 8; i++)
+	for (int i = 0; i < 10; i++)
 		performanceMonitor.dcSubStageNs[i] = 0;
 	performanceMonitor.gpuExecuteNsAccum = 0;
+	performanceMonitor.cmdParseNsAccum = 0;
+	performanceMonitor.cmdParseCount = 0;
+	performanceMonitor.wySnapUploadBytes = 0;
+	performanceMonitor.wySnapUploadCnt = 0;
+	performanceMonitor.wySnapUploadFullCnt = 0;
+	performanceMonitor.wySnapReuseCnt = 0;
+	performanceMonitor.wySnapRamCnt = 0;
 }
 
 void LattePerformanceMonitor_frameEnd()

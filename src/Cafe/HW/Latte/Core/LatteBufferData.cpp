@@ -264,6 +264,7 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 	attribBufferDirtyMask &= parsedFetchShader->attributeBufferMask;
 
 	// sync and bind dirty vertex buffers
+	uint64 wyA0 = PPCTimer_getRawTsc(); // OE346
 	if (attribBufferDirtyMask != 0)
 	{
 		uint32* __restrict bufferRegStartPtr = LatteGPUState.contextRegister + mmSQ_VTX_ATTRIBUTE_BLOCK_START;
@@ -335,6 +336,8 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 		// update vertex buffer bindings
 		g_renderer->buffer_bindVertexBuffers({bindBufferArray, bindBufferArraySize});
 	}
+	performanceMonitor.dcSubStageNs[8] += PPCTimer_getRawTsc() - wyA0; // OE346 attrib bind stage
+	uint64 wyN0 = PPCTimer_getRawTsc(); // OE346
 	// sync uniform buffers
 	LatteDecompilerShader* vertexShader = LatteSHRC_GetActiveVertexShader();
 	LatteDecompilerShader* geometryShader = LatteSHRC_GetActiveGeometryShader();
@@ -355,4 +358,5 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 		if ( LatteBufferCache_syncGPUUniformBuffers(geometryShader, mmSQ_GS_UNIFORM_BLOCK_START, LatteConst::ShaderType::Geometry, gsUniformBufferDirtyMask) )
 			stageUniformModifiedMask |= (1<<VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY);
 	}
+	performanceMonitor.dcSubStageNs[9] += PPCTimer_getRawTsc() - wyN0; // OE346 uniform stage
 }
