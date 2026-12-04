@@ -16,6 +16,7 @@
 #include "config/CemuConfig.h"
 #include "util/helpers/StringHelpers.h"
 #include "ExceptionHandler.h"
+bool PPCRecompiler_debugFindFunctionByHostPC(void* hostPC, uint32* ppcAddrOut, uint32* hostOffsetOut);
 
 #include "Cafe/HW/Espresso/Debugger/GDBStub.h"
 #include "Cafe/HW/Espresso/Debugger/GDBBreakpoints.h"
@@ -225,6 +226,13 @@ void handlerDumpingSignal(int sig, siginfo_t *info, void *context)
             if (dladdr((void*)uc->uc_mcontext.pc, &dl) && dl.dli_fbase)
                 CrashLog_WriteLine(fmt::format("PCMOD: {} base={:p} off=0x{:x}", dl.dli_fname ? dl.dli_fname : "?", (void*)dl.dli_fbase, (uintptr_t)uc->uc_mcontext.pc - (uintptr_t)dl.dli_fbase));
         }
+        {
+            uint32 jfn = 0, joff = 0;
+            if (PPCRecompiler_debugFindFunctionByHostPC((void*)uc->uc_mcontext.pc, &jfn, &joff))
+                CrashLog_WriteLine(fmt::format("OE349g: JIT func ppc={:08x} hostOff={:#x}", jfn, joff));
+            else
+                CrashLog_WriteLine("OE349g: JIT func not found for host PC");
+        }
         // OE349b: dump emulated PPC state for guest-side crash diagnosis
         {
             auto* hCPU = PPCInterpreter_getCurrentInstance();
@@ -248,6 +256,27 @@ void handlerDumpingSignal(int sig, siginfo_t *info, void *context)
                 }
                 else
                     CrashLog_WriteLine("GUEST thread: none");
+                // OE349g: dump guest memory at r31 (PSQ event element, OE349h crash) / r23 (list owner) / r3
+                for (int gr : {31, 23, 3})
+                {
+                    uint32 va = (uint32)hCPU->gpr[gr];
+                    if (va < 0x1000)
+                        continue;
+                    uint32 dumpLen = 0x40;
+                    if (gr == 31)
+                    {
+                        // dump from previous element (stride 0x48) through current element region
+                        va -= 0x48;
+                        dumpLen = 0xC0;
+                    }
+                    uint8* p = (uint8*)memory_getPointerFromVirtualOffset(va);
+                    if (!p)
+                        continue;
+                    std::string hx;
+                    for (uint32 b = 0; b < dumpLen; b++)
+                        hx += fmt::format("{:02x}", p[b]);
+                    CrashLog_WriteLine(fmt::format("OE349g: guest r{}={:08x} mem[0:{}]={}", gr, va, dumpLen, hx));
+                }
             }
             else
                 CrashLog_WriteLine("GUEST: no hCPU on this thread");

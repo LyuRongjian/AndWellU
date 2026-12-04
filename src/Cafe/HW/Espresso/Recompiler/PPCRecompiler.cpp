@@ -595,6 +595,38 @@ extern "C" DLLEXPORT uintptr_t* PPCRecompiler_getJumpTableBase()
 	return (uintptr_t*)ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable;
 }
 
+// OE349g: locate JIT-compiled function containing a host PC (crash diagnosis)
+bool PPCRecompiler_debugFindFunctionByHostPC(void* hostPC, uint32* ppcAddrOut, uint32* hostOffsetOut)
+{
+	bool found = false;
+	s_ppcRecompilerState.functionStorage.findRanges(0, 0xFFFFFFFF, [hostPC, ppcAddrOut, hostOffsetOut, &found](uint32 start, uint32 end, PPCRecFunction_t* func)
+	{
+		if (found || !func)
+			return;
+		uint8* base = (uint8*)func->x86Code;
+		uint64 pc = (uint64)hostPC;
+		if (base && pc >= (uint64)base && pc < (uint64)base + func->x86Size)
+		{
+			*ppcAddrOut = func->ppcAddress;
+			*hostOffsetOut = (uint32)(pc - (uint64)base);
+			found = true;
+			// dump all block entries with distance from PC
+			for (auto& e : func->jumpTableEntries)
+			{
+				uint64 ep = (uint64)e.hostEntrypoint;
+				if (ep <= pc && pc - ep < 0x20000)
+				{
+					uint32 inBlockOff = (uint32)(pc - ep);
+					cemuLog_log(LogType::Force, "OE349g: JIT block ppc={:08x} hostOffInBlock={:#x} hostSize={:#x} ppcSize={:#x}", e.ppcAddr, inBlockOff, func->x86Size, func->ppcSize);
+					FILE* jf = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_jit_block.bin", "wb");
+					if (jf) { fwrite(base, 1, func->x86Size, jf); fclose(jf); }
+				}
+			}
+		}
+	});
+	return found;
+}
+
 void PPCRecompiler_deleteFunction(PPCRecFunction_t* func)
 {
 	cemu_assert_debug(s_ppcRecompilerState.recompilerSpinlock.is_locked());

@@ -917,12 +917,94 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 	uint32 strtabSectionIndex = symTabSection->symtabSectionIndex;
 	uint8* strtabData = (uint8*)rplLoaderContext->sectionAddressTable[strtabSectionIndex].ptr;
 	uint32 strtabSize = rplLoaderContext->sectionTable[strtabSectionIndex].sectionSize;
+	cemuLog_log(LogType::Force, "OE349g: FixImportSymbols sec={} count={} strtabSize={:#x}", symtabSectionIndex, (uint32)symTabSection->sectionSize / 0x10, strtabSize);
+
+	// OE349g: runtime scan to compare SYMTAB memory vs static parse
+	{
+		uint32 secIdx0 = 0, c0 = 0, nameBad = 0, nameZero = 0;
+		for (uint32 i = 0; i < symbolCount; i++)
+		{
+			RPLFileSymtabEntry* sym = (RPLFileSymtabEntry*)(symtabData + i * symbolEntrySize);
+			if ((uint32)sym->sectionIndex != 0)
+				continue;
+			secIdx0++;
+			uint32 a = (uint32)sym->symbolAddress;
+			uint32 n = (uint32)sym->ukn00;
+			if ((a & 0xFF000000) == 0xC0000000)
+				c0++;
+			if (n >= strtabSize)
+				nameBad++;
+			else if (n == 0)
+				nameZero++;
+			if (secIdx0 == 1)
+				cemuLog_log(LogType::Force, "OE349g: scan first secIdx0: addr={:08x} nameOff={:#x} info={:#x} ukn08={:#x} ukn0D={:#x}", a, n, (uint32)sym->info, (uint32)sym->ukn08, (uint32)sym->ukn0D);
+		}
+		cemuLog_log(LogType::Force, "OE349g: scan secIdx0={} c0={} nameBad={} nameZero={}", secIdx0, c0, nameBad, nameZero);
+		if (secIdx0 < 10)
+		{
+			for (uint32 t = 22; t < 25 && t < sharedImportTracking.size(); t++)
+			{
+				RPLFileSectionEntry& isec = rplLoaderContext->sectionTable[t];
+				cemuLog_log(LogType::Force, "OE349g: IMPORTS[{}] type={:#x} flags={:#x} size={:#x} ptr={:p} track_ctx={} name='{}'",
+					t, (uint32)isec.type, (uint32)isec.flags, (uint32)isec.sectionSize, rplLoaderContext->sectionAddressTable[t].ptr,
+					(void*)sharedImportTracking[t].rplLoaderContext, sharedImportTracking[t].modulename);
+				if (rplLoaderContext->sectionAddressTable[t].ptr)
+				{
+					uint8* p = (uint8*)rplLoaderContext->sectionAddressTable[t].ptr;
+					std::string h2;
+					for (uint32 b = 0; b < 16; b++)
+						h2 += fmt::format("{:02x}", p[b]);
+					cemuLog_log(LogType::Force, "OE349g: IMPORTS[{}] data[0:16]={}", t, h2);
+				}
+			}
+			FILE* f = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_symtab_runtime.bin", "wb");
+			if (f) { fwrite(symtabData, 1, symbolCount * symbolEntrySize, f); fclose(f); }
+			FILE* f2 = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_strtab_runtime.bin", "wb");
+			if (f2) { fwrite(strtabData, 1, strtabSize, f2); fclose(f2); }
+			cemuLog_log(LogType::Force, "OE349g: runtime dump written symtab={} strtab={:#x}", symbolCount * symbolEntrySize, strtabSize);
+		}
+		std::string hex;
+		for (uint32 b = 0; b < 0x40 && b < symTabSection->sectionSize; b++)
+			hex += fmt::format("{:02x}", symtabData[b]);
+		cemuLog_log(LogType::Force, "OE349g: symtab hex[0:40]={}", hex);
+	}
 
 	for (uint32 i = 0; i < symbolCount; i++)
 	{
 		RPLFileSymtabEntry* sym = (RPLFileSymtabEntry*)(symtabData + i*symbolEntrySize);
 		uint16 symSectionIndex = sym->sectionIndex;
-		if (symSectionIndex == 0 || symSectionIndex >= rplLoaderContext->sectionTable.size())
+		if (symSectionIndex == 0)
+		{
+			// OE349g: GHS-style RPX (Bayonetta2) stores external ($UNDEF) symbols with
+			// symbolAddress pointing at a plabel stub in the text-region tail (virtual
+			// 0xC0000000 range in file layout). That stub area is never filled by the
+			// loader, so any call lands on zeroed memory and crashes. Resolve by name
+			// against all tracked HLE modules; unresolved symbols fall back to an
+			// "unsupported import" HLE stub so calls no longer crash.
+			uint32 undefAddr = (uint32)sym->symbolAddress;
+			uint32 nameOffset = (uint32)sym->ukn00;
+			if ((undefAddr & 0xFF000000) == 0xC0000000 && nameOffset != 0 && nameOffset < strtabSize)
+			{
+				char* symbolName = (char*)strtabData + nameOffset;
+				MPTR resolved = MPTR_NULL;
+				for (uint32 t = 0; t < sharedImportTracking.size() && resolved == MPTR_NULL; t++)
+				{
+					if (sharedImportTracking[t].rplLoaderContext != HLE_MODULE_PTR)
+						continue;
+					char* hleModuleName = sharedImportTracking[t].modulename;
+					if (osLib_getFunctionIndex(hleModuleName, symbolName) >= 0)
+						resolved = rpl_mapHLEImport(rplLoaderContext, hleModuleName, symbolName, true);
+					else if (osLib_getPointer(hleModuleName, symbolName) != 0xFFFFFFFF)
+						resolved = osLib_getPointer(hleModuleName, symbolName);
+				}
+				if (resolved == MPTR_NULL)
+					resolved = rpl_mapHLEImport(rplLoaderContext, "?undef", symbolName, true); // unsupported-import stub
+				cemuLog_log(LogType::Force, "OE349g: UNDEF[{}] {} -> {:08x}", i, symbolName, (uint32)resolved);
+				sym->symbolAddress = resolved;
+			}
+			continue;
+		}
+		if (symSectionIndex >= rplLoaderContext->sectionTable.size())
 			continue;
 		void* symbolSectionAddress = rplLoaderContext->sectionAddressTable[symSectionIndex].ptr;
 		if (symbolSectionAddress == nullptr)
@@ -1058,6 +1140,13 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 				sym->symbolAddress = (symbolSectionMPTR + symbolRelativeAddress);
 			}
 		}
+	}
+	{
+		RPLFileSymtabEntry* s50 = (RPLFileSymtabEntry*)(symtabData + 50 * symbolEntrySize);
+		RPLFileSymtabEntry* s115 = (RPLFileSymtabEntry*)(symtabData + 115 * symbolEntrySize);
+		cemuLog_log(LogType::Force, "OE349g: final lm={} [50] {}={:08x} [115] {}={:08x}",
+			linkMode, (char*)(strtabData + (uint32)s50->ukn00), (uint32)s50->symbolAddress,
+			(char*)(strtabData + (uint32)s115->ukn00), (uint32)s115->symbolAddress);
 	}
 	return true;
 }
@@ -1368,6 +1457,7 @@ bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex,
 
 bool RPLLoader_HandleRelocs(RPLModule* rplLoaderContext, std::span<RPLSharedImportTracking> sharedImportTracking, uint32 linkMode)
 {
+	cemuLog_log(LogType::Force, "OE349g: HandleRelocs linkMode={} name={}", linkMode, rplLoaderContext->moduleName);
 	// resolve relocs
 	for (size_t i = 0; i < rplLoaderContext->sectionTable.size(); i++)
 	{
@@ -1780,6 +1870,14 @@ void RPLLoader_LinkSingleModule(RPLModule* rplLoaderContext, bool resolveOnlyExp
 		RPLLoader_HandleRelocs(rplLoaderContext, sharedImportTracking, 0);
 
 	RPLLoader_FlushMemory(rplLoaderContext);
+	if (resolveOnlyExports)
+	{
+		uint32 dumpBase = rplLoaderContext->regionMappingBase_text.GetMPTR() + (uint32)rplLoaderContext->fileInfo.trampolineAdjustment;
+		uint32 dumpSize = std::min<uint32>(rplLoaderContext->regionSize_text, 0x1712B70);
+		cemuLog_log(LogType::Force, "OE349g: dump after-link base={:08x} size={:08x}", dumpBase, dumpSize);
+		FILE* f = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_after_link.bin", "wb");
+		if (f) { fwrite(memory_getPointerFromVirtualOffset(dumpBase), 1, dumpSize, f); fclose(f); }
+	}
 }
 
 void RPLLoader_LoadSectionDebugSymbols(RPLModule* rplLoaderContext, RPLFileSectionEntry* section, int symtabSectionIndex)
