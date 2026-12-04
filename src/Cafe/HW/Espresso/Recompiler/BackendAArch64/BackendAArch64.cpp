@@ -64,6 +64,8 @@ static const GPReg LR{TEMP_GPR_2_ID};
 static const FPReg TEMP_FPR{TEMP_FPR_ID};
 
 static const util::Cpu s_cpu;
+// OE349g: emit-time diagnostics, active only while emitting crash function ppc=0x35bb364
+static bool s_oe349gDiagActive = false;
 
 class AArch64Allocator : public Allocator
 {
@@ -149,6 +151,7 @@ struct AArch64GenContext_t : CodeGenerator
 	bool fpr_load(IMLInstruction* imlInstruction, bool indexed);
 	bool fpr_store(IMLInstruction* imlInstruction, bool indexed);
 	void fpr_r_r(IMLInstruction* imlInstruction);
+	void fpr_r_s32(IMLInstruction* imlInstruction);
 	void fpr_r_r_r(IMLInstruction* imlInstruction);
 	void fpr_r_r_r_r(IMLInstruction* imlInstruction);
 	void fpr_r(IMLInstruction* imlInstruction);
@@ -1071,6 +1074,8 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 
 bool AArch64GenContext_t::load(IMLInstruction* imlInstruction, bool indexed)
 {
+	if (s_oe349gDiagActive)
+		cemuLog_log(LogType::Force, "OE349g: LOAD@{:#x} mem=x{} data=x{} imm={:#x} w={} idx={}", getSize(), imlInstruction->op_storeLoad.registerMem.GetRegID(), imlInstruction->op_storeLoad.registerData.GetRegID(), imlInstruction->op_storeLoad.immS32, (uint32)imlInstruction->op_storeLoad.copyWidth, (uint32)indexed);
 	cemu_assert_debug(imlInstruction->op_storeLoad.registerData.GetRegFormat() == IMLRegFormat::I32);
 	cemu_assert_debug(imlInstruction->op_storeLoad.registerMem.GetRegFormat() == IMLRegFormat::I32);
 	if (indexed)
@@ -1129,6 +1134,9 @@ bool AArch64GenContext_t::load(IMLInstruction* imlInstruction, bool indexed)
 bool AArch64GenContext_t::store(IMLInstruction* imlInstruction, bool indexed)
 {
 	cemu_assert_debug(imlInstruction->op_storeLoad.registerData.GetRegFormat() == IMLRegFormat::I32);
+	if (s_oe349gDiagActive)
+		cemuLog_log(LogType::Force, "OE349g: STORE@{:#x} mem=x{} data=x{} imm={:#x} w={} idx={} idxReg=x{}", getSize(), imlInstruction->op_storeLoad.registerMem.GetRegID(), imlInstruction->op_storeLoad.registerData.GetRegID(), imlInstruction->op_storeLoad.immS32, (uint32)imlInstruction->op_storeLoad.copyWidth, (uint32)indexed, indexed ? imlInstruction->op_storeLoad.registerMem2.GetRegID() : 99);
+		cemuLog_log(LogType::Force, "OE349g: STOREfmt mem={:#x} data={:#x}", (uint32)imlInstruction->op_storeLoad.registerMem.GetRegFormat(), (uint32)imlInstruction->op_storeLoad.registerData.GetRegFormat());
 	cemu_assert_debug(imlInstruction->op_storeLoad.registerMem.GetRegFormat() == IMLRegFormat::I32);
 	if (indexed)
 		cemu_assert_debug(imlInstruction->op_storeLoad.registerMem2.GetRegFormat() == IMLRegFormat::I32);
@@ -1421,6 +1429,29 @@ void AArch64GenContext_t::fpr_r_r(IMLInstruction* imlInstruction)
 	}
 }
 
+/*
+ * fpr = 32bit immediate bit pattern (OE349h)
+ * uses the backend-reserved temporary GPR (never assigned by the register allocator)
+ */
+void AArch64GenContext_t::fpr_r_s32(IMLInstruction* imlInstruction)
+{
+	if (imlInstruction->operation == IMLOperation::OP_FPR_LOAD_BITS)
+	{
+		SReg regR = fpReg<SReg>(imlInstruction->op_fpr_r_s32.regR);
+		DReg regRD = fpReg<DReg>(imlInstruction->op_fpr_r_s32.regR);
+		uint32 bits = (uint32)imlInstruction->op_fpr_r_s32.immS32;
+		movz(TEMP_GPR1.WReg, bits & 0xFFFF, 0);
+		movk(TEMP_GPR1.WReg, (bits >> 16) & 0xFFFF, 16);
+		fmov(regR, TEMP_GPR1.WReg);
+		// the FPR domain represents values as double, so convert the loaded float bit pattern (OE349h)
+		fcvt(regRD, regR);
+	}
+	else
+	{
+		cemu_assert_suspicious();
+	}
+}
+
 void AArch64GenContext_t::fpr_r_r_r(IMLInstruction* imlInstruction)
 {
 	DReg regR = fpReg<DReg>(imlInstruction->op_fpr_r_r_r.regR);
@@ -1438,6 +1469,14 @@ void AArch64GenContext_t::fpr_r_r_r(IMLInstruction* imlInstruction)
 	else if (imlInstruction->operation == IMLOperation::OP_FPR_SUB)
 	{
 		fsub(regR, regA, regB);
+	}
+	else if (imlInstruction->operation == IMLOperation::OP_FPR_MINIMUM)
+	{
+		fmin(regR, regA, regB);
+	}
+	else if (imlInstruction->operation == IMLOperation::OP_FPR_MAXIMUM)
+	{
+		fmax(regR, regA, regB);
 	}
 	else
 	{
@@ -1556,6 +1595,9 @@ bool PPCRecompiler_generateAArch64Code(struct PPCRecFunction_t* PPCRecFunction, 
 {
 	AArch64Allocator allocator;
 	AArch64GenContext_t aarch64GenContext{&allocator};
+	s_oe349gDiagActive = (PPCRecFunction->ppcAddress == 0x35bb364);
+	if (s_oe349gDiagActive)
+		cemuLog_log(LogType::Force, "OE349g: emitting func ppc={:08x} ppcSize={:#x}", PPCRecFunction->ppcAddress, PPCRecFunction->ppcSize);
 
 	// generate iml instruction code
 	bool codeGenerationFailed = false;
@@ -1564,6 +1606,8 @@ bool PPCRecompiler_generateAArch64Code(struct PPCRecFunction_t* PPCRecFunction, 
 		if (codeGenerationFailed)
 			break;
 		segIt->x64Offset = aarch64GenContext.getSize();
+		if (s_oe349gDiagActive)
+			cemuLog_log(LogType::Force, "OE349g: SEG ppc={:08x} hostOff={:#x}", segIt->ppcAddress, segIt->x64Offset);
 
 		aarch64GenContext.storeSegmentStart(segIt);
 
@@ -1701,6 +1745,10 @@ bool PPCRecompiler_generateAArch64Code(struct PPCRecFunction_t* PPCRecFunction, 
 			{
 				aarch64GenContext.fpr_r(imlInstruction);
 			}
+			else if (imlInstruction->type == IMLType::FPR_R_S32)
+			{
+				aarch64GenContext.fpr_r_s32(imlInstruction);
+			}
 			else if (imlInstruction->type == IMLType::FPR_COMPARE)
 			{
 				aarch64GenContext.fpr_compare(imlInstruction);
@@ -1738,6 +1786,9 @@ bool PPCRecompiler_generateAArch64Code(struct PPCRecFunction_t* PPCRecFunction, 
 	PPCRecFunction->x86Size = aarch64GenContext.getMaxSize();
 	// set free disabled to skip freeing the code from the CodeGenerator destructor
 	allocator.setFreeDisabled(true);
+	if (s_oe349gDiagActive)
+		cemuLog_log(LogType::Force, "OE349g: emit done hostSize={:#x}", codeSize);
+	s_oe349gDiagActive = false;
 	return true;
 }
 

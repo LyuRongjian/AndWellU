@@ -320,6 +320,10 @@ void IMLInstruction::CheckRegisterUsage(IMLUsedRegisters* registersUsed) const
 		else
 			cemu_assert_unimplemented();
 	}
+	else if (type == IMLType::FPR_R_S32)
+	{
+		registersUsed->writtenGPR1 = op_fpr_r_s32.regR;
+	}
 	else if (type == IMLType::FPR_COMPARE)
 	{
 		registersUsed->writtenGPR1 = op_fpr_compare.regR;

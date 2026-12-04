@@ -760,6 +760,20 @@ void PPCRecompilerImlGen_ClampInteger(ppcImlGenContext_t* ppcImlGenContext, IMLR
 	);
 }
 
+void PPCRecompilerImlGen_ClampFloat(ppcImlGenContext_t* ppcImlGenContext, IMLReg fprReg, float clampMin, float clampMax)
+{
+	// clamp in the float domain without any branch or integer compare flag (OE349h)
+	// the old int-domain clamp used TEMPORARY+1 as compare-flag register, which the register allocator
+	// aliased with the PSQ store base register -> cset overwrote the store address -> crash, see OE349h
+	IMLReg fprBound = _GetFPRTemp(ppcImlGenContext, 1);
+	sint32 maxBits = *(sint32*)&clampMax;
+	sint32 minBits = *(sint32*)&clampMin;
+	ppcImlGenContext->emitInst().make_fpr_r_s32(IMLOperation::OP_FPR_LOAD_BITS, fprBound, maxBits);
+	ppcImlGenContext->emitInst().make_fpr_r_r_r(IMLOperation::OP_FPR_MINIMUM, fprReg, fprReg, fprBound);
+	ppcImlGenContext->emitInst().make_fpr_r_s32(IMLOperation::OP_FPR_LOAD_BITS, fprBound, minBits);
+	ppcImlGenContext->emitInst().make_fpr_r_r_r(IMLOperation::OP_FPR_MAXIMUM, fprReg, fprReg, fprBound);
+}
+
 void PPCRecompilerIMLGen_GetPSQScale(ppcImlGenContext_t* ppcImlGenContext, IMLReg gqrRegister, IMLReg fprRegScaleOut, bool isLoad)
 {
 	IMLReg gprTmp2 = PPCRecompilerImlGen_loadRegister(ppcImlGenContext, PPCREC_NAME_TEMPORARY + 2);
@@ -925,6 +939,7 @@ bool PPCRecompilerImlGen_PSQ_LX(ppcImlGenContext_t* ppcImlGenContext, uint32 opc
 void PPCRecompilerImlGen_EmitPSQStoreCase(ppcImlGenContext_t* ppcImlGenContext, sint32 gqrIndex, Espresso::PSQ_LOAD_TYPE storeType, bool storePS1, IMLReg gprA, sint32 imm, IMLReg fprDPS0, IMLReg fprDPS1)
 {
 	cemu_assert_debug(!storePS1 || fprDPS1.IsValid());
+	cemuLog_log(LogType::Force, "OE349g: PSQStoreCase gqr={} type={} gprA.name={} gprA.id={} imm={:#x} ps1={}", gqrIndex, (uint32)storeType, gprA.GetRegID(), gprA.GetRegID(), (uint32)imm, (uint32)storePS1);
 	if (storeType == Espresso::PSQ_LOAD_TYPE::TYPE_F32)
 	{
 		ppcImlGenContext->emitInst().make_fpr_memory_r(fprDPS0, gprA, imm, PPCREC_FPR_ST_MODE_SINGLE_FTZ, true);
@@ -945,21 +960,20 @@ void PPCRecompilerImlGen_EmitPSQStoreCase(ppcImlGenContext_t* ppcImlGenContext, 
 
 		IMLReg gprTmp = PPCRecompilerImlGen_loadRegister(ppcImlGenContext, PPCREC_NAME_TEMPORARY + 0);
 		ppcImlGenContext->emitInst().make_fpr_r_r_r(IMLOperation::OP_FPR_MULTIPLY, fprTmp, fprDPS0, fprScaleReg);
-		ppcImlGenContext->emitInst().make_fpr_r_r(IMLOperation::OP_FPR_FLOAT_TO_INT, gprTmp, fprTmp);
-
 		if (isSigned)
-			PPCRecompilerImlGen_ClampInteger(ppcImlGenContext, gprTmp, -32768, 32767);
+			PPCRecompilerImlGen_ClampFloat(ppcImlGenContext, fprTmp, -32768.0f, 32767.0f);
 		else
-			PPCRecompilerImlGen_ClampInteger(ppcImlGenContext, gprTmp, 0, 65535);
+			PPCRecompilerImlGen_ClampFloat(ppcImlGenContext, fprTmp, 0.0f, 65535.0f);
+		ppcImlGenContext->emitInst().make_fpr_r_r(IMLOperation::OP_FPR_FLOAT_TO_INT, gprTmp, fprTmp);
 		ppcImlGenContext->emitInst().make_memory_r(gprTmp, gprA, imm, 16, true);
 		if(storePS1)
 		{
 			ppcImlGenContext->emitInst().make_fpr_r_r_r(IMLOperation::OP_FPR_MULTIPLY, fprTmp, fprDPS1, fprScaleReg);
-			ppcImlGenContext->emitInst().make_fpr_r_r(IMLOperation::OP_FPR_FLOAT_TO_INT, gprTmp, fprTmp);
 			if (isSigned)
-				PPCRecompilerImlGen_ClampInteger(ppcImlGenContext, gprTmp, -32768, 32767);
+				PPCRecompilerImlGen_ClampFloat(ppcImlGenContext, fprTmp, -32768.0f, 32767.0f);
 			else
-				PPCRecompilerImlGen_ClampInteger(ppcImlGenContext, gprTmp, 0, 65535);
+				PPCRecompilerImlGen_ClampFloat(ppcImlGenContext, fprTmp, 0.0f, 65535.0f);
+			ppcImlGenContext->emitInst().make_fpr_r_r(IMLOperation::OP_FPR_FLOAT_TO_INT, gprTmp, fprTmp);
 			ppcImlGenContext->emitInst().make_memory_r(gprTmp, gprA, imm + 2, 16, true);
 		}
 	}
@@ -974,20 +988,20 @@ void PPCRecompilerImlGen_EmitPSQStoreCase(ppcImlGenContext_t* ppcImlGenContext, 
 		IMLReg fprTmp = _GetFPRTemp(ppcImlGenContext, 0);
 		IMLReg gprTmp = PPCRecompilerImlGen_loadRegister(ppcImlGenContext, PPCREC_NAME_TEMPORARY + 0);
 		ppcImlGenContext->emitInst().make_fpr_r_r_r(IMLOperation::OP_FPR_MULTIPLY, fprTmp, fprDPS0, fprScaleReg);
-		ppcImlGenContext->emitInst().make_fpr_r_r(IMLOperation::OP_FPR_FLOAT_TO_INT, gprTmp, fprTmp);
 		if (isSigned)
-			PPCRecompilerImlGen_ClampInteger(ppcImlGenContext, gprTmp, -128, 127);
+			PPCRecompilerImlGen_ClampFloat(ppcImlGenContext, fprTmp, -128.0f, 127.0f);
 		else
-			PPCRecompilerImlGen_ClampInteger(ppcImlGenContext, gprTmp, 0, 255);
+			PPCRecompilerImlGen_ClampFloat(ppcImlGenContext, fprTmp, 0.0f, 255.0f);
+		ppcImlGenContext->emitInst().make_fpr_r_r(IMLOperation::OP_FPR_FLOAT_TO_INT, gprTmp, fprTmp);
 		ppcImlGenContext->emitInst().make_memory_r(gprTmp, gprA, imm, 8, true);
 		if(storePS1)
 		{
 			ppcImlGenContext->emitInst().make_fpr_r_r_r(IMLOperation::OP_FPR_MULTIPLY, fprTmp, fprDPS1, fprScaleReg);
-			ppcImlGenContext->emitInst().make_fpr_r_r(IMLOperation::OP_FPR_FLOAT_TO_INT, gprTmp, fprTmp);
 			if (isSigned)
-				PPCRecompilerImlGen_ClampInteger(ppcImlGenContext, gprTmp, -128, 127);
+				PPCRecompilerImlGen_ClampFloat(ppcImlGenContext, fprTmp, -128.0f, 127.0f);
 			else
-				PPCRecompilerImlGen_ClampInteger(ppcImlGenContext, gprTmp, 0, 255);
+				PPCRecompilerImlGen_ClampFloat(ppcImlGenContext, fprTmp, 0.0f, 255.0f);
+			ppcImlGenContext->emitInst().make_fpr_r_r(IMLOperation::OP_FPR_FLOAT_TO_INT, gprTmp, fprTmp);
 			ppcImlGenContext->emitInst().make_memory_r(gprTmp, gprA, imm + 1, 8, true);
 		}
 	}

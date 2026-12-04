@@ -130,6 +130,9 @@ enum class IMLOperation : uint8
 	// FPU
 	OP_FPR_ASSIGN,
 	OP_FPR_LOAD_ONE, // load constant 1.0 into register
+	OP_FPR_MINIMUM, // minimum of two fprs
+	OP_FPR_MAXIMUM, // maximum of two fprs
+	OP_FPR_LOAD_BITS, // fpr = 32bit immediate bit pattern (OE349h)
 	OP_FPR_ADD,
 	OP_FPR_SUB,
 	OP_FPR_MULTIPLY,
@@ -239,6 +242,7 @@ enum class IMLType : uint8
 	FPR_R_R_R,
 	FPR_R_R_R_R,
 	FPR_R,
+	FPR_R_S32,			// fpr* = s32 immediate bit pattern (OE349h)
 
 	FPR_COMPARE,		// r* = r* CMP[cond] r*
 
@@ -456,6 +460,11 @@ struct IMLInstruction
 		{
 			IMLReg regR;
 		}op_fpr_r;
+		struct
+		{
+			IMLReg regR;
+			sint32 immS32;
+		}op_fpr_r_s32;
 		struct
 		{
 			IMLReg regR; // stores the boolean result of the comparison
@@ -770,6 +779,15 @@ struct IMLInstruction
 		this->type = IMLType::FPR_R;
 		this->operation = operation;
 		this->op_fpr_r.regR = registerResult;
+	}
+
+	void make_fpr_r_s32(IMLOperation operation, IMLReg registerResult, sint32 immS32)
+	{
+		// fpr = s32 immediate bit pattern (OE349h)
+		this->type = IMLType::FPR_R_S32;
+		this->operation = operation;
+		this->op_fpr_r_s32.regR = registerResult;
+		this->op_fpr_r_s32.immS32 = immS32;
 	}
 
 	void make_fpr_r_r(IMLOperation operation, IMLReg registerResult, IMLReg registerOperand, sint32 crRegister=PPC_REC_INVALID_REGISTER)
