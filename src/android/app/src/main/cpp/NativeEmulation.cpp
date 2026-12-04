@@ -355,6 +355,26 @@ Java_dev_wellyou_emulator_nativeinterface_NativeEmulation_prepareTitle([[maybe_u
 	{
 		// the title might not be in the TitleList, so we add it as a temporary entry
 		CafeTitleList::AddTitleFromPath(launchPath);
+		// OE348c: register the separate update title if it exists next to the base title,
+		// otherwise GetGameInfo() cannot find the update and games refuse to launch
+		{
+			TitleIdParser tip(launchTitle.GetAppTitleId());
+			if (tip.CanHaveSeparateUpdateTitleId())
+			{
+				TitleId updateTitleId = tip.GetSeparateUpdateTitleId();
+				fs::path launchDir{fs::path(launchPath)};
+				if (fs::is_regular_file(launchDir)) // NUS form: <dir>/<titleId>/title.tmd
+					launchDir = launchDir.parent_path().parent_path();
+				else // HOST_FS form: <dir>/<titleId>
+					launchDir = launchDir.parent_path();
+				std::error_code ec;
+				fs::path updatePath = launchDir / fmt::format("{:016X}", (uint64)updateTitleId);
+				if (!fs::exists(updatePath, ec))
+					updatePath = launchDir / fmt::format("{:016x}", (uint64)updateTitleId);
+				if (fs::exists(updatePath, ec))
+					CafeTitleList::AddTitleFromPath(updatePath);
+			}
+		}
 		// title is valid, launch from TitleId
 		TitleId baseTitleId;
 		if (!CafeTitleList::FindBaseTitleId(launchTitle.GetAppTitleId(), baseTitleId))
