@@ -91,29 +91,6 @@ void ExceptionHandler_LogGeneralInfo()
         sprintf(dumpLine, "r24=%08x r25=%08x r26=%08x r27=%08x r28=%08x r29=%08x r30=%08x r31=%08x", gprs[24], gprs[25], gprs[26], gprs[27], gprs[28], gprs[29], gprs[30], gprs[31]);
         CrashLog_WriteLine(dumpLine);
 
-        // OE349j r42: dump DSP bridge obj & AK manager obj
-        CrashLog_WriteLine("");
-        CrashLog_WriteHeader("OE349j r42 mem dump");
-        {
-            uint32 regions[3] = { 0x11bbef00, 0x119a5d70, 0x11bb9100 };
-            uint32 sizes[3] = { 0x80, 0x60, 0x100 };
-            for (int ri = 0; ri < 3; ri++)
-            {
-                for (uint32 off = 0; off < sizes[ri]; off += 16)
-                {
-                    MPTR va = regions[ri] + off;
-                    if (!memory_isAddressRangeAccessible(va, 16))
-                    {
-                        sprintf(dumpLine, "[0x%08x] ?", va);
-                        CrashLog_WriteLine(dumpLine);
-                        continue;
-                    }
-                    sprintf(dumpLine, "[0x%08x] %08x %08x %08x %08x", va, memory_readU32(va), memory_readU32(va + 4), memory_readU32(va + 8), memory_readU32(va + 12));
-                    CrashLog_WriteLine(dumpLine);
-                }
-            }
-        }
-
         // stack trace
         MPTR currentStackVAddr = hCPU->gpr[1];
         CrashLog_WriteLine("");

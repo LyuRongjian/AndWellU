@@ -3,11 +3,8 @@
 #include "Cafe/HW/Espresso/PPCState.h"
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
-#include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/OS/libs/coreinit/coreinit_MessageQueue.h"
 #include "Common/CafeStaticVar.h"
-
-int ExceptionHandler_ReArmWatchPage4(); // OE349j r44
 
 namespace snd_core
 {
@@ -145,7 +142,6 @@ namespace snd_core
 
 	MPTR AXRegisterFrameCallback(MPTR funcAddr)
 	{
-		cemuLog_log(LogType::Force, fmt::format("OE349j r33: AXRegisterFrameCallback func={:08x}", funcAddr)); // OE349j r33
 		MPTR prevCallbackFunc = __AXFrameCallback;
 		__AXFrameCallback = funcAddr;
 		return prevCallbackFunc;
@@ -985,7 +981,6 @@ namespace snd_core
 		uint8 istThreadAttr = 0;
 		coreinit::__OSCreateThreadType(__AXIstThread.GetPtr(), PPCInterpreter_makeCallableExportDepr(AXIst_ThreadEntry), 0, &__AXIstThreadMsgQueue, __AXIstThreadStack.GetPtr() + 0x4000, 0x4000, 14, istThreadAttr, OSThread_t::THREAD_TYPE::TYPE_DRIVER);
 		coreinit::OSResumeThread(__AXIstThread.GetPtr());
-		cemuLog_log(LogType::Force, "OE349j r33: AXIst thread created/resumed"); // OE349j r33
 	}
 
 	OSThread_t* AXIst_GetThread()
@@ -997,27 +992,6 @@ namespace snd_core
 	{
 		// generate one frame (3MS) of audio
 		__AXIstIsProcessingFrame.store(true);
-		{ static int _gf=0; _gf++; if (_gf <= 3 || (_gf % 300) == 0) cemuLog_log(LogType::Force, fmt::format("OE349j r33: AXIst frame cnt={}", _gf)); } // OE349j r33
-		{ // OE349j r51: DSP-bridge CPU-view field maintenance (restore truncated next pointer)
-			static uint32 _saved24 = 0; static int _fixc = 0; static int _chg51 = 0;
-			uint8* _p = (uint8*)memory_getPointerFromVirtualOffset(0x11bbef54);
-			uint32 _v20 = _swapEndianU32(*(uint32*)(_p));
-			uint32 _v24 = _swapEndianU32(*(uint32*)(_p + 4));
-			if (_v20 == 0 && _v24 >= 0x10000 && _saved24 == 0)
-			{
-				_saved24 = _v24;
-				cemuLog_log(LogType::Force, fmt::format("OE349j r51: saved full ptr {:08x}", _saved24));
-			}
-			if (_saved24 != 0 && _v20 == 0 && _v24 < 0x10000)
-			{
-				*(uint32*)(_p + 4) = _swapEndianU32(_saved24);
-				_v24 = _saved24;
-				if (_fixc < 16) { _fixc++; cemuLog_log(LogType::Force, fmt::format("OE349j r51: restored +0x24 -> {:08x} (truncated)", _saved24)); }
-			}
-			static uint32 _lv20=0xFFFFFFFF,_lv24=0xFFFFFFFF;
-			if ((_v20 != _lv20 || _v24 != _lv24) && _chg51 < 24) { _chg51++; cemuLog_log(LogType::Force, fmt::format("OE349j r51: +0x20={:08x} +0x24={:08x} chg={}", _v20, _v24, _chg51)); _lv20=_v20; _lv24=_v24; }
-		} // OE349j r51 end
-		{ static int _raf=0; if ((++_raf % 300) == 0) { int _rr = ExceptionHandler_ReArmWatchPage4(); if (_raf <= 1500) cemuLog_log(LogType::Force, fmt::format("OE349j r44: re-arm raf={} ret={}", _raf, _rr)); } } // OE349j r44
 
 		memset(__AXTVOutputBuffer.GetPtr(), 0, AX_SAMPLES_PER_3MS_48KHZ * AX_TV_CHANNEL_COUNT * sizeof(sint32));
 		memset(__AXDRCOutputBuffer.GetPtr(), 0, AX_SAMPLES_PER_3MS_48KHZ * AX_DRC_CHANNEL_COUNT * sizeof(sint32));

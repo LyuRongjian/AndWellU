@@ -631,7 +631,6 @@ namespace coreinit
 	void OSUnlockActiveThreadList();
 
 	// diagnostic guest PC sampler (WellYou Android)
-	void coreinitDebug_StartPCWatchdog();
 
 	// internal
 	void __OSAddReadyThreadToRunQueue(OSThread_t* thread);

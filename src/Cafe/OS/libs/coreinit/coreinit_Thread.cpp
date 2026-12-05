@@ -3,7 +3,6 @@
 #include "Cafe/OS/RPL/rpl.h"
 #include "Cafe/OS/RPL/rpl_structs.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
-#include <chrono>
 #include "Cafe/OS/libs/coreinit/coreinit_Scheduler.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
@@ -46,23 +45,10 @@ static void ConfigureHostFloatingPointEnvironment()
 SlimRWLock s_activeThreadListSRWLock;
 std::vector<OSThread_t*> s_activeThreads;
 
-// OE349j round5: switch history ring for writer identification (scheduler lock held when written)
-struct SwitchHistRec { uint64 tsUs; sint32 core; OSThread_t* from; OSThread_t* to; uint32 fromSrr0; }; // OE349j round6
-SwitchHistRec g_switchHistRing[4096]; // OE349j round7: enlarged window
-uint32 g_switchHistCount = 0;
-// OE349j round8: elem27.baseB sampler (0x11c190c0), sampled at every switch-out
-struct BaseBSample { uint64 tsUs; uint32 val; };
-BaseBSample g_basebRing[512];
-uint32 g_basebCount = 0;
-uint32 g_basebLast = 0; // OE349j round9
-uint32 g_basebLastValid = 0; // OE349j round9
 void nnNfp_update();
 
-void ExceptionHandler_StartWriterWatch(uint64_t hostPageBase, int limit); // OE349j r24 writer-watch
-void ExceptionHandler_StartWriterWatchExtra(uint64_t hostPageBase2, uint64_t hostPageBase3, uint64_t hostPageBase4); // OE349j r31/r40
 namespace coreinit
 {
-	void coreinitDebug_StartBaseBWatch(); // OE349j round10 forward decl
 #ifdef __arm64__
 	void __OSFiberThreadEntry(uint32, uint32);
 #else
@@ -178,7 +164,6 @@ namespace coreinit
 		s_threadToFiber.erase(thread);
 		_deleteQueue = hostThread;
 	}
-
 
 	// add thread to active queue
 	void __OSActivateThread(OSThread_t* thread)
@@ -1083,11 +1068,6 @@ namespace coreinit
 		cemu_assert_debug(__OSHasSchedulerLock());
 		cemu_assert_debug(s_threadToFiber.find(thread) != s_threadToFiber.end());
 
-		{ // OE349j round6b: complete the pending record with the incoming thread
-			if (g_switchHistCount > 0)
-				g_switchHistRing[(g_switchHistCount - 1) % 128].to = thread;
-		}
-
 		OSHostThread* hostThread = s_threadToFiber.find(thread)->second;
 		hostThread->selectedCore = coreIndex;
 		Fiber::Switch(hostThread->m_fiber);
@@ -1153,32 +1133,6 @@ namespace coreinit
 
 	void __OSStoreThread(OSThread_t* thread, PPCInterpreter_t* hCPU)
 	{
-		{ // OE349j round6b: record outgoing thread + cut-off PC (before context store clears current)
-			uint32 idx = g_switchHistCount++ % 128;
-			g_switchHistRing[idx].tsUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-			g_switchHistRing[idx].core = (sint32)OSGetCoreId();
-			g_switchHistRing[idx].from = thread;
-			g_switchHistRing[idx].fromSrr0 = (uint32)hCPU->instructionPointer;
-			g_switchHistRing[idx].to = nullptr; // completed by the following __OSSwitchToThreadFiber call
-			{ // OE349j round8: sample elem27.baseB (fixed heap address, monitored table field)
-				uint32 nv = *(volatile uint32*)memory_getPointerFromVirtualOffset(0x11c190c0);
-				if (!g_basebLastValid || nv != g_basebLast)
-				{
-					uint32 bi = g_basebCount++ % 512;
-					g_basebRing[bi].tsUs = g_switchHistRing[idx].tsUs;
-					g_basebRing[bi].val = nv;
-					// OE349j round9: report every change with the outgoing thread as writer candidate
-					if (g_basebLastValid)
-					{
-						const char* tn = thread->threadName ? thread->threadName.GetPtr() : "(null)";
-						cemuLog_log(LogType::Force, fmt::format("OE349j: B9 ts={} baseB {:08x}->{:08x} writer={:08x}({}) srr0={:08x}",
-							g_basebRing[bi].tsUs, g_basebLast, nv, memory_getVirtualOffsetFromPointer(thread), tn ? tn : "(null)", (uint32)hCPU->instructionPointer));
-					}
-					g_basebLast = nv;
-					g_basebLastValid = 1;
-				}			}
-			coreinitDebug_StartBaseBWatch(); // OE349j round10: arm realtime-PC watcher (self-guarded)
-		}
 		if (thread->state == OSThread_t::THREAD_STATE::STATE_RUNNING)
 		{
 			thread->state = OSThread_t::THREAD_STATE::STATE_READY;
@@ -1695,150 +1649,6 @@ namespace coreinit
 	void OSUnlockActiveThreadList()
 	{
 		s_activeThreadListSRWLock.UnlockWrite();
-	}
-
-	// OE349j round13: guard event-table elem descriptors - snapshot after table build, heal bad writes
-	void coreinitDebug_StartBaseBWatch()
-	{
-		static std::atomic<bool> s_b10Started{ false };
-		bool expected = false;
-		if (!s_b10Started.compare_exchange_strong(expected, true))
-			return;
-		std::thread([]()
-		{
-			constexpr uint32 kElemCount = 28;
-			constexpr uint32 kElemStride = 0x48;
-			constexpr uint32 kArrBase = 0x11c1891c;
-			constexpr uint32 kDescBytes = 0x15; // +0x00..+0x14 pointer/count descriptors
-			uint8 descSnap[kElemCount * kDescBytes];
-			bool haveSnap = false;
-			int healCount = 0;
-			cemuLog_log(LogType::Force, "OE349j: B13 guard armed");
-			while (!haveSnap)
-			{
-				std::this_thread::sleep_for(std::chrono::milliseconds(50));
-				uint8* p27 = memory_getPointerFromVirtualOffset(0x11c190c0);
-				if (!p27)
-					continue;
-				uint32 v = ((uint32)p27[0] << 24) | ((uint32)p27[1] << 16) | ((uint32)p27[2] << 8) | (uint32)p27[3];
-				if (v >= 0x10000000)
-				{
-					std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-					uint8* p27b = memory_getPointerFromVirtualOffset(0x11c190c0);
-					uint32 v2 = ((uint32)p27b[0] << 24) | ((uint32)p27b[1] << 16) | ((uint32)p27b[2] << 8) | (uint32)p27b[3];
-					if (v2 == v)
-					{
-						uint8* arr = memory_getPointerFromVirtualOffset(kArrBase);
-						if (arr)
-						{
-							for (uint32 idx = 0; idx < kElemCount; idx++)
-								memcpy(descSnap + idx * kDescBytes, arr + idx * kElemStride, kDescBytes);
-							haveSnap = true;
-							cemuLog_log(LogType::Force, fmt::format("OE349j: B13 snapshotted, baseB={:08x}", v));
-						}
-					}
-				}
-			}
-			bool dumpedLow = false;
-			while (true)
-			{
-				std::this_thread::sleep_for(std::chrono::milliseconds(2));
-				uint8* arr = memory_getPointerFromVirtualOffset(kArrBase);
-				if (!arr)
-					continue;
-				if (!dumpedLow)
-				{
-					// OE349j r21: dump MEM1 low window to inspect AK-written content
-					uint8* low = memory_getPointerFromVirtualOffset(0x0);
-					if (low)
-					{
-						FILE* f = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_mem1low.bin", "wb");
-						if (f)
-						{
-							fwrite(low, 1, 0x10000, f);
-							fclose(f);
-							cemuLog_log(LogType::Force, "OE349j: dumped MEM1 low 64K");
-						}
-					}
-					dumpedLow = true;
-				}
-				for (uint32 idx = 0; idx < kElemCount; idx++)
-				{
-					uint8* p = arr + idx * kElemStride + 0xc;
-					uint32 v = ((uint32)p[0] << 24) | ((uint32)p[1] << 16) | ((uint32)p[2] << 8) | (uint32)p[3];
-					if (v != 0 && v < 0x10000000)
-					{
-						// OE349j r17: observe-only - no heal, let reader walk the low alias (MEM1_LOWALIAS fix)
-						healCount++;
-						if (healCount == 1)
-						{
-							ExceptionHandler_StartWriterWatch((uint64_t)(memory_base + (0x11c190b4u & ~0xFFFu)), 8);
-						ExceptionHandler_StartWriterWatchExtra((uint64_t)(memory_base + 0x9000u), (uint64_t)(memory_base + 0xF4009000u), (uint64_t)(memory_base + 0x11bbe000u)); // OE349j r31/r40: +AK obj page
-						}
-						if (healCount <= 24)
-							cemuLog_log(LogType::Force, fmt::format("OE349j: B13 OBS elem{} baseB={:08x} total={}", idx, v, healCount));
-					}
-				}
-			}
-		}).detach();
-	}
-
-	void coreinitDebug_StartPCWatchdog()
-	{
-		static std::atomic<bool> started{ false };
-		bool expected = false;
-		if (!started.compare_exchange_strong(expected, true))
-			return;
-		std::thread([]()
-		{
-			std::this_thread::sleep_for(std::chrono::seconds(25));
-			while (true)
-			{
-				if (!__OSTryLockScheduler())
-				{
-					std::this_thread::sleep_for(std::chrono::seconds(5));
-					continue;
-				}
-				std::span<OSThread_t*> threads;
-				if (OSTryLockActiveThreadList(threads))
-				{
-					cemuLog_log(LogType::Force, "PCWatch: begin");
-					for (auto* thread : threads)
-					{
-						if (!thread || !thread->IsValidMagic())
-							continue;
-						uint32 pc = thread->context.srr0;
-						uint32 sp = _swapEndianU32(thread->context.gpr[1]);
-						uint32 lr = _swapEndianU32(thread->context.lr);
-						uint32 r3 = _swapEndianU32(thread->context.gpr[3]);
-						if (thread->state.value() == OSThread_t::THREAD_STATE::STATE_RUNNING)
-						{
-							auto it = s_threadToFiber.find(thread);
-							if (it != s_threadToFiber.end())
-							{
-								PPCInterpreter_t* instance = &it->second->ppcInstance;
-								pc = instance->instructionPointer;
-								sp = instance->gpr[1];
-								lr = instance->spr.LR;
-								r3 = instance->gpr[3];
-							}
-						}
-						RPLModule* module = RPLLoader_FindModuleByCodeAddr(pc);
-						uint32 base = module ? module->regionMappingBase_text.GetMPTR() : 0;
-						const char* name = "?";
-						if (!thread->threadName.IsNull() && memory_isAddressRangeAccessible(thread->threadName.GetMPTR(), 32))
-							name = thread->threadName.GetPtr();
-						cemuLog_log(LogType::Force, "PCWatch tid={} state={} name={} pc={:08X} lr={:08X} sp={:08X} r3={:08X} mod={} off={:08X} hle={}",
-							(uint32)(uint16)thread->id, (uint32)thread->state.value(), name, pc, lr, sp, r3,
-							module ? module->moduleName.c_str() : "?", module ? pc - base : 0,
-							PPCInterpreter_getHLENameForStub(pc));
-					}
-					OSUnlockActiveThreadList();
-				}
-				__OSUnlockScheduler();
-				std::this_thread::sleep_for(std::chrono::seconds(5));
-			}
-		}).detach();
 	}
 
 	void MapThreadExports()

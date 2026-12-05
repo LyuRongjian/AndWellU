@@ -524,7 +524,6 @@ namespace snd_core
 			if (numQueuedFramesSndGeneric == snd_core::getNumProcessedFrames())
 			{
 				AXOut_updateDevicePlayState(true);
-				{ static int _qf=0; _qf++; if (_qf <= 3 || (_qf % 300) == 0) cemuLog_log(LogType::Force, fmt::format("OE349j r33: AXOut queue frame n={}", _qf)); } // OE349j r33
 				snd_core::AXIst_QueueFrame();
 				numQueuedFramesSndGeneric++;
 			}

@@ -418,7 +418,6 @@ namespace snd_core
 		vpb->callbackEx = callbackEx;
 		AXVPB_SetVoiceDefault(vpb);
 		__AXVoiceListSpinlock.unlock();
-		{ static int _av=0; if (_av < 10) { _av++; cemuLog_log(LogType::Force, fmt::format("OE349j r33: AXAcquireVoice vpb={:08x} idx={}", (uint32)memory_getVirtualOffsetFromPointer(vpb), (sint32)vpb->index)); } } // OE349j r33
 		return vpb;
 	}
 
@@ -892,7 +891,6 @@ namespace snd_core
 	void AXSetVoiceOffsets(AXVPB* vpb, AXPBOFFSET_t* pbOffset)
 	{
 		cemuLog_log(LogType::SoundAPI, fmt::format("AXSetVoiceOffsets() -> Format: {0:04x} Current: {1:08x} End: {2:08x} Loop: {3:08x}", _swapEndianU16(pbOffset->format), _swapEndianU32(pbOffset->currentOffset), _swapEndianU32(pbOffset->endOffset), _swapEndianU32(pbOffset->loopOffset)));
-		{ static int _sv=0; _sv++; if (_sv <= 20) cemuLog_log(LogType::Force, fmt::format("OE349j r33: AXSetVoiceOffsets n={} samples={:08x} fmt={:04x} cur={:08x} end={:08x}", _sv, _swapEndianU32(pbOffset->samples), _swapEndianU16(pbOffset->format), _swapEndianU32(pbOffset->currentOffset), _swapEndianU32(pbOffset->endOffset))); } // OE349j r33
 		MPTR sampleBase = _swapEndianU32(pbOffset->samples);
 		if (sampleBase == MPTR_NULL)
 		{
