@@ -222,11 +222,19 @@ void PPCInterpreter_BCLRX(PPCInterpreter_t* hCPU, uint32 Opcode)
 		&& ((BO & 16) || (!(cr ^ bo8))))
 	{
 		BD = hCPU->spr.LR & 0xfffffffc;
+		uint32 callerIP = hCPU->instructionPointer; // OE335b
+		// OE349j r52e: guard return target against the jump-table window
+		// [0x02000000, 0x10000000); corrupted LR (truncated DSP address) would fault.
+		if (BD < 0x02000000 || BD >= 0x10000000)
+		{
+			hCPU->instructionPointer = callerIP + 4;
+			PPCRecompiler_attemptEnter(hCPU, hCPU->instructionPointer, callerIP, 2);
+			return;
+		}
 		if (Opcode & PPC_OPC_LK)
 		{
 			hCPU->spr.LR = (unsigned int)hCPU->instructionPointer + 4;
 		}
-		uint32 callerIP = hCPU->instructionPointer; // OE335b
 		PPCInterpreter_jumpToInstruction(hCPU, BD);
 		PPCRecompiler_attemptEnter(hCPU, BD, callerIP, 2);
 		return;
@@ -250,15 +258,30 @@ void PPCInterpreter_BCCTR(PPCInterpreter_t* hCPU, uint32 Opcode)
 	if ((BO & 16) || (!(cr ^ bo8)))
 	{
 		uint32 callerIP = hCPU->instructionPointer; // OE335b
+		uint32 branchTarget = (unsigned int)(hCPU->spr.CTR & 0xfffffffc);
+		// OE349j: guard against branch to invalid guest code address (below the 0x02000000
+		// user code base, e.g. truncated DSP-bridge pointer used as function pointer).
+		// Emulate a null-call: r3=0 and continue at the instruction after the bcctr,
+		// matching the JIT-side guard in BackendAArch64 MACRO_B_TO_REG.
+		auto oe349jTargetValid = [](uint32 t) { return t >= 0x02000000 && t < 0x10000000; };
+		if (!oe349jTargetValid(branchTarget)) // OE349j r52d: full jump-table window
+		{
+			// OE349j r52c: emulate immediate return. lk=1 already stored callerIP+4 in LR;
+			// lk=0 (HLE fiber stubs) must return to the framework-set LR, since callerIP+4
+			// in the HLE stub region is not executable code.
+			hCPU->gpr[3] = 0;
+			uint32 nullReturn = (unsigned int)hCPU->spr.LR;
+			if (!oe349jTargetValid(nullReturn))
+				nullReturn = callerIP + 4;
+			hCPU->instructionPointer = nullReturn;
+			PPCRecompiler_attemptEnter(hCPU, hCPU->instructionPointer, callerIP, 3);
+			return;
+		}
 		if (Opcode & PPC_OPC_LK)
 		{
 			hCPU->spr.LR = (unsigned int)callerIP + 4;
-			hCPU->instructionPointer = (unsigned int)(hCPU->spr.CTR & 0xfffffffc);
 		}
-		else
-		{
-			hCPU->instructionPointer = (unsigned int)(hCPU->spr.CTR & 0xfffffffc);
-		}
+		hCPU->instructionPointer = branchTarget;
 		PPCRecompiler_attemptEnter(hCPU, hCPU->instructionPointer, callerIP, 3);
 	}
 	else

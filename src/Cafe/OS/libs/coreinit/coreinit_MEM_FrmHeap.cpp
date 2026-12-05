@@ -2,6 +2,9 @@
 #include "Cafe/OS/libs/coreinit/coreinit_MEM.h"
 #include "Cafe/OS/libs/coreinit/coreinit_MEM_FrmHeap.h"
 
+extern uint8* memory_base; // OE349j r31
+#include <atomic>
+
 namespace coreinit
 {
 	bool __FrmHeapDebug_IsValid(MEMFrmHeap* frmHeap, const char* funcName)
@@ -42,6 +45,7 @@ namespace coreinit
 		frmHeap->recordedStates = nullptr;
 
 		MEMHeapTable_Add(frmHeap);
+		cemuLog_log(LogType::Force, fmt::format("OE349j r31: FrmHeapCreate guestEA={:08x} size={:08x}", (uint32)((uintptr_t)memStart - (uintptr_t)memory_base), size)); // OE349j r31
 		return frmHeap;
 	}
 
@@ -147,6 +151,7 @@ namespace coreinit
 		else
 			mem = __FrmHeap_AllocFromTail(frmHeap, size, -alignment);
 		frmHeap->ReleaseLock();
+		{ static std::atomic<int> _alc{0}; if (_alc.fetch_add(1) < 50) cemuLog_log(LogType::Force, fmt::format("OE349j r31: FrmHeapAlloc heap={:08x} size={:x} ret={:08x}", (uint32)((uintptr_t)frmHeap - (uintptr_t)memory_base), size, (uint32)((uintptr_t)mem - (uintptr_t)memory_base))); } // OE349j r31
 		return mem;
 	}
 

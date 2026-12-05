@@ -3,6 +3,12 @@
 #include "Cemu/Logging/CemuLogging.h"
 #include "WindowSystem.h"
 #include "util/MemMapper/MemMapper.h"
+#if BOOST_OS_LINUX
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <sys/mman.h>
+#endif
 #include "config/ActiveSettings.h"
 
 uint8* memory_base = NULL; // base address of the reserved 4GB space
@@ -89,6 +95,39 @@ MMURange::MMURange(const uint32 baseAddress, const uint32 size, MMU_MEM_AREA_ID 
 void MMURange::mapMem()
 {
 	cemu_assert_debug(!m_isMapped);
+#if BOOST_OS_LINUX
+	// OE349j: MEM1 areas share one memfd backing so the low alias (0x0-0xFFFF)
+	// and the main area (0xF4000000) see the same physical memory (real Wii U aliasing).
+	if (areaId == MMU_MEM_AREA_ID::MEM1)
+	{
+		static int s_mem1Fd = -1;
+		if (s_mem1Fd < 0)
+		{
+			s_mem1Fd = (int)syscall(SYS_memfd_create, "WellYouMEM1", 0);
+			if (s_mem1Fd >= 0 && ftruncate(s_mem1Fd, 0x02000000) != 0)
+			{
+				close(s_mem1Fd);
+				s_mem1Fd = -1;
+			}
+		}
+		if (s_mem1Fd >= 0)
+		{
+			void* r = mmap(memory_base + baseAddress, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, s_mem1Fd, 0);
+			if (baseAddress == 0)
+			{
+				// OE349j: empty-list marker at the reader's first deref point (0x9ae0),
+				// matching the healthy-path skip semantics; rest stays zeroed.
+				memset(memory_base + baseAddress + 0x9ae0, 0xFF, 0x10);
+			}
+			if (r != MAP_FAILED)
+			{
+				m_isMapped = true;
+				return;
+			}
+		}
+		// fallthrough to normal allocation if memfd unavailable
+	}
+#endif
 	if (MemMapper::AllocateMemory(memory_base + baseAddress, size, MemMapper::PAGE_PERMISSION::P_RW, true) == nullptr)
 	{
 		std::string errorMsg = _tr("Unable to allocate {} memory", name);
@@ -119,6 +158,7 @@ MMURange mmuRange_OVERLAY_AREA			{ 0xA0000000, 0x1C000000, MMU_MEM_AREA_ID::OVER
 MMURange mmuRange_FGBUCKET				{ 0xE0000000, 0x04000000, MMU_MEM_AREA_ID::FGBUCKET, "FGBUCKET" }; // foreground bucket (64MiB)
 MMURange mmuRange_TILINGAPERTURE		{ 0xE8000000, 0x02000000, MMU_MEM_AREA_ID::TILING_APERTURE, "TILINGAPERTURE" }; // tiling aperture
 MMURange mmuRange_MEM1					{ 0xF4000000, 0x02000000, MMU_MEM_AREA_ID::MEM1, "MEM1" }; // 32MiB
+MMURange mmuRange_MEM1_LOWALIAS			{ 0x00000000, 0x00010000, MMU_MEM_AREA_ID::MEM1, "MEM1_LOWALIAS" }; // 64KiB low alias: AK/WiiU DSP shared window, guest code may deref truncated pointers into 0x0-0xFFFF (OE349j)
 MMURange mmuRange_RPLLOADER				{ 0xF6000000, 0x02000000, MMU_MEM_AREA_ID::RPLLOADER, "RPLLOADER_AREA" }; // shared with RPLLoader
 MMURange mmuRange_SHARED_AREA			{ 0xF8000000, 0x02000000, MMU_MEM_AREA_ID::SHAREDDATA, "SHARED_AREA", MMURange::MFLAG::FLAG_MAP_EARLY }; // 32MiB, Cemuhook accesses this memory region at boot
 MMURange mmuRange_CORE0_LC				{ 0xFFC00000, 0x00005000, MMU_MEM_AREA_ID::CPU_LC0, "CORE0_LC" }; // locked L2 cache of core 0

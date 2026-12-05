@@ -745,7 +745,12 @@ bool PPCRecompilerImlGen_BCSPR(ppcImlGenContext_t* ppcImlGenContext, uint32 opco
 		// branch always, no condition and no decrementer check
 		cemu_assert_debug(!ppcImlGenContext->currentBasicBlock->hasContinuedFlow);
 		cemu_assert_debug(!ppcImlGenContext->currentBasicBlock->hasBranchTarget);
-		ppcImlGenContext->emitInst().make_macro(IMLOperation::MACRO_B_TO_REG, 0, 0, 0, branchDestReg);
+		// OE349j r52e: arm the null-call guard for both BCCTR and BCLR. param carries the
+		// r3-clear flag (BCCTR call semantics -> r3=0; BCLR return semantics -> keep r3),
+		// param2 the null-call return address (instruction after the branch).
+		uint32 nullCallTarget = ppcImlGenContext->ppcAddressOfCurrentInstruction + 4;
+		uint32 nullClearR3 = (sprReg == SPR_CTR) ? 1 : 0;
+		ppcImlGenContext->emitInst().make_macro(IMLOperation::MACRO_B_TO_REG, nullClearR3, nullCallTarget, 0, branchDestReg);
 	}
 	return true;
 }

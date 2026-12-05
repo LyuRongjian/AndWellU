@@ -935,6 +935,55 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 			ldr(x30, AdrPostImm(sp, 16));
 			L(profSkip);
 		}
+		// OE349j: guard against branch to invalid guest code address (below 0x02000000 user code
+		// base, e.g. null/truncated function pointer). Emulate a null-call: r3=0 and continue at
+		// the guest return address passed in param2 (instruction after the bcctr). Conditional
+		// BCCTR and BCLR paths pass param2==0 and keep the original fast path.
+		if (imlInstruction->op_macro.param2 != 0)
+		{
+			Label validTarget;
+			Label nullStub;
+			Label nullRetLRDone;
+			// OE349j r52d: valid guest code window is [0x02000000, 0x10000000) == the
+			// ppcRecompilerDirectJumpTable coverage. Targets outside (truncated DSP
+			// addresses like 0x101e94d8) would index out of bounds; route them to the
+			// null-call stub instead.
+			mov(TEMP_GPR1.WReg, (sint32)0x02000000);
+			cmp(branchDstReg, TEMP_GPR1.WReg);
+			blo(nullStub);
+			mov(TEMP_GPR1.WReg, (sint32)0x10000000);
+			cmp(branchDstReg, TEMP_GPR1.WReg);
+			bhs(nullStub);
+			b(validTarget);
+			L(nullStub);
+			if (imlInstruction->op_macro.param != 0)
+			{ // OE349j r52e: BCCTR call semantics -> null function returns r3=0.
+				// BCLR (blr) keeps r3: the return value is already set by the callee.
+				mov(TEMP_GPR2.WReg, 0);
+				str(TEMP_GPR2.WReg, AdrUimm(HCPU_REG, offsetof(PPCInterpreter_t, gpr) + 3 * 4));
+			}
+			// OE349j r52c: emulate immediate return. Continue at guest LR (set by the HLE
+			// callback/fiber framework for lk=0 stub calls; equals callerIP+4 for lk=1).
+			// Fall back to param2 when LR itself is invalid.
+			ldr(TEMP_GPR2.WReg, AdrUimm(HCPU_REG, offsetof(PPCInterpreter_t, spr.LR)));
+			mov(TEMP_GPR1.WReg, (sint32)0x02000000);
+			cmp(TEMP_GPR2.WReg, TEMP_GPR1.WReg);
+			Label nullRetBad;
+			blo(nullRetBad);
+			mov(TEMP_GPR1.WReg, (sint32)0x10000000);
+			cmp(TEMP_GPR2.WReg, TEMP_GPR1.WReg);
+			bhs(nullRetBad);
+			b(nullRetLRDone);
+			L(nullRetBad);
+			mov(TEMP_GPR2.WReg, (sint32)imlInstruction->op_macro.param2);
+			L(nullRetLRDone);
+			mov(TEMP_GPR1.WReg, offsetof(PPCRecompilerInstanceData_t, ppcRecompilerDirectJumpTable));
+			add(TEMP_GPR1.WReg, TEMP_GPR1.WReg, TEMP_GPR2.WReg, ShMod::LSL, 1);
+			ldr(TEMP_GPR1.XReg, AdrExt(PPC_REC_INSTANCE_REG, TEMP_GPR1.WReg, ExtMod::UXTW));
+			mov(LR.WReg, TEMP_GPR2.WReg);
+			br(TEMP_GPR1.XReg);
+			L(validTarget);
+		}
 		mov(TEMP_GPR1.WReg, offsetof(PPCRecompilerInstanceData_t, ppcRecompilerDirectJumpTable));
 		add(TEMP_GPR1.WReg, TEMP_GPR1.WReg, branchDstReg, ShMod::LSL, 1);
 		ldr(TEMP_GPR1.XReg, AdrExt(PPC_REC_INSTANCE_REG, TEMP_GPR1.WReg, ExtMod::UXTW));
