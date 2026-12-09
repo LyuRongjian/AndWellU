@@ -54,10 +54,59 @@ static void FPSTrace_RecordFrame()
 	double shdMs = PPCTimer_tscToMicroseconds(performanceMonitor.gpuTime_shaderCreate.getPreviousFrameValue()) / 1000.0;
 	double asyncMs = PPCTimer_tscToMicroseconds(performanceMonitor.gpuTime_waitForAsync.getPreviousFrameValue()) / 1000.0;
 	double dcCpuMs = PPCTimer_tscToMicroseconds(performanceMonitor.gpuTime_dcSubmitCpu.getPreviousFrameValue()) / 1000.0;
-	fprintf(f, "[F] %s frame=%llu ft=%.2f idle=%.2f fence=%.2f shd=%.2f async=%.2f dcCpu=%.2f\n",
-		tbuf, (unsigned long long)s_frameId++, ftMs, idleMs, fenceMs, shdMs, asyncMs, dcCpuMs);
+	// OE349o79: per-frame dropped drawcalls, split by reason
+	const uint32 skTot = performanceMonitor.wySkTot; performanceMonitor.wySkTot = 0;
+	const uint32 skPipe = performanceMonitor.wySkPipe; performanceMonitor.wySkPipe = 0;
+	const uint32 skRast = performanceMonitor.wySkRast; performanceMonitor.wySkRast = 0;
+	const uint32 skNoRT = performanceMonitor.wySkNoRT; performanceMonitor.wySkNoRT = 0;
+	performanceMonitor.wySkSecTot += skTot; performanceMonitor.wySkSecPipe += skPipe;
+	performanceMonitor.wySkSecRast += skRast; performanceMonitor.wySkSecNoRT += skNoRT;
+	// OE349o80: per-frame precise split; anomaly = any channel changed vs previous frame
+	uint32 kN = performanceMonitor.wyK0N; performanceMonitor.wyK0N = 0;
+	uint64 kV = performanceMonitor.wyK0V; performanceMonitor.wyK0V = 0;
+	uint32 k1 = performanceMonitor.wyK1N; performanceMonitor.wyK1N = 0;
+	uint32 k2 = performanceMonitor.wyK2N; performanceMonitor.wyK2N = 0;
+	uint32 sp5 = performanceMonitor.wySp5; performanceMonitor.wySp5 = 0;
+	uint32 sp8 = performanceMonitor.wySp8; performanceMonitor.wySp8 = 0;
+	uint32 frs = performanceMonitor.wyFrSame; performanceMonitor.wyFrSame = 0;
+	uint32 frf = performanceMonitor.wyFrForced; performanceMonitor.wyFrForced = 0;
+	// OE349o81: pull the positive accounting
+	const uint32 pfDc = performanceMonitor.wyPfDc; performanceMonitor.wyPfDc = 0;
+	const uint64 pfVx = performanceMonitor.wyPfVtx; performanceMonitor.wyPfVtx = 0;
+	const uint32 pfN = performanceMonitor.wyPfFN;
+	const uint32 pfO = performanceMonitor.wyPfFOvf; performanceMonitor.wyPfFOvf = 0;
+	static uint64 pfSum = 0; pfSum += pfDc;
+	static uint32 pKN=0xFFFFFFFF, pK1=0xFFFFFFFF, pK2=0xFFFFFFFF, pS5=0xFFFFFFFF, pS8=0xFFFFFFFF, pFS=0xFFFFFFFF, pFF=0xFFFFFFFF;
+	static uint64 pKV=0xFFFFFFFFFFFFFFFFull;
+	const bool wyAnom = (kN!=pKN)||(kV!=pKV)||(k1!=pK1)||(k2!=pK2)||(sp5!=pS5)||(sp8!=pS8)||(frs!=pFS)||(frf!=pFF);
+	fprintf(f, "[F] %s frame=%llu ft=%.2f idle=%.2f fence=%.2f shd=%.2f async=%.2f dcCpu=%.2f sk=%u skPipe=%u skRast=%u skNoRT=%u kN=%u kV=%llu k1=%u k2=%u sp5=%u sp8=%u frS=%u frF=%u dc=%u vtx=%llu nF=%u ovf=%u\n",
+		tbuf, (unsigned long long)s_frameId, ftMs, idleMs, fenceMs, shdMs, asyncMs, dcCpuMs, skTot, skPipe, skRast, skNoRT,
+		kN, (unsigned long long)kV, k1, k2, sp5, sp8, frs, frf, pfDc, (unsigned long long)pfVx, pfN, pfO);
+	// OE349o81: per-FBO histogram of the draws that actually executed this frame
+	fprintf(f, "[H] %s frame=%llu n=%u", tbuf, (unsigned long long)s_frameId, pfN);
+	for (uint32 wyI = 0; wyI < pfN; wyI++)
+		fprintf(f, " %p:%u/%llu", performanceMonitor.wyPfFbo[wyI], performanceMonitor.wyPfFboN[wyI],
+			(unsigned long long)performanceMonitor.wyPfFboV[wyI]);
+	fprintf(f, "\n");
+	for (uint32 wyI = 0; wyI < pfN; wyI++) { performanceMonitor.wyPfFboN[wyI] = 0; performanceMonitor.wyPfFboV[wyI] = 0; }
+	performanceMonitor.wyPfFN = 0;
+	if (wyAnom)
+		fprintf(f, "[X] %s frame=%llu kN=%u->%u kV=%llu->%llu k1=%u k2=%u sp5=%u sp8=%u frS=%u frF=%u big(n=%u prim=%u vs=%016llx ps=%016llx rsn=%u fbo=%p)\n",
+			tbuf, (unsigned long long)s_frameId, (pKN==0xFFFFFFFF?0:pKN), kN,
+			(pKV==0xFFFFFFFFFFFFFFFFull?0ull:(unsigned long long)pKV), (unsigned long long)kV, k1, k2, sp5, sp8, frs, frf,
+			performanceMonitor.wySkMaxN, performanceMonitor.wySkMaxPrim,
+			(unsigned long long)performanceMonitor.wySkMaxVs, (unsigned long long)performanceMonitor.wySkMaxPs,
+			performanceMonitor.wySkMaxReason, performanceMonitor.wySkMaxFbo);
+	pKN=kN; pKV=kV; pK1=k1; pK2=k2; pS5=sp5; pS8=sp8; pFS=frs; pFF=frf;
+	performanceMonitor.wySkMaxN=0; performanceMonitor.wySkMaxPrim=0; performanceMonitor.wySkMaxReason=0;
+	performanceMonitor.wySkMaxVs=0; performanceMonitor.wySkMaxPs=0; performanceMonitor.wySkMaxFbo=nullptr;
+	s_frameId++;
 	fflush(f);
 }
+
+uint32_t g_wyRingOn = 0; // OE349o66: ring active
+// OE349o62: set once by VulkanRenderer after the logical device exists
+uint32_t g_wyDynRender = 0;
 
 static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint32 tlps, uint32 shdBindsPerFrame)
 {
@@ -93,8 +142,105 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	double wB = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[17]) / 1000.0; // OE347
 	double wR = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[18]) / 1000.0; // OE347
 	double wV = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[20]) / 1000.0; // OE347
-	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f dcA=%.2f dcN=%.2f cmd=%.2f cmdN=%u cmdSet=%.2f cmdIdx=%.2f cmdInd=%.2f cmdFast=%.2f upMB=%.2f upCnt=%u upFull=%u upReuse=%u upRam=%u upEnd=%.2f upAlc=%.2f upMcp=%.2f upFls=%.2f upBr1=%.2f upCpy=%.2f upBr2=%.2f wB=%.2f wR=%.2f wV=%.2f wBM=%u wBC=%u wRC=%u gpu=%.2f\n",
-		tbuf, fps, dcFrame, rlps, tlps, shdBindsPerFrame, performanceMonitor.dcFirstCount, performanceMonitor.dcContinuedCount, su, si, sb, sp, sd, sq, sh_, su_, sa, sn, cmdMs, performanceMonitor.cmdParseCount, fSet, fIdx, fInd, fFast, upMB, performanceMonitor.wySnapUploadCnt, performanceMonitor.wySnapUploadFullCnt, performanceMonitor.wySnapReuseCnt, performanceMonitor.wySnapRamCnt, upEnd, upAlc, upMcp, upFls, upBr1, upCpy, upBr2, wB, wR, wV, performanceMonitor.wySnapMissCnt, performanceMonitor.wyBindCnt, performanceMonitor.wyRetCnt, gpuMs);
+	// OE349o57: the four RT extents that account for the most attachment volume this cycle
+	// OE349o60: top callers that break a render pass
+	char erBuf[128];
+	erBuf[0] = 0;
+	{
+		uint32 eIdx[3] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+		uint32 eCnt[3] = { 0, 0, 0 };
+		for (uint32 i = 0; i < performanceMonitor.wyEndN; ++i)
+		{
+			const uint32 c = performanceMonitor.wyEndCnt[i];
+			for (int j = 0; j < 3; ++j)
+			{
+				if (c > eCnt[j])
+				{
+					for (int k = 2; k > j; --k) { eCnt[k] = eCnt[k - 1]; eIdx[k] = eIdx[k - 1]; }
+					eCnt[j] = c; eIdx[j] = i;
+					break;
+				}
+			}
+		}
+		int pos = 0;
+		for (int j = 0; j < 3; ++j)
+		{
+			if (eIdx[j] == 0xFFFFFFFFu) break;
+			const int64_t d = performanceMonitor.wyEndRa[eIdx[j]];
+			pos += snprintf(erBuf + pos, sizeof(erBuf) - pos, "%s%+llX:%u", (j ? "," : ""), (unsigned long long)d, performanceMonitor.wyEndCnt[eIdx[j]]);
+			if (pos >= (int)sizeof(erBuf) - 1) break;
+		}
+		performanceMonitor.wyEndN = 0;
+		for (uint32 i = 0; i < 24; ++i) performanceMonitor.wyEndCnt[i] = 0;
+	}
+	char upSBuf[96], upBBuf[96];
+	{
+		// OE349o65: 7 upload sites, calls and pass-breaking calls this cycle
+		int pos = 0;
+		for (uint32 i = 0; i < 8; ++i)
+			pos += snprintf(upSBuf + pos, sizeof(upSBuf) - pos, (i < 7) ? "%u," : "%u", performanceMonitor.wyUpSite[i]);
+		pos = 0;
+		for (uint32 i = 0; i < 8; ++i)
+			pos += snprintf(upBBuf + pos, sizeof(upBBuf) - pos, (i < 7) ? "%u," : "%u", performanceMonitor.wyUpBreak[i]);
+		for (uint32 i = 0; i < 8; ++i) { performanceMonitor.wyUpSite[i] = 0; performanceMonitor.wyUpBreak[i] = 0; }
+	}
+	char rtBuf[128];
+	rtBuf[0] = 0;
+	{
+		uint32 topIdx[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+		uint64 topBytes[4] = { 0, 0, 0, 0 };
+		for (int i = 0; i < (int)performanceMonitor.wyExtN; ++i)
+		{
+			const uint64 b = performanceMonitor.wyExtBytes[i];
+			for (int j = 0; j < 4; ++j)
+			{
+				if (b > topBytes[j])
+				{
+					for (int k = 3; k > j; --k) { topBytes[k] = topBytes[k - 1]; topIdx[k] = topIdx[k - 1]; }
+					topBytes[j] = b; topIdx[j] = (uint32)i;
+					break;
+				}
+			}
+		}
+		int pos = 0;
+		for (int j = 0; j < 4; ++j)
+		{
+			if (topIdx[j] == 0xFFFFFFFFu) break;
+			const uint32 k = performanceMonitor.wyExtKey[topIdx[j]];
+			pos += snprintf(rtBuf + pos, sizeof(rtBuf) - pos, "%s%ux%u:%.0fMB/%u", (j ? "," : ""), k >> 16, k & 0xFFFF,
+				(double)(performanceMonitor.wyExtBytes[topIdx[j]] / (1024.0 * 1024.0)), performanceMonitor.wyExtCnt[topIdx[j]]);
+			if (pos >= (int)sizeof(rtBuf) - 1) break;
+		}
+		for (int i = 0; i < (int)performanceMonitor.wyExtN; ++i) { performanceMonitor.wyExtBytes[i] = 0; performanceMonitor.wyExtCnt[i] = 0; }
+		performanceMonitor.wyExtN = 0;
+	}
+	// OE349o56: cumulative-counter snapshots for per-second diffs
+	static uint64 s_lastBc = 0;
+	static uint32 s_lastBcN = 0;
+	static uint64 s_lastAttL = 0, s_lastAttS = 0, s_lastCpL = 0;
+	static uint32 s_lastPass = 0, s_lastCp = 0, s_lastClrC = 0, s_lastClrD = 0;
+	const uint64 curAttL = performanceMonitor.wyAttLoadBytes, curAttS = performanceMonitor.wyAttStoreBytes, curCpL = performanceMonitor.wyCopyAttLoadBytes;
+	const uint32 curPass = performanceMonitor.wyPassCnt, curCp = performanceMonitor.wyCopyCnt, curClrC = performanceMonitor.wyClearColorCnt, curClrD = performanceMonitor.wyClearDepthCnt;
+	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f dcA=%.2f dcN=%.2f cmd=%.2f cmdN=%u cmdSet=%.2f cmdIdx=%.2f cmdInd=%.2f cmdFast=%.2f upMB=%.2f upCnt=%u upFull=%u upReuse=%u upRam=%u upEnd=%.2f upAlc=%.2f upMcp=%.2f upFls=%.2f upBr1=%.2f upCpy=%.2f upBr2=%.2f wB=%.2f wR=%.2f wV=%.2f wBM=%u wBC=%u wRC=%u gpu=%.2f pass=%u attL=%.1f attS=%.1f cpN=%u cpL=%.1f clrC=%u clrD=%u rt=%s bcMB=%.1f bcN=%u dyn=%u rz=%u sc=%.3f fpc=%u fpd=%.1f nb=%u fr=%u sw=%u un=%u er=%s upS=%s upB=%s bcOn=%u bcU=%u bcS=%u bcF=%u bcP=%u bcX=%u bcFi=%u bcW=%u sk=%u skP=%u skR=%u skN=%u\n",
+		tbuf, fps, dcFrame, rlps, tlps, shdBindsPerFrame, performanceMonitor.dcFirstCount, performanceMonitor.dcContinuedCount, su, si, sb, sp, sd, sq, sh_, su_, sa, sn, cmdMs, performanceMonitor.cmdParseCount, fSet, fIdx, fInd, fFast, upMB, performanceMonitor.wySnapUploadCnt, performanceMonitor.wySnapUploadFullCnt, performanceMonitor.wySnapReuseCnt, performanceMonitor.wySnapRamCnt, upEnd, upAlc, upMcp, upFls, upBr1, upCpy, upBr2, wB, wR, wV, performanceMonitor.wySnapMissCnt, performanceMonitor.wyBindCnt, performanceMonitor.wyRetCnt, gpuMs,
+		// OE349o56: per-second attachment bandwidth account
+		performanceMonitor.wyPassCnt - s_lastPass, (double)((performanceMonitor.wyAttLoadBytes - s_lastAttL) / (1024.0 * 1024.0)),
+		(double)((performanceMonitor.wyAttStoreBytes - s_lastAttS) / (1024.0 * 1024.0)),
+		performanceMonitor.wyCopyCnt - s_lastCp, (double)((performanceMonitor.wyCopyAttLoadBytes - s_lastCpL) / (1024.0 * 1024.0)),
+		performanceMonitor.wyClearColorCnt - s_lastClrC, performanceMonitor.wyClearDepthCnt - s_lastClrD, rtBuf,
+			(double)((performanceMonitor.wyBcBytes - s_lastBc) / (1024.0 * 1024.0)), performanceMonitor.wyBcCnt - s_lastBcN, g_wyDynRender, performanceMonitor.wyResizedPassCnt, (double)performanceMonitor.wyScaleMax, performanceMonitor.wyFsPassCnt,
+			(performanceMonitor.wyFsPassCnt ? (double)performanceMonitor.wyFsCmdSum / (double)performanceMonitor.wyFsPassCnt : 0.0),
+			performanceMonitor.wyNbSameFbo, performanceMonitor.wyNbForced, performanceMonitor.wyNbSwitch, performanceMonitor.wyFboN, erBuf, upSBuf, upBBuf, g_wyRingOn, performanceMonitor.wyRingUp, performanceMonitor.wyRingSpill, performanceMonitor.wyRingFall, performanceMonitor.wyRingPendHi, performanceMonitor.wyRingFlush, performanceMonitor.wyRingFill, performanceMonitor.wyRingWrap,
+		performanceMonitor.wySkSecTot, performanceMonitor.wySkSecPipe, performanceMonitor.wySkSecRast, performanceMonitor.wySkSecNoRT);
+	performanceMonitor.wySkSecTot = 0; performanceMonitor.wySkSecPipe = 0; performanceMonitor.wySkSecRast = 0; performanceMonitor.wySkSecNoRT = 0;
+	performanceMonitor.wyRingUp = 0; performanceMonitor.wyRingFlush = 0; performanceMonitor.wyRingFlushItems = 0; performanceMonitor.wyRingPendHi = 0; performanceMonitor.wyRingSpill = 0; performanceMonitor.wyRingFall = 0; performanceMonitor.wyRingFill = 0; performanceMonitor.wyRingWrap = 0;
+	s_lastBc = performanceMonitor.wyBcBytes; s_lastBcN = performanceMonitor.wyBcCnt;
+	s_lastAttL = curAttL; s_lastAttS = curAttS; s_lastCpL = curCpL;
+	s_lastPass = curPass; s_lastCp = curCp; s_lastClrC = curClrC; s_lastClrD = curClrD;
+	performanceMonitor.wyResizedPassCnt = 0; performanceMonitor.wyScaleMax = 0.0f;
+	performanceMonitor.wyFsPassCnt = 0; performanceMonitor.wyFsCmdSum = 0;
+	performanceMonitor.wyNbSameFbo = 0; performanceMonitor.wyNbForced = 0; performanceMonitor.wyNbSwitch = 0;
+	performanceMonitor.wyFboN = 0;
 	fflush(f);
 	performanceMonitor.dcFirstCount = 0;
 	performanceMonitor.dcContinuedCount = 0;

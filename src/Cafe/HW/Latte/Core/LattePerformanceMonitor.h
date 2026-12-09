@@ -162,6 +162,76 @@ typedef struct
 	uint32 wySnapMissCnt{}; // OE347: snapshot map miss -> retrieve fallback
 	uint32 wyBindCnt{}; // OE347: snapshot bind success count
 	uint32 wyRetCnt{}; // OE347: retrieve fallback count
+	// OE349o56: attachment bandwidth accounting (cumulative, diffed per stat cycle)
+	// OE349o64 bufferCache upload volume (cumulative)
+	// OE349o66 ring stats
+	uint32 wyRingUp{};
+	// OE349o79: dropped drawcall accounting (MH3G projected-shadow flicker attribution)
+	uint32 wySkTot{};		// draws actually dropped this frame (any reason)
+	uint32 wySkPipe{};		// dropped: Vulkan pipeline handle not ready (async compile pending)
+	uint32 wySkRast{};		// dropped: DX_RASTERIZATION_KILL no-op
+	uint32 wySkNoRT{};		// dropped: shader error / invalid FBO / no color+depth buffer
+	uint32 wySkSecTot{}, wySkSecPipe{}, wySkSecRast{}, wySkSecNoRT{};
+	// OE349o80: precise per-frame attribution
+	uint32 wyK0N{};			// frame: draws dropped because DX_RASTERIZATION_KILL
+	uint64 wyK0V{};			// frame: summed vertex count of the KILL-dropped draws
+	uint32 wyK1N{};			// frame: draws dropped because pipeline handle not ready
+	uint32 wyK2N{};			// frame: draws dropped because no RT / shader error / no attachment
+	uint32 wySp5{}, wySp8{};	// frame: draws routed to special-state 5 / 8 (depth<->color tricks)
+	uint32 wyFrSame{}, wyFrForced{};	// frame: render pass breaks (same FBO re-begin / forced resume)
+	// OE349o81: positive per-frame accounting -- what ACTUALLY got drawn, bucketed by FBO.
+	// (the o80 counters only record drops; if the game itself stops issuing a pass we need a
+	//  signal that does not rely on a drop being detected at all)
+	uint32 wyPfDc{};			// frame: draws that really reached vkCmdDraw
+	uint64 wyPfVtx{};			// frame: summed vertex count of those draws
+	uint32 wyPfFN{};			// frame: number of distinct FBOs used (capped at 24)
+	uint32 wyPfFOvf{};			// frame: draws that did not fit into the 24 FBO slots
+	void* wyPfFbo[24]{};
+	uint32 wyPfFboN[24]{};
+	uint64 wyPfFboV[24]{};
+	uint32 wySkMaxN{}, wySkMaxPrim{}, wySkMaxReason{};
+	uint64 wySkMaxVs{}, wySkMaxPs{};
+	void* wySkMaxFbo{};
+	uint32 wyRingSpill{};
+	uint32 wyRingFall{};
+	uint32 wyRingFlush{};
+	uint32 wyRingFlushItems{};
+	uint32 wyRingPendHi{};
+	uint32 wyRingFill{}; // OE349o67
+	uint32 wyRingWrap{}; // OE349o67d: gen++ wrap events (slot reuse)
+	// OE349o65 bufferCache upload site histogram (7 real sites, 8 slots)
+	uint32 wyUpSite[8]{};
+	uint32 wyUpBreak[8]{};
+	uint32 wyCurSite{};
+	uint64 wyBcBytes{};
+	uint32 wyBcCnt{};
+	uint64 wyAttLoadBytes{};	// attachment bytes the game render passes LOAD (colour+depth)
+	uint64 wyAttStoreBytes{};	// attachment bytes the game render passes STORE
+	uint32 wyPassCnt{};		// game render pass begins
+	uint64 wyCopyAttLoadBytes{};	// dst attachment bytes the surfaceCopy passes LOAD
+	uint32 wyCopyCnt{};		// surfaceCopy_viaDrawcall calls
+	uint32 wyClearColorCnt{};	// out-of-pass vkCmdClearColorImage
+	uint32 wyClearDepthCnt{};	// in-pass pending depth clear re-issue
+	// OE349o57: render pass extent histogram, keyed by (width<<16)|height, reset each stat cycle
+	uint32 wyExtKey[32]{};
+	uint64 wyExtBytes[32]{};
+	uint32 wyExtCnt[32]{};
+	uint32 wyExtN{};
+	// OE349o58: upscale detection + fullscreen pass fragmentation
+	uint32 wyResizedPassCnt{};	// passes whose frag-coord scale != 1
+	float wyScaleMax{};			// largest scale seen this cycle
+	uint32 wyFsPassCnt{};		// fullscreen-ish passes (w>=1280 && h>=720)
+	uint64 wyFsCmdSum{};		// parsed-command delta summed over those passes
+	// OE349o59: render pass break taxonomy
+	uint32 wyNbSameFbo{};		// same FBO re-begun -> self-dependency split
+	uint32 wyNbForced{};		// resumed the FBO that an external op had ended
+	uint32 wyNbSwitch{};		// genuine RT switch
+	void* wyFboSeen[48]{};
+	uint32 wyFboN{};
+	// OE349o60: who ends the render pass (return address as vaddr delta vs &performanceMonitor)
+	int64_t wyEndRa[24]{};
+	uint32 wyEndCnt[24]{};
+	uint32 wyEndN{};
 }performanceMonitor_t;
 
 extern performanceMonitor_t performanceMonitor;
