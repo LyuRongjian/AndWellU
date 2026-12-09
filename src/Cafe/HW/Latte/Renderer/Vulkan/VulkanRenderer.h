@@ -820,6 +820,9 @@ private:
 	// next renderpass on Adreno 650 (tiled depth attachment + transfer-stage hazard),
 	// so each cleared depth texture stores its pending clear value and the next
 	// renderpass that binds it clears the attachment inside the pass.
+	// WellYou: gate for the in-pass pending depth clear re-issue, debug.wellyou.inpassclear
+	// 0 = never record/re-issue (upstream behaviour), 1 = legacy re-issue, 2 = strict re-issue.
+	static int wyInPassClearMode();
 	void texture_setPendingDepthClear(LatteTexture* hostTexture, float depthValue, uint32 stencilValue);
 	bool texture_takePendingDepthClear(LatteTexture* hostTexture, float& depthValue, uint32& stencilValue);
 

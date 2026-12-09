@@ -1525,7 +1525,8 @@ void VulkanRenderer::draw_setRenderPass()
 	// was just bound has a pending GX2 clear, re-issue it as an in-pass attachment clear,
 	// which every driver orders strictly before the draws of this pass.
 	{
-		LatteTextureView* pendingDepthView = LatteMRT::GetDepthAttachment();
+		const int l_inPassClearMode = wyInPassClearMode();
+		LatteTextureView* pendingDepthView = (l_inPassClearMode != 0) ? LatteMRT::GetDepthAttachment() : nullptr;
 		if (pendingDepthView)
 		{
 			float pendingDepthValue = 0.0f;
@@ -1538,8 +1539,22 @@ void VulkanRenderer::draw_setRenderPass()
 					clearAttachment.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
 				clearAttachment.clearValue.depthStencil.depth = pendingDepthValue;
 				clearAttachment.clearValue.depthStencil.stencil = pendingStencilValue;
-				vkCmdClearAttachments(m_state.currentCommandBuffer, 1, &clearAttachment, 0, nullptr);
-				performanceMonitor.wyClearDepthCnt++; // OE349o56
+				if (l_inPassClearMode == 2)
+				{
+					// rectCount=0 with pRects=nullptr violates VUID-vkCmdClearAttachments-rectCount-arraylength
+					// and is driver-dependent. The strict mode states the region explicitly.
+					VkClearRect l_rect{};
+					l_rect.baseArrayLayer = 0;
+					l_rect.layerCount = 1;
+					l_rect.rect.offset = { 0, 0 };
+					l_rect.rect.extent = fboVk->GetExtend();
+					vkCmdClearAttachments(m_state.currentCommandBuffer, 1, &clearAttachment, 1, &l_rect);
+				}
+				else
+				{
+					vkCmdClearAttachments(m_state.currentCommandBuffer, 1, &clearAttachment, 0, nullptr);
+				}
+				performanceMonitor.wyClearDepthCnt++; performanceMonitor.wyClrDRe++; // OE349o56 / OE349fix3
 				static std::atomic<uint32> s_inPassDepthClearCount{0};
 				uint32 logIdx = s_inPassDepthClearCount.fetch_add(1);
 				if (logIdx < 40 || (logIdx % 500) == 0)

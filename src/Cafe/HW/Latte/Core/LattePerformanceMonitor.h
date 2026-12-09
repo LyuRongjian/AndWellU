@@ -203,6 +203,8 @@ typedef struct
 	uint32 wyRingDecline{}; // OE349fix: no in-flight-safe ring slot -> legacy staging upload
 	uint32 wyBchInflight{}; // OE349fix2-diag: cache pages written again while an older frame may read them
 	uint32 wyBchSame{}; // OE349fix2-diag: cache pages written twice inside the same frame
+	uint32 wyClrDRe{}; // OE349fix3-diag: in-pass pending depth clear actually re-issued
+	uint32 wyClrDSkip{}; // OE349fix3-diag: pending entry declined as stale (mode 2)
 	// OE349o65 bufferCache upload site histogram (7 real sites, 8 slots)
 	uint32 wyUpSite[8]{};
 	uint32 wyUpBreak[8]{};

@@ -3969,7 +3969,10 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 	barrier_image<ANY_TRANSFER, ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE>(vkTexture, subresourceRange, vkTexture->GetDefaultLayout());
 
 	// WellYou fix: record pending clear for in-pass re-issue (see texture_setPendingDepthClear)
-	texture_setPendingDepthClear(hostTexture, effectiveDepthValue, stencilValue);
+	// Gated by debug.wellyou.inpassclear. Mode 0 keeps only the out-of-pass
+	// vkCmdClearDepthStencilImage above, i.e. the upstream behaviour.
+	if (wyInPassClearMode() != 0)
+		texture_setPendingDepthClear(hostTexture, effectiveDepthValue, stencilValue);
 
 	debug_noteDepthClearFrame(hostTexture->physAddress);
 }
@@ -3978,13 +3981,30 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 namespace WellYouPendingDepthClear
 {
 static std::mutex s_mutex;
-static std::unordered_map<LatteTexture*, std::pair<float, uint32>> s_map;
+struct Entry { float depthValue; uint32 stencilValue; uint32 frame; };
+static std::unordered_map<LatteTexture*, Entry> s_map;
+}
+
+int VulkanRenderer::wyInPassClearMode()
+{
+	static const int s_mode = []() {
+		char p[64] = { 0 };
+		int v = 1;
+		if (__system_property_get("debug.wellyou.inpassclear", p) > 0 && p[0] >= '0' && p[0] <= '2')
+			v = p[0] - '0';
+		return v;
+	}();
+	return s_mode;
 }
 
 void VulkanRenderer::texture_setPendingDepthClear(LatteTexture* hostTexture, float depthValue, uint32 stencilValue)
 {
 	std::lock_guard<std::mutex> lock(WellYouPendingDepthClear::s_mutex);
-	WellYouPendingDepthClear::s_map[hostTexture] = { depthValue, stencilValue };
+	// Bound the map: entries are only ever consumed by the pass that binds this texture as
+	// depth, so anything left over is stale. Mode 0 never records in the first place.
+	if (WellYouPendingDepthClear::s_map.size() > 64)
+		WellYouPendingDepthClear::s_map.clear();
+	WellYouPendingDepthClear::s_map[hostTexture] = { depthValue, stencilValue, LatteGPUState.frameCounter };
 }
 
 bool VulkanRenderer::texture_takePendingDepthClear(LatteTexture* hostTexture, float& depthValue, uint32& stencilValue)
@@ -3993,8 +4013,18 @@ bool VulkanRenderer::texture_takePendingDepthClear(LatteTexture* hostTexture, fl
 	auto itr = WellYouPendingDepthClear::s_map.find(hostTexture);
 	if (itr == WellYouPendingDepthClear::s_map.end())
 		return false;
-	depthValue = itr->second.first;
-	stencilValue = itr->second.second;
+	// Mode 2 (strict): a re-issued attachment clear lands on whatever depth slice the
+	// consuming pass happens to bind, and only the base texture is matched here. Honour an
+	// entry only while it is still current, otherwise the game's deliberately kept depth
+	// content of a later frame gets wiped for one whole frame.
+	if (wyInPassClearMode() == 2 && (LatteGPUState.frameCounter - itr->second.frame) > 1u)
+	{
+		WellYouPendingDepthClear::s_map.erase(itr);
+		performanceMonitor.wyClrDSkip++;
+		return false;
+	}
+	depthValue = itr->second.depthValue;
+	stencilValue = itr->second.stencilValue;
 	WellYouPendingDepthClear::s_map.erase(itr);
 	return true;
 }
