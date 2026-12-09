@@ -6,6 +6,7 @@
 
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
 #include "Cafe/CafeSystem.h"
+#include "Cemu/Logging/CemuLogging.h" // OE349p
 
 uint32 ppcThreadQuantum = 45000; // execute 45000 instructions before thread reschedule happens, this value can be overwritten by game profiles
 
@@ -77,15 +78,34 @@ PPCInterpreter_t* PPCCore_executeCallbackInternal(uint32 functionMPTR)
 	{
 		hCPU->remainingCycles = ppcThreadQuantum;
 		hCPU->skippedCycles = 0;
+		// OE349p4: guard moved before entry/interpreter - the old tail position was too
+		// late because the first interpreter fetch already faults on the unmapped page.
+		if (hCPU->instructionPointer >= PPC_REC_CODE_AREA_END)
+		{
+			cemuLog_log(LogType::Force, "OE349p4: callback runaway ip={:08x} lr={:08x} ctr={:08x} gpr1={:08x} r12={:08x} core={}",
+				hCPU->instructionPointer, hCPU->spr.LR, hCPU->spr.CTR, hCPU->gpr[1], hCPU->gpr[12], hCPU->spr.UPIR);
+			hCPU->remainingCycles += hCPU->skippedCycles;
+			hCPU->skippedCycles = 0;
+			break;
+		}
 		if (hCPU->remainingCycles > 0)
 		{
 			// try to enter recompiler immediately
 			PPCRecompiler_attemptEnter(hCPU, hCPU->instructionPointer, hCPU->instructionPointer, 0);
-			// execute any remaining instructions in interpreter
-			while ((--hCPU->remainingCycles) >= 0)
+			// OE349p4b: re-check after attempt - a runaway bctr inside the JIT block may
+			// have stored a bogus guest IP via the unvisited leave trampoline.
+			if (hCPU->instructionPointer >= PPC_REC_CODE_AREA_END)
 			{
-				PPCInterpreterSlim_executeInstruction(hCPU);
-			};
+				cemuLog_log(LogType::Force, "OE349p4b: callback runaway after enter ip={:08x} lr={:08x} ctr={:08x} core={}",
+					hCPU->instructionPointer, hCPU->spr.LR, hCPU->spr.CTR, hCPU->spr.UPIR);
+				hCPU->remainingCycles = 0;
+			}
+			else
+				// execute any remaining instructions in interpreter
+				while ((--hCPU->remainingCycles) >= 0)
+				{
+					PPCInterpreterSlim_executeInstruction(hCPU);
+				};
 		}
 		if (hCPU->instructionPointer == 0)
 		{

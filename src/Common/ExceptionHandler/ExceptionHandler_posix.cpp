@@ -39,7 +39,7 @@ static void AndroidPrintBacktrace() {
     AndroidBacktraceState state{buffer, buffer + 128};
     _Unwind_Backtrace(AndroidBacktraceCallback, &state);
     // snapshot /proc/self/maps once with raw syscalls (async-signal-safe)
-    static char s_mapsBuf[2097152];
+    static char s_mapsBuf[16777216]; // OE349o48c: 2MB truncated before dlopen'd big libs -> '?' frames
     ssize_t mapsLen = 0;
     {
         int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY, 0);
@@ -62,8 +62,20 @@ static void AndroidPrintBacktrace() {
         unsigned long modOff = 0;
         if (__idx >= 2)
         {
-            // parse maps lines manually: <start>-<end> ... <path>
             uintptr_t __addr = *p;
+            // OE349o48e: dladdr first (linker registry, works for dlopen'd libs)
+            {
+                Dl_info __dl{};
+                if (dladdr((void*)__addr, &__dl) && __dl.dli_fbase)
+                {
+                    const char* __sl2 = __dl.dli_fname ? strrchr(__dl.dli_fname, '/') : nullptr;
+                    const char* __mn = __sl2 ? __sl2 + 1 : (__dl.dli_fname ? __dl.dli_fname : "?");
+                    fprintf(stderr, "#%03zu %p %s+0x%lx\n", __idx, (void*)*p, __mn, (unsigned long)(__addr - (uintptr_t)__dl.dli_fbase));
+                    CrashLog_WriteLine(fmt::format("#{:03} {:p} {}+0x{:x}", __idx, (void*)*p, __mn, (unsigned long)(__addr - (uintptr_t)__dl.dli_fbase)));
+                    continue;
+                }
+            }
+            // parse maps lines manually: <start>-<end> ... <path>
             char* __line = s_mapsBuf;
             while (__line && *__line)
             {
@@ -163,8 +175,78 @@ void DemangleAndPrintBacktrace(char** backtrace, size_t size)
 #endif
 
 // handle signals that would dump core, print stacktrace and then dump depending on config
+#include <sys/mman.h>
+#include <atomic>
+namespace ExceptionHandlerWatchM
+{
+	std::atomic<uint64_t> g_watchBase{ 0 };
+	std::atomic<bool> g_watchActive{ false };
+	std::atomic<int> g_watchCount{ 0 };
+	std::atomic<int> g_watchLimit{ 0 };
+}
+
+void ExceptionHandler_StartWriterWatchM(uint64_t hostPageBase, int limit) // OE349m
+{
+	mprotect((void*)hostPageBase, 0x1000, PROT_READ);
+	ExceptionHandlerWatchM::g_watchBase = hostPageBase;
+	ExceptionHandlerWatchM::g_watchCount = 0;
+	ExceptionHandlerWatchM::g_watchLimit = limit;
+	ExceptionHandlerWatchM::g_watchActive = true;
+}
+
+int ExceptionHandler_ReArmWatchPageB() // OE349m: re-protect service-table page for persistent watch
+{
+	uint64_t baseB = ExceptionHandlerWatchM::g_watchBase.load(std::memory_order_relaxed);
+	if (baseB == 0)
+		return -1;
+	if (!ExceptionHandlerWatchM::g_watchActive.load(std::memory_order_relaxed))
+		return -2;
+	if (ExceptionHandlerWatchM::g_watchCount.load(std::memory_order_relaxed) >= ExceptionHandlerWatchM::g_watchLimit.load(std::memory_order_relaxed))
+		return -3;
+	return mprotect((void*)baseB, 0x1000, PROT_READ);
+}
+
 void handlerDumpingSignal(int sig, siginfo_t *info, void *context)
 {
+	// OE349m: writer-watch interception (must be first)
+	#if defined(__aarch64__)
+	if (sig == SIGSEGV && ExceptionHandlerWatchM::g_watchActive.load(std::memory_order_relaxed))
+	{
+		uint64_t fa = (uint64_t)info->si_addr;
+		uint64_t base = ExceptionHandlerWatchM::g_watchBase.load(std::memory_order_relaxed);
+		if (base != 0 && fa >= base && fa < base + 0x1000)
+		{
+			ucontext_t* ucw = (ucontext_t*)context;
+			uint32 jfn = 0, joff = 0;
+			bool jitFound = PPCRecompiler_debugFindFunctionByHostPC((void*)ucw->uc_mcontext.pc, &jfn, &joff);
+			CrashLog_WriteLine(fmt::format("OE349m WATCH: cnt={} fa={:p} guestVA={:#x} hostPC={:p} jit={}",
+				ExceptionHandlerWatchM::g_watchCount.load(), (void*)fa, fa - (uint64_t)memory_base,
+				(void*)ucw->uc_mcontext.pc, jitFound ? fmt::format("ppc={:08x} off={:#x}", jfn, joff) : std::string("none")));
+			auto* hCPUw = PPCInterpreter_getCurrentInstance();
+			if (hCPUw)
+			{
+				CrashLog_WriteLine(fmt::format("OE349m WATCH gpr r0..r7: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+					(uint32)hCPUw->gpr[0], (uint32)hCPUw->gpr[1], (uint32)hCPUw->gpr[2], (uint32)hCPUw->gpr[3],
+					(uint32)hCPUw->gpr[4], (uint32)hCPUw->gpr[5], (uint32)hCPUw->gpr[6], (uint32)hCPUw->gpr[7]));
+				CrashLog_WriteLine(fmt::format("OE349m WATCH gpr r8..r15: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+					(uint32)hCPUw->gpr[8], (uint32)hCPUw->gpr[9], (uint32)hCPUw->gpr[10], (uint32)hCPUw->gpr[11],
+					(uint32)hCPUw->gpr[12], (uint32)hCPUw->gpr[13], (uint32)hCPUw->gpr[14], (uint32)hCPUw->gpr[15]));
+				CrashLog_WriteLine(fmt::format("OE349m WATCH gpr r24..r31: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+					(uint32)hCPUw->gpr[24], (uint32)hCPUw->gpr[25], (uint32)hCPUw->gpr[26], (uint32)hCPUw->gpr[27],
+					(uint32)hCPUw->gpr[28], (uint32)hCPUw->gpr[29], (uint32)hCPUw->gpr[30], (uint32)hCPUw->gpr[31]));
+				CrashLog_WriteLine(fmt::format("OE349m WATCH ip={:08x} lr={:08x}", (uint32)hCPUw->instructionPointer, (uint32)hCPUw->spr.LR));
+			}
+			mprotect((void*)base, 0x1000, PROT_READ | PROT_WRITE);
+			int c = ExceptionHandlerWatchM::g_watchCount.fetch_add(1) + 1;
+			if (c >= ExceptionHandlerWatchM::g_watchLimit.load(std::memory_order_relaxed))
+			{
+				ExceptionHandlerWatchM::g_watchActive = false;
+				CrashLog_WriteLine("OE349m WATCH: limit reached, watch off");
+			}
+			return; // re-execute the faulting store
+		}
+	}
+	#endif // __aarch64__
 #if defined(ARCH_X86_64) && BOOST_OS_LINUX
 	// Check for hardware breakpoints
 	if (info->si_signo == SIGTRAP && info->si_code == TRAP_HWBKPT)
@@ -177,6 +259,7 @@ void handlerDumpingSignal(int sig, siginfo_t *info, void *context)
 
     if(!CrashLog_Create())
         return; // give up if crashlog was already created
+    fflush(nullptr); // OE349o48c: flush pre-crash stdio logs so probe points are not lost
 
     CrashLog_WriteLine(fmt::format("Fault: addr={:p} code={} tid={}", info->si_addr, info->si_code, (long)syscall(SYS_gettid)));
 #if defined(__ANDROID__)
@@ -276,6 +359,30 @@ void handlerDumpingSignal(int sig, siginfo_t *info, void *context)
                     for (uint32 b = 0; b < dumpLen; b++)
                         hx += fmt::format("{:02x}", p[b]);
                     CrashLog_WriteLine(fmt::format("OE349g: guest r{}={:08x} mem[0:{}]={}", gr, va, dumpLen, hx));
+                }
+                // OE349m: dump service table + descriptor + guest stack
+                {
+                    auto dumpVaM = [&](uint32 vaM, uint32 lenM, const char* tag) {
+                        uint8* pM = (uint8*)memory_getPointerFromVirtualOffset(vaM);
+                        if (!pM) { CrashLog_WriteLine(fmt::format("OE349m FD {}: va={:08x} unmapped", tag, vaM)); return; }
+                        std::string hxM;
+                        for (uint32 b = 0; b < lenM; b++) hxM += fmt::format("{:02x}", pM[b]);
+                        CrashLog_WriteLine(fmt::format("OE349m FD {}: va={:08x} len={:x} {}", tag, vaM, lenM, hxM));
+                    };
+                    dumpVaM(0x1033DBC0, 0x100, "TBL");
+                    dumpVaM(0x1033B884, 0x40, "DESC");
+                    dumpVaM((uint32)hCPU->gpr[1], 0x80, "STACK");
+                    // OE349m: vtable of r3 object + jump target page
+                    {
+                        uint32 r3 = (uint32)hCPU->gpr[3];
+                        if (r3)
+                        {
+                            uint32 vt = *(uint32*)memory_getPointerFromVirtualOffset(r3);
+                            CrashLog_WriteLine(fmt::format("OE349m FD r3={:08x} vptr={:08x}", r3, vt));
+                            dumpVaM(vt, 0x100, "VT");
+                        }
+                        dumpVaM(0x00100000, 0x40, "TARGET");
+                    }
                 }
             }
             else

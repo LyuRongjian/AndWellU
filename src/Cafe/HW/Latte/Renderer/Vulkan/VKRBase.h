@@ -153,6 +153,9 @@ class VKRObjectSampler : public VKRDestructibleObject
 	uint64 m_hash;
 };
 
+// OE349o56: bytes per pixel for attachment volume accounting (approximate for rare formats)
+uint32 WyVkFormatBpp(VkFormat f);
+
 class VKRObjectRenderPass : public VKRDestructibleObject
 {
 public:

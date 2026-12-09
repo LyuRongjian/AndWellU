@@ -6,6 +6,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
 
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
+#include "Cafe/HW/Latte/Core/LatteCachedFBO.h" // OE349o58: LatteMRT::GetCurrentFragCoordScale
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
@@ -667,7 +668,23 @@ void VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderSta
 	{
 		for (auto& itr : pipeline_info->dynamicOffsetInfo.list_uniformBuffers[shaderStageIndex])
 		{
-			dynamicOffsets[numDynOffsets] = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferOffset[itr];
+			uint32 l_off = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferOffset[itr];
+			// OE349o67b: resolve the binding live against the current ring page table; a bind that
+			// persisted while its pages were re-uploaded would otherwise serve stale slot bytes
+			if (m_wyRingActive && m_wyRingPages != nullptr)
+			{
+				const uint32 l_size = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferSize[itr];
+				VkBuffer l_buf = m_wyRing;
+				uint32 l_ro = 0;
+				if (!wyRingResolveUniform(l_off, l_size, l_buf, l_ro))
+				{
+					wyRingFillUniform(l_off, l_size);
+					if (!wyRingResolveUniform(l_off, l_size, l_buf, l_ro))
+						l_ro = 0; // pathological: keep the dynamic offset inside the allocation
+				}
+				l_off = l_ro;
+			}
+			dynamicOffsets[numDynOffsets] = l_off;
 			numDynOffsets++;
 		}
 	}
@@ -1114,7 +1131,9 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 	// descriptor for uniform buffers
 
 	VkDescriptorBufferInfo uniformBufferInfo{};
-	uniformBufferInfo.buffer = m_useHostMemoryForCache ? m_importedMem : m_bufferCache;
+	// OE349o67: when the upload ring is active the BC-cache uniform descriptor points at the ring;
+	// buffer_bindUniformBuffer() then stores ring slot offsets as dynamic offsets
+	uniformBufferInfo.buffer = m_wyRingActive ? m_wyRing : (m_useHostMemoryForCache ? m_importedMem : m_bufferCache);
 	uniformBufferInfo.offset = 0; // fixed offset is always zero since we only use dynamic offsets
 
 	if (m_vendor == GfxVendor::AMD)
@@ -1378,6 +1397,56 @@ void VulkanRenderer::draw_updateDepthBias(bool forceUpdate)
 }
 
 bool s_syncOnNextDraw = false;
+// OE349o58: fullscreen pass fragmentation tracking (Latte thread only)
+static bool s_o58FsOpen = false;
+static uint32 s_o58FsBeginCmd = 0;
+// OE349o59: the FBO that the most recent draw_endRenderPass() closed
+static void* s_o59LastEnded = nullptr;
+
+// OE349o56: bytes per pixel of a VkFormat, for attachment bandwidth accounting.
+uint32 WyVkFormatBpp(VkFormat f)
+{
+	switch (f)
+	{
+	case VK_FORMAT_R8G8B8A8_UNORM:
+	case VK_FORMAT_R8G8B8A8_SRGB:
+	case VK_FORMAT_B8G8R8A8_UNORM:
+	case VK_FORMAT_B8G8R8A8_SRGB:
+	case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+	case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+	case VK_FORMAT_R32_SFLOAT:
+	case VK_FORMAT_R32_UINT:
+	case VK_FORMAT_R32_SINT:
+	case VK_FORMAT_R16G16_SFLOAT:
+	case VK_FORMAT_R16G16_UNORM:
+	case VK_FORMAT_D32_SFLOAT:
+	case VK_FORMAT_D24_UNORM_S8_UINT:
+	case VK_FORMAT_D32_SFLOAT_S8_UINT:
+	case VK_FORMAT_X8_D24_UNORM_PACK32:
+		return 4;
+	case VK_FORMAT_R5G6B5_UNORM_PACK16:
+	case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
+	case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
+	case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+	case VK_FORMAT_R16_SFLOAT:
+	case VK_FORMAT_R16_UNORM:
+	case VK_FORMAT_D16_UNORM:
+	case VK_FORMAT_S8_UINT:
+		return 2;
+	case VK_FORMAT_R8_UNORM:
+	case VK_FORMAT_R8_SNORM:
+	case VK_FORMAT_R8_SRGB:
+		return 1;
+	case VK_FORMAT_R16G16B16A16_SFLOAT:
+	case VK_FORMAT_R16G16B16A16_UNORM:
+		return 8;
+	case VK_FORMAT_R32G32B32A32_SFLOAT:
+		return 16;
+	default:
+		return 4; // unknown -> assume 32-bit, accounting only
+	}
+}
+
 
 void VulkanRenderer::draw_setRenderPass()
 {
@@ -1409,7 +1478,22 @@ void VulkanRenderer::draw_setRenderPass()
 		}
 		return;
 	}
+	CachedFBOVk* o59Prev = m_state.activeRenderpassFBO; // OE349o59 (nullptr if an external op already ended it)
+	void* o59LastEnded = s_o59LastEnded;
 	draw_endRenderPass();
+	{
+		if (o59Prev == fboVk)
+			{ performanceMonitor.wyNbSameFbo++; performanceMonitor.wyFrSame++; } // OE349o80 per-frame too
+		else if ((void*)fboVk == o59LastEnded)
+			{ performanceMonitor.wyNbForced++; performanceMonitor.wyFrForced++; }
+		else
+			performanceMonitor.wyNbSwitch++;
+		bool known = false;
+		for (uint32 i = 0; i < performanceMonitor.wyFboN; ++i)
+			if (performanceMonitor.wyFboSeen[i] == (void*)fboVk) { known = true; break; }
+		if (!known && performanceMonitor.wyFboN < 48)
+			performanceMonitor.wyFboSeen[performanceMonitor.wyFboN++] = (void*)fboVk;
+	}
 	if (m_state.descriptorSetsChanged)
 		sync_inputTexturesChanged();
 
@@ -1455,6 +1539,7 @@ void VulkanRenderer::draw_setRenderPass()
 				clearAttachment.clearValue.depthStencil.depth = pendingDepthValue;
 				clearAttachment.clearValue.depthStencil.stencil = pendingStencilValue;
 				vkCmdClearAttachments(m_state.currentCommandBuffer, 1, &clearAttachment, 0, nullptr);
+				performanceMonitor.wyClearDepthCnt++; // OE349o56
 				static std::atomic<uint32> s_inPassDepthClearCount{0};
 				uint32 logIdx = s_inPassDepthClearCount.fetch_add(1);
 				if (logIdx < 40 || (logIdx % 500) == 0)
@@ -1473,12 +1558,93 @@ void VulkanRenderer::draw_setRenderPass()
 	vkObjFramebuffer->flagForCurrentCommandBuffer();
 
 	performanceMonitor.vk.numBeginRenderpassPerFrame.increment();
+	// OE349o56: attachment volume of this pass (upper bound on tiler load/store traffic)
+	{
+		const VkExtent2D& ext = fboVk->GetExtend();
+		uint64 area = (uint64)ext.width * (uint64)ext.height;
+		uint64 bytes = 0;
+		for (int i = 0; i < 8; ++i)
+		{
+			VkFormat cf = vkObjRenderPass->GetColorFormat(i);
+			if (cf != VK_FORMAT_UNDEFINED)
+				bytes += area * WyVkFormatBpp(cf);
+		}
+		VkFormat df = vkObjRenderPass->GetDepthFormat();
+		if (df != VK_FORMAT_UNDEFINED)
+			bytes += area * WyVkFormatBpp(df);
+		// upstream hardcodes loadOp=LOAD and storeOp=STORE for every colour/depth attachment
+		performanceMonitor.wyAttLoadBytes += bytes;
+		performanceMonitor.wyAttStoreBytes += bytes;
+		performanceMonitor.wyPassCnt++;
+		// OE349o58: is this host RT an upscale of a smaller guest target, and how fat is it?
+		{
+			float cs[4];
+			LatteMRT::GetCurrentFragCoordScale(cs);
+			if (cs[0] != 1.0f)
+			{
+				performanceMonitor.wyResizedPassCnt++;
+				if (cs[0] > performanceMonitor.wyScaleMax) performanceMonitor.wyScaleMax = cs[0];
+			}
+			if (ext.width >= 1280 && ext.height >= 720)
+			{
+				performanceMonitor.wyFsPassCnt++;
+				s_o58FsBeginCmd = performanceMonitor.cmdParseCount;
+				s_o58FsOpen = true;
+			}
+			else
+				s_o58FsOpen = false;
+		}
+		// OE349o57: bucket by exact RT extent so we can see which resolution dominates
+		{
+			const uint32 extKey = ((uint32)ext.width << 16) | (uint32)ext.height;
+			sint32 slot = -1;
+			for (int i = 0; i < (int)performanceMonitor.wyExtN; ++i)
+			{
+				if (performanceMonitor.wyExtKey[i] == extKey) { slot = i; break; }
+			}
+			if (slot < 0 && performanceMonitor.wyExtN < 32)
+			{
+				slot = (sint32)performanceMonitor.wyExtN++;
+				performanceMonitor.wyExtKey[slot] = extKey;
+				performanceMonitor.wyExtBytes[slot] = 0;
+				performanceMonitor.wyExtCnt[slot] = 0;
+			}
+			if (slot >= 0)
+			{
+				performanceMonitor.wyExtBytes[slot] += bytes;
+				performanceMonitor.wyExtCnt[slot]++;
+			}
+		}
+	}
 }
 
 void VulkanRenderer::draw_endRenderPass()
 {
+	if (s_o58FsOpen)
+	{
+		const uint32 nowCmd = performanceMonitor.cmdParseCount;
+		if (nowCmd >= s_o58FsBeginCmd) performanceMonitor.wyFsCmdSum += (uint64)(nowCmd - s_o58FsBeginCmd);
+		s_o58FsOpen = false;
+	}
 	if (!m_state.activeRenderpassFBO)
 		return;
+	s_o59LastEnded = m_state.activeRenderpassFBO; // OE349o59
+	// OE349o60: bucket this break by caller
+	{
+		const uint64 ra = (uint64)(uintptr_t)__builtin_return_address(0);
+		const uint64 base = (uint64)(uintptr_t)&performanceMonitor;
+		const int64_t delta = (ra >= base) ? (int64_t)(ra - base) : -(int64_t)(base - ra);
+		sint32 slot = -1;
+		for (uint32 i = 0; i < performanceMonitor.wyEndN; ++i)
+			if (performanceMonitor.wyEndRa[i] == delta) { slot = (sint32)i; break; }
+		if (slot < 0 && performanceMonitor.wyEndN < 24)
+		{
+			slot = (sint32)performanceMonitor.wyEndN++;
+			performanceMonitor.wyEndRa[slot] = delta;
+			performanceMonitor.wyEndCnt[slot] = 0;
+		}
+		if (slot >= 0) performanceMonitor.wyEndCnt[slot]++;
+	}
 	if (m_featureControl.deviceExtensions.dynamic_rendering)
 		vkCmdEndRenderingKHR(m_state.currentCommandBuffer);
 	else
@@ -1511,6 +1677,7 @@ void VulkanRenderer::draw_handleSpecialState5()
 void VulkanRenderer::draw_beginSequence()
 {
 	m_state.drawSequenceSkip = false;
+	m_state.drawSequenceSkipReason = 0; // OE349o80
 
 	bool streamoutEnable = LatteGPUState.contextRegister[mmVGT_STRMOUT_EN] != 0;
 
@@ -1520,6 +1687,9 @@ void VulkanRenderer::draw_beginSequence()
 	{
 		cemuLog_logDebugOnce(LogType::Force, "Skipping drawcalls due to shader error");
 		m_state.drawSequenceSkip = true;
+		m_state.drawSequenceSkipReason = 3; // OE349o80 shader error
+		performanceMonitor.wySkNoRT++;
+		performanceMonitor.wySkTot++;
 		cemu_assert_debug(false);
 		return;
 	}
@@ -1533,6 +1703,9 @@ void VulkanRenderer::draw_beginSequence()
 		{
 			debug_printf("Rendertarget invalid\n");
 			m_state.drawSequenceSkip = true;
+			m_state.drawSequenceSkipReason = 2; // OE349o80 no/invalid render target
+			performanceMonitor.wySkNoRT++;
+			performanceMonitor.wySkTot++;
 			return; // no render target
 		}
 
@@ -1540,6 +1713,9 @@ void VulkanRenderer::draw_beginSequence()
 		{
 			debug_printf("Drawcall with no color buffer or depth buffer attached\n");
 			m_state.drawSequenceSkip = true;
+			m_state.drawSequenceSkipReason = 2; // OE349o80 no/invalid render target
+			performanceMonitor.wySkNoRT++;
+			performanceMonitor.wySkTot++;
 			return; // no render target
 		}
 		LatteTexture_updateTextures();
@@ -1562,8 +1738,15 @@ void VulkanRenderer::draw_beginSequence()
 	if (!LatteGPUState.contextNew.PA_CL_VTE_CNTL.get_VPORT_X_OFFSET_ENA())
 		rasterizerEnable = true;
 
+	// OE349o80 FIX: the o79 version had no braces here, so wySkRast/wySkTot counted EVERY
+	// draw_beginSequence call instead of only the KILL drops. Braced + tagged with a reason.
 	if (rasterizerEnable == false && streamoutEnable == false)
+	{
 		m_state.drawSequenceSkip = true;
+		m_state.drawSequenceSkipReason = 1; // DX_RASTERIZATION_KILL
+		performanceMonitor.wySkRast++;
+		performanceMonitor.wySkTot++;
+	}
 }
 
 // ---- WellYou diagnostic: read-only draw-state logger -----------------------------------------------
@@ -1713,17 +1896,60 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 {
 	if (m_state.drawSequenceSkip)
 	{
+		// OE349o80: count the draws we really drop, split by reason, remember the largest one
+		if (m_state.drawSequenceSkipReason == 1) { performanceMonitor.wyK0N++; performanceMonitor.wyK0V += count; }
+		else if (m_state.drawSequenceSkipReason == 2) performanceMonitor.wyK2N++;
+		if (count > performanceMonitor.wySkMaxN)
+		{
+			performanceMonitor.wySkMaxN = count;
+			performanceMonitor.wySkMaxPrim = (uint32)LatteGPUState.contextRegister[mmVGT_PRIMITIVE_TYPE];
+			performanceMonitor.wySkMaxReason = m_state.drawSequenceSkipReason;
+			performanceMonitor.wySkMaxFbo = m_state.activeFBO;
+			LatteDecompilerShader* wvs = LatteSHRC_GetActiveVertexShader();
+			LatteDecompilerShader* wps = LatteSHRC_GetActivePixelShader();
+			performanceMonitor.wySkMaxVs = wvs ? (uint64)wvs->baseHash : 0;
+			performanceMonitor.wySkMaxPs = wps ? (uint64)wps->baseHash : 0;
+		}
 		return;
+	}
+
+	// OE349o81: bucket every draw that is NOT dropped by its active FBO, per frame.
+	{
+		auto& pm = performanceMonitor;
+		pm.wyPfDc++;
+		pm.wyPfVtx += count;
+		void* wyF = (void*)m_state.activeFBO;
+		uint32 wyI = 0;
+		for (; wyI < pm.wyPfFN && wyI < 24; wyI++)
+			if (pm.wyPfFbo[wyI] == wyF)
+				break;
+		if (wyI == pm.wyPfFN)
+		{
+			if (wyI < 24)
+			{
+				pm.wyPfFbo[wyI] = wyF;
+				pm.wyPfFN++;
+			}
+			else
+			{
+				pm.wyPfFOvf++;
+				wyI = 23; // lump the overflow into the last bucket
+			}
+		}
+		pm.wyPfFboN[wyI]++;
+		pm.wyPfFboV[wyI] += count;
 	}
 
 	// fast clear color as depth
 	if (LatteGPUState.contextNew.GetSpecialStateValues()[8] != 0)
 	{
+		performanceMonitor.wySp8++; // OE349o80
 		LatteDraw_handleSpecialState8_clearAsDepth();
 		return;
 	}
 	else if (LatteGPUState.contextNew.GetSpecialStateValues()[5] != 0)
 	{
+		performanceMonitor.wySp5++; // OE349o80
 		draw_handleSpecialState5();
 		return;
 	}
@@ -1851,6 +2077,10 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		// invalid/uninitialized pipeline
 		m_state.activeVertexDS = nullptr;
 		m_state.drawSequenceSkip = true;
+		m_state.drawSequenceSkipReason = 4; // OE349o80 pipeline handle not ready
+		performanceMonitor.wySkPipe++;
+		performanceMonitor.wyK1N++;
+		performanceMonitor.wySkTot++;
 		return;
 	}
 
@@ -1860,6 +2090,31 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	m_state.activePixelDS = pixelDS;
 	m_state.activeGeometryDS = geometryDS;
 	m_state.descriptorSetsChanged = true;
+
+	// OE349o67c: resolve dynamic offsets BEFORE draw_setRenderPass(). With the ring active a
+	// failing uniform resolve runs wyRingFillUniform() which ends the currently open render
+	// pass; doing that after setRenderPass would end the pass opened FOR THIS DRAW and leave
+	// the vkCmdDraw outside any render pass (lost output -> corrupted frame).
+	uint32_t dynamicOffsets[17 * 2];
+	uint32_t dynamicOffsetsG[17];
+	sint32 numDynOffsetsVS = 0;
+	sint32 numDynOffsetsPS = 0;
+	sint32 numDynOffsetsG = 0;
+	if (vertexDS && pixelDS)
+	{
+		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX, dynamicOffsets, numDynOffsetsVS, pipeline_info);
+		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, dynamicOffsets + numDynOffsetsVS, numDynOffsetsPS, pipeline_info);
+	}
+	else if (vertexDS)
+	{
+		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX, dynamicOffsets, numDynOffsetsVS, pipeline_info);
+	}
+	else if (pixelDS)
+	{
+		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, dynamicOffsets, numDynOffsetsPS, pipeline_info);
+	}
+	if (geometryDS)
+		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY, dynamicOffsetsG, numDynOffsetsG, pipeline_info);
 
 	draw_setRenderPass();
 
@@ -1880,16 +2135,9 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	// update blend constants
 	if (pipeline_info->usesBlendConstants)
 		draw_updateVkBlendConstants();
-	// update descriptor sets
-	uint32_t dynamicOffsets[17 * 2];
+	// update descriptor sets (offsets prepared above, before draw_setRenderPass)
 	if (vertexDS && pixelDS)
 	{
-		// update vertex and pixel descriptor set in a single call to vkCmdBindDescriptorSets
-		sint32 numDynOffsetsVS;
-		sint32 numDynOffsetsPS;
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX, dynamicOffsets, numDynOffsetsVS, pipeline_info);
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, dynamicOffsets + numDynOffsetsVS, numDynOffsetsPS, pipeline_info);
-
 		VkDescriptorSet dsArray[2];
 		dsArray[0] = vertexDS->m_vkObjDescriptorSet->descriptorSet;
 		dsArray[1] = pixelDS->m_vkObjDescriptorSet->descriptorSet;
@@ -1898,21 +2146,15 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	}
 	else if (vertexDS)
 	{
-		sint32 numDynOffsets;
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX, dynamicOffsets, numDynOffsets, pipeline_info);
-		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 0, 1, &vertexDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsets, dynamicOffsets);
+		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 0, 1, &vertexDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsetsVS, dynamicOffsets);
 	}
 	else if (pixelDS)
 	{
-		sint32 numDynOffsets;
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, dynamicOffsets, numDynOffsets, pipeline_info);
-		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 1, 1, &pixelDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsets, dynamicOffsets);
+		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 1, 1, &pixelDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsetsPS, dynamicOffsets);
 	}
 	if (geometryDS)
 	{
-		sint32 numDynOffsets;
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY, dynamicOffsets, numDynOffsets, pipeline_info);
-		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 2, 1, &geometryDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsets, dynamicOffsets);
+		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 2, 1, &geometryDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsetsG, dynamicOffsetsG);
 	}
 	// draw
 	buffer_wyRebindIfOrphaned(); // WellYou: repair vertex/index binds orphaned by a mid-draw submit
@@ -1929,17 +2171,60 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 {
 	if (m_state.drawSequenceSkip)
 	{
+		// OE349o80: count the draws we really drop, split by reason, remember the largest one
+		if (m_state.drawSequenceSkipReason == 1) { performanceMonitor.wyK0N++; performanceMonitor.wyK0V += count; }
+		else if (m_state.drawSequenceSkipReason == 2) performanceMonitor.wyK2N++;
+		if (count > performanceMonitor.wySkMaxN)
+		{
+			performanceMonitor.wySkMaxN = count;
+			performanceMonitor.wySkMaxPrim = (uint32)LatteGPUState.contextRegister[mmVGT_PRIMITIVE_TYPE];
+			performanceMonitor.wySkMaxReason = m_state.drawSequenceSkipReason;
+			performanceMonitor.wySkMaxFbo = m_state.activeFBO;
+			LatteDecompilerShader* wvs = LatteSHRC_GetActiveVertexShader();
+			LatteDecompilerShader* wps = LatteSHRC_GetActivePixelShader();
+			performanceMonitor.wySkMaxVs = wvs ? (uint64)wvs->baseHash : 0;
+			performanceMonitor.wySkMaxPs = wps ? (uint64)wps->baseHash : 0;
+		}
 		return;
+	}
+
+	// OE349o81: bucket every draw that is NOT dropped by its active FBO, per frame.
+	{
+		auto& pm = performanceMonitor;
+		pm.wyPfDc++;
+		pm.wyPfVtx += count;
+		void* wyF = (void*)m_state.activeFBO;
+		uint32 wyI = 0;
+		for (; wyI < pm.wyPfFN && wyI < 24; wyI++)
+			if (pm.wyPfFbo[wyI] == wyF)
+				break;
+		if (wyI == pm.wyPfFN)
+		{
+			if (wyI < 24)
+			{
+				pm.wyPfFbo[wyI] = wyF;
+				pm.wyPfFN++;
+			}
+			else
+			{
+				pm.wyPfFOvf++;
+				wyI = 23; // lump the overflow into the last bucket
+			}
+		}
+		pm.wyPfFboN[wyI]++;
+		pm.wyPfFboV[wyI] += count;
 	}
 
 	// fast clear color as depth
 	if (LatteGPUState.contextNew.GetSpecialStateValues()[8] != 0)
 	{
+		performanceMonitor.wySp8++; // OE349o80
 		LatteDraw_handleSpecialState8_clearAsDepth();
 		return;
 	}
 	else if (LatteGPUState.contextNew.GetSpecialStateValues()[5] != 0)
 	{
+		performanceMonitor.wySp5++; // OE349o80
 		draw_handleSpecialState5();
 		return;
 	}
@@ -2050,6 +2335,10 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	{
 		// invalid/uninitialized pipeline
 		m_state.drawSequenceSkip = true;
+		m_state.drawSequenceSkipReason = 4; // OE349o80 pipeline handle not ready
+		performanceMonitor.wySkPipe++;
+		performanceMonitor.wyK1N++;
+		performanceMonitor.wySkTot++;
 		return;
 	}
 
@@ -2064,6 +2353,40 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	{
 		cemu_assert(false); // should never happen unless draw_prepareDescriptorSets can fail?
 	}
+
+	// OE349o67c: ring-active uniform buffer bindings resolve to a fresh ring slot every draw
+	// (each re-upload lands in a new slot), so the descriptor bind can no longer be skipped
+	// on unchanged state, and the offsets must be prepared BEFORE draw_setRenderPass() for
+	// the same reason as in draw_execute_first (fills end the currently open pass)
+	const bool wyRingForceVS = m_wyRingActive && pipeline_info->dynamicOffsetInfo.hasUniformBuffers[VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX];
+	const bool wyRingForcePS = m_wyRingActive && pipeline_info->dynamicOffsetInfo.hasUniformBuffers[VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT];
+
+	uint32_t dynamicOffsets[17 * 2];
+	uint32_t dynamicOffsetsG[17];
+	VkDescriptorSet dsArray[2];
+	sint32 dsArraySize = 0;
+	sint32 dsArrayBase = 0;
+	sint32 numDynOffsets = 0;
+	if (vertexDS && ((stageUniformModifiedMask&(1<<VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX)) || wyRingForceVS))
+	{
+		sint32 tmpNumDynOffsets = 0;
+		dsArray[0] = vertexDS->m_vkObjDescriptorSet->descriptorSet;
+		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX, dynamicOffsets, tmpNumDynOffsets, pipeline_info);
+		dsArraySize = 1;
+		numDynOffsets += tmpNumDynOffsets;
+	}
+	if (pixelDS && ((stageUniformModifiedMask&(1<<VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT)) || wyRingForcePS))
+	{
+		sint32 tmpNumDynOffsets = 0;
+		dsArrayBase = 1 - dsArraySize;
+		dsArray[dsArraySize] = pixelDS->m_vkObjDescriptorSet->descriptorSet;
+		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, dynamicOffsets + numDynOffsets, tmpNumDynOffsets, pipeline_info);
+		dsArraySize++;
+		numDynOffsets += tmpNumDynOffsets;
+	}
+	sint32 numDynOffsetsG = 0;
+	if (geometryDS)
+		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY, dynamicOffsetsG, numDynOffsetsG, pipeline_info);
 
 	draw_setRenderPass();
 
@@ -2086,29 +2409,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	if (pipeline_info->usesBlendConstants)
 		draw_updateVkBlendConstants();
 
-	// update descriptor sets
-	uint32_t dynamicOffsets[17 * 2];
-	VkDescriptorSet dsArray[2];
-	sint32 dsArraySize = 0;
-	sint32 dsArrayBase = 0;
-	sint32 numDynOffsets = 0;
-	if (vertexDS && (stageUniformModifiedMask&(1<<VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX)))
-	{
-		sint32 tmpNumDynOffsets = 0;
-		dsArray[0] = vertexDS->m_vkObjDescriptorSet->descriptorSet;
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX, dynamicOffsets, tmpNumDynOffsets, pipeline_info);
-		dsArraySize = 1;
-		numDynOffsets += tmpNumDynOffsets;
-	}
-	if (pixelDS && (stageUniformModifiedMask&(1<<VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT)))
-	{
-		sint32 tmpNumDynOffsets = 0;
-		dsArrayBase = 1 - dsArraySize;
-		dsArray[dsArraySize] = pixelDS->m_vkObjDescriptorSet->descriptorSet;
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, dynamicOffsets + numDynOffsets, tmpNumDynOffsets, pipeline_info);
-		dsArraySize++;
-		numDynOffsets += tmpNumDynOffsets;
-	}
+	// update descriptor sets (offsets prepared above, before draw_setRenderPass)
 	if (dsArraySize > 0)
 	{
 		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, dsArrayBase, dsArraySize, dsArray, numDynOffsets, dynamicOffsets);
@@ -2142,9 +2443,8 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	// }
 	if (geometryDS)
 	{
-		sint32 numDynOffsets;
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY, dynamicOffsets, numDynOffsets, pipeline_info);
-		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 2, 1, &geometryDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsets, dynamicOffsets);
+		// OE349o67c: offsets already prepared before draw_setRenderPass()
+		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 2, 1, &geometryDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsetsG, dynamicOffsetsG);
 	}
 
 	// draw

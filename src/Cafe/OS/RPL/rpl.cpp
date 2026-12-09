@@ -1,4 +1,7 @@
 #include <zlib.h>
+#include <unordered_map>
+#include <string_view> // OE349o4
+#include <cstdio> // OE349o5
 
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/Filesystem/fsc.h"
@@ -532,9 +535,40 @@ bool RPLLoader_LoadSections(sint32 aProcId, RPLModule* rplLoaderContext)
 
 	rplLoaderContext->regionMappingBase_data = RPLLoader_AllocateDataSpace(rplLoaderContext, regionDataSize, 0x1000);
 	rplLoaderContext->regionMappingBase_loaderInfo = RPLLoader_AllocateDataSpace(rplLoaderContext, regionLoaderinfoSize, 0x1000);
-	rplLoaderContext->regionMappingBase_text = rplLoaderHeap_codeArea2.alloc(regionTextSize + 0x1000, 0x1000);
-	rplLoader_maxCodeAddress = std::max(rplLoader_maxCodeAddress, rplLoaderContext->regionMappingBase_text.GetMPTR() + regionTextSize + 0x1000);
-	PPCRecompiler_allocateRange(rplLoaderContext->regionMappingBase_text.GetMPTR(), regionTextSize + 0x1000);
+	// OE349o11: official Cafe OS loader maps the main module text by its ACTUAL section
+	// footprint, not the declared textRegionSize. MH3G (JPN) declares 0xFCAC80 but its
+	// compressed text section only decompresses to 0xFB41AC(-0x20); the remaining gap is
+	// where dependent system RPLs (swkbd/erreula, shipped in the game package) get mapped
+	// on hardware. Allocating the declared size pushes those modules past 0x02FCB080 and
+	// the game's direct bl's into the gap (e.g. bl 0x2fb5550) land in zero-filled memory.
+	uint32 actualTextEnd = (uint32)regionMappingTable.region[RPL_MAPPING_REGION_TEXT].baseAddress;
+	for (size_t i = 0; i < rplLoaderContext->sectionTable.size(); i++)
+	{
+		RPLFileSectionEntry& section = rplLoaderContext->sectionTable[i];
+		if (section.sectionSize == 0)
+			continue;
+		uint32 sectionFlags = section.flags;
+		uint32 sectionType = section.type;
+		if ((sectionFlags & 2) == 0) continue; // not allocatable
+		if ((sectionFlags & 4) == 0) continue; // not executable
+		if (sectionType == SHT_RPL_EXPORTS || sectionType == SHT_RPL_IMPORTS) continue;
+		uint32 actualSize;
+		if ((sectionFlags & SHF_RPL_COMPRESSED) != 0)
+			actualSize = *(uint32be*)(rplLoaderContext->RPLRawData.data() + (uint32)section.fileOffset);
+		else
+			actualSize = (uint32)section.sectionSize;
+		uint32 eachEnd = (uint32)section.virtualAddress + actualSize;
+		if (eachEnd > actualTextEnd)
+			actualTextEnd = eachEnd;
+	}
+	uint32 actualTextSize = actualTextEnd - (uint32)regionMappingTable.region[RPL_MAPPING_REGION_TEXT].baseAddress;
+	actualTextSize = (actualTextSize + 0xFFF) & ~0xFFF;
+	// fall back to declared size when calculation yields nothing usable
+	uint32 allocTextSize = (actualTextSize > 0x1000 && actualTextSize <= regionTextSize) ? actualTextSize : regionTextSize;
+	cemuLog_log(LogType::Force, "OE349o11: {} textRegionSize={:08x} actualTextSize={:08x}", rplLoaderContext->moduleName, regionTextSize, allocTextSize);
+	rplLoaderContext->regionMappingBase_text = rplLoaderHeap_codeArea2.alloc(allocTextSize, 0x1000); // OE349o12: no slack, next module must land right after (matches HW layout)
+	rplLoader_maxCodeAddress = std::max(rplLoader_maxCodeAddress, rplLoaderContext->regionMappingBase_text.GetMPTR() + allocTextSize);
+	PPCRecompiler_allocateRange(rplLoaderContext->regionMappingBase_text.GetMPTR(), allocTextSize);
 
 	// workaround for DKC Tropical Freeze
 	if (rplLoaderContext->moduleName == "rs10_production")
@@ -774,6 +808,10 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 	sint32 functionIndex = osLib_getFunctionIndex(libName, funcName);
 	if (strstr(funcName, "Amiibo") != nullptr)
 		cemuLog_log(LogType::Force, "HLE lookup {}.{} -> index {}", libName, funcName, functionIndex);
+	if (strcmp(funcName, "OSLockMutex") == 0)
+		cemuLog_log(LogType::Force, "OE349o13: mapHLEImport {}.{} -> index {} ctx={:p} rpl={}", libName, funcName, functionIndex, (void*)rplLoaderContext, rplLoaderContext ? rplLoaderContext->moduleName : "(null)");
+	if (strstr(libName, "vpad") != nullptr || strstr(funcName, "VPAD") != nullptr)
+		cemuLog_log(LogType::Force, "OE349o24: mapHLEImport {}.{} -> index {} mustExist={}", libName, funcName, functionIndex, functionMustExist);
 	if (functionIndex >= 0)
 	{
 		MPTR codeAddr = memory_getVirtualOffsetFromPointer(RPLLoader_AllocateTrampolineCodeSpace(4));
@@ -918,6 +956,11 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 	uint8* strtabData = (uint8*)rplLoaderContext->sectionAddressTable[strtabSectionIndex].ptr;
 	uint32 strtabSize = rplLoaderContext->sectionTable[strtabSectionIndex].sectionSize;
 	cemuLog_log(LogType::Force, "OE349g: FixImportSymbols sec={} count={} strtabSize={:#x}", symtabSectionIndex, (uint32)symTabSection->sectionSize / 0x10, strtabSize);
+	// OE349o4: lazily built map of local (non-UNDEF) symbol definitions by name,
+	// used to resolve GHS weak vtable references (__vtbl__...) that appear as
+	// sectionIndex==0 symbols without the 0xC0 plabel form.
+	std::unordered_map<std::string_view, uint32> oe349o4DefMap;
+	bool oe349o4DefMapBuilt = false;
 
 	// OE349g: runtime scan to compare SYMTAB memory vs static parse
 	{
@@ -983,6 +1026,18 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 			// "unsupported import" HLE stub so calls no longer crash.
 			uint32 undefAddr = (uint32)sym->symbolAddress;
 			uint32 nameOffset = (uint32)sym->ukn00;
+			// OE349o3: named UNDEF symbols without the GHS plabel form stay unresolved
+			// (MH3G: 442 secIdx0 symbols, none with 0xC0 plabel, 46 named). Dump their
+			// names to decide the correct resolution strategy.
+			if (nameOffset != 0 && nameOffset < strtabSize && (undefAddr & 0xFF000000) != 0xC0000000)
+			{
+				static int s_oe349o3NamedDumped = 0;
+				if (s_oe349o3NamedDumped < 64)
+				{
+					s_oe349o3NamedDumped++;
+					cemuLog_log(LogType::Force, "OE349o3: UNDEF-NAMED[{}] addr={:08x} name={}", i, undefAddr, (char*)strtabData + nameOffset);
+				}
+			}
 			if ((undefAddr & 0xFF000000) == 0xC0000000 && nameOffset != 0 && nameOffset < strtabSize)
 			{
 				char* symbolName = (char*)strtabData + nameOffset;
@@ -1001,6 +1056,53 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 					resolved = rpl_mapHLEImport(rplLoaderContext, "?undef", symbolName, true); // unsupported-import stub
 				cemuLog_log(LogType::Force, "OE349g: UNDEF[{}] {} -> {:08x}", i, symbolName, (uint32)resolved);
 				sym->symbolAddress = resolved;
+				// OE349o24: one-shot dump of the resolved symtab (after UNDEF rewrite)
+				{
+					static bool s_o24_symdumped = false;
+					if (!s_o24_symdumped)
+					{
+						s_o24_symdumped = true;
+						FILE* f3 = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_symtab_after.bin", "wb");
+						if (f3) { fwrite(symtabData, 1, symbolCount * symbolEntrySize, f3); fclose(f3); }
+						FILE* f4 = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_strtab_after.bin", "wb");
+						if (f4) { fwrite(strtabData, 1, strtabSize, f4); fclose(f4); }
+						cemuLog_log(LogType::Force, "OE349o24: post-resolution symtab dump written symbols={}", symbolCount);
+					}
+				}
+			}
+		// OE349o4: GHS weak vtable references (__vtbl__<Class>) have no 0xC0 plabel
+			// form. A real linker binds them to the weak definition inside the same
+			// module; leaving them at 0 made MH3G synthesize 0-0x13914-style garbage
+			// (alarm thread fetch ip=0xffffc6ec).
+			else if (nameOffset != 0 && nameOffset < strtabSize)
+			{
+				if (!oe349o4DefMapBuilt)
+				{
+					oe349o4DefMapBuilt = true;
+					for (uint32 d = 0; d < symbolCount; d++)
+					{
+						RPLFileSymtabEntry* de = (RPLFileSymtabEntry*)(symtabData + d * symbolEntrySize);
+						uint32 dSec = de->sectionIndex;
+						uint32 dName = (uint32)de->ukn00;
+						uint32 dAddr = (uint32)de->symbolAddress;
+						if (dSec == 0 || dAddr == 0 || dName == 0 || dName >= strtabSize)
+							continue;
+						const char* dn = (const char*)strtabData + dName;
+						oe349o4DefMap.emplace(std::string_view(dn, strnlen(dn, strtabSize - dName)), dAddr);
+					}
+					cemuLog_log(LogType::Force, "OE349o4: local definition map built, {} entries", (uint32)oe349o4DefMap.size());
+				}
+				const char* symbolNameC = (const char*)strtabData + nameOffset;
+				auto it = oe349o4DefMap.find(std::string_view(symbolNameC, strnlen(symbolNameC, strtabSize - nameOffset)));
+				if (it != oe349o4DefMap.end())
+				{
+					cemuLog_log(LogType::Force, "OE349o4: UNDEF-WEAK[{}] {} -> local def {:08x}", i, symbolNameC, it->second);
+					sym->symbolAddress = it->second;
+				}
+				else
+				{
+					cemuLog_log(LogType::Force, "OE349o4: UNDEF-WEAK[{}] {} has no local definition, stays 0", i, symbolNameC);
+				}
 			}
 			continue;
 		}
@@ -1142,17 +1244,45 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 		}
 	}
 	{
-		RPLFileSymtabEntry* s50 = (RPLFileSymtabEntry*)(symtabData + 50 * symbolEntrySize);
-		RPLFileSymtabEntry* s115 = (RPLFileSymtabEntry*)(symtabData + 115 * symbolEntrySize);
-		cemuLog_log(LogType::Force, "OE349g: final lm={} [50] {}={:08x} [115] {}={:08x}",
-			linkMode, (char*)(strtabData + (uint32)s50->ukn00), (uint32)s50->symbolAddress,
-			(char*)(strtabData + (uint32)s115->ukn00), (uint32)s115->symbolAddress);
+		if (symbolCount > 115) { // OE349o48f: s115 = symtabData+0x730 is OOB when count<116!
+			// nsyskbd.rpl has 100 symbols -> heap garbage 0x9e8c7bc7 read into char* -> strlen() crash (3 boots, same PC).
+			// swkbd (245 syms) passed; all other games never load swkbd -> MH3G-only crash.
+			RPLFileSymtabEntry* s50 = (RPLFileSymtabEntry*)(symtabData + 50 * symbolEntrySize);
+			RPLFileSymtabEntry* s115 = (RPLFileSymtabEntry*)(symtabData + 115 * symbolEntrySize);
+			cemuLog_log(LogType::Force, "OE349g: final lm={} [50] {}={:08x} [115] {}={:08x}",
+				linkMode, (char*)(strtabData + (uint32)s50->ukn00), (uint32)s50->symbolAddress,
+				(char*)(strtabData + (uint32)s115->ukn00), (uint32)s115->symbolAddress);
+		}
+		if (symbolCount > 292191) { // OE349o48c: probe read 4.6MB past symtab on small modules (OOB)
+			RPLFileSymtabEntry* sO13 = (RPLFileSymtabEntry*)(symtabData + 292191 * symbolEntrySize);
+			cemuLog_log(LogType::Force, "OE349o13: sym[292191] lm={} secIdx={} addr={:08x} nameoff={:#x} info={:#x}", linkMode, (uint32)sO13->sectionIndex, (uint32)sO13->symbolAddress, (uint32)sO13->ukn00, (uint32)sO13->info);
+		}
+		void* oe13ImpPtr = rplLoaderContext->sectionAddressTable[10].ptr;
+		cemuLog_log(LogType::Force, "OE349o13: impsec[10] ptr={} lm={}", (void*)oe13ImpPtr, linkMode);
+		if (oe13ImpPtr)
+		{
+			uint32* oe13ImpU32 = (uint32*)oe13ImpPtr;
+			cemuLog_log(LogType::Force, "OE349o13: impsec[10] u32[0..5]= {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}", oe13ImpU32[0], oe13ImpU32[1], oe13ImpU32[2], oe13ImpU32[3], oe13ImpU32[4], oe13ImpU32[5]);
+		}
 	}
 	return true;
 }
 
 bool RPLLoader_ApplySingleReloc(RPLModule* rplLoaderContext, uint32 uknR3, uint8* relocTargetSectionAddress, uint32 relocType, bool isSymbolBinding2, uint32 relocOffset, uint32 relocAddend, uint32 symbolAddress, sint16 tlsModuleIndex)
 {
+	// OE349o4: never synthesize garbage relocations for unresolved symbols.
+	// A real linker writes 0 for undefined weak references; a nonzero addend with
+	// a null symbol base produced 0xffffc6ec-style composite garbage in MH3G.
+	if (symbolAddress == 0 && relocAddend != 0 && relocType != R_PPC_DTPMOD32 && relocType != R_PPC_DTPREL32)
+	{
+		static int s_oe349o4SkipCount = 0;
+		if (s_oe349o4SkipCount < 20)
+		{
+			s_oe349o4SkipCount++;
+			cemuLog_log(LogType::Force, "OE349o4: reloc type={:02x} addend={:08x} to unresolved symbol skipped", (uint32)relocType, (uint32)relocAddend);
+		}
+		return true;
+	}
 	MPTR relocTargetSectionMPTR = memory_getVirtualOffsetFromPointer(relocTargetSectionAddress);
 	MPTR relocAddrMPTR = relocTargetSectionMPTR + relocOffset;
 	uint8* relocAddr = memory_getPointerFromVirtualOffset(relocAddrMPTR);
@@ -1385,19 +1515,32 @@ bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex,
 	// process relocations
 	sint32 relocCount = relocSize / sizeof(RPLFileRelocEntry);
 	RPLFileRelocEntry* reloc = (RPLFileRelocEntry*)relocData;
+	// OE349o13: evidence collection (RELA7 only)
+	uint32 oe13Total = 0, oe13Type0 = 0, oe13SymOob = 0, oe13SecOob = 0, oe13ImportSkip = 0, oe13CdSkip = 0, oe13Applied = 0;
+	bool oe13IsRela7 = (relaSectionIndex == 7);
+	if (oe13IsRela7)
+	{
+		std::string oe13Hex;
+		for (uint32 b = 0; b < 48 && b < relocSize; b++)
+			oe13Hex += fmt::format("{:02x}", relocData[b]);
+		cemuLog_log(LogType::Force, "OE349o13: RELA7 lm={} size={:08x} head48={}", linkMode, relocSize, oe13Hex);
+	}
 	for (sint32 i = 0; i < relocCount; i++)
 	{
+		oe13Total++;
 		uint32 relocType = (uint32)reloc->symbolIndexAndType & 0xFF;
 		uint32 relocSymbolIndex = (uint32)reloc->symbolIndexAndType >> 8;
 		if (relocType == 0)
 		{
 			// next
+			oe13Type0++;
 			reloc++;
 			continue;
 		}
 		if (relocSymbolIndex >= symbolCount)
 		{
 			cemuLog_logDebug(LogType::Force, "reloc with symbol index out of range 0x{:04x}", (uint32)relocSymbolIndex);
+			oe13SymOob++;
 			reloc++;
 			continue;
 		}
@@ -1407,6 +1550,7 @@ bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex,
 		if ((uint32)sym->sectionIndex >= (uint32)rplLoaderContext->sectionTable.size())
 		{
 			cemuLog_logDebug(LogType::Force, "reloc with sectionIndex out of range 0x{:04x}", (uint32)sym->sectionIndex);
+			oe13SecOob++;
 			reloc++;
 			continue;
 		}
@@ -1415,9 +1559,15 @@ bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex,
 		{
 			if ((uint32)rplLoaderContext->sectionTable[(uint32)sym->sectionIndex].type == SHT_RPL_IMPORTS)
 			{
+				oe13ImportSkip++;
 				reloc++;
 				continue;
 			}
+		}
+		// OE349o13: trace the decisive reloc (raw offset field = VA-based 0x2C871E0)
+		if (oe13IsRela7 && (uint32)reloc->relocOffset == 0x2C871E0)
+		{
+			cemuLog_log(LogType::Force, "OE349o13: HIT i={} off={:08x} type={:02x} sym={} symSecIdx={} symAddr={:08x} count={} lm={} tsec={}", i, (uint32)reloc->relocOffset, relocType, relocSymbolIndex, (uint32)sym->sectionIndex, (uint32)sym->symbolAddress, symbolCount, linkMode, relocTargetSectionIndex);
 		}
 		uint32 symbolAddress = sym->symbolAddress;
 		uint8 symbolType = (sym->info >> 0) & 0xF;
@@ -1426,6 +1576,7 @@ bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex,
 		{
 			cemu_assert_unimplemented();
 			// next
+			oe13CdSkip++;
 			reloc++;
 			continue;
 		}
@@ -1445,9 +1596,23 @@ bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex,
 		cemu_assert(relocTargetSectionIndex < rplLoaderContext->sectionTable.size());
 		uint32 relocOffset = (uint32)reloc->relocOffset - (uint32)rplLoaderContext->sectionTable[relocTargetSectionIndex].virtualAddress;
 		RPLLoader_ApplySingleReloc(rplLoaderContext, 0, relocTargetSectionAddress, relocType, symbolBinding == 2, relocOffset, reloc->relocAddend, symbolAddress, tlsModuleIndex);
+		oe13Applied++;
 
 		// next reloc
 		reloc++;
+	}
+	// OE349o13: stats + final opcode check
+	if (oe13IsRela7)
+	{
+		cemuLog_log(LogType::Force, "OE349o13: RELA7 stats lm={} total={} type0={} symOob={} secOob={} impSkip={} cdSkip={} applied={}", linkMode, oe13Total, oe13Type0, oe13SymOob, oe13SecOob, oe13ImportSkip, oe13CdSkip, oe13Applied);
+		uint32 oe13Op = *(uint32be*)memory_getPointerFromVirtualOffset(0x02C871E0);
+		cemuLog_log(LogType::Force, "OE349o13: opcode@02C871E0 after lm={} = {:08x}", linkMode, oe13Op);
+		// OE349o15: full window dump to time the writer of 02C871E8
+		{
+			uint32* oe15w = (uint32*)memory_getPointerFromVirtualOffset(0x02C871DC);
+			cemuLog_log(LogType::Force, "OE349o15: text[02C871DC..F0] after lm={} = {:08x} {:08x} {:08x} {:08x} {:08x}",
+				linkMode, oe15w[0], oe15w[1], oe15w[2], oe15w[3], oe15w[4]);
+		}
 	}
 
 	if ((uint32)(section->flags) & SHF_RPL_COMPRESSED)
@@ -1475,6 +1640,8 @@ bool RPLLoader_HandleRelocs(RPLModule* rplLoaderContext, std::span<RPLSharedImpo
 		uint32 sectionType = section.type;
 		if (sectionType != SHT_RELA)
 			continue;
+		// OE349o13: log each RELA application
+		cemuLog_log(LogType::Force, "OE349o13: ApplyRelocs sec={} target={} symtab={} lm={} size={:08x} flags={:08x}", i, (uint32)section.relocTargetSectionIndex, (uint32)section.symtabSectionIndex, linkMode, (uint32)section.sectionSize, (uint32)section.flags);
 		RPLLoader_ApplyRelocs(rplLoaderContext, i, &section, linkMode);
 	}
 	return true;
@@ -1682,6 +1849,7 @@ RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, std::string_vie
 	        }
 	    }
 	}
+
 	RPLModule* rpl = nullptr;
 	if (RPLLoader_ProcessHeaders(moduleName, rplData, size, &rpl) == false)
 	{
@@ -1695,7 +1863,7 @@ RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, std::string_vie
 		delete rpl;
 		return nullptr;
 	}
-	cemuLog_logDebug(LogType::Force, "Load {} Code-Offset: -0x{:x}", name, rpl->regionMappingBase_text.GetMPTR() - 0x02000000);
+	cemuLog_log(LogType::Force, "OE349o12: loaded {} textBase={:08x} textSize={:08x}", name, rpl->regionMappingBase_text.GetMPTR(), rpl->regionSize_text);
 	// OE349e: dump module text region for offline disasm (crash ip=03153128 MC / 0358d27c Bayo2)
 	{
 	    static bool oe349e_dumped = false;
@@ -2039,6 +2207,43 @@ void RPLLoader_Link()
 		GraphicPack2::NotifyModuleLoaded(module);
 		g_debuggerDispatcher.NotifyModuleLoaded(module);
 	}
+	// OE349o5: post-link baseline dump (FD TBL / FD DESC / allocator ctrl) - mh3g_cafe only
+	{
+		bool oe349o5IsMh3g = false;
+		for (auto* oe349o5Mod : s_rplModuleList)
+		{
+			if (oe349o5Mod->moduleName == "mh3g_cafe")
+			{
+				oe349o5IsMh3g = true;
+				break;
+			}
+		}
+		if (oe349o5IsMh3g)
+		{
+			struct Oe349o5Region { uint32 va; const char* tag; uint32 bytes; };
+			const Oe349o5Region oe349o5Regions[] = {
+				{ 0x1033dbc0, "FDTBL", 0x100 },
+				{ 0x1033b884, "FDDESC", 0x40 },
+				{ 0x1033b69c, "CTRL", 0x80 },
+			};
+			for (const auto& oe349o5Region : oe349o5Regions)
+			{
+				for (uint32 oe349o5Off = 0; oe349o5Off < oe349o5Region.bytes; oe349o5Off += 32)
+				{
+					char oe349o5Line[256];
+					int oe349o5Pos = snprintf(oe349o5Line, sizeof(oe349o5Line), "OE349o5: %s +%03x:", oe349o5Region.tag, oe349o5Off);
+					const uint32* oe349o5Ptr = (const uint32*)(memory_getPointerFromVirtualOffset(oe349o5Region.va + oe349o5Off));
+					for (uint32 oe349o5I = 0; oe349o5I < 8; oe349o5I++)
+					{
+						uint32 oe349o5V = oe349o5Ptr[oe349o5I];
+						oe349o5Pos += snprintf(oe349o5Line + oe349o5Pos, sizeof(oe349o5Line) - oe349o5Pos, " %08x", oe349o5V);
+					}
+					cemuLog_log(LogType::Force, "{}", oe349o5Line);
+				}
+			}
+			cemuLog_log(LogType::Force, "OE349o5: post-link baseline dump done");
+		}
+	}
 }
 
 uint32 RPLLoader_GetModuleEntrypoint(RPLModule* rplLoaderContext)
@@ -2091,6 +2296,7 @@ bool RPLLoader_CanUseNativeErrEula()
 // increment reference counter for module
 void RPLLoader_AddDependency(std::string_view name, bool isMainExecutable)
 {
+	cemuLog_log(LogType::Force, "OE349o48b: AddDependency '{}'", std::string(name).c_str());
 	cemu_assert(!name.empty());
 	std::string moduleName = _RPLLoader_ExtractModuleNameFromPath(name);
 	// check if dependency already exists
@@ -2274,6 +2480,7 @@ void RPLLoader_LoadDependency(RPLDependency* dependency)
 	// if its a HLE module then notify that it has been mapped
 	if (dependency->rplHLEModule)
 	{
+		cemuLog_log(LogType::Force, "OE349o12: HLE mapped {} (deps={})", dependency->moduleName, dependency->rplHLEModule->GetDependencies().size());
 		dependency->rplHLEModule->RPLMapped();
 		// load chained dependencies
 		// this is necessary for something like HLE GX2.rpl which uses TCL.rpl functions
@@ -2309,7 +2516,7 @@ void RPLLoader_LoadDependency(RPLDependency* dependency)
 	rplPath.append(rplFilename);
 	if (RPLLoader_LoadFromVirtualPath(dependency, rplPath))
 		return;
-	cemuLog_logDebug(LogType::Force, "Failed to load dependency {}", rplFilename);
+	cemuLog_log(LogType::Force, "OE349o12: FAILED to load dependency {}", rplFilename);
 }
 
 // loads and unloads modules based on the current dependency list
@@ -2438,6 +2645,7 @@ RPLModule* RPLLoader_FindModuleByName(std::string moduleName)
 
 void RPLLoader_CallEntrypoints()
 {
+	cemuLog_log(LogType::Force, "OE349o48b: CallEntrypoints enter (modules=%d hleDeps=%d)", (int)s_rplModuleList.size(), (int)s_rplDependencyList.size());
 	// for HLE modules we need to check the dependency list
 	for (auto& dependency : s_rplDependencyList)
 	{
@@ -2456,6 +2664,7 @@ void RPLLoader_CallEntrypoints()
 			continue;
 		uint32 moduleHandle = RPLLoader_GetHandleByModuleName(module->moduleName.c_str());
 		MPTR entryPoint = RPLLoader_GetModuleEntrypoint(module);
+		cemuLog_log(LogType::Force, "OE349o48b: call RPL entry '{}' ep=0x{:08x}", module->moduleName.c_str(), (uint32)entryPoint);
 		PPCCoreCallback(entryPoint, moduleHandle, 1); // 1 -> load, 2 -> unload
 		module->entrypointCalled = true;
 	}

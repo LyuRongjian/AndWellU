@@ -1,4 +1,17 @@
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompilerProfile.h"
+#include "Cafe/HW/Espresso/PPCState.h"
+// OE349o29
+struct O29WaitRec29 { std::atomic<uint32> qAddr; std::atomic<uint32> lr; std::atomic<uint32> cnt; };
+struct O31SemRecP { std::atomic<uint32> semAddr; std::atomic<uint32> lr; std::atomic<uint32> cnt; };
+
+// OE349o25: input diagnostics counters
+namespace H264 { namespace o35 { extern std::atomic<uint32> g_setBitCalls; extern std::atomic<uint32> g_frameOutCalls; extern std::atomic<uint32> g_decCalls; } }
+namespace coreinit { namespace oe349o36 { uint32 oe349o36_GetConfirmed(); uint32 oe349o36_GetShrunk(); } }
+namespace vpad {
+extern std::atomic<uint32> g_o25_vpadReadCalls;
+extern std::atomic<uint32> g_o25_vpadNullController;
+extern std::atomic<uint32> g_o25_overlayButtonEvents;
+}
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
 #include "Cafe/OS/RPL/rpl_symbol_storage.h"
 #include "Cafe/HW/MMU/MMU.h"
@@ -21,6 +34,8 @@ static void ProfileDumpToFile(bool isFinal);
 // Called from generated code via PPCRecompilerProfile_SampleThunk (1/4096 sampled).
 static std::mutex s_profMutex;
 static std::unordered_map<uint32, uint64> s_branchTargetCounts;
+// OE349o26: per-core branch target samples
+static std::unordered_map<uint32, uint64> s_branchTargetCountsCore[4];
 static std::atomic<uint64> s_attemptEnterCount{ 0 };
 static std::atomic<uint64> s_compiledBlocks{ 0 };
 static std::atomic<uint64> s_blockSizeHist[8] = {}; // PPC instr count: [1-2][3-4][5-8][9-16][17-32][33-64][65-128][129+]
@@ -70,6 +85,11 @@ extern "C" void PPCRecompilerProfile_SampleBranchTarget(uint32 targetAddr)
 {
 	std::lock_guard<std::mutex> lock(s_profMutex);
 	s_branchTargetCounts[targetAddr] += 1;
+	{
+		const uint32 o26core = PPCInterpreter_getCurrentCoreIndex();
+		if (o26core < 4)
+			s_branchTargetCountsCore[o26core][targetAddr] += 1;
+	}
 }
 
 static std::atomic<uint32> s_attemptEnterSampleCnt{0};
@@ -138,6 +158,105 @@ static void ProfileDumpToFile(bool isFinal)
 		return;
 	}
 	cemuLog_log(LogType::Force, "[ProfDump] writing samples={} macroJumps={} attemptEnters={} blocks={}", totalSamples, macroJumps, attemptEnters, blocks);
+	// OE349o23: flip chain status + one-shot hotspot dump
+	{
+		extern std::atomic<uint32> g_o23_swapCalls;
+		extern std::atomic<uint32> g_o23_flipReq;
+		extern std::atomic<uint32> g_o23_flipExec;
+		static bool s_o23_dumped = false;
+		cemuLog_log(LogType::Force, "[OE349o23] swapCalls={} flipReq={} flipExec={}", g_o23_swapCalls.load(), g_o23_flipReq.load(), g_o23_flipExec.load());
+		cemuLog_log(LogType::Force, "[OE349o25] vpadReadCalls={} nullCtrl={} overlayBtnEv={}", vpad::g_o25_vpadReadCalls.load(), vpad::g_o25_vpadNullController.load(), vpad::g_o25_overlayButtonEvents.load());
+		cemuLog_log(LogType::Force, "[OE349o35] setBit={} frameOut={} dec={}", (uint32)H264::o35::g_setBitCalls.load(), (uint32)H264::o35::g_frameOutCalls.load(), (uint32)H264::o35::g_decCalls.load());
+	{
+		cemuLog_log(LogType::Force, "[OE349o36] confirmedLR={} shrunkSleeps={}", coreinit::oe349o36::oe349o36_GetConfirmed(), coreinit::oe349o36::oe349o36_GetShrunk());
+	}
+	// OE349o27: guest thread states
+	{
+		extern void oe349o27_DumpThreadsAndCounters();
+		oe349o27_DumpThreadsAndCounters();
+	}
+	// OE349o33: forced wake experiment
+	{
+		extern void oe349o33_ForceWakeCheck();
+		oe349o33_ForceWakeCheck();
+	}
+	// OE349o32: hexdump sync object region (sem 2d0dd070 / msgq candidates)
+	{
+		static int o32dumpCount = 0;
+		if (o32dumpCount < 6)
+		{
+			o32dumpCount++;
+			uint32 base = 0x2d0dd060;
+			uint8 buf[0x60];
+			bool ok = true;
+			for (uint32 a = 0; a < 0x60; a += 4)
+			{
+				uint32 v;
+				v = memory_readU32(base + a);
+				buf[a] = (uint8)(v >> 24); buf[a+1] = (uint8)(v >> 16); buf[a+2] = (uint8)(v >> 8); buf[a+3] = (uint8)v;
+			}
+			if (ok)
+			{
+				std::string hx;
+				char lb[8];
+				for (int a = 0; a < 0x60; a++) { snprintf(lb, sizeof(lb), "%02x", buf[a]); hx += lb; }
+				cemuLog_log(LogType::Force, "OE349o32: [2d0dd060..c0]={}", hx);
+			}
+			else
+				cemuLog_log(LogType::Force, "OE349o32: read failed");
+		}
+	}
+	// OE349o29: wait queue census
+	{
+		extern O29WaitRec29 g_o29WaitRecs[8];
+		extern std::atomic<uint32> g_o29WaitTotal;
+		extern std::atomic<uint32> g_o29WaitDistinct;
+		cemuLog_log(LogType::Force, "OE349o29: waitTotal={} distinct={}", g_o29WaitTotal.load(), g_o29WaitDistinct.load());
+		{
+			extern O29WaitRec29 g_o30WakeRecs[8];
+			extern std::atomic<uint32> g_o30WakeTotal;
+			cemuLog_log(LogType::Force, "OE349o30: wakeTotal={}", g_o30WakeTotal.load());
+			for (int i = 0; i < 8; i++)
+			{
+				uint32 qa = g_o30WakeRecs[i].qAddr.load();
+				if (qa)
+					cemuLog_log(LogType::Force, "o30wk q={:08x} lr={:08x} cnt={}", qa, g_o30WakeRecs[i].lr.load(), g_o30WakeRecs[i].cnt.load());
+			}
+		}
+		{
+			extern O31SemRecP g_o31SigRecs[8];
+			extern std::atomic<uint32> g_o31SigTotal;
+			cemuLog_log(LogType::Force, "OE349o31: sigTotal={}", g_o31SigTotal.load());
+			for (int i = 0; i < 8; i++)
+			{
+				uint32 qa = g_o31SigRecs[i].semAddr.load();
+				if (qa)
+					cemuLog_log(LogType::Force, "o31sig sem={:08x} lr={:08x} cnt={}", qa, g_o31SigRecs[i].lr.load(), g_o31SigRecs[i].cnt.load());
+			}
+		}
+		for (int i = 0; i < 8; i++)
+		{
+			uint32 qa = g_o29WaitRecs[i].qAddr.load();
+			if (qa)
+				cemuLog_log(LogType::Force, "o29wq q={:08x} lr={:08x} cnt={}", qa, g_o29WaitRecs[i].lr.load(), g_o29WaitRecs[i].cnt.load());
+		}
+	}
+		if (!s_o23_dumped && totalSamples > 2000)
+		{
+			s_o23_dumped = true;
+			FILE* f = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/o23_hotspot.bin", "wb");
+			if (f)
+			{
+				const uint32 o23_regions[] = { 0x032E5000, 0x03438000, 0x0344A000, 0x03484000, 0x034D1000, 0x03535000, 0x03692000 };
+				for (size_t i = 0; i < sizeof(o23_regions)/sizeof(o23_regions[0]); i++)
+				{
+					fwrite(memory_base + o23_regions[i], 1, 0x1000, f);
+				}
+				fclose(f);
+				cemuLog_log(LogType::Force, "OE349o23: dumped 7x4KB hotspot regions to o23_hotspot.bin");
+			}
+		}
+	}
 	char buf[256];
 	out << "===== WellYou JIT M0 profile (final=" << (isFinal ? 1 : 0) << ") =====\n";
 	snprintf(buf, sizeof(buf), "macroJumps(cross-block branches): %llu\n", (unsigned long long)macroJumps);
@@ -279,6 +398,31 @@ static void ProfileDumpToFile(bool isFinal)
 		{
 			double pct = ptotal > 0 ? 100.0 * (double)psorted[i].second / (double)ptotal : 0.0;
 			snprintf(buf, sizeof(buf), "  0x%08x: %llu (%.3f%%)\n", psorted[i].first, (unsigned long long)psorted[i].second, pct);
+			out << buf;
+		}
+	}
+	// OE349o26: per-core top10
+	for (int o26c = 0; o26c < 4; o26c++)
+	{
+		std::vector<std::pair<uint32, uint64>> o26v;
+		{
+			std::lock_guard<std::mutex> lock(s_profMutex);
+			for (auto& it : s_branchTargetCountsCore[o26c])
+				o26v.emplace_back(it.first, it.second);
+		}
+		std::sort(o26v.begin(), o26v.end(), [](const std::pair<uint32, uint64>& a, const std::pair<uint32, uint64>& b) { return a.second > b.second; });
+		uint64 o26tot = 0;
+		for (auto& it : o26v)
+			o26tot += it.second;
+		if (o26tot == 0)
+			continue;
+		snprintf(buf, sizeof(buf), "core%d branch targets: total=%llu distinct=%llu\n", o26c, (unsigned long long)o26tot, (unsigned long long)o26v.size());
+		out << buf;
+		size_t o26n = std::min<size_t>(o26v.size(), 10);
+		for (size_t i = 0; i < o26n; i++)
+		{
+			double o26pct = 100.0 * (double)o26v[i].second / (double)o26tot;
+			snprintf(buf, sizeof(buf), "  0x%08x: %llu (%.2f%%)\n", o26v[i].first, (unsigned long long)o26v[i].second, o26pct);
 			out << buf;
 		}
 	}

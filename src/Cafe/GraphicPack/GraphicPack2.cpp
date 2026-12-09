@@ -154,6 +154,8 @@ bool GraphicPack2::LoadGraphicPack(const fs::path& rulesPath, IniParser& rules)
 	}
 	catch (const std::exception&)
 	{
+		// OE349m probe
+		cemuLog_log(LogType::Force, "GP load fail");
 		return false;
 	}
 }
@@ -194,9 +196,13 @@ bool GraphicPack2::DeactivateGraphicPack(const std::shared_ptr<GraphicPack2>& gr
 void GraphicPack2::ActivateForCurrentTitle()
 {
 	uint64 titleId = CafeSystem::GetForegroundTitleId();
+	// OE349m probe
+	cemuLog_log(LogType::Force, "GP probe: packs={} titleId={:016x}", GraphicPack2::GetGraphicPacks().size(), titleId);
 	// activate graphic packs
 	for (const auto& gp : GraphicPack2::GetGraphicPacks())
 	{
+		// OE349m probe
+		cemuLog_log(LogType::Force, "GP probe: path={} enabled={} contains={} v={}", gp->GetVirtualPath(), gp->IsEnabled()?"Y":"N", gp->ContainsTitleId(titleId)?"Y":"N", gp->GetVersion());
 		if (!gp->IsEnabled())
 			continue;
 

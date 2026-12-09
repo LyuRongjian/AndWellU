@@ -43,6 +43,11 @@ struct
 
 uint64 lastSwapTime = 0;
 
+// OE349o23: shared flip diagnostics (read by ProfDump)
+std::atomic<uint32> g_o23_swapCalls{0};
+std::atomic<uint32> g_o23_flipReq{0};
+std::atomic<uint32> g_o23_flipExec{0};
+
 void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 {
 	cemuLog_log(LogType::GX2, "GX2SwapScanBuffers()");
@@ -68,6 +73,16 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 	uint32 coreIndex = coreinit::OSGetCoreId();
 	if (GX2::sGX2MainCoreIndex == coreIndex)
 		LatteGPUState.sharedArea->flipRequestCountBE = _swapEndianU32(_swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) + 1);
+	// OE349o23: swap/flip diagnostics
+	{
+		static std::atomic<uint32> s_o23_swapCalls{0};
+		uint32 idx = s_o23_swapCalls.fetch_add(1);
+		g_o23_swapCalls.store(idx + 1);
+		g_o23_flipReq.store(_swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE));
+		g_o23_flipExec.store(_swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE));
+		if (idx < 8 || (idx % 300) == 0)
+			cemuLog_log(LogType::Force, "OE349o23: SwapScanBuffers #{} core={} flipReq={} flipExec={}", idx, coreIndex, g_o23_flipReq.load(), g_o23_flipExec.load());
+	}
 
 	gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_REQUEST_SWAP_BUFFERS, 1));
 	gx2WriteGather_submitU32AsBE(0); // reserved

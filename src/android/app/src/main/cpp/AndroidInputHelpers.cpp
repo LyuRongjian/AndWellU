@@ -5,6 +5,9 @@
 #include "input/emulated/ProController.h"
 #include "input/emulated/WiimoteController.h"
 
+// OE349o25: overlay button event diagnostics
+namespace vpad { extern std::atomic<uint32> g_o25_overlayButtonEvents; }
+
 ControllerPtr CreateDefaultDeviceController()
 {
 	auto controller = ControllerFactory::CreateController(InputAPI::Device, "device", "device");
@@ -31,6 +34,7 @@ EmulatedControllerManager& EmulatedControllerManager::GetController(size_t index
 
 void EmulatedControllerManager::SetButtonValue(uint64 mappingId, bool value)
 {
+	vpad::g_o25_overlayButtonEvents.fetch_add(1);
 	if (!m_emulatedController)
 	{
 		return;

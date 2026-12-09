@@ -152,6 +152,29 @@ void PPCInterpreter_TLBSYNC(PPCInterpreter_t* hCPU, uint32 Opcode)
 
 // branch instructions
 
+// OE349o14: catch any interpreter jump whose target lands in the import-gap
+// zero zone [0x02FB41CC, 0x02FCAC80); identifies the entry path reaching
+// 0x02FB5550 despite all REL24 rewrites being applied.
+static void oe14CheckJumpTarget(PPCInterpreter_t* hCPU, uint32 target, int kind)
+{
+	if (target >= 0x02FB41CC && target < 0x02FCAC80)
+	{
+		static int oe14Count = 0;
+		if (oe14Count < 16)
+		{
+			oe14Count++;
+			cemuLog_log(LogType::Force, "OE349o14: ZEROJUMP kind={} src={:08x} target={:08x} lr={:08x} ctr={:08x} r3={:08x} r12={:08x} r27={:08x} r28={:08x} r29={:08x} core={}",
+				kind, hCPU->instructionPointer, target, hCPU->spr.LR, hCPU->spr.CTR, hCPU->gpr[3], hCPU->gpr[12], hCPU->gpr[27], hCPU->gpr[28], hCPU->gpr[29], hCPU->spr.UPIR);
+			// OE349o15: raw instruction + crash-site window dump
+			{
+				uint32* oe15w = (uint32*)memory_getPointerFromVirtualOffset(0x02C871D0);
+				cemuLog_log(LogType::Force, "OE349o15: text[02C871D0..FC] = {} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+					oe15w[0], oe15w[1], oe15w[2], oe15w[3], oe15w[4], oe15w[5], oe15w[6], oe15w[7], oe15w[8], oe15w[9], oe15w[10], oe15w[11]);
+			}
+		}
+	}
+}
+
 void PPCInterpreter_BX(PPCInterpreter_t* hCPU, uint32 Opcode)
 {
 	uint32 li;
@@ -163,11 +186,13 @@ void PPCInterpreter_BX(PPCInterpreter_t* hCPU, uint32 Opcode)
 		// update LR and IP
 		uint32 callerIP = hCPU->instructionPointer; // OE335b
 		hCPU->spr.LR = (unsigned int)callerIP + 4;
+		oe14CheckJumpTarget(hCPU, li, 1); // OE349o14
 		hCPU->instructionPointer = li;
 		PPCInterpreter_jumpToInstruction(hCPU, li);
 		PPCRecompiler_attemptEnter(hCPU, li, callerIP, 1);
 		return;
 	}
+	oe14CheckJumpTarget(hCPU, li, 1); // OE349o14
 	PPCInterpreter_jumpToInstruction(hCPU, li);
 }
 
@@ -195,6 +220,7 @@ void PPCInterpreter_BCX(PPCInterpreter_t* hCPU, uint32 Opcode)
 		}
 		if (Opcode & PPC_OPC_LK)
 			hCPU->spr.LR = ((unsigned int)hCPU->instructionPointer) + 4;
+		oe14CheckJumpTarget(hCPU, BD, 4); // OE349o14
 		PPCInterpreter_jumpToInstruction(hCPU, BD);
 	}
 	else
@@ -235,6 +261,7 @@ void PPCInterpreter_BCLRX(PPCInterpreter_t* hCPU, uint32 Opcode)
 		{
 			hCPU->spr.LR = (unsigned int)hCPU->instructionPointer + 4;
 		}
+		oe14CheckJumpTarget(hCPU, BD, 2); // OE349o14
 		PPCInterpreter_jumpToInstruction(hCPU, BD);
 		PPCRecompiler_attemptEnter(hCPU, BD, callerIP, 2);
 		return;
@@ -281,6 +308,7 @@ void PPCInterpreter_BCCTR(PPCInterpreter_t* hCPU, uint32 Opcode)
 		{
 			hCPU->spr.LR = (unsigned int)callerIP + 4;
 		}
+		oe14CheckJumpTarget(hCPU, branchTarget, 3); // OE349o14
 		hCPU->instructionPointer = branchTarget;
 		PPCRecompiler_attemptEnter(hCPU, hCPU->instructionPointer, callerIP, 3);
 	}

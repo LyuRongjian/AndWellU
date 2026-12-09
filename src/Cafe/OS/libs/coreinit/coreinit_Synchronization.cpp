@@ -1,12 +1,51 @@
+#include "Cafe/HW/MMU/MMU.h"
+#include <atomic>
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/OS/libs/coreinit/coreinit.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "util/helpers/fspinlock.h"
+#define LR_GET \
+	uint32 o44lr = 0; \
+	if (PPCInterpreter_getCurrentInstance()) o44lr = PPCInterpreter_getCurrentInstance()->spr.LR;
+
 #include <atomic>
 #include <array>
 #include <cstring>
+
+// OE349o31: semaphore signal census (global scope)
+struct O31SemRec
+{
+	std::atomic<uint32> semAddr{0};
+	std::atomic<uint32> lr{0};
+	std::atomic<uint32> cnt{0};
+};
+O31SemRec g_o31SigRecs[8];
+std::atomic<uint32> g_o31SigTotal{0};
+static void oe349o31_RecordSignal(uint32 semAddr)
+{
+	g_o31SigTotal.fetch_add(1, std::memory_order_relaxed);
+	for (int i = 0; i < 8; i++)
+	{
+		uint32 cur = g_o31SigRecs[i].semAddr.load(std::memory_order_relaxed);
+		if (cur == semAddr)
+		{
+			g_o31SigRecs[i].cnt.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+	for (int i = 0; i < 8; i++)
+	{
+		uint32 exp = 0;
+		if (g_o31SigRecs[i].semAddr.compare_exchange_strong(exp, semAddr, std::memory_order_relaxed))
+		{
+			g_o31SigRecs[i].lr.store(PPCInterpreter_getCurrentInstance() ? PPCInterpreter_getCurrentInstance()->spr.LR : 0, std::memory_order_relaxed);
+			g_o31SigRecs[i].cnt.store(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+}
 
 namespace coreinit
 {
@@ -304,6 +343,17 @@ namespace coreinit
 			{
 				if (failedAttempts >= 0x800)
 					cemuLog_log(LogType::Force, "Detected long-term contested OSLockMutex");
+				{
+					static std::atomic<uint32> g_o44_mx{0};
+					uint32 o44n = g_o44_mx.fetch_add(1);
+					if ((o44n % 400) == 1)
+					{
+						LR_GET
+						const char* o44tn = OSGetThreadName(OSGetCurrentThread());
+						if (!o44tn) o44tn = "?";
+						cemuLog_log(LogType::Force, "OE44WAIT mx thr={:08x} tname={} mtx={:08x} owner={:08x} lr={:08x} n={}", MEMPTR<void>(OSGetCurrentThread()).GetMPTR(), o44tn, memory_getVirtualOffsetFromPointer(mutex), MEMPTR<void>(mutex->owner.GetPtr()).GetMPTR(), o44lr, o44n);
+					}
+				}
 				currentThread->waitingForMutex = mutex;
 				mutex->threadQueue.queueAndWait(currentThread);
 				currentThread->waitingForMutex = nullptr;
@@ -404,6 +454,17 @@ namespace coreinit
 	{
 		// seen in Bayonetta 2
 		// releases the mutex while waiting for the condition to be signaled
+		{
+			static std::atomic<uint32> g_o44_cond{0};
+			uint32 o44n = g_o44_cond.fetch_add(1);
+			if ((o44n % 400) == 1)
+			{
+				LR_GET
+				const char* o44tn = OSGetThreadName(OSGetCurrentThread());
+				if (!o44tn) o44tn = "?";
+				cemuLog_log(LogType::Force, "OE44WAIT cond thr={:08x} tname={} cond={:08x} mtx={:08x} lr={:08x} n={}", MEMPTR<void>(OSGetCurrentThread()).GetMPTR(), o44tn, memory_getVirtualOffsetFromPointer(cond), memory_getVirtualOffsetFromPointer(mutex), o44lr, o44n);
+			}
+		}
 		__OSLockScheduler();
 		OSThread_t* currentThread = OSGetCurrentThread();
 		cemu_assert_debug(mutex->owner == currentThread);
@@ -457,6 +518,17 @@ namespace coreinit
 				uint32 semAddr = memory_getVirtualOffsetFromPointer(semaphore);
 				cemuLog_log(LogType::Force, "SEMWAIT {} sem={:08x} count={} waiters={}", waitingThreadName, semAddr, prevCount, semaphore->threadQueue.isEmpty() ? 0 : 1);
 			}
+			{
+				static std::atomic<uint32> g_o44_sem{0};
+				uint32 o44n = g_o44_sem.fetch_add(1);
+				if ((o44n % 400) == 1)
+				{
+					LR_GET
+					const char* o44tn = OSGetThreadName(OSGetCurrentThread());
+					if (!o44tn) o44tn = "?";
+					cemuLog_log(LogType::Force, "OE44WAIT sem thr={:08x} tname={} sem={:08x} count={} lr={:08x} n={}", MEMPTR<void>(OSGetCurrentThread()).GetMPTR(), o44tn, memory_getVirtualOffsetFromPointer(semaphore), prevCount, o44lr, o44n);
+				}
+			}
 			semaphore->threadQueue.queueAndWait(OSGetCurrentThread());
 		}
 	}
@@ -483,6 +555,7 @@ namespace coreinit
 
 	sint32 OSSignalSemaphoreInternal(OSSemaphore* semaphore, bool reschedule)
 	{
+		oe349o31_RecordSignal(memory_getVirtualOffsetFromPointer(semaphore));
 		cemu_assert_debug(__OSHasSchedulerLock());
 		sint32 prevCount = semaphore->count;
 		if (_isWatchedSemaphore(semaphore))

@@ -545,6 +545,8 @@ bool _resolverPass(PatchContext_t& patchContext, std::vector<UnresolvedPatches_t
 
 void GraphicPack2::ApplyPatchGroups(std::vector<PatchGroup*>& groups, const RPLModule* rpl)
 {
+	// OE349m probe
+	cemuLog_log(LogType::Force, "GP patch apply: groups={}", groups.size());
 	// init context information
 	PatchContext_t patchContext{};
 	patchContext.graphicPack = this;

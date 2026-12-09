@@ -1,4 +1,5 @@
 #include "config/ActiveSettings.h"
+#include "Cafe/OS/common/OSCommon.h"
 #include "config/CemuConfig.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
@@ -157,11 +158,69 @@ void ExceptionHandler_LogGeneralInfo()
 			sprintf(dumpLine, "%08x Ent %08x IP %08x LR %08x %-9s Aff %d%d%d Pri %2d Name %s", MEMPTR<OSThread_t>(thread).GetMPTR(), thread->entrypoint.GetMPTR(), thread->context.srr0, _swapEndianU32(thread->context.lr), threadStateStr, (affinity >> 0) & 1, (affinity >> 1) & 1, (affinity >> 2) & 1, effectivePriority, threadName);
 			// write line to log
 			CrashLog_WriteLine(dumpLine);
+			// OE349o45: full GPR snapshot + guest stack frame walk
+			{
+				auto& c45 = thread->context;
+				for (int l = 0; l < 4; l++)
+				{
+					uint32* g45 = c45.gpr;
+					sprintf(dumpLine, " o45 GPR[%02d] %08x %08x %08x %08x %08x %08x %08x %08x", l * 8,
+						_swapEndianU32(g45[l*8+0]), _swapEndianU32(g45[l*8+1]), _swapEndianU32(g45[l*8+2]), _swapEndianU32(g45[l*8+3]),
+						_swapEndianU32(g45[l*8+4]), _swapEndianU32(g45[l*8+5]), _swapEndianU32(g45[l*8+6]), _swapEndianU32(g45[l*8+7]));
+					CrashLog_WriteLine(dumpLine);
+				}
+				sprintf(dumpLine, " o45 spr lr=%08x srr0=%08x ctr=%08x", _swapEndianU32(c45.lr), c45.srr0, c45.ctr);
+				CrashLog_WriteLine(dumpLine);
+				uint32 sp45 = _swapEndianU32(c45.gpr[1]);
+				for (int f = 0; f < 10 && sp45 > 0x10000000 && sp45 < 0x7F000000 && memory_isAddressRangeAccessible(sp45, 8); f++)
+				{
+					uint32 callerSp45 = memory_readU32(sp45);
+					uint32 retLr45 = memory_readU32(sp45 + 4);
+					sprintf(dumpLine, " o45 frame%d sp=%08x lr=%08x", f, sp45, retLr45);
+					CrashLog_WriteLine(dumpLine);
+					if (callerSp45 <= sp45 || callerSp45 >= 0x7F000000)
+						break;
+					sp45 = callerSp45;
+				}
+			}
 		}
 		coreinit::OSUnlockActiveThreadList();
 	}
 	else
 	{
 		CrashLog_WriteLine("Not accessible");
+	}
+	// OE349o46: dump HLE index table (resolve 0400xxxx trampolines)
+	osLib_dumpHleIndexTable();
+	// OE349o48: dump RPX import trampoline table (0x04000000|index per 4 bytes)
+	if (memory_isAddressRangeAccessible(0x03a00000, 0xc00))
+	{
+		CrashLog_WriteHeader("OE349o48 import trampolines 03a00000-03a00c00");
+		for (uint32 a48 = 0x03a00000; a48 < 0x03a00c00; a48 += 64)
+		{
+			std::string l48 = fmt::format("{:08x}:", a48);
+			for (uint32 k48 = 0; k48 < 64; k48 += 4)
+				l48 += fmt::format(" {:08x}", memory_readU32(a48 + k48));
+			CrashLog_WriteLine(l48);
+		}
+	}
+	// OE349o45: dump SLC wrapper code regions to identify 03a00b64/b78/b80 + 03a00834
+	if (memory_isAddressRangeAccessible(0x03a00b00, 0x100))
+	{
+		CrashLog_WriteHeader("OE349o45 wrapper code 03a00b00");
+		for (uint32 i = 0; i < 0x100; i += 16)
+		{
+			sprintf(dumpLine, " %08x: %08x %08x %08x %08x", 0x03a00b00 + i, memory_readU32(0x03a00b00+i), memory_readU32(0x03a00b04+i), memory_readU32(0x03a00b08+i), memory_readU32(0x03a00b0c+i));
+			CrashLog_WriteLine(dumpLine);
+		}
+	}
+	if (memory_isAddressRangeAccessible(0x03a00800, 0x60))
+	{
+		CrashLog_WriteHeader("OE349o45 wrapper code 03a00800");
+		for (uint32 i = 0; i < 0x60; i += 16)
+		{
+			sprintf(dumpLine, " %08x: %08x %08x %08x %08x", 0x03a00800 + i, memory_readU32(0x03a00800+i), memory_readU32(0x03a00804+i), memory_readU32(0x03a00808+i), memory_readU32(0x03a0080c+i));
+			CrashLog_WriteLine(dumpLine);
+		}
 	}
 }

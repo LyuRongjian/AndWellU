@@ -1,5 +1,69 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
+#include "Cafe/HW/MMU/MMU.h"
+#include <atomic>
+
+// OE349o29: lock-free wait-queue census (heap-resident queues only) - global scope
+struct O29WaitRec29
+{
+	std::atomic<uint32> qAddr{0};
+	std::atomic<uint32> lr{0};
+	std::atomic<uint32> cnt{0};
+};
+O29WaitRec29 g_o29WaitRecs[8];
+std::atomic<uint32> g_o29WaitTotal{0};
+std::atomic<uint32> g_o29WaitDistinct{0};
+// OE349o30: wakeup census
+O29WaitRec29 g_o30WakeRecs[8];
+std::atomic<uint32> g_o30WakeTotal{0};
+static void oe349o30_RecordWake(uint32 qAddr)
+{
+	g_o30WakeTotal.fetch_add(1, std::memory_order_relaxed);
+	for (int i = 0; i < 8; i++)
+	{
+		uint32 cur = g_o30WakeRecs[i].qAddr.load(std::memory_order_relaxed);
+		if (cur == qAddr)
+		{
+			g_o30WakeRecs[i].cnt.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+	for (int i = 0; i < 8; i++)
+	{
+		uint32 exp = 0;
+		if (g_o30WakeRecs[i].qAddr.compare_exchange_strong(exp, qAddr, std::memory_order_relaxed))
+		{
+			g_o30WakeRecs[i].lr.store(PPCInterpreter_getCurrentInstance() ? PPCInterpreter_getCurrentInstance()->spr.LR : 0, std::memory_order_relaxed);
+			g_o30WakeRecs[i].cnt.store(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+}
+
+static void oe349o29_RecordWait(uint32 qAddr)
+{
+	g_o29WaitTotal.fetch_add(1, std::memory_order_relaxed);
+	for (int i = 0; i < 8; i++)
+	{
+		uint32 cur = g_o29WaitRecs[i].qAddr.load(std::memory_order_relaxed);
+		if (cur == qAddr)
+		{
+			g_o29WaitRecs[i].cnt.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+	for (int i = 0; i < 8; i++)
+	{
+		uint32 exp = 0;
+		if (g_o29WaitRecs[i].qAddr.compare_exchange_strong(exp, qAddr, std::memory_order_relaxed))
+		{
+			g_o29WaitRecs[i].lr.store(PPCInterpreter_getCurrentInstance() ? PPCInterpreter_getCurrentInstance()->spr.LR : 0, std::memory_order_relaxed);
+			g_o29WaitRecs[i].cnt.store(1, std::memory_order_relaxed);
+			g_o29WaitDistinct.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+}
 
 namespace coreinit
 {
@@ -9,6 +73,12 @@ namespace coreinit
 	// always uses thread->waitQueueLink
 	void OSThreadQueueInternal::queueAndWait(OSThread_t* thread)
 	{
+		// OE349o29: census heap queues only (skip stacks ~0x38xxxxxx and MEM1 static <0x11000000)
+		{
+			uint32 o29q = memory_getVirtualOffsetFromPointer(this);
+			if (o29q >= 0x11000000 && o29q < 0x30000000)
+				oe349o29_RecordWait(o29q);
+		}
 		cemu_assert_debug(__OSHasSchedulerLock());
 		cemu_assert_debug(thread->waitQueueLink.next == nullptr && thread->waitQueueLink.prev == nullptr);
 		thread->currentWaitQueue = this;
@@ -32,6 +102,11 @@ namespace coreinit
 	// remove thread from wait queue and wake it up
 	void OSThreadQueueInternal::cancelWait(OSThread_t* thread)
 	{
+		{
+			uint32 o30q = memory_getVirtualOffsetFromPointer(this);
+			if (o30q >= 0x11000000 && o30q < 0x30000000)
+				oe349o30_RecordWake(o30q);
+		}
 		cemu_assert_debug(__OSHasSchedulerLock());
 		this->removeThread(thread, &thread->waitQueueLink);
 		thread->state = OSThread_t::THREAD_STATE::STATE_READY;
@@ -131,6 +206,11 @@ namespace coreinit
 	// sharedPriorityAndAffinityWorkaround is currently a hack/placeholder for some special cases. A proper fix likely involves handling all the nuances of thread effective priority
 	void OSThreadQueueInternal::wakeupEntireWaitQueue(bool reschedule, bool sharedPriorityAndAffinityWorkaround)
 	{
+		{
+			uint32 o30q = memory_getVirtualOffsetFromPointer(this);
+			if (o30q >= 0x11000000 && o30q < 0x30000000)
+				oe349o30_RecordWake(o30q);
+		}
 		cemu_assert_debug(__OSHasSchedulerLock());
 		bool shouldReschedule = false;
 		while (OSThread_t* thread = takeFirstFromQueue(offsetof(OSThread_t, waitQueueLink)))
@@ -151,6 +231,11 @@ namespace coreinit
 	// if reschedule is true then scheduler will switch to woken up thread (if it is runnable on the same core)
 	void OSThreadQueueInternal::wakeupSingleThreadWaitQueue(bool reschedule, bool sharedPriorityAndAffinityWorkaround)
 	{
+		{
+			uint32 o30q = memory_getVirtualOffsetFromPointer(this);
+			if (o30q >= 0x11000000 && o30q < 0x30000000)
+				oe349o30_RecordWake(o30q);
+		}
 		cemu_assert_debug(__OSHasSchedulerLock());
 		OSThread_t* thread = takeFirstFromQueue(offsetof(OSThread_t, waitQueueLink));
 		cemu_assert_debug(thread);

@@ -1,5 +1,10 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
+#include <cstdlib>
+#include <algorithm>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanTextureReadback.h"
@@ -787,6 +792,16 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		vertexAttributeDivisorFeature.vertexAttributeInstanceRateDivisor = VK_TRUE;
 	}
 
+	// OE349o61: enable the dynamicRendering feature
+	VkPhysicalDeviceDynamicRenderingFeatures dynRenderingFeature{};
+	if (m_featureControl.deviceExtensions.dynamic_rendering)
+	{
+		dynRenderingFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR;
+		dynRenderingFeature.pNext = deviceExtensionFeatures;
+		deviceExtensionFeatures = &dynRenderingFeature;
+		dynRenderingFeature.dynamicRendering = VK_TRUE;
+	}
+
 	std::vector<const char*> used_extensions;
 	VkDeviceCreateInfo createInfo = CreateDeviceCreateInfo(queueCreateInfos, deviceFeatures, deviceExtensionFeatures, used_extensions);
 
@@ -840,7 +855,8 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 	swapchain_createDescriptorSetLayout();
 
 	// extension info
-	// cemuLog_log(LogType::Force, "VK_KHR_dynamic_rendering: {}", m_featureControl.deviceExtensions.dynamic_rendering?"supported":"not supported");
+	cemuLog_log(LogType::Force, "VK_KHR_dynamic_rendering: {}", m_featureControl.deviceExtensions.dynamic_rendering?"supported":"not supported");
+	{ extern uint32_t g_wyDynRender; g_wyDynRender = m_featureControl.deviceExtensions.dynamic_rendering ? 1u : 0u; } // OE349o62
 
 	void* bufferPtr;
 	// init ringbuffer for uniform vars
@@ -940,6 +956,7 @@ VulkanRenderer::~VulkanRenderer()
 	memoryManager->DeleteBuffer(m_textureReadbackBuffer, m_textureReadbackBufferMemory);
 	memoryManager->DeleteBuffer(m_xfbRingBuffer, m_xfbRingBufferMemory);
 	memoryManager->DeleteBuffer(m_occlusionQueries.bufferQueryResults, m_occlusionQueries.memoryQueryResults);
+	wyRingShutdown(); // OE349o66
 	memoryManager->DeleteBuffer(m_bufferCache, m_bufferCacheMemory);
 
 	m_padSwapchainInfo = nullptr;
@@ -1478,7 +1495,14 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 	info.deviceExtensions.external_memory_host = isExtensionAvailable(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 	info.deviceExtensions.synchronization2 = isExtensionAvailable(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
 	info.deviceExtensions.shader_float_controls = isExtensionAvailable(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
-	info.deviceExtensions.dynamic_rendering = false; // isExtensionAvailable(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+	// OE349o61: upstream hardcoded this to false ("drivers are very unoptimized as of Feb 2022").
+	// Re-evaluate on mobile: render pass breaks are ~100/frame in MH3G village.
+	{
+		char l_dynProp[92] = { 0 };
+		const bool l_dynOff = (__system_property_get("debug.wellyou.dynrender", l_dynProp) > 0 && l_dynProp[0] == '0');
+		const bool l_wyDynAvailable = isExtensionAvailable(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+		info.deviceExtensions.dynamic_rendering = (l_dynOff || !l_wyDynAvailable) ? false : true;
+	}
 	info.deviceExtensions.depth_clip_enable = isExtensionAvailable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
 	info.deviceExtensions.pipeline_robustness = isExtensionAvailable(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
 	info.deviceExtensions.vertex_attribute_divisor = isExtensionAvailable(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
@@ -3298,9 +3322,30 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 
 	cemu_assert_debug(m_numSubmittedCmdBuffers > 0);
 
-	// wait for the previous frame to finish rendering
-	WaitCommandBufferFinished(m_commandBufferIDOfPrevFrame);
-	m_commandBufferIDOfPrevFrame = currentFrameCmdBufferID;
+	// OE349o55e-inflight: upstream waits for the *previous* frame to fully finish on the GPU
+	// before this swap returns, which pins the in-flight depth to 1 and serializes command issue
+	// against GPU execution. debug.wellyou.inflight N (1..8, default 1 = upstream behaviour) lets
+	// the LatteThread run N frames deep so CPU issue and GPU exec overlap.
+	{
+		static uint64 s_wyFrameCmdIds[16];
+		static uint64 s_wyFrameSeq = 0;
+		s_wyFrameCmdIds[s_wyFrameSeq & 15] = currentFrameCmdBufferID;
+		if (s_wyFrameSeq > 0)
+		{
+			uint64 l_inflight = 1;
+			char l_propVal[92];
+			if (__system_property_get("debug.wellyou.inflight", l_propVal) > 0)
+			{
+				const sint32 l_v = std::atoi(l_propVal);
+				if (l_v >= 1 && l_v <= 8)
+					l_inflight = (uint64)l_v;
+			}
+			const uint64 l_back = (l_inflight < s_wyFrameSeq) ? l_inflight : s_wyFrameSeq;
+			WaitCommandBufferFinished(s_wyFrameCmdIds[(s_wyFrameSeq - l_back) & 15]);
+		}
+		s_wyFrameSeq++;
+		m_commandBufferIDOfPrevFrame = currentFrameCmdBufferID;
+	}
 
 	chainInfo.WaitAvailableFence();
 
@@ -3478,6 +3523,7 @@ void VulkanRenderer::ClearColorImageRaw(VkImage image, uint32 sliceIndex, uint32
 	barrier_image<SYNC_OP::ANY_TRANSFER | SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE, SYNC_OP::ANY_TRANSFER>(image, subresourceRange, inputLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
 	vkCmdClearColorImage(m_state.currentCommandBuffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &subresourceRange);
+	performanceMonitor.wyClearColorCnt++; // OE349o56
 
     barrier_image<ANY_TRANSFER, SYNC_OP::ANY_TRANSFER | SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE>(image, subresourceRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, outputLayout);
 }
@@ -4227,10 +4273,28 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 	VkBuffer buffer = m_bufferCache;
 	for (auto& binding : bindings)
 	{
-		if (m_state.currentVertexBinding[binding.index].offset == binding.bindOffset)
+		// OE349o66: bind the ring slot when only the ring holds the newest bytes
+		VkBuffer useBuffer = m_bufferCache;
+		uint32 useOffset = binding.bindOffset;
+		if (m_wyRingActive)
+		{
+			uint32 ringOff = 0;
+			if (wyRingResolve(binding.bindOffset, binding.bindSize, useBuffer, ringOff))
+				useOffset = ringOff;
+			else
+			{
+				// descriptors/binds that cannot read the ring get the ring ranges spilled back
+				wyRingSpillIfNeeded(binding.bindOffset, binding.bindSize);
+				useBuffer = m_bufferCache;
+				useOffset = binding.bindOffset;
+			}
+		}
+		if (m_state.currentVertexBinding[binding.index].offset == useOffset && m_state.currentVertexBinding[binding.index].buffer == useBuffer)
 			continue;
-		m_state.currentVertexBinding[binding.index].offset = binding.bindOffset;
-		VkDeviceSize bindOffset = binding.bindOffset;
+		m_state.currentVertexBinding[binding.index].offset = useOffset;
+		m_state.currentVertexBinding[binding.index].buffer = useBuffer;
+		buffer = useBuffer;
+		VkDeviceSize bindOffset = useOffset;
 		vkCmdBindVertexBuffers(m_state.currentCommandBuffer, binding.index, 1, &buffer, &bindOffset);
 	}
 	// WellYou: shadow-record the live bindings so a mid-draw submit (which begins a new command
@@ -4240,7 +4304,16 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 	for (auto& binding : bindings)
 	{
 		m_state.wyVertexBoundValid[binding.index] = true;
-		m_state.wyVertexBoundOffset[binding.index] = binding.bindOffset;
+		// OE349o66: shadow the resolved buffer/offset, not the requested cache offset
+		{
+			VkBuffer sb = m_bufferCache;
+			uint32 so = binding.bindOffset;
+			uint32 ro = 0;
+			if (m_wyRingActive && wyRingResolve(binding.bindOffset, binding.bindSize, sb, ro))
+				so = ro;
+			m_state.wyVertexBoundOffset[binding.index] = so;
+			m_state.wyVertexBoundBuffer[binding.index] = sb;
+		}
 	}
 }
 
@@ -4258,7 +4331,7 @@ void VulkanRenderer::buffer_wyRebindIfOrphaned()
 		{
 			if (!m_state.wyVertexBoundValid[i])
 				continue;
-			VkBuffer buffer = m_bufferCache;
+			VkBuffer buffer = (m_state.wyVertexBoundBuffer[i] != VK_NULL_HANDLE) ? m_state.wyVertexBoundBuffer[i] : m_bufferCache; // OE349o66
 			VkDeviceSize offset = m_state.wyVertexBoundOffset[i];
 			vkCmdBindVertexBuffers(m_state.currentCommandBuffer, i, 1, &buffer, &offset);
 			m_state.currentVertexBinding[i].offset = m_state.wyVertexBoundOffset[i];
@@ -4308,17 +4381,24 @@ std::pair<VkBuffer, uint32> VulkanRenderer::buffer_genStrideWorkaroundVertexBuff
 void VulkanRenderer::buffer_bindUniformBuffer(LatteConst::ShaderType shaderType, uint32 bufferIndex, uint32 offset, uint32 size)
 {
 	cemu_assert_debug(!m_useHostMemoryForCache);
+	// OE349o67b: the uniform descriptor bakes the ring buffer in when the ring is active, but the
+	// dynamic offset is resolved live at draw time (draw_prepareDynamicOffsetsForDescriptorSet) so
+	// a bind that persists across draws always serves the newest bytes, like the mirror did.
+	// Here we only record the cache offset and size of the binding.
 	cemu_assert_debug(bufferIndex < 16);
 	switch (shaderType)
 	{
 	case LatteConst::ShaderType::Vertex:
 		dynamicOffsetInfo.shaderUB[VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX].uniformBufferOffset[bufferIndex] = offset;
+		dynamicOffsetInfo.shaderUB[VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX].uniformBufferSize[bufferIndex] = size; // OE349o67b
 		break;
 	case LatteConst::ShaderType::Geometry:
 		dynamicOffsetInfo.shaderUB[VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY].uniformBufferOffset[bufferIndex] = offset;
+		dynamicOffsetInfo.shaderUB[VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY].uniformBufferSize[bufferIndex] = size; // OE349o67b
 		break;
 	case LatteConst::ShaderType::Pixel:
 		dynamicOffsetInfo.shaderUB[VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT].uniformBufferOffset[bufferIndex] = offset;
+		dynamicOffsetInfo.shaderUB[VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT].uniformBufferSize[bufferIndex] = size; // OE349o67b
 		break;
 	default:
 		cemu_assert_debug(false);
@@ -4342,13 +4422,459 @@ void VulkanRenderer::bufferCache_init(const sint32 bufferSize)
 		}
 	}
 	*/
+	char l_bcHost[92] = { 0 }; // OE349o68b
+	m_bchost = (__system_property_get("debug.wellyou.bchost", l_bcHost) > 0 && l_bcHost[0] == '1');
 	if(!m_useHostMemoryForCache)
-		memoryManager->CreateBuffer(bufferSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, m_bufferCache, m_bufferCacheMemory);
+	{
+		bool l_created = false;
+		if (m_bchost)
+			l_created = memoryManager->CreateBuffer(bufferSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, m_bufferCache, m_bufferCacheMemory);
+		if (!l_created)
+		{
+			if (m_bchost)
+				cemuLog_log(LogType::Force, "OE349o68b: host-visible cache alloc failed, falling back to device-local + ring");
+			m_bchost = false;
+			memoryManager->CreateBuffer(bufferSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, m_bufferCache, m_bufferCacheMemory);
+		}
+		else
+		{
+			void* mapped = nullptr;
+			if (vkMapMemory(GetLogicalDevice(), m_bufferCacheMemory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS || mapped == nullptr)
+			{
+				cemuLog_log(LogType::Force, "OE349o68b: cache map failed, falling back to device-local + ring");
+				m_bchost = false;
+			}
+			else
+			{
+				m_bchPtr = (uint8*)mapped;
+				m_bchSize = (uint32)bufferSize;
+				cemuLog_log(LogType::Force, "OE349o68b: host-visible bufferCache ON (%u MB, no upload copies, no ring)", (uint32)(bufferSize / (1024 * 1024)));
+			}
+		}
+	}
+	if (!m_bchost)
+		wyRingInit(bufferSize); // OE349o66
+}
+
+// OE349o66
+void VulkanRenderer::wyRingInit(sint32 bufferSize)
+{
+	char propVal[92] = { 0 };
+	if (__system_property_get("debug.wellyou.bcring", propVal) <= 0 || propVal[0] != '1')
+		return;
+	if (bufferSize <= 0 || m_bufferCache == VK_NULL_HANDLE)
+		return;
+	// OE349o68: alias mode gives the ring the full cache extent, so an upload lands at its own cache
+	// offset and neither fill nor spill has anything to reconcile. debug.wellyou.bcalias=1
+	char l_aliasVal[92] = { 0 };
+	const bool l_alias = (__system_property_get("debug.wellyou.bcalias", l_aliasVal) > 0 && l_aliasVal[0] == '1');
+	const uint64 l_allocSize = l_alias ? ((uint64)(uint32)bufferSize + kWyRingSlack) : (kWyRingSize + kWyRingSlack);
+	if (!memoryManager->CreateBuffer(l_allocSize, // OE349o67: +64KB so a descriptor fixed range at the last slot stays in-bounds
+			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, m_wyRing, m_wyRingMemory))
+	{
+		m_wyRing = VK_NULL_HANDLE;
+		cemuLog_log(LogType::Force, "OE349o66: host-visible ring allocation failed, staying on the copy path");
+		return;
+	}
+	void* mapped = nullptr;
+	if (vkMapMemory(GetLogicalDevice(), m_wyRingMemory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS || mapped == nullptr)
+	{
+		memoryManager->DeleteBuffer(m_wyRing, m_wyRingMemory);
+		m_wyRing = VK_NULL_HANDLE;
+		m_wyRingMemory = VK_NULL_HANDLE;
+		cemuLog_log(LogType::Force, "OE349o66: ring map failed, staying on the copy path");
+		return;
+	}
+	m_wyRingPtr = (uint8*)mapped;
+	m_wyRingAlias = l_alias; // OE349o68
+	m_wyRingCacheSize = (uint32)bufferSize; // OE349o66b
+	m_wyRingPageCount = (uint32)(((uint64)bufferSize) / kWyRingPageSize);
+	m_wyRingPages = new WyRingPage[m_wyRingPageCount]{};
+	m_wyRingActive = true;
+	{ extern uint32_t g_wyRingOn; g_wyRingOn = 1; }
+	cemuLog_log(LogType::Force, "OE349o66: bufferCache ring active (%u pages, %llu MB, %u MB cache)", m_wyRingPageCount, (unsigned long long)(kWyRingSize / (1024 * 1024)), (uint32)(bufferSize / (1024 * 1024)));
+}
+
+void VulkanRenderer::wyRingShutdown()
+{
+	if (m_wyRing != VK_NULL_HANDLE && m_wyRingPtr != nullptr)
+		vkUnmapMemory(GetLogicalDevice(), m_wyRingMemory);
+	if (m_wyRing != VK_NULL_HANDLE)
+		memoryManager->DeleteBuffer(m_wyRing, m_wyRingMemory);
+	m_wyRing = VK_NULL_HANDLE;
+	m_wyRingMemory = VK_NULL_HANDLE;
+	m_wyRingPtr = nullptr;
+	delete[] m_wyRingPages;
+	m_wyRingPages = nullptr;
+	m_wyRingActive = false;
+}
+
+// OE349o66b: bring the static mirror up to date with everything the ring swallowed. Only legal and
+// free while no render pass is open, so it runs at the first closed-pass opportunity.
+void VulkanRenderer::wyRingFlushPending()
+{
+	if (!m_wyRingActive || m_wyRingPending.empty())
+		return;
+	const uint32 l_n = (uint32)m_wyRingPending.size();
+	barrier_sequentializeTransfer();
+	for (auto& p : m_wyRingPending)
+	{
+		if (p.len == 0 || p.cacheOff + p.len > m_wyRingCacheSize)
+			continue;
+		VkBufferCopy region{};
+		region.srcOffset = p.ringOff;
+		region.dstOffset = p.cacheOff;
+		region.size = p.len;
+		vkCmdCopyBuffer(m_state.currentCommandBuffer, m_wyRing, m_bufferCache, 1, &region);
+		wyRingMarkFresh(p.cacheOff, p.len);
+	}
+	barrier_sequentializeTransfer();
+	m_wyRingPending.clear();
+	performanceMonitor.wyRingFlush++;
+	performanceMonitor.wyRingFlushItems += l_n;
+}
+
+void VulkanRenderer::wyRingFlushIfPossible()
+{
+	if (!m_wyRingActive || m_wyRingPending.empty())
+		return;
+	if (m_state.activeRenderpassFBO != nullptr)
+		return;
+	wyRingFlushPending();
+}
+
+// A bind can use a ring slot only if the entire range lies inside ONE upload of the current
+// generation whose mirror copy is stale (if the mirror is fresh, binding it is just as good).
+bool VulkanRenderer::wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff)
+{
+	if (!m_wyRingActive || m_wyRingPages == nullptr || size == 0)
+		return false;
+	if (cacheOff + size < cacheOff)
+		return false;
+	const uint32 first = cacheOff / kWyRingPageSize;
+	const uint32 last = (cacheOff + size + kWyRingPageSize - 1) / kWyRingPageSize;
+	if (last > m_wyRingPageCount)
+		return false;
+	const WyRingPage& p = m_wyRingPages[first];
+	if (p.len == 0 || p.gen != m_wyRingGen || p.mirrorStale == 0)
+		return false;
+	if (cacheOff < p.cacheBase)
+		return false;
+	if (cacheOff + size > p.cacheBase + p.len)
+		return false;
+	// OE349o66b: every page in the range must belong to the SAME upload, or a subrange that was
+	// re-uploaded separately would be served from the older slot
+	for (uint32 i = first; i < last; ++i)
+	{
+		const WyRingPage& q = m_wyRingPages[i];
+		if (q.cacheBase != p.cacheBase || q.ringBase != p.ringBase || q.len != p.len || q.gen != p.gen || q.mirrorStale == 0)
+			return false;
+	}
+	outBuf = m_wyRing;
+	outOff = p.ringBase + (cacheOff - p.cacheBase);
+	return true;
+}
+
+void VulkanRenderer::wyRingMarkFresh(uint32 cacheOff, uint32 size)
+{
+	if (!m_wyRingActive || m_wyRingPages == nullptr || size == 0)
+		return;
+	const uint32 first = cacheOff / kWyRingPageSize;
+	const uint32 last = (cacheOff + size + kWyRingPageSize - 1) / kWyRingPageSize;
+	for (uint32 i = first; i < last && i < m_wyRingPageCount; ++i)
+		m_wyRingPages[i].mirrorStale = 0;
+}
+
+// The mirror just received authoritative data by some other means (cache->cache copy, streamout
+// result): any ring record for the range is now stale information and must not be bound.
+void VulkanRenderer::wyRingDropRecords(uint32 cacheOff, uint32 size)
+{
+	if (!m_wyRingActive || m_wyRingPages == nullptr || size == 0)
+		return;
+	const uint32 first = cacheOff / kWyRingPageSize;
+	const uint32 last = (cacheOff + size + kWyRingPageSize - 1) / kWyRingPageSize;
+	for (uint32 i = first; i < last && i < m_wyRingPageCount; ++i)
+		m_wyRingPages[i].len = 0;
+	// OE349o67: the mirror just became the newest copy for this range, so fill snapshots holding
+	// pre-refresh bytes are outdated as well
+	for (auto& fe : m_wyRingFills)
+		if (fe.len != 0 && fe.cacheOff < cacheOff + size && cacheOff < fe.cacheOff + fe.len)
+			fe.len = 0;
+}
+
+// OE349o67: pending slot->mirror items for [cacheOff,size) would regress the mirror once it is
+// newer than the slots (mirror supersession, see below)
+void VulkanRenderer::wyRingDropPendingForRange(uint32 cacheOff, uint32 size)
+{
+	if (m_wyRingPending.empty())
+		return;
+	m_wyRingPending.erase(std::remove_if(m_wyRingPending.begin(), m_wyRingPending.end(),
+		[&](const WyRingPending& wp) { return wp.cacheOff < cacheOff + size && cacheOff < wp.cacheOff + wp.len; }),
+		m_wyRingPending.end());
+}
+
+// OE349o67: the mirror just received bytes newer than any ring slot for [cacheOff,size)
+// (bufferCache_copy dst, streamout dst, legacy-fallback upload). Ring records must not be
+// served for uniform reads anymore and pending items must not copy old slot bytes back.
+void VulkanRenderer::wyRingMirrorSupersedesRange(uint32 cacheOff, uint32 size)
+{
+	wyRingDropRecords(cacheOff, size);
+	wyRingDropPendingForRange(cacheOff, size);
+}
+
+// OE349o67: uniform descriptors bake the ring buffer in when the ring is active, so a bind can
+// use a ring slot whenever one upload record (or one fill snapshot) covers the whole range and
+// the resulting dynamic offset satisfies the driver alignment. Unlike the vertex path this also
+// accepts records whose mirror copy is fresh: for those the slot bytes equal the mirror bytes
+// (guaranteed by wyRingMirrorSupersedesRange at every point where that would not be true).
+bool VulkanRenderer::wyRingResolveUniform(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff)
+{
+	if (!m_wyRingActive || m_wyRingPages == nullptr || size == 0)
+		return false;
+	if (cacheOff + size < cacheOff)
+		return false;
+	const uint32 first = cacheOff / kWyRingPageSize;
+	const uint32 last = (cacheOff + size + kWyRingPageSize - 1) / kWyRingPageSize;
+	if (last > m_wyRingPageCount)
+		return false;
+	const WyRingPage& p = m_wyRingPages[first];
+	if (p.len != 0 && p.gen == m_wyRingGen && cacheOff >= p.cacheBase && cacheOff + size <= p.cacheBase + p.len)
+	{
+		bool same = true;
+		for (uint32 i = first; i < last; ++i)
+		{
+			const WyRingPage& q = m_wyRingPages[i];
+			if (q.cacheBase != p.cacheBase || q.ringBase != p.ringBase || q.len != p.len || q.gen != p.gen)
+			{
+				same = false;
+				break;
+			}
+		}
+		if (same)
+		{
+			const uint32 l_off = p.ringBase + (cacheOff - p.cacheBase);
+			if (((VkDeviceSize)l_off & m_featureControl.limits.calcUniformBufferAlignmentM1) == 0)
+			{
+				outBuf = m_wyRing;
+				outOff = l_off;
+				return true;
+			}
+		}
+	}
+	// exact-range fill snapshots taken by wyRingFillUniform()
+	for (uint32 i = 0; i < kWyRingFillMax; ++i)
+	{
+		const WyRingFill& fe = m_wyRingFills[i];
+		if (fe.len != 0 && fe.gen == m_wyRingGen && fe.cacheOff <= cacheOff && cacheOff + size <= fe.cacheOff + fe.len)
+		{
+			const uint32 l_off = fe.ringOff + (cacheOff - fe.cacheOff);
+			if (((VkDeviceSize)l_off & m_featureControl.limits.calcUniformBufferAlignmentM1) == 0)
+			{
+				outBuf = m_wyRing;
+				outOff = l_off;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+// OE349o67: make [cacheOff,size) readable through the ring by copying the authoritative mirror
+// bytes into a fresh slot and remembering the exact-range snapshot. Runs outside a render pass
+// like any other transfer, so it may end the currently open pass once.
+void VulkanRenderer::wyRingFillUniform(uint32 cacheOff, uint32 size)
+{
+	if (m_wyRingAlias)
+		return; // OE349o68: aliased ring already holds the authoritative bytes
+	if (!m_wyRingActive || m_wyRingPages == nullptr || size == 0)
+		return;
+	if (cacheOff + size < cacheOff || cacheOff + size > m_wyRingCacheSize)
+		return;
+	const uint32 l_aligned = (size + 255u) & ~255u;
+	if (l_aligned > kWyRingSize)
+		return;
+	performanceMonitor.wyRingFill++;
+	wyRingSpillIfNeeded(cacheOff, size); // authoritative bytes into the mirror (may end the pass)
+	draw_endRenderPass(); // guarded no-op when no pass is open
+	barrier_sequentializeTransfer(); // order the fill read after any spill write to the mirror
+	if (m_wyRingCur + l_aligned > kWyRingSize)
+	{
+		wyRingFlushPending(); // OE349o66b: never wrap over data the mirror does not have
+		m_wyRingCur = 0;
+		m_wyRingGen++; // ring slots of older gens become invalid; fill snapshots die with their gen
+		performanceMonitor.wyRingWrap++; // OE349o67d
+	}
+	const uint32 l_ringOff = (uint32)m_wyRingCur;
+	VkBufferCopy region{};
+	region.srcOffset = cacheOff;
+	region.dstOffset = l_ringOff;
+	region.size = size;
+	vkCmdCopyBuffer(m_state.currentCommandBuffer, m_bufferCache, m_wyRing, 1, &region);
+	barrier_bufferRange<ANY_TRANSFER, ANY_TRANSFER,
+		BUFFER_SHADER_READ, TRANSFER_WRITE>(
+			m_bufferCache, region.srcOffset, region.size,
+			m_wyRing, region.dstOffset, region.size);
+	m_wyRingCur += l_aligned;
+	WyRingFill& fe = m_wyRingFills[m_wyRingFillCur];
+	fe.cacheOff = cacheOff;
+	fe.len = size;
+	fe.ringOff = l_ringOff;
+	fe.gen = m_wyRingGen;
+	m_wyRingFillCur = (m_wyRingFillCur + 1) % kWyRingFillMax;
+}
+
+// Copy the stale ring ranges for [cacheOff,size) back into the static mirror. This is the only place
+// in the ring design that may still break the pass, and it happens only for consumers that cannot
+// read the ring (uniform descriptors, bufferCache_copy).
+void VulkanRenderer::wyRingSpillIfNeeded(uint32 cacheOff, uint32 size)
+{
+	if (m_wyRingAlias)
+		return; // OE349o68: single backing store, nothing to write back
+	if (!m_wyRingActive || m_wyRingPages == nullptr || size == 0)
+		return;
+	if (cacheOff + size < cacheOff)
+		return;
+	const uint32 first = cacheOff / kWyRingPageSize;
+	const uint32 last = (cacheOff + size + kWyRingPageSize - 1) / kWyRingPageSize;
+	if (last > m_wyRingPageCount)
+		return;
+	uint32 i = first;
+	while (i < last && m_wyRingPages[i].mirrorStale == 0)
+		++i;
+	if (i >= last)
+		return;
+	bool brokePass = false;
+	while (i < last)
+	{
+		if (m_wyRingPages[i].mirrorStale == 0) { ++i; continue; }
+		const WyRingPage rec = m_wyRingPages[i];
+		uint32 j = i;
+		while (j < last && m_wyRingPages[j].mirrorStale != 0 && m_wyRingPages[j].cacheBase == rec.cacheBase
+			&& m_wyRingPages[j].ringBase == rec.ringBase && m_wyRingPages[j].len == rec.len && m_wyRingPages[j].gen == rec.gen)
+			++j;
+		const uint32 recEnd = rec.cacheBase + rec.len;
+		const uint32 covBegin = (cacheOff > rec.cacheBase) ? cacheOff : rec.cacheBase;
+		const uint32 covEnd = (cacheOff + size < recEnd) ? (cacheOff + size) : recEnd;
+		if (covEnd > covBegin && rec.gen == m_wyRingGen && rec.len != 0)
+		{
+			if (!brokePass)
+			{
+				draw_endRenderPass();
+				barrier_sequentializeTransfer();
+				brokePass = true;
+				performanceMonitor.wyRingSpill++;
+			}
+			VkBufferCopy region{};
+			region.srcOffset = rec.ringBase + (covBegin - rec.cacheBase);
+			region.dstOffset = covBegin;
+			region.size = covEnd - covBegin;
+			vkCmdCopyBuffer(m_state.currentCommandBuffer, m_wyRing, m_bufferCache, 1, &region);
+			barrier_bufferRange<ANY_TRANSFER, ANY_TRANSFER,
+				BUFFER_SHADER_READ, TRANSFER_WRITE>(
+					m_wyRing, region.srcOffset, region.size,
+					m_bufferCache, region.dstOffset, region.size);
+			for (uint32 k = i; k < j; ++k)
+				m_wyRingPages[k].mirrorStale = 0;
+		}
+		else
+		{
+			// record is from an older generation: unrecoverable, best-known data is the mirror
+			performanceMonitor.wyRingFall++;
+			for (uint32 k = i; k < j; ++k)
+			{
+				m_wyRingPages[k].mirrorStale = 0;
+				m_wyRingPages[k].len = 0;
+			}
+		}
+		i = (j > i) ? j : (i + 1);
+	}
 }
 
 void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 bufferOffset)
 {
+	// OE349o64: how much cache traffic a host-visible upload ring would have to carry
+	performanceMonitor.wyBcBytes += (uint64)(size > 0 ? size : 0);
+	performanceMonitor.wyBcCnt++;
+
+	// OE349o63 ceiling probe: no upload at all, so no draw_endRenderPass() at all
+	{
+		static const int s_o63Skip = []() { char p[92] = { 0 }; return (__system_property_get("debug.wellyou.skipbcupload", p) > 0 && p[0] == '1') ? 1 : 0; }();
+	if (s_o63Skip != 0)
+			return;
+	}
+
+	if (m_bchost && m_bchPtr != nullptr && size > 0 && (uint64)bufferOffset + (uint64)size <= m_bchSize) // OE349o68b
+	{
+		memcpy(m_bchPtr + bufferOffset, buffer, (size_t)size);
+		performanceMonitor.wyRingUp++;
+		return; // CPU write only -> no copy command, no barrier, no pass break
+	}
+
+	// OE349o66: land the bytes in a host-visible ring slot instead of issuing a copy command.
+	bool l_ringWrote = false; // OE349o67
+	if (m_wyRingActive && m_wyRingPages != nullptr && size > 0)
+	{
+		if (m_wyRingAlias) // OE349o68: write straight onto the aliased offset, no command -> no pass break
+		{
+			if (size > 0 && (uint64)bufferOffset + (uint64)size <= m_wyRingCacheSize)
+			{
+				memcpy(m_wyRingPtr + bufferOffset, buffer, (size_t)size);
+				const uint32 a_first = bufferOffset / kWyRingPageSize;
+				const uint32 a_last = (bufferOffset + (uint32)size + kWyRingPageSize - 1) / kWyRingPageSize;
+				for (uint32 i = a_first; i < a_last && i < m_wyRingPageCount; ++i)
+					m_wyRingPages[i] = { (uint32)bufferOffset, (uint32)bufferOffset, (uint32)size, 0u, 0u };
+				performanceMonitor.wyRingUp++;
+				for (auto& fe : m_wyRingFills)
+					if (fe.len != 0 && fe.cacheOff < (uint32)bufferOffset + (uint32)size && (uint32)bufferOffset < fe.cacheOff + fe.len)
+						fe.len = 0;
+				return;
+			}
+		}
+		wyRingFlushIfPossible(); // OE349o66b: never let the mirror lag past one open pass
+		const uint64 l_aligned64 = ((uint64)size + 255ull) & ~255ull;
+		const bool l_passOpen = (m_state.activeRenderpassFBO != nullptr);
+		if (l_aligned64 <= kWyRingSize && (m_wyRingCur + l_aligned64 <= kWyRingSize || !l_passOpen))
+		{
+			if (m_wyRingCur + l_aligned64 > kWyRingSize)
+			{
+				wyRingFlushPending(); // OE349o66b: never wrap over data the mirror does not have
+				m_wyRingCur = 0;
+				m_wyRingGen++; // OE349o67d NOTE: in-flight draws bound to old-gen slots read reused bytes; kept safe by the enlarged ring, see kWyRingSize
+				performanceMonitor.wyRingWrap++;
+			}
+			const uint32 l_ringOff = (uint32)m_wyRingCur;
+			memcpy(m_wyRingPtr + l_ringOff, buffer, (size_t)size);
+			m_wyRingCur += l_aligned64;
+			l_ringWrote = true; // OE349o67
+			performanceMonitor.wyRingUp++;
+			const uint32 l_first = bufferOffset / kWyRingPageSize;
+			const uint32 l_last = (bufferOffset + (uint32)size + kWyRingPageSize - 1) / kWyRingPageSize;
+			for (uint32 i = l_first; i < l_last && i < m_wyRingPageCount; ++i)
+				m_wyRingPages[i] = { bufferOffset, l_ringOff, (uint32)size, m_wyRingGen, 1u };
+			// OE349o67: uploads supersede fill snapshots overlapping the range
+			for (auto& fe : m_wyRingFills)
+				if (fe.len != 0 && fe.gen == m_wyRingGen && fe.cacheOff < bufferOffset + (uint32)size && bufferOffset < fe.cacheOff + fe.len)
+					fe.len = 0;
+			if (l_passOpen)
+			{
+				// OE349o66b: the mirror is behind for this range until the next closed-pass flush
+				m_wyRingPending.push_back({ bufferOffset, l_ringOff, (uint32)size });
+				if ((uint32)m_wyRingPending.size() > performanceMonitor.wyRingPendHi)
+					performanceMonitor.wyRingPendHi = (uint32)m_wyRingPending.size();
+				if (m_wyRingPending.size() >= 4096)
+					wyRingFlushPending(); // safety valve, same cost as the old path
+				return; // no copy command -> no pass break
+			}
+			// no pass open: the legacy copy below cannot break anything, so also keep the mirror warm
+			for (uint32 i = l_first; i < l_last && i < m_wyRingPageCount; ++i)
+				m_wyRingPages[i].mirrorStale = 0;
+		}
+	}
+
 	uint64 wyU0 = PPCTimer_getRawTsc(); // OE347
+	if (m_state.activeRenderpassFBO) performanceMonitor.wyUpBreak[performanceMonitor.wyCurSite < 8 ? performanceMonitor.wyCurSite : 0]++; // OE349o65
 	draw_endRenderPass();
 	uint64 wyU1 = PPCTimer_getRawTsc();
 
@@ -4373,6 +4899,12 @@ void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 buffe
 	region.dstOffset = bufferOffset;
 	region.size = size;
 	vkCmdCopyBuffer(m_state.currentCommandBuffer, uploadResv.vkBuffer, m_bufferCache, 1, &region);
+	wyRingMarkFresh(bufferOffset, (uint32)size); // OE349o66 mirror is up to date again
+	// OE349o67: the mirror just became the newest copy for this range
+	if (l_ringWrote)
+		wyRingDropPendingForRange(bufferOffset, (uint32)size); // slot holds identical bytes; pending items (older uploads) would regress
+	else
+		wyRingMirrorSupersedesRange(bufferOffset, (uint32)size); // slot is outdated now
 	uint64 wyU6 = PPCTimer_getRawTsc();
 
 	barrier_sequentializeTransfer(); // OE347: removal measured zero gain, restored
@@ -4389,7 +4921,15 @@ void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 buffe
 
 void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size)
 {
+	if (m_bchost && m_bchPtr != nullptr && size > 0
+		&& (uint64)srcOffset + (uint64)size <= m_bchSize && (uint64)dstOffset + (uint64)size <= m_bchSize) // OE349o68b
+	{
+		memmove(m_bchPtr + dstOffset, m_bchPtr + srcOffset, (size_t)size);
+		performanceMonitor.wyRingUp++;
+		return;
+	}
 	cemu_assert_debug(!m_useHostMemoryForCache);
+	wyRingSpillIfNeeded(srcOffset, size); // OE349o66
 	draw_endRenderPass();
 
 	barrier_sequentializeTransfer();
@@ -4404,6 +4944,8 @@ void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32
 	vkCmdCopyBuffer(m_state.currentCommandBuffer, m_bufferCache, m_bufferCache, 1, &bufferCopy);
 
 	barrier_sequentializeTransfer();
+	wyRingMarkFresh(dstOffset, size); // OE349o66: the mirror just became the newest copy
+	wyRingMirrorSupersedesRange(dstOffset, size); // OE349o67: slot bytes are outdated now
 }
 
 void VulkanRenderer::bufferCache_copyStreamoutToMainBuffer(uint32 srcOffset, uint32 dstOffset, uint32 size)
@@ -4434,6 +4976,8 @@ void VulkanRenderer::bufferCache_copyStreamoutToMainBuffer(uint32 srcOffset, uin
 	vkCmdCopyBuffer(m_state.currentCommandBuffer, m_xfbRingBuffer, dstBuffer, 1, &bufferCopy);
 
 	barrier_sequentializeTransfer();
+	wyRingMarkFresh(dstOffset, size); // OE349o66: streamout result lives in the mirror only
+	wyRingMirrorSupersedesRange(dstOffset, size); // OE349o67: slot bytes are outdated now
 }
 
 void VulkanRenderer::AppendOverlayDebugInfo()

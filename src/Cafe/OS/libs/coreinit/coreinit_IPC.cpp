@@ -200,6 +200,7 @@ namespace coreinit
 			OSMessage msg;
 			OSReceiveMessage(gIPCThreadMsgQueue.GetPtr() + coreIndex, &msg, OS_MESSAGE_BLOCK);
 			cemu_assert(msg.data2 == 1); // type must be callback
+			cemuLog_log(LogType::Force, "OE349o47: IPCth[{}] got func={:08x} d0={:08x} d1={:08x}", coreIndex, (uint32)msg.message, (uint32)msg.data0, (uint32)msg.data1); // o47
 			MEMPTR<void> cbFunc{ msg.message };
 			cemu_assert(cbFunc != nullptr);
 			PPCCoreCallback(cbFunc.GetPtr(), (uint32)msg.data0, (uint32)msg.data1);
@@ -296,6 +297,7 @@ namespace coreinit
 		cemu_assert(index < IPC_NUM_RESOURCE_BUFFERS);
 		IPCResourceBufferDescriptor* descriptor = ipcDriver.resBufferDescriptor + index;
 		cemu_assert(descriptor->IsAllocated != 0);
+		cemuLog_log(LogType::Force, "OE349o47: HdlResp res#{} result={:08x}", (uint32)index, res->result.value()); // o47
 		if (descriptor->asyncMsgQueue != nullptr)
 		{
 			OSMessage msg;
@@ -305,6 +307,7 @@ namespace coreinit
 			msg.data2 = 0;
 			sint32 r = OSSendMessage(descriptor->asyncMsgQueue.GetPtr(), &msg, 0);
 			cemu_assert(r != 0);
+			cemuLog_log(LogType::Force, "OE349o47: HdlResp branchQ r={}", r); // o47
 			IPCDriver_ReleaseResource(&ipcDriver, descriptor);
 			return;
 		}
@@ -317,11 +320,13 @@ namespace coreinit
 			msg.data2 = 1;
 			sint32 r = OSSendMessage(gIPCThreadMsgQueue.GetPtr() + ppcCoreIndex, &msg, 0);
 			cemu_assert(r != 0);
+			cemuLog_log(LogType::Force, "OE349o47: HdlResp branchCB r={} core={}", r, ppcCoreIndex); // o47
 			IPCDriver_ReleaseResource(&ipcDriver, descriptor);
 			return;
 		}
 		// signal event for synchronous IPC
 		OSSignalEvent(&descriptor->eventSynchronousIPC);
+		cemuLog_log(LogType::Force, "OE349o47: HdlResp branchSync"); // o47
 	}
 
 	// handles responses queued in shared region

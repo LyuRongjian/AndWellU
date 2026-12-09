@@ -265,6 +265,9 @@ namespace GX2
 		coreinit::OSResumeThread(s_eventCallbackThread);
 	}
 
+	std::atomic<uint32> g_o27_vsyncQueueAddr{0};
+	std::atomic<uint32> g_o27_flipQueueAddr{0};
+
 	void GX2EventInit()
 	{
 		cafeExportRegister("gx2", GX2SetGPUFence, LogType::GX2);
@@ -281,6 +284,9 @@ namespace GX2
 		coreinit::OSInitThreadQueue(g_flipThreadQueue.GetPtr());
 
 		coreinit::OSInitSemaphore(s_eventCbQueueSemaphore, 0);
+
+		g_o27_vsyncQueueAddr.store(memory_getVirtualOffsetFromPointer(g_vsyncThreadQueue.GetPtr()));
+		g_o27_flipQueueAddr.store(memory_getVirtualOffsetFromPointer(g_flipThreadQueue.GetPtr()));
 	}
 
     void GX2EventResetToDefaultState()

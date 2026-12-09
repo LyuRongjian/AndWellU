@@ -235,7 +235,13 @@ namespace coreinit
 	uint32 MEMSetFillValForHeap(HEAP_FILL_TYPE type, uint32 value)
 	{
 		uint32 idx = (uint32)type;
-		cemu_assert(idx < gHeapFillValues.size());
+		if (idx >= gHeapFillValues.size())
+		{
+			// OE349o6: garbage type (mis-routed indirect call into trampoline idx65).
+			// The old cemu_assert is a no-op in this build, making the OOB access live UB.
+			cemuLog_log(LogType::Force, "OE349o6: MEMSetFillValForHeap type={:08x} out of range (clamped)", (uint32)type);
+			return 0;
+		}
 		OSUninterruptibleSpinLock_Acquire(&gHeapGlobalLock);
 		const uint32 oldValue = gHeapFillValues[idx];
 		gHeapFillValues[idx] = value;
@@ -246,7 +252,12 @@ namespace coreinit
 	uint32 MEMGetFillValForHeap(HEAP_FILL_TYPE type)
 	{
 		uint32 idx = (uint32)type;
-		cemu_assert(idx < gHeapFillValues.size());
+		if (idx >= gHeapFillValues.size())
+		{
+			// OE349o6: garbage type, log and clamp (was live UB via std::array OOB).
+			cemuLog_log(LogType::Force, "OE349o6: MEMGetFillValForHeap type={:08x} out of range (clamped)", (uint32)type);
+			return 0;
+		}
 		OSUninterruptibleSpinLock_Acquire(&gHeapGlobalLock);
 		const uint32 value = gHeapFillValues[idx];
 		OSUninterruptibleSpinLock_Release(&gHeapGlobalLock);

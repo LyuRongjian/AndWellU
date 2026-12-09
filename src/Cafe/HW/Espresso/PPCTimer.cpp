@@ -121,39 +121,59 @@ void PPCTimer_waitForInit()
 	while (!PPCTimer_isReady()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
+// OE349o55d-timer: PPCTimer_getFromRDTSC() used to accumulate (delta * CORE_CLOCK) in a
+// 128bit temp and divide it by _rdtscFrequency on every call. On arm64 a 128/64 divide has no
+// instruction, so it lowers to the __udivmodti4 helper - and this function sits underneath
+// OSGetTime, which the idle pump / alarm / audio paths call ~12k times per second per core
+// (simpleperf MH3G village: PPCTimer_getFromRDTSC 10.84% of OSSched[core=1], _udivmodti4 also
+// visible on its own). Replace it with a Q32 fixed-point reciprocal: one 128bit multiply, a
+// shift and a mask. The sub-tick remainder stays carried in the low 32 bits, so the accumulated
+// rate still matches the exact division (MULT rounding is ~1e-10 relative).
+static uint64 s_oe349o55d_mult = 0;      // round(CORE_CLOCK * 2^32 / freq)
+static uint64 s_oe349o55d_multFreq = 0;  // freq s_oe349o55d_mult was derived from
+static uint32 s_oe349o55d_frac = 0;      // carried remainder, units of 1/2^32 tick
+
+// recompute the reciprocal whenever the async RDTSC estimate lands / changes
+static void oe349o55d_refreshScale()
+{
+	const uint64 freq = _rdtscFrequency;
+	if (freq == 0 || freq == s_oe349o55d_multFreq)
+		return;
+	s_oe349o55d_mult = (uint64)(((__uint128_t)Espresso::CORE_CLOCK << 32) / freq);
+	s_oe349o55d_multFreq = freq;
+}
+
+
 FSpinlock sTimerSpinlock;
 
 // thread safe
+// thread safe
 uint64 PPCTimer_getFromRDTSC()
 {
+	// OE349o55d-timer: also dropped the _mm_mfence() - on arm64 it compiled to a full seq_cst
+	// fence, but cntvct_el0 is monotonic and coherent across cores, and every shared variable
+	// below is already protected by sTimerSpinlock.
 	sTimerSpinlock.lock();
-	_mm_mfence();
+	oe349o55d_refreshScale();
+	if (s_oe349o55d_multFreq == 0)
+	{
+		// frequency not estimated yet (the old path would have divided by zero here)
+		const uint64 summary = _tickSummary;
+		sTimerSpinlock.unlock();
+		return summary;
+	}
+
 	uint64 rdtscCurrentMeasure = __rdtsc();
 	uint64 rdtscDif = rdtscCurrentMeasure - _rdtscLastMeasure;
 	// optimized max(rdtscDif, 0) without conditionals
 	rdtscDif = rdtscDif & ~(uint64)((sint64)rdtscDif >> 63);
-
-	uint128_t diff{};
-	diff.low = _umul128(rdtscDif, Espresso::CORE_CLOCK, &diff.high);
-
-	if(rdtscCurrentMeasure > _rdtscLastMeasure)
+	if (rdtscCurrentMeasure > _rdtscLastMeasure)
 		_rdtscLastMeasure = rdtscCurrentMeasure; // only travel forward in time
 
-	uint8 c = 0;
-	#if BOOST_OS_WINDOWS
-	c = _addcarry_u64(c, _rdtscAcc.low, diff.low, &_rdtscAcc.low);
-	_addcarry_u64(c, _rdtscAcc.high, diff.high, &_rdtscAcc.high);
-	#else
-	// requires casting because of long / long long nonesense
-	c = _addcarry_u64(c, _rdtscAcc.low, diff.low, (unsigned long long*)&_rdtscAcc.low);
-	_addcarry_u64(c, _rdtscAcc.high, diff.high, (unsigned long long*)&_rdtscAcc.high);
-	#endif
-
-	uint64 remainder;
-	uint64 elapsedTick = _udiv128(_rdtscAcc.high, _rdtscAcc.low, _rdtscFrequency, &remainder);
-
-	_rdtscAcc.low = remainder;
-	_rdtscAcc.high = 0;
+	// elapsed = rdtscDif * (CORE_CLOCK / freq), Q32, remainder carried across calls
+	const __uint128_t acc = ((__uint128_t)rdtscDif * s_oe349o55d_mult) + s_oe349o55d_frac;
+	uint64 elapsedTick = (uint64)(acc >> 32);
+	s_oe349o55d_frac = (uint32)acc;
 
 	// timer scaling
 	elapsedTick <<= 3ull; // *8
@@ -161,7 +181,8 @@ uint64 PPCTimer_getFromRDTSC()
 	elapsedTick >>= timerShiftFactor;
 
 	_tickSummary += elapsedTick;
+	const uint64 result = _tickSummary;
 
 	sTimerSpinlock.unlock();
-	return _tickSummary;
+	return result;
 }

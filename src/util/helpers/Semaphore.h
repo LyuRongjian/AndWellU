@@ -112,6 +112,19 @@ public:
 			m_condition.wait(lock);
 	}
 
+	// OE349o55: bounded variant of waitUntilNonZero. Returns false if the timeout
+	// expired while the counter was still zero. Used by the main-core idle pump.
+	bool waitUntilNonZeroWithTimeoutUs(uint32 microseconds)
+	{
+		std::unique_lock lock(m_mutex);
+		while (m_count == 0)
+		{
+			if (m_condition.wait_for(lock, std::chrono::microseconds(microseconds)) == std::cv_status::timeout)
+				return false;
+		}
+		return true;
+	}
+
 	bool isZero() const
 	{
 		return m_count == 0;

@@ -553,11 +553,16 @@ bool GraphicPack2::ParseCemuPatchesTxtInternal(MemStreamReader& patchesStream)
 		}
 		scheduledLabels.clear();
 		// append instruction
+		// OE349m probe
+		if(ctx.outputData.size() >= 4)
+			cemuLog_log(LogType::Force, "GP patch insn: {:08x}={:02x}{:02x}{:02x}{:02x}", ctx.virtualAddressAligned, ctx.outputData[0], ctx.outputData[1], ctx.outputData[2], ctx.outputData[3]);
 		currentGroup->list_patches.emplace_back(new PatchEntryInstruction(lineNumber, ctx.virtualAddressAligned, { ctx.outputData.data(), ctx.outputData.size() }, ctx.list_relocs));
 	}
 	flushLabels();
 
 	if (currentGroup)
 		AddPatchGroup(currentGroup);
+	// OE349m probe
+	cemuLog_log(LogType::Force, "GP patch parse done: groups={}", list_patchGroups.size());
 	return true;
 }

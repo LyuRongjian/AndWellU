@@ -6,7 +6,23 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import java.io.File
 
+private fun isInternalStorageForced(): Boolean {
+    return try {
+        val c = Class.forName("android.os.SystemProperties")
+        val m = c.getMethod("get", String::class.java)
+        (m.invoke(null, "debug.wellyou.useinternalstorage") as String) == "1"
+    } catch (t: Throwable) {
+        false
+    }
+}
+
 fun Context.internalFolder(): File {
+    // OE349-odin: devices whose firmware blocks adb/run-as access to /sdcard can force the
+    // base folder into app-internal storage, which `adb run-as` reads and writes freely
+    // (data migration, trace pulls). Default stays the external files dir.
+    if (isInternalStorageForced()) {
+        return filesDir
+    }
     val externalFilesDir = getExternalFilesDir(null)
     if (externalFilesDir != null) {
         return externalFilesDir

@@ -484,8 +484,25 @@ namespace coreinit
 
 	void __FSAIoctlResponseCallback(PPCInterpreter_t* hCPU);
 
+	static std::atomic<uint32> oe42_readCnt{ 0 };
+	static std::unordered_map<uint32, std::string> oe42_fdPath;
 	void __FSAIPCSubmitCommandAsync(iosu::fsa::FSAShimBuffer* shimBuffer, const MEMPTR<void>& callback, void* context)
 	{
+		uint32 op = (uint32)shimBuffer->operationType;
+		if (op == 0xE) // OPENFILE
+		{
+			const char* p = (const char*)shimBuffer->request.cmdOpenFile.path;
+			cemuLog_log(LogType::Force, "OE349o42: OPENFILE \"{}\" flags={:08x}", p, (uint32)shimBuffer->request.cmdOpenFile.openFlags);
+		}
+		else if (op == 0xF) // READ
+		{
+			uint32 c = oe42_readCnt.fetch_add(1) + 1;
+			uint32 fd = (uint32)shimBuffer->request.cmdReadFile.fileHandle;
+			auto it = oe42_fdPath.find(fd);
+			uint32 bytes = (uint32)shimBuffer->request.cmdReadFile.size * (uint32)shimBuffer->request.cmdReadFile.count;
+			if ((c % 2) == 1)
+				cemuLog_log(LogType::Force, "OE349o42: READ fd={:08x} bytes={} (n={}) {}", fd, bytes, c, it != oe42_fdPath.end() ? it->second.c_str() : "?");
+		}
 		if (shimBuffer->ipcReqType == 0)
 		{
 			IOS_ERROR r = IOS_IoctlAsync(shimBuffer->fsaDevHandle, shimBuffer->operationType, &shimBuffer->request, sizeof(shimBuffer->request), &shimBuffer->response, sizeof(shimBuffer->response), callback, context);
@@ -522,6 +539,30 @@ namespace coreinit
 		return FSA_RESULT::FATAL_ERROR;
 	}
 
+	// OE349o40: FS pipeline counters
+	namespace oe349o40 {
+		std::atomic<uint32> g_enqueue{ 0 }, g_dequeue{ 0 }, g_ipcDone{ 0 }, g_finish{ 0 };
+		std::atomic<uint32> g_lastDeqType{ 0xFFFFFFFF };
+		uint32 g_opHist[32] = {};
+		std::chrono::steady_clock::time_point s_last = std::chrono::steady_clock::now();
+		void Report()
+		{
+			auto now = std::chrono::steady_clock::now();
+			if (std::chrono::duration_cast<std::chrono::milliseconds>(now - s_last).count() > 20000)
+			{
+				s_last = now;
+				cemuLog_log(LogType::Force, "OE349o40: FS enqueue={} dequeue={} ipcDone={} finish={} lastDeqType={:08x}",
+					g_enqueue.load(), g_dequeue.load(), g_ipcDone.load(), g_finish.load(), g_lastDeqType.load());
+				{
+					std::string h;
+					for (int i = 0; i < 32; i++)
+						if (g_opHist[i])
+							h += fmt::format("[{}]={} ", i, g_opHist[i]);
+					cemuLog_log(LogType::Force, "OE349o40: opHist {}", h);
+				}
+			}
+		}
+	}
 	void __FSUpdateQueue(FSCmdQueue* cmdQueue)
 	{
 		FSLockMutex();
@@ -530,6 +571,8 @@ namespace coreinit
 			FSCmdBlockBody* dequeuedCommand = __FSTakeCommandFromQueue(cmdQueue);
 			if (dequeuedCommand)
 			{
+				oe349o40::g_dequeue.fetch_add(1);
+				oe349o40::g_lastDeqType = (uint32)dequeuedCommand->fsaShimBuffer.operationType;
 				cmdQueue->numCommandsInFlight += 1;
 				if (cmdQueue->numCommandsInFlight >= cmdQueue->numMaxCommandsInFlight)
 					cmdQueue->queueFlags = cmdQueue->queueFlags | FSCmdQueue::QUEUE_FLAG::IS_FULL;
@@ -631,6 +674,8 @@ namespace coreinit
 	void __FSQueueCmd(FSCmdQueue* cmdQueue, FSCmdBlockBody* fsCmdBlockBody, MPTR finishCmdFunc)
 	{
 		fsCmdBlockBody->cmdFinishFuncMPTR = finishCmdFunc;
+		oe349o40::g_enqueue.fetch_add(1);
+		oe349o40::Report();
 		FSLockMutex();
 		fsCmdBlockBody->statusCode = _swapEndianU32(FSA_CMD_STATUS_CODE_D900A22);
 		__FSQueueCmdByPriority(cmdQueue, fsCmdBlockBody, true);
@@ -706,6 +751,7 @@ namespace coreinit
 
 	void __FSCmdSubmitResult(FSCmdBlockBody* fsCmdBlockBody, FS_RESULT result)
 	{
+		oe349o40::g_finish.fetch_add(1); // o40 submitResult
 		_debugVerifyCommand("FSCmdSubmitResult", fsCmdBlockBody);
 
 		FSClientBody_t* fsClientBody = fsCmdBlockBody->fsClientBody.GetPtr();
@@ -734,6 +780,7 @@ namespace coreinit
 				else
 					std::this_thread::sleep_for(std::chrono::milliseconds(10));
 			}
+			cemuLog_log(LogType::Force, "OE349o47: SubmitResult sent status={:08x} q={:08x}", (uint32)result, (uint32)(uintptr_t)ioMsgQueue); // o47
 		}
 		else
 		{
@@ -747,8 +794,26 @@ namespace coreinit
 
 	void __FSAIoctlResponseCallback(PPCInterpreter_t* hCPU)
 	{
+		oe349o40::g_ipcDone.fetch_add(1); // o40 ipcDone
+		cemuLog_log(LogType::Force, "OE349o47: FSAcb enter r3={:08x} r4={:08x}", hCPU->gpr[3], hCPU->gpr[4]); // o47
 		ppcDefineParamU32(iosResult, 0);
 		ppcDefineParamPtr(cmd, FSCmdBlockBody, 1);
+		{
+			uint32 op = (uint32)cmd->fsaShimBuffer.operationType;
+			if (op < 32)
+				oe349o40::g_opHist[op]++;
+			if (op == 0xE)
+			{
+				uint32 fd = (uint32)cmd->fsaShimBuffer.response.cmdOpenFile.fileHandleOutput;
+				oe42_fdPath[fd] = std::string((const char*)cmd->fsaShimBuffer.request.cmdOpenFile.path);
+				cemuLog_log(LogType::Force, "OE349o42: OPENED fd={:08x} \"{}\"", fd, oe42_fdPath[fd]);
+			}
+			else if (op == 0x15)
+			{
+				uint32 fd = (uint32)cmd->fsaShimBuffer.request.cmdCloseFile.fileHandle;
+				oe42_fdPath.erase(fd);
+			}
+		}
 
 		FSA_RESULT fsaStatus = _FSIosErrorToFSAStatus((IOS_ERROR)iosResult);
 

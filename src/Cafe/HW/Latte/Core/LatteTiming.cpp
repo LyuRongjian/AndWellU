@@ -6,6 +6,14 @@
 #include "util/highresolutiontimer/HighResolutionTimer.h"
 #include "config/CemuConfig.h"
 #include "Cafe/CafeSystem.h"
+#include "Cemu/Logging/CemuLogging.h"
+#include <atomic>
+#include <thread>
+#include <chrono>
+#include <cstdlib>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 sint32 s_customVsyncFrequency = -1;
 
@@ -68,11 +76,92 @@ bool LatteTiming_IsUsingHostDrivenVSync()
 	return s_usingHostDrivenVSync;
 }
 
+// OE349o55e-vsyncpacer: the virtual 60Hz vsync is normally serviced only from inside the
+// LatteThread command loop (LatteCommandProcessor.cpp calls LatteTiming_HandleTimedVsync only in
+// its wait/idle branches). While the LatteThread is busy parsing a frame no VSYNC/FLIP event is
+// delivered at all, so the guest cannot queue the next frame and CPU/GPU ping-pong. Measured in
+// MH3G village: 59ms frame = 32ms in-frame + 27ms inter-frame, and wall time anti-correlates with
+// in-frame time (ft 16-23ms -> wall 62.6ms, ft 48-55ms -> wall 41.0ms) - the signature of a
+// handshake, not of exhausted throughput. debug.wellyou.vsyncpacer=1 moves the signalling onto its
+// own free-running thread so the guest always sees a 60Hz grid; the query/readback bookkeeping
+// stays on the LatteThread because it records Vulkan commands.
+static std::atomic<bool> s_wyVsyncPacerActive{false};
+static std::atomic<bool> s_wyVsyncPacerStop{false};
+static std::thread s_wyVsyncPacerThread;
+
+void LatteTiming_signalVsync();
+
+static bool WyVsyncPacerEnabled()
+{
+#if defined(__ANDROID__)
+	static int cached = -1;
+	if (cached < 0)
+	{
+		char propVal[92];
+		cached = 0;
+		if (__system_property_get("debug.wellyou.vsyncpacer", propVal) > 0)
+			cached = (std::atoi(propVal) != 0) ? 1 : 0;
+	}
+	return cached != 0;
+#else
+	return false;
+#endif
+}
+
+static void WyVsyncPacerLoop()
+{
+	const uint64 freq = HighResolutionTimer::getFrequency();
+	const uint64 period = LatteTime_CalculateTimeBetweenVSync();
+	uint64 next = HighResolutionTimer::now().getTick() + period;
+	while (!s_wyVsyncPacerStop.load(std::memory_order_relaxed))
+	{
+		const uint64 nowTick = HighResolutionTimer::now().getTick();
+		if (nowTick < next)
+		{
+			const uint64 remainUs = (next - nowTick) * 1000000ull / freq;
+			if (remainUs > 3000)
+				std::this_thread::sleep_for(std::chrono::microseconds((long)(remainUs - 1500)));
+			else
+				std::this_thread::yield();
+			continue;
+		}
+		if (LatteGPUState.gx2InitCalled)
+			LatteTiming_signalVsync();
+		next += period;
+		// never build up a backlog after a long stall
+		const uint64 late = HighResolutionTimer::now().getTick();
+		if (next < late)
+			next = late + period / 4;
+	}
+}
+
+void LatteTiming_StartVsyncPacerIfEnabled()
+{
+	if (!WyVsyncPacerEnabled())
+		return;
+	if (s_wyVsyncPacerThread.joinable())
+		return;
+	s_wyVsyncPacerStop.store(false);
+	s_wyVsyncPacerThread = std::thread(WyVsyncPacerLoop);
+	s_wyVsyncPacerActive.store(true);
+	cemuLog_log(LogType::Force, "[o55e] free-running vsync pacer started");
+}
+
+void LatteTiming_StopVsyncPacer()
+{
+	if (!s_wyVsyncPacerThread.joinable())
+		return;
+	s_wyVsyncPacerStop.store(true);
+	s_wyVsyncPacerThread.join();
+	s_wyVsyncPacerActive.store(false);
+}
+
 void LatteTiming_Init()
 {
 	LatteGPUState.timer_frequency = HighResolutionTimer::getFrequency();
 	LatteGPUState.timer_bootUp = HighResolutionTimer::now().getTick();
 	LatteGPUState.timer_nextVSync = LatteGPUState.timer_bootUp + LatteTime_CalculateTimeBetweenVSync();
+	LatteTiming_StartVsyncPacerIfEnabled();
 }
 
 void LatteTiming_signalVsync()
@@ -159,7 +248,8 @@ void LatteTiming_HandleTimedVsync()
 	uint64 currentTimer = HighResolutionTimer::now().getTick();
 	if( currentTimer >= LatteGPUState.timer_nextVSync )
 	{
-		if(!LatteTiming_IsUsingHostDrivenVSync())
+		// OE349o55e: when the free-running pacer owns the grid, the LatteThread must not also signal
+		if(!LatteTiming_IsUsingHostDrivenVSync() && !s_wyVsyncPacerActive.load(std::memory_order_relaxed))
 			LatteTiming_signalVsync();
 		// even if vsync is delegated to the host device, we still use this virtual vsync timer to check finished states
 		LatteQuery_UpdateFinishedQueries();

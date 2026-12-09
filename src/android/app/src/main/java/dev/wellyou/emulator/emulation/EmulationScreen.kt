@@ -1,8 +1,11 @@
 package dev.wellyou.emulator.emulation
 
 import android.annotation.SuppressLint
+import android.graphics.SurfaceTexture
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -507,32 +510,103 @@ private fun EmulationSurface(
     holderCallback: SurfaceHolder.Callback,
     afterInit: () -> Unit = {}
 ) {
-    AndroidView(
-        modifier = modifier,
-        factory = { context ->
-            SurfaceView(context).apply {
-                var firstChange = true
+    if (android.os.Build.VERSION.SDK_INT <= 30) {
+        // OE349odin2f: on AYN Odin (Android 10) no SurfaceView path creates the
+        // surface (punch-out / on-top / legacy insets all fail). TextureView
+        // avoids punch-out entirely and Surface(SurfaceTexture) is a valid
+        // ANativeWindow for the native renderer.
+        AndroidView(
+            modifier = modifier,
+            factory = { context ->
+                TextureView(context).apply {
+                    var firstChange = true
+                    var curHolder: TextureSurfaceHolder? = null
 
-                setOnTouchListener(CanvasOnTouchListener(isTV))
+                    setOnTouchListener(CanvasOnTouchListener(isTV))
 
-                holder.addCallback(holderCallback)
-
-                holder.addCallback(object : SurfaceHolder.Callback {
-                    override fun surfaceChanged(
-                        holder: SurfaceHolder, format: Int, width: Int, height: Int
-                    ) {
+                    fun fireAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                        android.util.Log.d("odin2c", "tex available w=$w h=$h first=$firstChange")
+                        val holder = TextureSurfaceHolder(st, w, h)
+                        curHolder = holder
+                        holderCallback.surfaceCreated(holder)
+                        holderCallback.surfaceChanged(holder, android.graphics.PixelFormat.RGBA_8888, w, h)
                         if (firstChange) {
+                            android.util.Log.d("odin2c", "KICK FIRE(tex) -> afterInit")
                             afterInit()
                             firstChange = false
                         }
                     }
 
-                    override fun surfaceCreated(holder: SurfaceHolder) {}
+                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                            fireAvailable(st, w, h)
+                        }
 
-                    override fun surfaceDestroyed(holder: SurfaceHolder) {}
-                })
-            }
-        })
+                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                            curHolder?.let {
+                                holderCallback.surfaceChanged(it, android.graphics.PixelFormat.RGBA_8888, w, h)
+                            }
+                        }
+
+                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                            curHolder?.let {
+                                holderCallback.surfaceDestroyed(it)
+                                it.release()
+                            }
+                            curHolder = null
+                            return true
+                        }
+
+                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                    }
+
+                    // Safety: if the texture was already available before the
+                    // listener was set, deliver the event via retry loop.
+                    val retryTex = object : Runnable {
+                        override fun run() {
+                            if (firstChange && isAvailable) {
+                                val st = surfaceTexture
+                                if (st != null) {
+                                    fireAvailable(st, width, height)
+                                    return
+                                }
+                            }
+                            if (firstChange && isAttachedToWindow) {
+                                postDelayed(this, 300)
+                            }
+                        }
+                    }
+                    postDelayed(retryTex, 300)
+                }
+            })
+    } else {
+        AndroidView(
+            modifier = modifier,
+            factory = { context ->
+                SurfaceView(context).apply {
+                    var firstChange = true
+
+                    setOnTouchListener(CanvasOnTouchListener(isTV))
+
+                    holder.addCallback(holderCallback)
+
+                    holder.addCallback(object : SurfaceHolder.Callback {
+                        override fun surfaceChanged(
+                            holder: SurfaceHolder, format: Int, width: Int, height: Int
+                        ) {
+                            if (firstChange) {
+                                afterInit()
+                                firstChange = false
+                            }
+                        }
+
+                        override fun surfaceCreated(holder: SurfaceHolder) {}
+
+                        override fun surfaceDestroyed(holder: SurfaceHolder) {}
+                    })
+                }
+            })
+    }
 }
 
 @Composable
@@ -582,4 +656,41 @@ private fun EmulationErrorDialog(error: NativeError, onQuit: () -> Unit) {
         confirmButton = { TextButton(onClick = onQuit) { Text(tr("Quit")) } },
         onDismissRequest = {},
     )
+}
+
+// OE349odin2f: minimal SurfaceHolder bridging a TextureView SurfaceTexture
+// into the existing SurfaceHolder.Callback plumbing.
+private class TextureSurfaceHolder(private val st: SurfaceTexture, private val w: Int, private val h: Int) : SurfaceHolder {
+    private var surf: Surface? = null
+
+    override fun getSurface(): Surface {
+        val s = surf
+        if (s != null && s.isValid) return s
+        val ns = Surface(st)
+        surf = ns
+        return ns
+    }
+
+    fun release() {
+        surf?.release()
+        surf = null
+    }
+
+    fun getTexture(): SurfaceTexture = st
+    override fun isCreating(): Boolean = false
+    override fun setFormat(format: Int) {}
+    override fun setFixedSize(width: Int, height: Int) {}
+    override fun setSizeFromLayout() {}
+    override fun setKeepScreenOn(keepScreenOn: Boolean) {}
+    override fun setType(type: Int) {}
+    override fun addCallback(callback: SurfaceHolder.Callback) {}
+    override fun removeCallback(callback: SurfaceHolder.Callback) {}
+    override fun getSurfaceFrame(): android.graphics.Rect =
+        android.graphics.Rect(0, 0, w, h)
+
+    override fun lockCanvas(): android.graphics.Canvas = throw UnsupportedOperationException()
+    override fun lockCanvas(dirty: android.graphics.Rect): android.graphics.Canvas =
+        throw UnsupportedOperationException()
+
+    override fun unlockCanvasAndPost(canvas: android.graphics.Canvas) {}
 }

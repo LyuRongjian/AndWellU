@@ -1,4 +1,5 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h" // OE349o56
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 
 struct CopyShaderPushConstantData_t
@@ -620,6 +621,15 @@ void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint3
 
 	sint32 srcEffectiveWidth, srcEffectiveHeight;
 	srcTextureVk->GetEffectiveSize(srcEffectiveWidth, srcEffectiveHeight, texSrcMip);
+
+	// OE349o56: the copy pass LOADs the destination attachment even though the
+	// 6-vertex quad overwrites the whole renderArea -> that load is pure waste on a tiler.
+	{
+		uint64 area = (uint64)dstEffectiveWidth * (uint64)dstEffectiveHeight;
+		performanceMonitor.wyCopyCnt++;
+		performanceMonitor.wyCopyAttLoadBytes += area * WyVkFormatBpp(dstTextureVk->GetFormat());
+	}
+
 
 	CopyShaderPushConstantData_t pushConstantData;
 

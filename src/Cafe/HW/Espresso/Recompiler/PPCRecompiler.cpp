@@ -5,6 +5,9 @@
 #include "PPCRecompilerIml.h"
 #include "util/containers/RangeStore.h"
 #include "Cafe/OS/libs/coreinit/coreinit_CodeGen.h"
+#include "Cafe/HW/MMU/MMU.h" // OE349o7
+#include <map> // OE349o8
+#include <cstdio> // OE349o7
 #include "config/ActiveSettings.h"
 #include "config/LaunchSettings.h"
 #include "Common/ExceptionHandler/ExceptionHandler.h"
@@ -69,6 +72,9 @@ void PPCRecompiler_recompileAtAddress(uint32 address);
 // this function does never block and can fail if the recompiler lock cannot be acquired immediately
 void PPCRecompiler_visitAddressNoBlock(uint32 enterAddress)
 {
+	// OE349p: never treat addresses outside the code area as visitable
+	if (enterAddress >= PPC_REC_CODE_AREA_END)
+		return;
 #if PPCREC_FORCE_SYNCHRONOUS_COMPILATION
 	if (ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[enterAddress / 4] != PPCRecompiler_leaveRecompilerCode_unvisited)
 		return;
@@ -88,6 +94,10 @@ void PPCRecompiler_visitAddressNoBlock(uint32 enterAddress)
 	s_singleRecompilationMutex.unlock();
 	return;
 #endif
+	// OE349n: entries in never-reserved 4MB blocks read as zero. Commit that block's jump table
+	// page and fill it with the unvisited marker so the visited-state machine below works.
+	if (ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[enterAddress / 4] == nullptr)
+		PPCRecompiler_reserveLookupTableBlock(enterAddress);
 	// quick read-only check without lock
 	if (ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[enterAddress / 4] != PPCRecompiler_leaveRecompilerCode_unvisited)
 		return;
@@ -148,7 +158,18 @@ void PPCRecompiler_attemptEnterWithoutRecompile(PPCInterpreter_t* hCPU, uint32 e
 	cemu_assert_debug(hCPU->instructionPointer == enterAddress);
 	if (s_ppcRecompilerState.recompilerEnableCount <= 0)
 		return;
+	// OE349n: addresses outside the direct jump table coverage would index out of bounds;
+	// keep executing them in the interpreter instead.
+	if (enterAddress >= PPC_REC_CODE_AREA_END)
+		return;
 	auto funcPtr = ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[enterAddress / 4];
+	if (funcPtr == nullptr)
+	{
+		// OE349n: block never got PPCRecompiler_allocateRange'ed (real RPL module code).
+		// Commit the 4MB table block (idempotent) and continue as unvisited.
+		PPCRecompiler_reserveLookupTableBlock(enterAddress);
+		funcPtr = ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[enterAddress / 4];
+	}
 	if (funcPtr == PPCRecompiler_leaveRecompilerCode_unvisited)
 	{
 		// OE336: quantum-start scheduling never triggers compilation by itself. Queue the address so
@@ -170,9 +191,32 @@ void PPCRecompiler_attemptEnter(PPCInterpreter_t* hCPU, uint32 enterAddress, uin
 		return;
 	if (hCPU->remainingCycles <= 0)
 		return;
+	// OE349n: addresses outside the direct jump table coverage would index out of bounds;
+	// keep executing them in the interpreter instead.
+	if (enterAddress >= PPC_REC_CODE_AREA_END)
+		return;
 	auto funcPtr = ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[enterAddress / 4];
+	if (funcPtr == nullptr)
+	{
+		// OE349n: block never got PPCRecompiler_allocateRange'ed (real RPL module code).
+		// Commit the 4MB table block (idempotent) and continue as unvisited.
+		PPCRecompiler_reserveLookupTableBlock(enterAddress);
+		funcPtr = ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[enterAddress / 4];
+	}
 	if (funcPtr == PPCRecompiler_leaveRecompilerCode_unvisited)
 	{
+		// OE349o8: detect execution flow entering the blank zone beyond the RPX text
+		// (MH3G text ends at 0x02FCAC80; runaway threads land there and grind the JIT)
+		if (enterAddress >= 0x02FCAC80)
+		{
+			static uint32 s_oe349o8BlankCount = 0;
+			if (s_oe349o8BlankCount < 32)
+			{
+				s_oe349o8BlankCount++;
+				cemuLog_log(LogType::Force, "OE349o8: blank-zone visit addr={:08x} callerIP={:08x} path={:08x} core={}",
+					enterAddress, callerIP, callerPath, hCPU->spr.UPIR);
+			}
+		}
 		PPCRecompiler_visitAddressNoBlock(enterAddress);
 	}
 	else if (funcPtr != PPCRecompiler_leaveRecompilerCode_visited)
@@ -461,10 +505,7 @@ void PPCRecompiler_recompileAtAddress(uint32 address)
 	PPCRecFunction_t* func = PPCRecompiler_recompileFunction(range, entryAddresses, functionEntryPoints, funcBoundaries);
 	if (!func)
 	{
-		// OE335: rate-limited failure log to find why hot code stays in interpreter
-		static std::set<uint32> s_failedAddresses; // worker thread only (FORCE_SYNCHRONOUS disabled on WellYou)
-		if (s_failedAddresses.insert(address).second)
-			cemuLog_log(LogType::Force, "[Recompiler] OE335 recompile failed at 0x{:08x}", address);
+		// OE349o10: OE335 log/dump removed (zero zone fully diagnosed; log spammed 748MB)
 		return; // recompilation failed
 	}
 	PPCRecompiler_makeRecompiledFunctionActive(address, range, func, functionEntryPoints);
@@ -739,6 +780,13 @@ void PPCRecompiler_init()
 	cemuLog_logDebug(LogType::Force, "Reserving {}MB for recompiler instance data", (sint32)(sizeof(PPCRecompilerInstanceData_t) / 1024 / 1024));
 	ppcRecompilerInstanceData = (PPCRecompilerInstanceData_t*)MemMapper::ReserveMemory(nullptr, sizeof(PPCRecompilerInstanceData_t), MemMapper::PAGE_PERMISSION::P_RW);
 	MemMapper::AllocateMemory(&(ppcRecompilerInstanceData->_x64XMM_xorNegateMaskBottom), sizeof(PPCRecompilerInstanceData_t) - offsetof(PPCRecompilerInstanceData_t, _x64XMM_xorNegateMaskBottom), MemMapper::PAGE_PERMISSION::P_RW, true);
+	// OE349n: make the entire direct jump table readable. ReserveMemory maps PROT_NONE and only
+	// PPCRecompiler_allocateRange windows were committed; code from real RPL modules (e.g. MH3G's
+	// mh3g_cafe.rpl, text allocated in TEXT_AREA after the RPX with no dedicated allocateRange) is
+	// reachable via indirect branches and reading its never-committed table page raised
+	// SIGSEGV_ACCERR in PPCRecompiler_attemptEnterWithoutRecompile. Physical pages stay lazy;
+	// entries of unreserved blocks read as zero and are handled by the enter paths.
+	MemMapper::AllocateMemory(&(ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[0]), offsetof(PPCRecompilerInstanceData_t, _x64XMM_xorNegateMaskBottom) - offsetof(PPCRecompilerInstanceData_t, ppcRecompilerDirectJumpTable), MemMapper::PAGE_PERMISSION::P_RW, true);
 #ifdef ARCH_X86_64
 	PPCRecompilerX64Gen_generateRecompilerInterfaceFunctions();
 #elif defined(__aarch64__)

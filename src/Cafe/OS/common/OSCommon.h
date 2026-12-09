@@ -10,6 +10,7 @@ sint32 osLib_getFunctionIndex(const char* libraryName, const char* functionName)
 uint32 osLib_getPointer(const char* libraryName, const char* functionName);
 
 void osLib_addFunctionInternal(const char* libraryName, const char* functionName, void(*osFunction)(PPCInterpreter_t* hCPU));
+void osLib_dumpHleIndexTable();
 #define osLib_addFunction(__p1, __p2, __p3) osLib_addFunctionInternal((const char*)__p1, __p2, __p3)
 const char* osLib_getHleName(sint32 index);
 void osLib_addVirtualPointer(const char* libraryName, const char* functionName, uint32 vPtr);

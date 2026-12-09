@@ -4,6 +4,10 @@
 
 #define EXP_HEAP_GET_FROM_FREE_BLOCKCHAIN(__blockchain__) (MEMExpHeapHead2*)((uintptr_t)__blockchain__ - offsetof(MEMExpHeapHead2, expHeapHead) - offsetof(MEMExpHeapHead40_t, chainFreeBlocks))
 
+// OE349m probe: defined in Common/ExceptionHandler/ExceptionHandler_posix.cpp
+void ExceptionHandler_StartWriterWatchM(uint64_t hostPageBase, int limit);
+int ExceptionHandler_ReArmWatchPageB();
+
 namespace coreinit
 {
 	#define MBLOCK_TYPE_FREE ('FR')
@@ -475,6 +479,38 @@ void* MEMAllocFromExpHeapEx(MEMHeapHandle heap, uint32 size, sint32 alignment)
 
 	heap->ReleaseLock();
 
+	// OE349m: trace allocs landing in suspect window
+	if (mem)
+	{
+		uint32 memVA = memory_getVirtualOffsetFromPointer(mem);
+		if (memVA >= 0x2d068000 && memVA < 0x2d069000)
+		{
+			cemuLog_log(LogType::Force, "OE349m EXPHEAP alloc mem={:08x} size={:x} align={}", memVA, size, alignment);
+			if (memVA == 0x2d068240)
+			{
+				// OE349m: snapshot service table slots 12..17 right now
+				uint32* tbl = (uint32*)memory_getPointerFromVirtualOffset(0x1033DBC0);
+				cemuLog_log(LogType::Force, "OE349m TBL@alloc s12={:08x} s13={:08x} s14={:08x} s15={:08x} s16={:08x} s17={:08x}",
+					tbl[12], tbl[13], tbl[14], tbl[15], tbl[16], tbl[17]);
+				uint32 desc14 = *(uint32*)memory_getPointerFromVirtualOffset(0x1033B898);
+				cemuLog_log(LogType::Force, "OE349m DESC@alloc +14={:08x}", desc14);
+			}
+		}
+		// OE349m: persistent writer watch - arm at service-object alloc, re-arm on every alloc
+		static bool oe349m_tblArmed = false;
+		if (!oe349m_tblArmed)
+		{
+			if (memVA == 0x2d068240)
+			{
+				oe349m_tblArmed = true;
+				ExceptionHandler_StartWriterWatchM((uint64_t)memory_base + 0x1033B000, 2000);
+				cemuLog_log(LogType::Force, "OE349m: writer watch armed, guest page 0x1033B000 (service-object alloc)");
+			}
+		}
+		else
+			ExceptionHandler_ReArmWatchPageB();
+	}
+
 	return mem;
 }
 
@@ -483,6 +519,13 @@ void MEMFreeToExpHeap(MEMHeapHandle heap, void* mem)
 	IsValidExpHeapHandle_(heap);
 	if (mem)
 	{
+		// OE349m: trace frees in suspect window
+		{
+			uint32 memVA = memory_getVirtualOffsetFromPointer(mem);
+			if (memVA >= 0x2d068000 && memVA < 0x2d069000)
+				cemuLog_log(LogType::Force, "OE349m EXPHEAP free mem={:08x}", memVA);
+			ExceptionHandler_ReArmWatchPageB();
+		}
 		heap->AcquireLock();
 
 		cemu_assert_debug(_MEMExpHeap_IsValidUsedMBlock(mem, heap) == true);

@@ -312,6 +312,16 @@ namespace erreula
 	void ErrEulaAppearError(AppearArg* arg)
 	{
 		g_errEula.currentDialog = *arg;
+		// OE349o38: log dialog content to identify what the game complains about
+		{
+			std::string t, b1, b2, ti;
+			if (arg->text) t = boost::nowide::narrow(GetText(arg->text.GetPtr()));
+			if (arg->button1Text) b1 = boost::nowide::narrow(GetText(arg->button1Text.GetPtr()));
+			if (arg->button2Text) b2 = boost::nowide::narrow(GetText(arg->button2Text.GetPtr()));
+			if (arg->title) ti = boost::nowide::narrow(GetText(arg->title.GetPtr()));
+			cemuLog_log(LogType::Force, "OE349o38: AppearError type={} code={} title=\"{}\" text=\"{}\" b1=\"{}\" b2=\"{}\"",
+				(uint32)(ErrorDialogType)arg->errorType, (uint32)arg->errorCode, ti, t, b1, b2);
+		}
 		if(g_errEula.errEulaInstance)
 			g_errEula.errEulaInstance->DoAppearError(arg);
 	}
@@ -351,6 +361,48 @@ namespace erreula
 	{
 		if(g_errEula.errEulaInstance)
 			g_errEula.errEulaInstance->DoCalc();
+		// OE349o38: bridge gamepad A/B to dialog buttons (Android has no mouse)
+		static bool s_o38_seenVisible = false;
+		static bool s_o38_loggedNull = false;
+		if (!g_errEula.errEulaInstance)
+			return;
+		auto st = g_errEula.errEulaInstance->GetState();
+		if (st != ErrEulaState::Visible)
+		{
+			s_o38_seenVisible = false;
+			return;
+		}
+		if (!controllerInfo || !controllerInfo->vpadStatus)
+		{
+			if (!s_o38_loggedNull)
+			{
+				cemuLog_log(LogType::Force, "OE349o38: dialog visible but no vpadStatus from game");
+				s_o38_loggedNull = true;
+			}
+			return;
+		}
+		VPADStatus_t* vp = controllerInfo->vpadStatus.GetPtr();
+		uint32 hold = (uint32)vp->hold;
+		uint32 trig = (uint32)vp->trig;
+		// edge-detect A/B via trig if provided, else via hold+prev
+		static uint32 s_o38_prevHold = 0;
+		uint32 pressed = trig ? trig : (hold & ~s_o38_prevHold);
+		s_o38_prevHold = hold;
+		const uint32 kA = 0x8000, kB = 0x4000;
+		if (!g_errEula.errEulaInstance->IsDecideSelectButtonError() && pressed)
+		{
+			bool twoButton = (uint32)(ErrorDialogType)g_errEula.currentDialog.errorType == (uint32)ErrorDialogType::TextTwoButton;
+			if (pressed & kA)
+			{
+				cemuLog_log(LogType::Force, "OE349o38: dialog A pressed -> {}", twoButton ? "RIGHT" : "LEFT");
+				g_errEula.errEulaInstance->SetButtonSelection(twoButton ? ErrEulaInstance::BUTTON_SELECTION::RIGHT : ErrEulaInstance::BUTTON_SELECTION::LEFT);
+			}
+			else if ((pressed & kB) && twoButton)
+			{
+				cemuLog_log(LogType::Force, "OE349o38: dialog B pressed -> LEFT");
+				g_errEula.errEulaInstance->SetButtonSelection(ErrEulaInstance::BUTTON_SELECTION::LEFT);
+			}
+		}
 	}
 
 	void render(bool mainWindow)

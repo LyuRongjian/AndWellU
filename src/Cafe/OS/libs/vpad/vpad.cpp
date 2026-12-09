@@ -215,6 +215,11 @@ namespace vpad
 		*sensitivity = g_vpad.controller_data[channel].acc_param.sensitivity;
 	}
 
+		// OE349o25: shared input diagnostics (namespace vpad)
+		std::atomic<uint32> g_o25_vpadReadCalls{0};
+		std::atomic<uint32> g_o25_vpadNullController{0};
+		std::atomic<uint32> g_o25_overlayButtonEvents{0};
+
 	sint32 VPADRead(sint32 channel, VPADStatus* status, uint32 length, sint32be* error) 
 	{
 		//printf("VPADRead(%d,0x%08X,%d,0x%08x)\n", hCPU->gpr[3], hCPU->gpr[4], hCPU->gpr[5], hCPU->gpr[6]);
@@ -237,6 +242,10 @@ namespace vpad
 		status->tpProcessed2.validity = VPAD_TP_VALIDITY_INVALID_XY;
 
 		const auto controller = InputManager::instance().get_vpad_controller(channel);
+		// OE349o25: input chain diagnostics
+		g_o25_vpadReadCalls.fetch_add(1);
+		if (!controller)
+			g_o25_vpadNullController.fetch_add(1);
 		if (!controller)
 		{
 			// most games expect the Wii U GamePad to be connected, so even if the user has not set it up we should still return empty samples for channel 0

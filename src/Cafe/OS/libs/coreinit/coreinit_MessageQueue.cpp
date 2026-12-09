@@ -1,6 +1,12 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/OS/libs/coreinit/coreinit_MessageQueue.h"
 
+#define LR_GET \
+	uint32 o44lr = 0; \
+	if (PPCInterpreter_getCurrentInstance()) o44lr = PPCInterpreter_getCurrentInstance()->spr.LR;
+
+
+
 namespace coreinit
 {
 	void UpdateSystemMessageQueue();
@@ -37,6 +43,17 @@ namespace coreinit
 		{
 			if ((flags & OS_MESSAGE_BLOCK))
 			{
+				{
+					static std::atomic<uint32> g_o44_msgq{0};
+					uint32 o44n = g_o44_msgq.fetch_add(1);
+					if ((o44n % 400) == 1)
+					{
+						LR_GET
+						const char* o44tn = OSGetThreadName(OSGetCurrentThread());
+						if (!o44tn) o44tn = "?";
+						cemuLog_log(LogType::Force, "OE44WAIT msgq thr={:08x} tname={} q={:08x} used={} lr={:08x} n={}", MEMPTR<void>(OSGetCurrentThread()).GetMPTR(), o44tn, memory_getVirtualOffsetFromPointer(msgQueue), (uint32)msgQueue->usedCount, o44lr, o44n);
+					}
+				}
 				msgQueue->threadQueueReceive.queueAndWait(OSGetCurrentThread());
 			}
 			else

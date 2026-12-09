@@ -115,6 +115,12 @@ namespace coreinit
 			// fast way to check if any alarm was triggered without requiring scheduler lock
 			return currentTick >= g_soonestAlarm;
 		}
+		static uint64 getEarliestFireTick()
+		{
+			// OE349o55d-alarm: read-only peek used by the idle pump to bound its sleep by the
+			// guest deadline instead of a fixed poll interval. ~0ull means "no alarm pending".
+			return g_soonestAlarm.load(std::memory_order_relaxed);
+		}
 
         static void Reset()
         {
@@ -532,5 +538,15 @@ namespace coreinit
 		OSResumeThread(g_alarmThread.GetPtr());
 		strcpy(_g_alarmThreadName.GetPtr(), "Alarm Thread");
 		coreinit::OSSetThreadName(g_alarmThread.GetPtr(), _g_alarmThreadName.GetPtr());
+	}
+}
+
+namespace coreinit
+{
+	// OE349o55d-alarm: earliest pending alarm in timebase ticks (same clock as OSGetTime);
+	// ~0ull when no alarm is pending. Used by the idle pump to bound its sleep by the deadline.
+	uint64 OSGetNextAlarmTick()
+	{
+		return OSHostAlarm::getEarliestFireTick();
 	}
 }

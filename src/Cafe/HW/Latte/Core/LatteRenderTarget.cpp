@@ -1079,7 +1079,36 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 	LatteTextureView* texView = LatteTC_GetTextureSliceViewOrTryCreate(colorBufferPtr, MPTR_NULL, (Latte::E_GX2SURFFMT)colorBufferFormat, colorBufferTilemode, colorBufferWidth, colorBufferHeight, 1, colorBufferPitch, colorBufferSwizzle, 0, 0, true);
 	if (!texView)
 	{
+		// OE349o49: scan copy found no texture mapping - sample-log the full parameters
+		static std::atomic<uint32> s_o49NullLog{0};
+		uint32 o49NullIdx = s_o49NullLog.fetch_add(1);
+		if (o49NullIdx < 20 || (o49NullIdx % 600) == 0)
+			cemuLog_log(LogType::Force, "OE349o49: ScanCopyNoView phys={:08x} {}x{} pitch={} tile={} swz={} n={}", colorBufferPtr, colorBufferWidth, colorBufferHeight, colorBufferPitch, (uint32)colorBufferTilemode, colorBufferSwizzle, o49NullIdx);
 		return;
+	}
+	// OE349o49: same-phys alias convergence - present the most recently GPU-updated texture.
+	// MH3G TV scan buffers exist as two aliases (GX2CopySurface dst 1920x1088 vs scan-copy exact
+	// view 1920x1080). Presenting the exact alias shows a never-updated stale texture (black TV)
+	// while the GPU blit keeps writing the 1088-high alias. Pick the highest lastUpdateEventCounter.
+	{
+		std::vector<LatteTexture*> o49PhysTex;
+		LatteTC_LookupTexturesByPhysAddr(colorBufferPtr, o49PhysTex);
+		LatteTexture* o49Best = nullptr;
+		for (auto* o49T : o49PhysTex)
+		{
+			if (o49T && o49T->baseView && (!o49Best || o49T->lastUpdateEventCounter > o49Best->lastUpdateEventCounter))
+				o49Best = o49T;
+		}
+		if (o49Best && o49Best != texView->baseTexture)
+		{
+			static std::atomic<uint32> s_o49AliasLog{0};
+			uint32 o49AliasIdx = s_o49AliasLog.fetch_add(1);
+			if (o49AliasIdx < 20 || (o49AliasIdx % 600) == 0)
+				cemuLog_log(LogType::Force, "OE349o49: AliasSwitch copyPhys={:08x} old={:08x}({}x{} lu={}) new={:08x}({}x{} lu={}) n={}",
+					colorBufferPtr, texView->baseTexture->physAddress, texView->baseTexture->width, texView->baseTexture->height, texView->baseTexture->lastUpdateEventCounter,
+					o49Best->physAddress, o49Best->width, o49Best->height, o49Best->lastUpdateEventCounter, o49AliasIdx);
+			texView = o49Best->baseView;
+		}
 	}
 	LatteTextureView* activeC0 = LatteMRT::GetColorAttachment(0);
 	if (kUsePresentHeuristics && activeC0)

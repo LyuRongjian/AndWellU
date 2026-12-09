@@ -163,6 +163,7 @@ class EmulationViewModel(
             width: Int,
             height: Int,
         ) {
+            android.util.Log.d("odin2c", "CanvasCB.surfaceChanged main=$isMainCanvas w=$width h=$height")
             try {
                 NativeEmulation.setSurfaceSize(width, height, isMainCanvas)
 
@@ -250,6 +251,7 @@ class EmulationViewModel(
     val isEmulationInitialized = _isEmulationInitialized.asStateFlow()
     private var emulationInitializationJob: Job? = null
     fun initializeEmulation() {
+        android.util.Log.d("odin2c", "initializeEmulation ENTER job=" + emulationInitializationJob)
         if (_isEmulationInitialized.value || emulationInitializationJob != null) {
             return
         }

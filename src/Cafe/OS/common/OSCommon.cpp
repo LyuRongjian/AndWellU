@@ -107,6 +107,14 @@ extern "C" DLLEXPORT void osLib_registerHLEFunction(const char* libraryName, con
 	osLib_addFunctionInternal(libraryName, functionName, osFunction);
 }
 
+void osLib_dumpHleIndexTable()
+{
+	if (!s_osFunctionTable)
+		return;
+	for (auto& it : *s_osFunctionTable)
+		cemuLog_log(LogType::Force, "OE349o46 hle[0x{:03x}]={}", it.hleFunc, it.name);
+}
+
 sint32 osLib_getFunctionIndex(const char* libraryName, const char* functionName)
 {
 	uint32 libHashA, libHashB;

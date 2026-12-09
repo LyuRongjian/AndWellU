@@ -156,6 +156,10 @@ typedef struct
 
 extern PPCRecompilerInstanceData_t* ppcRecompilerInstanceData;
 
+// OE349n: commit + fill one 4MB jump-table block with the unvisited marker (idempotent).
+// Used by the enter paths for zero entries (blocks that never got PPCRecompiler_allocateRange).
+void PPCRecompiler_reserveLookupTableBlock(uint32 offset);
+
 void PPCRecompiler_init();
 void PPCRecompiler_Shutdown();
 

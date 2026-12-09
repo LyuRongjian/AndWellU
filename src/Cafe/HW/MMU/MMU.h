@@ -123,6 +123,9 @@ struct MMURange
 extern MMURange mmuRange_LOW0;
 extern MMURange mmuRange_TRAMPOLINE_AREA;
 extern MMURange mmuRange_CODECAVE;
+extern MMURange mmuRange_DYNLOAD_AREA; // OE349o: 0x01000000-0x01800000 real-hw MEM1 DynLoad area
+extern MMURange mmuRange_MEM1_LOW1; // OE349o2: 0x00100000-0x00E00000 real-hw MEM1 body
+extern MMURange mmuRange_MEM1_LOW2; // OE349o21: 0x01C00000-0x02000000 MEM1 low-alias tail, was unmapped and caused MH3G array-read fault at 0x1C00000
 extern MMURange mmuRange_TEXT_AREA;
 extern MMURange mmuRange_MEM2;
 extern MMURange mmuRange_CEMU_AREA;
@@ -144,10 +147,10 @@ bool memory_isAddressRangeAccessible(MPTR virtualAddress, uint32 size);
 #define MEMORY_CODELOW0_ADDR				(0x00010000)
 #define MEMORY_CODELOW0_SIZE				(0x000F0000) // ~1MB
 
-#define MEMORY_CODE_TRAMPOLINE_AREA_ADDR	(0x00E00000) // code area for trampolines and imports
+#define MEMORY_CODE_TRAMPOLINE_AREA_ADDR	(0x03A00000) // OE349o22: moved out of MEM1 low-alias window; S26-bl-reachable from all module text
 #define MEMORY_CODE_TRAMPOLINE_AREA_SIZE	(0x00200000) // 2MB
 
-#define MEMORY_CODECAVEAREA_ADDR			(0x01800000)
+#define MEMORY_CODECAVEAREA_ADDR			(0x03C00000) // OE349o22: moved out of MEM1 low-alias window
 #define MEMORY_CODECAVEAREA_SIZE			(0x00400000) // 4MB
 
 #define MEMORY_CODEAREA_ADDR				(0x02000000)

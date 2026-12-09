@@ -402,6 +402,7 @@ private:
 		struct
 		{
 			uint32 offset;
+			VkBuffer buffer{ VK_NULL_HANDLE }; // OE349o66: ring slot vs static mirror
 		}currentVertexBinding[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
 
 		// index buffer
@@ -418,6 +419,7 @@ private:
 		uint64 wyVertexBindGen{ 0 };
 		bool wyVertexBoundValid[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
 		uint32 wyVertexBoundOffset[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
+		VkBuffer wyVertexBoundBuffer[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{}; // OE349o66
 		uint64 wyIndexBindGen{ 0 };
 		bool wyIndexBindValid{ false };
 		VkBuffer wyIndexBoundBuffer{ VK_NULL_HANDLE };
@@ -454,6 +456,7 @@ private:
 
 		// draw sequence
 		bool drawSequenceSkip; // if true, skip draw_execute()
+		uint32 drawSequenceSkipReason{}; // OE349o80 1=rastkill 2=noRT 3=shadererr
 	}m_state;
 
 	std::unique_ptr<SwapchainInfoVk> m_mainSwapchainInfo{}, m_padSwapchainInfo{};
@@ -660,6 +663,63 @@ private:
 	VkBuffer m_bufferCache = VK_NULL_HANDLE;
 	VkDeviceMemory m_bufferCacheMemory = VK_NULL_HANDLE;
 
+	// OE349o66: host-visible upload ring (see bufferCache_upload). debug.wellyou.bcring=1
+	static constexpr uint32 kWyRingPageSize = 0x400; // == CACHE_PAGE_SIZE in LatteBufferCache
+	static constexpr uint64 kWyRingSize = 64ull * 1024 * 1024; // OE349o67d: was 8MB -- wrapped every ~3-6 frames (uploads+fills), inside the 3-frame in-flight window; in-flight draws bound to old slots read overwritten bytes. 64MB wraps every ~25-45 frames
+	static constexpr uint64 kWyRingSlack = 65536; // OE349o67: descriptor fixed 64KB range must stay in-bounds for end-of-ring slots
+	struct WyRingPage
+	{
+		uint32 cacheBase;	// cache offset of the upload that owns this page
+		uint32 ringBase;	// where that upload starts inside m_wyRing
+		uint32 len;			// upload size in bytes
+		uint32 gen;			// ring generation, bumped on every wrap
+		uint32 mirrorStale;	// mirror no longer holds the newest bytes for this page
+	};
+	VkBuffer m_wyRing = VK_NULL_HANDLE;
+	VkDeviceMemory m_wyRingMemory = VK_NULL_HANDLE;
+	uint8* m_wyRingPtr = nullptr;
+	WyRingPage* m_wyRingPages = nullptr;
+	uint32 m_wyRingPageCount = 0;
+	VkDeviceSize m_wyRingCur = 0;
+	uint32 m_wyRingGen = 0;
+	bool m_wyRingActive = false;
+	uint32 m_wyRingCacheSize = 0; // OE349o66b: cache extent, for flush range checks
+	bool m_wyRingAlias = false; // OE349o68: ring == 1:1 host-visible alias of the cache (no cursor, no fill/spill)
+	// OE349o68b: host-visible buffer cache. Vertex/index binds reference m_bufferCache itself, so this is
+	// the only way to make uploads copy-free without touching every bind site. debug.wellyou.bchost=1
+	bool m_bchost = false;
+	uint8* m_bchPtr = nullptr;
+	uint32 m_bchSize = 0;
+	struct WyRingPending
+	{
+		uint32 cacheOff;
+		uint32 ringOff;
+		uint32 len;
+	};
+	std::vector<WyRingPending> m_wyRingPending; // OE349o66b: ring-only uploads not yet mirrored
+	struct WyRingFill // OE349o67: mirror->ring snapshots for binds no single upload record covers
+	{
+		uint32 cacheOff;
+		uint32 len;
+		uint32 ringOff;
+		uint32 gen;
+	};
+	static constexpr uint32 kWyRingFillMax = 256;
+	WyRingFill m_wyRingFills[kWyRingFillMax]{};
+	uint32 m_wyRingFillCur = 0;
+	void wyRingInit(sint32 bufferSize);
+	void wyRingShutdown();
+	bool wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff);
+	void wyRingSpillIfNeeded(uint32 cacheOff, uint32 size);
+	void wyRingMarkFresh(uint32 cacheOff, uint32 size);
+	void wyRingDropRecords(uint32 cacheOff, uint32 size);
+	void wyRingFlushPending();
+	void wyRingFlushIfPossible(); // OE349o66b
+	bool wyRingResolveUniform(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff); // OE349o67
+	void wyRingFillUniform(uint32 cacheOff, uint32 size); // OE349o67
+	void wyRingDropPendingForRange(uint32 cacheOff, uint32 size); // OE349o67
+	void wyRingMirrorSupersedesRange(uint32 cacheOff, uint32 size); // OE349o67
+
 	// texture readback
 	VkBuffer m_textureReadbackBuffer = VK_NULL_HANDLE;
 	VkDeviceMemory m_textureReadbackBufferMemory = VK_NULL_HANDLE;
@@ -756,6 +816,7 @@ private:
 		struct
 		{
 			uint32 uniformBufferOffset[LATTE_NUM_MAX_UNIFORM_BUFFERS];
+			uint32 uniformBufferSize[LATTE_NUM_MAX_UNIFORM_BUFFERS]; // OE349o67b: for live ring resolve at draw time
 		}shaderUB[VulkanRendererConst::SHADER_STAGE_INDEX_COUNT];
 	}dynamicOffsetInfo{};
 

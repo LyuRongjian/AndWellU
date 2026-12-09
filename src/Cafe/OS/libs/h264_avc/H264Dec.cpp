@@ -362,6 +362,42 @@ namespace H264
 
 	H264DecoderBackend* CreateAVCDecoder();
 
+// OE349o35: h264 decode activity diagnostics
+#include <atomic>
+namespace o35 {
+	std::atomic<uint32> g_setBitCalls{0};
+	std::atomic<uint32> g_frameOutCalls{0};
+	std::atomic<uint32> g_decCalls{0};
+	static uint32 s_setBitLogged = 0;
+	static uint32 s_frameOutLogged = 0;
+	static uint32 s_decLogged = 0;
+	void LogSetBit(uint32 len, double ts) {
+		g_setBitCalls.fetch_add(1);
+		uint32 total = g_setBitCalls.load();
+		if (total <= 8 || total - s_setBitLogged >= 300) {
+			s_setBitLogged = total;
+			cemuLog_log(LogType::Force, "H264o35: setBitstream len={} ts={:.3f} total={}", len, ts, total);
+		}
+	}
+	void LogFrameOut(uint32 w, uint32 h, uint32 ptr) {
+		g_frameOutCalls.fetch_add(1);
+		uint32 total = g_frameOutCalls.load();
+		if (total <= 8 || total - s_frameOutLogged >= 150) {
+			s_frameOutLogged = total;
+			cemuLog_log(LogType::Force, "H264o35: frameOut {}x{} ptr={:08x} total={}", w, h, ptr, total);
+		}
+	}
+	void LogDec(uint32 status) {
+		g_decCalls.fetch_add(1);
+		uint32 total = g_decCalls.load();
+		if (total <= 8 || total - s_decLogged >= 300) {
+			s_decLogged = total;
+			cemuLog_log(LogType::Force, "H264o35: decodeCall status=0x{:08x} total={}", status, total);
+		}
+	}
+}
+
+
 	static H264DecoderBackend* _CreateDecoderSession(uint32& handleOut)
 	{
 		std::unique_lock _lock(sDecoderSessionsMutex);
@@ -524,6 +560,7 @@ namespace H264
 
 	uint32 H264DECSetBitstream(void* workMemory, void* ptr, uint32 length, double timestamp)
 	{
+	o35::LogSetBit(length, timestamp);
 		H264Context* ctx = (H264Context*)workMemory;
 		ctx->BitStream.ptr = ptr;
 		ctx->BitStream.length = length;
@@ -569,6 +606,7 @@ namespace H264
 
 	void H264DoFrameOutputCallback(H264Context* ctx, H264DecoderBackend::DecodeResult& decodeResult)
 	{
+	o35::LogFrameOut((uint32)decodeResult.frameWidth, (uint32)decodeResult.frameHeight, (uint32)(uintptr_t)decodeResult.imageOutput);
 		sint32 outputFrameCount = 1;
 
 		cemu_assert(outputFrameCount < 8);
@@ -635,6 +673,7 @@ namespace H264
 	uint32 H264DECExecute(void* workMemory, void* imageOutput)
 	{
 		cemuLog_log(LogType::H264, "H264DECExecute(): [BEGIN]");
+		o35::LogDec(0);
 		BenchmarkTimer bt;
 		bt.Start();
 		H264Context* ctx = (H264Context*)workMemory;

@@ -76,6 +76,8 @@ bool GraphicPack2::LoadCemuPatches()
 	for (auto& p : fs::directory_iterator(path))
 	{
 		auto& path = p.path();
+		// OE349m probe
+		cemuLog_log(LogType::Force, "GP patch file scan: {}", _pathToUtf8(path.filename()));
 		if (fs::is_regular_file(p.status()) && path.has_filename())
 		{
 			// check if filename matches

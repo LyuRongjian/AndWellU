@@ -1,3 +1,6 @@
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "Cafe/OS/RPL/rpl.h"
@@ -11,6 +14,9 @@
 #include "Cafe/HW/Espresso/Debugger/GDBStub.h"
 #include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
+#include "Cafe/CafeSystem.h" // OE349o6
+#include "util/crypto/crc32.h" // OE349o6
+#include <cstdio> // OE349o6
 
 #include "util/helpers/Semaphore.h"
 #include "util/helpers/ConcurrentQueue.h"
@@ -66,6 +72,11 @@ namespace coreinit
 	std::mutex sSchedulerStateMtx;
 
 	CafeStaticVar<OSThreadQueue> g_activeThreadQueue{coreinit::g_coreinitStaticData}; // list of all threads (can include non-detached inactive threads)
+
+	// OE349o27: sleep/yield diagnostics
+	std::atomic<uint32> g_o27_sleepTicksCalls{0};
+	std::atomic<uint32> g_o27_sleepThreadCalls{0};
+	std::atomic<uint32> g_o27_yieldCalls{0};
 
 	CafeStaticVar<OSThreadQueue, 3> g_coreRunQueue{coreinit::g_coreinitStaticData};
 	CounterSemaphore g_coreRunQueueThreadCount[3];
@@ -672,8 +683,203 @@ namespace coreinit
 
 	void OSYieldThread()
 	{
+		g_o27_yieldCalls.fetch_add(1);
 		PPCCore_switchToScheduler();
 	}
+
+
+// OE349o36: high-frequency throttled-sleep collapse (e.g. MH3G gfc loader coroutines
+// sleeping ~40ms per element via a shared ticker). Detect per-LR sleep frequency;
+// once a LR sleeps >240x/s with sizeable ticks, collapse its sleeps so loading
+// proceeds at normal pace. Normal low-frequency sleeps (animation, waits) untouched.
+namespace oe349o36 {
+	struct SleepLrRec
+	{
+		std::atomic<uint32> lr{ 0 };
+		std::atomic<uint32> cnt{ 0 };
+		std::atomic<uint64> winStart{ 0 };
+		std::atomic<uint32> shrunk{ 0 };
+		std::atomic<int> state{ 0 }; // 0=observing, 1=confirmed throttle
+	};
+	static SleepLrRec s_recs[8];
+	static std::atomic<uint32> s_confirmedCount{ 0 };
+
+	static constexpr uint64 kWindowTicks = 15539062ull;   // ~1s at ESPRESSO_TIMER_CLOCK
+	static constexpr uint32 kRateThreshold = 24;         // sleeps per second
+	static constexpr uint64 kMinTicks = 0x4000;           // ~1.6ms; shorter sleeps ignored
+	static constexpr uint32 kLogEvery = 4096;
+
+	// OE349o37: capture guest ctx at known throttle LRs (dead-loop hunt)
+	static std::atomic<uint32> s_o37_cnt{ 0 };
+	static std::atomic<bool> s_o41_done{ false };
+	static void oe349o41_DumpStubs()
+	{
+		bool exp = false;
+		if (!s_o41_done.compare_exchange_strong(exp, true))
+			return;
+		const uint32 stubs[] = { 0x02ae8010, 0x02ae7ee0, 0x02ab2888, 0x02ab4320, 0x03a00b40 };
+		for (uint32 sa : stubs)
+		{
+			cemuLog_log(LogType::Force, "OE349o41: code {:08x}:", sa);
+			for (uint32 i = 0; i < 0x40; i += 4)
+				cemuLog_log(LogType::Force, "OE349o41:  {:08x}: {:08x}", sa + i, memory_readU32(sa + i));
+		}
+		cemuLog_log(LogType::Force, "OE349o41: obj 100a7cb8:");
+		for (uint32 i = 0; i < 0x30; i += 4)
+			cemuLog_log(LogType::Force, "OE349o41:  {:08x}: {:08x}", 0x100a7cb8 + i, memory_readU32(0x100a7cb8 + i));
+	}
+	static void oe349o37_DumpCtx(uint32 lr, uint64 ticks)
+	{
+		// OE349o47fix: probe disabled - the stack-walk ASCII probe below reads raw guest
+		// pointers that may be unmapped (e.g. guestVA 0x5ce3a8d0) and faults in
+		// memory_readU8 -> SIGSEGV kills the title during gfc load. Re-enable only
+		// with a mapped-address guard.
+		if (true) return;
+		uint32 c = s_o37_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
+		if ((c % 3000) != 1)
+			return;
+		if (lr == 0x02b15b90 || lr == 0x02ae803c)
+		{
+			oe349o41_DumpStubs();
+			PPCInterpreter_t* hC = PPCInterpreter_getCurrentInstance();
+			uint32 r30 = hC->gpr[30];
+			if (r30 >= 0x10000000)
+			{
+				for (uint32 off = 0x30; off <= 0x50; off += 4)
+					cemuLog_log(LogType::Force, "OE349o41: r30obj {:03x}: {:08x}", off, memory_readU32(r30 + off));
+			}
+		}
+		PPCInterpreter_t* hCPU = PPCInterpreter_getCurrentInstance();
+		if (!hCPU)
+			return;
+		std::string regs = "";
+		for (int i = 2; i <= 12; i++)
+			regs += fmt::format("r{}={:08x} ", i, hCPU->gpr[i]);
+		cemuLog_log(LogType::Force, "OE349o37: lr={:08x} ticks={:08x} iter={} {}", lr, (uint32)ticks, c, regs);
+		if (c <= 3 && lr == 0x02ae803c && hCPU->gpr[7] >= 0x10000000)
+		{
+			uint32 obj = hCPU->gpr[7];
+			for (int i = 0; i < 0x80; i += 4)
+				cemuLog_log(LogType::Force, "OE349o37: obj[{:02x}] {:08x}", i, memory_readU32(obj + i));
+		}
+		// dump guest stack around r1 (caller frames hold ExecuteMethodR args)
+		uint32 r1 = hCPU->gpr[1];
+		if (r1 > 0x400 && r1 < 0x7FFF0000)
+		{
+			for (int i = 0; i < 0x800; i += 4)
+			{
+				uint32 addr = r1 - 0x200 + i;
+				uint32 v = memory_readU32(addr);
+				cemuLog_log(LogType::Force, "OE349o37: stk {:08x}: {:08x}", addr, v);
+				if (v >= 0x10000000 && v < 0x7F000000 && (v & 3) == 0)
+				{
+					// try to read ASCII at v+8 (gfc HString: vtable,len,ptr... probe +0..+0x20)
+					for (uint32 off = 0; off <= 0x10; off += 4)
+					{
+						uint32 sp = memory_readU32(v + off);
+						if (sp >= 0x10000000 && sp < 0x7F000000)
+						{
+							char tmp[25];
+							int L = 0;
+							for (; L < 24; L++)
+							{
+								uint8 ch = memory_readU8(sp + L);
+								if (ch < 0x20 || ch > 0x7e) break;
+								tmp[L] = (char)ch;
+							}
+							tmp[L] = 0;
+							if (L >= 4)
+								cemuLog_log(LogType::Force, "OE349o37:   str@{:08x}+{}: \"{}\"", v, off, tmp);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	uint64 MaybeShrinkSleep(uint64 ticks, uint32 lr)
+	{
+		if (ticks < kMinTicks || lr == 0)
+			return ticks;
+		SleepLrRec* rec = nullptr;
+		SleepLrRec* freeSlot = nullptr;
+		for (auto& r : s_recs)
+		{
+			uint32 exp = r.lr.load(std::memory_order_relaxed);
+			if (exp == lr)
+			{
+				rec = &r;
+				break;
+			}
+			if (exp == 0 && !freeSlot)
+				freeSlot = &r;
+		}
+		if (!rec)
+		{
+			if (freeSlot)
+			{
+				uint32 exp2 = 0;
+				if (freeSlot->lr.compare_exchange_strong(exp2, lr, std::memory_order_relaxed))
+					rec = freeSlot;
+			}
+			else
+				return ticks; // table full
+		}
+		if (rec->state.load(std::memory_order_relaxed) == 1)
+		{
+			uint64 shrunk = ticks / 64;
+			if (shrunk < 128)
+				shrunk = 128;
+			uint32 sc = rec->shrunk.fetch_add(1, std::memory_order_relaxed) + 1;
+			if ((sc % kLogEvery) == 1)
+				cemuLog_log(LogType::Force, "OE349o36: throttled LR={:08x} shrunk {:08x}->{:08x} (total shrunk={})", lr, (uint32)ticks, (uint32)shrunk, s_confirmedCount.load());
+			if (lr == 0x02ae803c || lr == 0x02b15b90 || lr == 0x02ae8038)
+				oe349o37_DumpCtx(lr, ticks);
+			return shrunk;
+		}
+		// observing
+		uint32 c = rec->cnt.fetch_add(1, std::memory_order_relaxed) + 1;
+		uint64 ws = rec->winStart.load(std::memory_order_relaxed);
+		uint64 now = OSGetTime();
+		if (ws == 0)
+		{
+			rec->winStart.compare_exchange_strong(ws, now);
+			return ticks;
+		}
+		uint64 elapsed = now - ws;
+		if (elapsed >= kWindowTicks)
+		{
+			// evaluate rate
+			uint32 rate = (uint32)((uint64)c * kWindowTicks / elapsed);
+			uint32 c0 = c;
+			rec->cnt.store(0, std::memory_order_relaxed);
+			rec->winStart.store(now, std::memory_order_relaxed);
+			if (rate >= kRateThreshold && (uint64)rate * ticks >= kWindowTicks / 2)
+			{
+				int st = 0;
+				if (rec->state.compare_exchange_strong(st, 1))
+				{
+					s_confirmedCount.fetch_add(1);
+					cemuLog_log(LogType::Force, "OE349o36: confirmed throttle LR={:08x} rate={}/s lastTicks={:08x} (confirmed={})", lr, rate, (uint32)ticks, s_confirmedCount.load());
+				}
+			}
+		}
+		return ticks;
+	}
+
+	uint32 oe349o36_GetConfirmed()
+	{
+		return s_confirmedCount.load(std::memory_order_relaxed);
+	}
+
+	uint32 oe349o36_GetShrunk()
+	{
+		uint32 total = 0;
+		for (auto& r : s_recs)
+			total += r.shrunk.load(std::memory_order_relaxed);
+		return total;
+	}
+} // namespace oe349o36
 
 	void _OSSleepTicks_alarmHandler(uint64 currentTick, void* context)
 	{
@@ -684,6 +890,19 @@ namespace coreinit
 
 	void OSSleepTicks(uint64 ticks)
 	{
+		uint32 o36lr = 0;
+		if (PPCInterpreter_getCurrentInstance())
+			o36lr = PPCInterpreter_getCurrentInstance()->spr.LR;
+		ticks = oe349o36::MaybeShrinkSleep(ticks, o36lr);
+
+		g_o27_sleepTicksCalls.fetch_add(1);
+		if ((g_o27_sleepTicksCalls.load() % 200) == 1)
+		{
+			uint32 o28lr = 0;
+			if (PPCInterpreter_getCurrentInstance())
+				o28lr = PPCInterpreter_getCurrentInstance()->spr.LR;
+			cemuLog_log(LogType::Force, "OE349o27: OSSleepTicks #{} ticks={:016x} core={} lr={:08x}", g_o27_sleepTicksCalls.load(), ticks, PPCInterpreter_getCurrentCoreIndex(), o28lr);
+		}
 		cemu_assert_debug(__OSHasSchedulerLock() == false);
 		StackAllocator<OSThreadQueue> _threadQueue;
 		OSInitThreadQueue(_threadQueue.GetPointer());
@@ -885,6 +1104,14 @@ namespace coreinit
 
 	void OSSleepThread(OSThreadQueue* threadQueue)
 	{
+		g_o27_sleepThreadCalls.fetch_add(1);
+		if ((g_o27_sleepThreadCalls.load() % 500) == 1)
+		{
+			uint32 o28lr2 = 0;
+			if (PPCInterpreter_getCurrentInstance())
+				o28lr2 = PPCInterpreter_getCurrentInstance()->spr.LR;
+			cemuLog_log(LogType::Force, "OE349o27: OSSleepThread #{} queue={:08x} core={} lr={:08x}", g_o27_sleepThreadCalls.load(), memory_getVirtualOffsetFromPointer(threadQueue), PPCInterpreter_getCurrentCoreIndex(), o28lr2);
+		}
 		__OSLockScheduler();
 		threadQueue->queueAndWait(OSGetCurrentThread());
 		__OSUnlockScheduler();
@@ -1282,6 +1509,41 @@ namespace coreinit
 		nnNfp_update();
 	}
 
+	// OE349o55: idle-pump throttle window in microseconds. 0 restores the legacy
+	// busy spin. Set with: adb shell setprop debug.wellyou.idlewait <us>, then restart.
+	static uint32 oe349o55_QueryIdleWaitUs()
+	{
+#if defined(__ANDROID__)
+		char value[92]{};
+		if (__system_property_get("debug.wellyou.idlewait", value) > 0)
+		{
+			sint32 v = (sint32)atoi(value);
+			if (v < 0)
+				return 0; // legacy spin
+			if (v > 200000)
+				return 200000;
+			return (uint32)v;
+		}
+		return 250; // default: throttled
+#else
+		return 0; // desktop Cemu behaviour unchanged
+#endif
+	}
+	static const uint32 s_oe349o55IdleWaitUs = oe349o55_QueryIdleWaitUs();
+// OE349o55d-idle: deadline-aware idle sleep (default on). debug.wellyou.idlealarm=0 -> off.
+static bool oe349o55d_QueryIdleAlarm()
+{
+#if defined(__ANDROID__)
+	char value[92]{};
+	if (__system_property_get("debug.wellyou.idlealarm", value) > 0)
+		return atoi(value) != 0;
+	return true;
+#else
+	return false;
+#endif
+}
+static const bool s_oe349o55dIdleAlarm = oe349o55d_QueryIdleAlarm();
+
 	Fiber* g_idleLoopFiber[3]{};
 
 	// idle fiber per core if no thread is runnable
@@ -1309,6 +1571,46 @@ namespace coreinit
 				__OSCheckSystemEvents();
 				if(g_isMulticoreMode == false)
 					coreIndex = (coreIndex + 1) % 3;
+				// OE349o55: the main core services AX/alarm/NFP from this loop. It used to
+				// re-run the whole pump as fast as possible whenever no thread was runnable
+				// (simpleperf on MH3G模加村: AXOut_update 20% + alarm_update 20% of the
+				// OSSched[core=1] host thread, i.e. ~0.4 of a core doing housekeeping, and
+				// every pass re-read the PPCTimer through a global spinlock + 128bit divide).
+				// Wait on this core's run-queue semaphore instead: a thread becoming runnable
+				// wakes us immediately, and the pump is bounded to ~1/timeout.
+				// A/B override: setprop debug.wellyou.idlewait <us>  (0 = legacy spin).
+				if (s_oe349o55IdleWaitUs != 0 && g_isMulticoreMode)
+				{
+					// OE349o55d-idle: the fixed window bounds the pump rate, but it also delays
+					// guest alarms by up to that window (A/B: 1000us cut core=1 further yet dropped
+					// the title-menu scenario from 33.8 to 29.7-30.9fps because alarm/system-event
+					// latency grew). Bound the sleep by the earliest pending alarm instead: the
+					// cap only ever *shortens* the wait, so alarm latency can get better but
+					// never worse than the plain window. Kill switch:
+					//   adb shell setprop debug.wellyou.idlealarm 0   (restart required)
+					uint32 waitUs = s_oe349o55IdleWaitUs;
+					if (s_oe349o55dIdleAlarm)
+					{
+						const uint64 nextAlarm = coreinit::OSGetNextAlarmTick();
+						if (nextAlarm != ~0ull)
+						{
+							const uint64 now = coreinit::OSGetTime();
+							if (now >= nextAlarm)
+								waitUs = 0; // due right now -> service it on this pass
+							else
+							{
+								// timebase = ESPRESSO_CORE_CLOCK / 20 = 62156250 Hz
+								uint64 us = ((nextAlarm - now) * 1000000ull) / 62156250ull;
+								if (us < 20)
+									us = 20; // floor: sub-20us cv waits are a busy spin anyway
+								if (us < waitUs)
+									waitUs = (uint32)us;
+							}
+						}
+					}
+					if (waitUs != 0)
+						g_coreRunQueueThreadCount[coreIndex].waitUntilNonZeroWithTimeoutUs(waitUs);
+				}
 			}
 			else
 			{
@@ -1323,6 +1625,57 @@ namespace coreinit
 	void __OSThreadSwitchToNext()
 	{
 		cemu_assert_debug(__OSHasSchedulerLock());
+
+		// OE349o6: track runtime evolution of the mh3g allocator/FD regions. Per OE349o5
+		// the regions are all zero at link time; crash-time values are runtime-written.
+		// CRC every 16384 scheduler switches; full dump on the first 3 changes.
+		if (CafeSystem::GetForegroundTitleId() == 0x0005000010104d00)
+		{
+			static uint32 oe349o6SwCount = 0;
+			static uint32 oe349o6CrcFdtbl = 0;
+			static uint32 oe349o6CrcFddesc = 0;
+			static bool oe349o6Init = false;
+			static uint32 oe349o6FullDumps = 0;
+			oe349o6SwCount++;
+			if ((oe349o6SwCount & 0x3FFF) == 0)
+			{
+				const uint32* oe349o6Pfdtbl = (const uint32*)memory_getPointerFromVirtualOffset(0x1033dbc0);
+				const uint32* oe349o6Pfddesc = (const uint32*)memory_getPointerFromVirtualOffset(0x1033b884);
+				uint32 oe349o6NewCrcF = crc32_calc(oe349o6Pfdtbl, 0x200);
+				uint32 oe349o6NewCrcD = crc32_calc(oe349o6Pfddesc, 0x40);
+				if (!oe349o6Init || oe349o6NewCrcF != oe349o6CrcFdtbl || oe349o6NewCrcD != oe349o6CrcFddesc)
+				{
+					if (!oe349o6Init || oe349o6FullDumps < 3)
+					{
+						oe349o6FullDumps++;
+						cemuLog_log(LogType::Force, "OE349o6: FD change full dump #{} at switch#{} crcF={:08x} crcD={:08x}", oe349o6FullDumps, oe349o6SwCount, oe349o6NewCrcF, oe349o6NewCrcD);
+						for (uint32 oe349o6Off = 0; oe349o6Off < 0x100; oe349o6Off += 32)
+						{
+							char oe349o6Line[256];
+							int oe349o6Pos = snprintf(oe349o6Line, sizeof(oe349o6Line), "OE349o6: FDTBL +%03x:", oe349o6Off);
+							for (uint32 oe349o6I = 0; oe349o6I < 8; oe349o6I++)
+								oe349o6Pos += snprintf(oe349o6Line + oe349o6Pos, sizeof(oe349o6Line) - oe349o6Pos, " %08x", oe349o6Pfdtbl[(oe349o6Off >> 2) + oe349o6I]);
+							cemuLog_log(LogType::Force, "{}", oe349o6Line);
+						}
+						for (uint32 oe349o6Off = 0; oe349o6Off < 0x40; oe349o6Off += 32)
+						{
+							char oe349o6Line[256];
+							int oe349o6Pos = snprintf(oe349o6Line, sizeof(oe349o6Line), "OE349o6: FDDESC +%03x:", oe349o6Off);
+							for (uint32 oe349o6I = 0; oe349o6I < 8; oe349o6I++)
+								oe349o6Pos += snprintf(oe349o6Line + oe349o6Pos, sizeof(oe349o6Line) - oe349o6Pos, " %08x", oe349o6Pfddesc[(oe349o6Off >> 2) + oe349o6I]);
+							cemuLog_log(LogType::Force, "{}", oe349o6Line);
+						}
+					}
+					else
+					{
+						cemuLog_log(LogType::Force, "OE349o6: FD change at switch#{} crcF={:08x} crcD={:08x}", oe349o6SwCount, oe349o6NewCrcF, oe349o6NewCrcD);
+					}
+					oe349o6CrcFdtbl = oe349o6NewCrcF;
+					oe349o6CrcFddesc = oe349o6NewCrcD;
+					oe349o6Init = true;
+				}
+			}
+		}
 
 		OSHostThread* hostThread = (OSHostThread*)Fiber::GetFiberPrivateData();
         cemu_assert_debug(hostThread);
@@ -1394,13 +1747,49 @@ namespace coreinit
 		__OSUnlockScheduler(); // lock is always held when switching to a fiber, so we need to unlock it here
 		while (true)
 		{
-			if (hCPU->remainingCycles > 0)
+			// OE349p4: never fetch/enter outside the code area (runaway bctr target, e.g.
+			// 0xFFFFC6EC from a clobbered import FD). Skip the interpreter quantum entirely
+			// and just reschedule; the old position of the guard (after the quantum) was
+			// too late because the first fetch already faults.
+			if (hCPU->instructionPointer >= PPC_REC_CODE_AREA_END)
+			{
+				static uint32 s_oe349p4Count = 0;
+				if (s_oe349p4Count < 12)
+				{
+					s_oe349p4Count++;
+					cemuLog_log(LogType::Force, "OE349p4: runaway ip={:08x} lr={:08x} ctr={:08x} core={}",
+						hCPU->instructionPointer, hCPU->spr.LR, hCPU->spr.CTR, hCPU->spr.UPIR);
+					// OE349o6: extended field dump to locate the clobbered import FD read path
+					cemuLog_log(LogType::Force, "OE349o6: runaway regs r1={:08x} r3={:08x} r12={:08x} r16={:08x} r17={:08x} r28={:08x} r31={:08x}",
+						hCPU->gpr[1], hCPU->gpr[3], hCPU->gpr[12], hCPU->gpr[16], hCPU->gpr[17], hCPU->gpr[28], hCPU->gpr[31]);
+				}
+				hCPU->remainingCycles = 0;
+			}
+			else if (hCPU->remainingCycles > 0)
 			{
 				// try to enter recompiler immediately
 				PPCRecompiler_attemptEnterWithoutRecompile(hCPU, hCPU->instructionPointer);
-				// keep executing as long as there are cycles left
-				while ((--hCPU->remainingCycles) >= 0)
-					PPCInterpreterSlim_executeInstruction(hCPU);
+				// OE349p4b: the attempt may have ended with a runaway bctr routed through
+				// the unvisited leave trampoline, which already stored the bogus guest IP
+				// (e.g. 0xFFFFC6EC). Re-check before the interpreter fetches from it.
+				if (hCPU->instructionPointer >= PPC_REC_CODE_AREA_END)
+				{
+					static uint32 s_oe349p4bCount = 0;
+					if (s_oe349p4bCount < 12)
+					{
+						s_oe349p4bCount++;
+						cemuLog_log(LogType::Force, "OE349p4b: runaway after enter ip={:08x} lr={:08x} ctr={:08x} core={}",
+							hCPU->instructionPointer, hCPU->spr.LR, hCPU->spr.CTR, hCPU->spr.UPIR);
+						// OE349o6: extended field dump to locate the clobbered import FD read path
+						cemuLog_log(LogType::Force, "OE349o6: runaway-after-enter regs r1={:08x} r3={:08x} r12={:08x} r16={:08x} r17={:08x} r28={:08x} r31={:08x}",
+							hCPU->gpr[1], hCPU->gpr[3], hCPU->gpr[12], hCPU->gpr[16], hCPU->gpr[17], hCPU->gpr[28], hCPU->gpr[31]);
+					}
+					hCPU->remainingCycles = 0;
+				}
+				else
+					// keep executing as long as there are cycles left
+					while ((--hCPU->remainingCycles) >= 0)
+						PPCInterpreterSlim_executeInstruction(hCPU);
 			}
 
 			// reset reservation
@@ -1712,4 +2101,107 @@ namespace coreinit
 		__OSInitDefaultThreads();
 		__OSInitTerminatorThreads();
 	}
+}
+
+
+// OE349o27: dump all active guest threads (called from ProfDump)
+#include "Cafe/HW/Espresso/PPCState.h"
+#include "Cafe/HW/MMU/MMU.h"
+#include "Cafe/OS/libs/gx2/GX2_Event.h"
+
+namespace GX2
+{
+	extern std::atomic<uint32> g_o27_vsyncQueueAddr;
+	extern std::atomic<uint32> g_o27_flipQueueAddr;
+}
+
+void oe349o27_DumpThreadsAndCounters()
+{
+	namespace ci = coreinit;
+	cemuLog_log(LogType::Force, "OE349o27: sleepTicks={} sleepThread={} yield={}",
+		ci::g_o27_sleepTicksCalls.load(), ci::g_o27_sleepThreadCalls.load(), ci::g_o27_yieldCalls.load());
+	cemuLog_log(LogType::Force, "OE349o27: vsyncQueue={:08x} flipQueue={:08x}",
+		GX2::g_o27_vsyncQueueAddr.load(), GX2::g_o27_flipQueueAddr.load());
+	ci::OSThreadQueueInternal* q = (ci::OSThreadQueueInternal*)ci::g_activeThreadQueue.GetPtr();
+	if (!q)
+		return;
+	cemuLog_log(LogType::Force, "OE349o27: activeThreadQueue head={:08x} tail={:08x}",
+		q->head.GetBEValue(), q->tail.GetBEValue());
+	uint32 cur = q->head.GetBEValue();
+	uint32 prev = 0;
+	int n = 0;
+	while (cur != 0 && n < 40 && cur != prev)
+	{
+		n++;
+		OSThread_t* t = MEMPTR<OSThread_t>(cur).GetPtr();
+		if (!t)
+			break;
+		const char* nm = "?";
+		{
+			MEMPTR<const char> tn = t->threadName;
+			if (tn.GetBEValue() != 0 && tn.GetPtr())
+				nm = tn.GetPtr();
+		}
+		cemuLog_log(LogType::Force,
+			"o27thr t={:08x} st={} prio={}/{} type={} entry={:08x} name={} waitQ={:08x} wMutex={:08x}",
+			cur, static_cast<int>(t->state.value()), t->effectivePriority.value(), t->basePriority.value(),
+			static_cast<int>(t->type.value()), t->entrypoint.GetBEValue(), nm,
+			t->currentWaitQueue.GetBEValue(), t->waitingForMutex.GetBEValue());
+		// o27c: resolve mutex owner and wait queue contents
+		uint32 wq = t->currentWaitQueue.GetBEValue();
+		if (wq != 0)
+		{
+			coreinit::OSThreadQueueInternal* wqp = MEMPTR<coreinit::OSThreadQueueInternal>(wq).GetPtr();
+			if (wqp)
+				cemuLog_log(LogType::Force, "o27wq  t={:08x} waitQhead={:08x} waitQtail={:08x}", cur, wqp->head.GetBEValue(), wqp->tail.GetBEValue());
+		}
+		uint32 wm = t->waitingForMutex.GetBEValue();
+		if (wm != 0)
+		{
+			coreinit::OSMutex* mp = MEMPTR<coreinit::OSMutex>(wm).GetPtr();
+			if (mp)
+			{
+				uint32 ow = mp->owner.GetBEValue();
+				cemuLog_log(LogType::Force, "o27mx  t={:08x} mutex={:08x} owner={:08x} lockCnt={}", cur, wm, ow, mp->lockCount.value());
+				if (ow != 0)
+				{
+					OSThread_t* owT = MEMPTR<OSThread_t>(ow).GetPtr();
+					if (owT)
+						cemuLog_log(LogType::Force, "o27own owner t={:08x} st={} prio={} entry={:08x} name={}", ow, static_cast<int>(owT->state.value()), owT->basePriority.value(), owT->entrypoint.GetBEValue(), owT->threadName.GetBEValue() != 0 && owT->threadName.GetPtr() ? owT->threadName.GetPtr() : "?");
+				}
+			}
+		}
+		prev = cur;
+		cur = t->activeThreadChain.next.GetBEValue();
+	}
+	cemuLog_log(LogType::Force, "OE349o27: dumped {} threads", n);
+}
+
+
+// OE349o33: forced wake experiment for MH3G freeze diagnosis
+#include "Cafe/OS/libs/coreinit/coreinit_Scheduler.h"
+
+void oe349o33_ForceWakeCheck()
+{
+	static int o33round = 0;
+	o33round++;
+	if (o33round < 9) // start after ~90s
+		return;
+	if (o33round > 30)
+		return;
+	OSThread_t* mainT = MEMPTR<OSThread_t>(0x0e07f6c0u).GetPtr();
+	if (!mainT)
+		return;
+	if (static_cast<int>(mainT->state.value()) != 4) // not WAITING
+		return;
+	uint32 wq = mainT->currentWaitQueue.GetBEValue();
+	if (wq != 0x2d0dd080)
+		return;
+	cemuLog_log(LogType::Force, "OE349o33: FORCING WAKE of main thread 0e07f6c0 (round {})", o33round);
+	__OSLockScheduler();
+	coreinit::OSThreadQueueInternal* qp = MEMPTR<coreinit::OSThreadQueueInternal>(0x2d0dd080u).GetPtr();
+	if (qp)
+		qp->cancelWait(mainT);
+	__OSUnlockScheduler();
+	cemuLog_log(LogType::Force, "OE349o33: wake done, state now {}", static_cast<int>(mainT->state.value()));
 }

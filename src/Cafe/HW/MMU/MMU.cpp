@@ -112,7 +112,12 @@ void MMURange::mapMem()
 		}
 		if (s_mem1Fd >= 0)
 		{
-			void* r = mmap(memory_base + baseAddress, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, s_mem1Fd, 0);
+			// OE349o: the memfd models the 32MiB physical MEM1. The high alias view at
+			// 0xF4000000 maps physical offset 0 and the low alias at 0x0 does too
+			// (both unchanged); any other low-view range such as the 0x01000000 DynLoad
+			// area must map its own physical offset instead of aliasing MEM1's head.
+			uint32 mem1PhysOffset = (baseAddress >= 0xF4000000) ? (baseAddress - 0xF4000000) : baseAddress;
+			void* r = mmap(memory_base + baseAddress, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, s_mem1Fd, (off_t)mem1PhysOffset);
 			if (baseAddress == 0)
 			{
 				// OE349j: empty-list marker at the reader's first deref point (0x9ae0),
@@ -148,9 +153,12 @@ void MMURange::unmapMem()
 }
 
 MMURange mmuRange_LOW0					{ 0x00010000, 0x000F0000, MMU_MEM_AREA_ID::CODE_LOW0, "CODE_LOW0" }; // code cave (Cemuhook)
-MMURange mmuRange_TRAMPOLINE_AREA		{ 0x00E00000, 0x00200000, MMU_MEM_AREA_ID::CODE_TRAMPOLINE, "TRAMPOLINE_AREA" }; // code area for trampolines and imports
-MMURange mmuRange_CODECAVE				{ 0x01800000, 0x00400000, MMU_MEM_AREA_ID::CODE_CAVE, "CODECAVE" }; // code cave area (4MiB)
+MMURange mmuRange_MEM1_LOW1				{ 0x00100000, 0x00D00000, MMU_MEM_AREA_ID::MEM1, "MEM1_LOW1" }; // OE349o2: real-hw MEM1 body (13MiB); MH3G MT loader also allocates in this window (OSSched JIT fault guestVA=0x100000, stack reuse 0x02ad150c symbol-resolver)
+MMURange mmuRange_DYNLOAD_AREA			{ 0x01000000, 0x00800000, MMU_MEM_AREA_ID::MEM1, "DYNLOAD_AREA" }; // OE349o: real-hw MEM1 DynLoad area (8MiB); MH3G's own RPL loader targets module base 0x01000000 here - previously an unmapped gap and the root cause of the FD/symbol-data corruption crash family (fetch 0xFFFFC6EC / gap read 0x0100006C / stfs 0xD8847xxx)
+MMURange mmuRange_MEM1_LOW2				{ 0x01C00000, 0x00400000, MMU_MEM_AREA_ID::MEM1, "MEM1_LOW2" }; // OE349o21: MEM1 low-alias tail (4MiB); real-hw MEM1 low view is contiguous to 0x02000000 - MH3G reads an array at r8*4+mem[0x40] landing here (fault guestVA=0x1C00000)
 MMURange mmuRange_TEXT_AREA				{ 0x02000000, 0x0C000000, MMU_MEM_AREA_ID::CODE_MAIN, "TEXT_AREA" }; // module text sections go here (0x02000000 to 0x10000000, 224MiB)
+MMURange mmuRange_TRAMPOLINE_AREA			{ 0x03A00000, 0x00200000, MMU_MEM_AREA_ID::CODE_TRAMPOLINE, "TRAMPOLINE_AREA" }; // OE349o22: moved out of MEM1 low-alias (was 0x00E00000); stays in S26 bl window; maps AFTER TEXT_AREA
+MMURange mmuRange_CODECAVE				{ 0x03C00000, 0x00400000, MMU_MEM_AREA_ID::CODE_CAVE, "CODECAVE" }; // OE349o22: moved out of MEM1 low-alias (was 0x01800000); MH3G heap tables span the full MEM1 low view and were corrupted by cave icode
 MMURange mmuRange_CEMU_AREA				{ 0x0E000000, 0x01C00000, MMU_MEM_AREA_ID::CEMU_PRIVATE, "CEMU_AREA", MMURange::MFLAG::FLAG_MAP_EARLY }; // Cemu-only, 28MiB
 MMURange mmuRange_IOSU_AREA				{ 0x0FC00000, 0x00400000, MMU_MEM_AREA_ID::IOSU_PRIVATE, "IOSU_AREA", MMURange::MFLAG::FLAG_MAP_EARLY }; // Cemu-only, 4MiB
 MMURange mmuRange_MEM2					{ 0x10000000, 0x40000000, MMU_MEM_AREA_ID::MEM2_DATA, "MEM2" }; // main memory area (1GB)

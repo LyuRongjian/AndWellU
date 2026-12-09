@@ -66,3 +66,9 @@ namespace coreinit
 	void MapAlarmExports();
 	void InitializeAlarm();
 }
+
+namespace coreinit
+{
+	// OE349o55d-alarm: earliest pending guest alarm deadline in timebase ticks, ~0ull when none.
+	uint64 OSGetNextAlarmTick();
+}

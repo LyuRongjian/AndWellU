@@ -980,15 +980,38 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 			mov(TEMP_GPR1.WReg, offsetof(PPCRecompilerInstanceData_t, ppcRecompilerDirectJumpTable));
 			add(TEMP_GPR1.WReg, TEMP_GPR1.WReg, TEMP_GPR2.WReg, ShMod::LSL, 1);
 			ldr(TEMP_GPR1.XReg, AdrExt(PPC_REC_INSTANCE_REG, TEMP_GPR1.WReg, ExtMod::UXTW));
-			mov(LR.WReg, TEMP_GPR2.WReg);
-			br(TEMP_GPR1.XReg);
+			// OE349n: zero entry (block never reserved) -> unvisited leave trampoline
+			// (convention: LR = guest return address, already in TEMP_GPR2).
+			{
+				Label zeroEntry2;
+				cbz(TEMP_GPR1.XReg, zeroEntry2);
+				mov(LR.WReg, TEMP_GPR2.WReg);
+				br(TEMP_GPR1.XReg);
+				L(zeroEntry2);
+				mov(LR.WReg, TEMP_GPR2.WReg);
+				mov(TEMP_GPR1.XReg, (uint64)PPCRecompiler_leaveRecompilerCode_unvisited);
+				br(TEMP_GPR1.XReg);
+			}
 			L(validTarget);
 		}
 		mov(TEMP_GPR1.WReg, offsetof(PPCRecompilerInstanceData_t, ppcRecompilerDirectJumpTable));
 		add(TEMP_GPR1.WReg, TEMP_GPR1.WReg, branchDstReg, ShMod::LSL, 1);
 		ldr(TEMP_GPR1.XReg, AdrExt(PPC_REC_INSTANCE_REG, TEMP_GPR1.WReg, ExtMod::UXTW));
-		mov(LR.WReg, branchDstReg);
-		br(TEMP_GPR1.XReg);
+		// OE349n: zero entry = the 4MB jump-table block was never reserved (e.g. real RPL
+		// module code like MH3G's mh3g_cafe.rpl entered without a prior allocateRange).
+		// Route through the unvisited leave trampoline (convention: LR = guest target); it
+		// stores LR as the new guest IP and returns to C++, where the interpreter continues
+		// and PPCRecompiler_visitAddressNoBlock queues the address for compilation.
+		{
+			Label zeroEntry;
+			cbz(TEMP_GPR1.XReg, zeroEntry);
+			mov(LR.WReg, branchDstReg);
+			br(TEMP_GPR1.XReg);
+			L(zeroEntry);
+			mov(LR.WReg, branchDstReg);
+			mov(TEMP_GPR2.XReg, (uint64)PPCRecompiler_leaveRecompilerCode_unvisited);
+			br(TEMP_GPR2.XReg);
+		}
 		return true;
 	}
 	else if (imlInstruction->operation == IMLOperation::MACRO_BL)
@@ -1015,6 +1038,11 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 			L(profSkip);
 		}
 		uint64 lookupOffset = (uint64)offsetof(PPCRecompilerInstanceData_t, ppcRecompilerDirectJumpTable) + (uint64)newIP * 2ULL;
+		// OE349n: reserve the target's 4MB jump-table block at generation time. Real RPL module
+		// code (MH3G mh3g_cafe.rpl) may live outside every PPCRecompiler_allocateRange window;
+		// without this the runtime lookup would read a never-committed (PROT_NONE) page. Idempotent.
+		if (newIP < PPC_REC_CODE_AREA_END)
+			PPCRecompiler_reserveLookupTableBlock(newIP);
 		mov(TEMP_GPR1.XReg, lookupOffset);
 		ldr(TEMP_GPR1.XReg, AdrReg(PPC_REC_INSTANCE_REG, TEMP_GPR1.XReg));
 		mov(LR.WReg, newIP);
@@ -1040,6 +1068,9 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 			L(profSkip);
 		}
 		uint64 lookupOffset = (uint64)offsetof(PPCRecompilerInstanceData_t, ppcRecompilerDirectJumpTable) + (uint64)newIP * 2ULL;
+		// OE349n: reserve the target's 4MB jump-table block at generation time (idempotent).
+		if (newIP < PPC_REC_CODE_AREA_END)
+			PPCRecompiler_reserveLookupTableBlock(newIP);
 		mov(TEMP_GPR1.XReg, lookupOffset);
 		ldr(TEMP_GPR1.XReg, AdrReg(PPC_REC_INSTANCE_REG, TEMP_GPR1.XReg));
 		mov(LR.WReg, newIP);
@@ -1109,8 +1140,17 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 		mov(TEMP_GPR1.XReg, offsetof(PPCRecompilerInstanceData_t, ppcRecompilerDirectJumpTable));
 		add(TEMP_GPR1.XReg, TEMP_GPR1.XReg, LR.XReg, ShMod::LSL, 1);
 		ldr(TEMP_GPR1.XReg, AdrReg(PPC_REC_INSTANCE_REG, TEMP_GPR1.XReg));
+		// OE349n: zero entry (block never reserved) -> unvisited leave trampoline; LR already
+		// holds the guest IP, matching the trampoline convention.
+		{
+			Label zeroEntry3;
+			cbz(TEMP_GPR1.XReg, zeroEntry3);
+			br(TEMP_GPR1.XReg);
+			L(zeroEntry3);
+			mov(TEMP_GPR2.XReg, (uint64)PPCRecompiler_leaveRecompilerCode_unvisited);
+			br(TEMP_GPR2.XReg);
+		}
 		// branch to [ppcRecompilerDirectJumpTable + PPCInterpreter_t::instructionPointer * 2]
-		br(TEMP_GPR1.XReg);
 		return true;
 	}
 	else
@@ -1185,7 +1225,7 @@ bool AArch64GenContext_t::store(IMLInstruction* imlInstruction, bool indexed)
 	cemu_assert_debug(imlInstruction->op_storeLoad.registerData.GetRegFormat() == IMLRegFormat::I32);
 	if (s_oe349gDiagActive)
 		cemuLog_log(LogType::Force, "OE349g: STORE@{:#x} mem=x{} data=x{} imm={:#x} w={} idx={} idxReg=x{}", getSize(), imlInstruction->op_storeLoad.registerMem.GetRegID(), imlInstruction->op_storeLoad.registerData.GetRegID(), imlInstruction->op_storeLoad.immS32, (uint32)imlInstruction->op_storeLoad.copyWidth, (uint32)indexed, indexed ? imlInstruction->op_storeLoad.registerMem2.GetRegID() : 99);
-		cemuLog_log(LogType::Force, "OE349g: STOREfmt mem={:#x} data={:#x}", (uint32)imlInstruction->op_storeLoad.registerMem.GetRegFormat(), (uint32)imlInstruction->op_storeLoad.registerData.GetRegFormat());
+		// OE349p2: disabled - unconditional per-store compile log flooding (was outside s_oe349gDiagActive gate)
 	cemu_assert_debug(imlInstruction->op_storeLoad.registerMem.GetRegFormat() == IMLRegFormat::I32);
 	if (indexed)
 		cemu_assert_debug(imlInstruction->op_storeLoad.registerMem2.GetRegFormat() == IMLRegFormat::I32);

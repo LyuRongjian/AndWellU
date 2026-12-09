@@ -2,6 +2,7 @@
 #include "PPCInterpreterHelper.h"
 #include "Cafe/HW/Espresso/Debugger/Debugger.h"
 #include "Cafe/HW/Espresso/Debugger/GDBStub.h"
+#include "Cafe/OS/common/OSCommon.h" // OE349o3: osLib_getHleName for trampoline name resolution
 
 class PPCItpCafeOSUsermode
 {
@@ -11,6 +12,14 @@ public:
 
 	inline static uint32 memory_readCodeU32(PPCInterpreter_t* hCPU, uint32 address)
 	{
+		// OE349p: evidence probe for fetches outside the JIT code area (guard lives in PPCScheduler.cpp)
+		if (address >= 0x10000000)
+		{
+			cemuLog_log(LogType::Force, "OE349p: bad fetch addr={:08x} ip={:08x} lr={:08x} ctr={:08x} r12={:08x} core={}",
+				address, hCPU->instructionPointer, hCPU->spr.LR, hCPU->spr.CTR, hCPU->gpr[12], hCPU->spr.UPIR);
+			// OE349o3: resolve trampoline indices seen in crash registers to HLE names
+			cemuLog_log(LogType::Force, "OE349o3: HLE54={} HLE55={} HLE65={}", osLib_getHleName(54), osLib_getHleName(55), osLib_getHleName(65));
+		}
 		return _swapEndianU32(*(uint32*)(memory_base + address));
 	}
 
@@ -31,6 +40,20 @@ public:
 
 	inline static void ppcMem_writeDataU32(PPCInterpreter_t* hCPU, uint32 address, uint32 v)
 	{
+		// OE349p3: one-shot watch on the module-base field that later reads as 0x01000000
+		static sint32 s_oe349p3Count = 0;
+		if (s_oe349p3Count < 5 && address == 0x1033B6D0)
+		{
+			s_oe349p3Count++;
+			cemuLog_log(LogType::Force, "OE349p3: watch write [{:08x}]={:08x} ip={:08x} lr={:08x} ctr={:08x} r3={:08x} r4={:08x} r5={:08x} sp={:08x} core={}",
+				address, v, hCPU->instructionPointer, hCPU->spr.LR, hCPU->spr.CTR,
+				hCPU->gpr[3], hCPU->gpr[4], hCPU->gpr[5], hCPU->gpr[1], hCPU->spr.UPIR);
+			for (int i = 0; i < 20; i++)
+			{
+				uint32 w = _swapEndianU32(*(uint32*)(memory_getPointerFromVirtualOffset(hCPU->gpr[1] + i * 4)));
+				cemuLog_log(LogType::Force, "OE349p3: stack[+{:02d}]={:08x}", i * 4, w);
+			}
+		}
 		*(uint32*)(memory_getPointerFromVirtualOffset(address)) = CPU_swapEndianU32(v);
 	}
 
@@ -46,6 +69,20 @@ public:
 	
 	inline static double ppcMem_readDataDouble(PPCInterpreter_t* hCPU, uint32 address)
 	{
+		// OE349p5: one-shot evidence dump for double reads from the unmapped 0x01000000 gap,
+		// including the module-base control block around 0x1033B6D0.
+		static bool s_oe349p5Dumped = false;
+		if (!s_oe349p5Dumped && address >= 0x01000000 && address < 0x01800000)
+		{
+			s_oe349p5Dumped = true;
+			cemuLog_log(LogType::Force, "OE349p5: GAP double read addr={:08x} ip={:08x} lr={:08x} r3={:08x} r4={:08x} r31={:08x} sp={:08x} core={}",
+				address, hCPU->instructionPointer, hCPU->spr.LR, hCPU->gpr[3], hCPU->gpr[4], hCPU->gpr[31], hCPU->gpr[1], hCPU->spr.UPIR);
+			for (int i = 0; i < 32; i++)
+			{
+				uint32 w = _swapEndianU32(*(uint32*)(memory_getPointerFromVirtualOffset(0x1033B69C + i * 4)));
+				cemuLog_log(LogType::Force, "OE349p5: ctrl[+{:02d}]={:08x}", i * 4, w);
+			}
+		}
 		uint32 v[2];
 		v[1] = *(uint32*)(memory_getPointerFromVirtualOffset(address));
 		v[0] = *(uint32*)(memory_getPointerFromVirtualOffset(address) + 4);
@@ -69,6 +106,20 @@ public:
 
 	inline static uint32 ppcMem_readDataU32(PPCInterpreter_t* hCPU, uint32 address)
 	{
+		// OE349p2: one-shot evidence dump for reads from the unmapped 0x01000000-0x01800000 gap
+		static bool s_oe349p2Dumped = false;
+		if (!s_oe349p2Dumped && address >= 0x01000000 && address < 0x01800000)
+		{
+			s_oe349p2Dumped = true;
+			cemuLog_log(LogType::Force, "OE349p2: GAP read addr={:08x} ip={:08x} lr={:08x} ctr={:08x} r3={:08x} r4={:08x} r5={:08x} r31={:08x} sp={:08x} core={}",
+				address, hCPU->instructionPointer, hCPU->spr.LR, hCPU->spr.CTR,
+				hCPU->gpr[3], hCPU->gpr[4], hCPU->gpr[5], hCPU->gpr[31], hCPU->gpr[1], hCPU->spr.UPIR);
+			for (int i = 0; i < 24; i++)
+			{
+				uint32 w = _swapEndianU32(*(uint32*)(memory_getPointerFromVirtualOffset(hCPU->gpr[1] + i * 4)));
+				cemuLog_log(LogType::Force, "OE349p2: stack[+{:02d}]={:08x}", i * 4, w);
+			}
+		}
 		uint32 v = *(uint32*)(memory_getPointerFromVirtualOffset(address));
 		return CPU_swapEndianU32(v);
 	}
@@ -453,6 +504,21 @@ public:
 		switch ((opcode >> 26))
 		{
 		case 0:
+			// OE349o9: all-zero words are NOP by design, but a thread landing in the
+			// blank zone beyond MH3G RPX text (0x02FCAC80..0x0E000000) is a runaway flow.
+			// Log the linking registers once and end the quantum instead of grinding
+			// through 45000 NOPs per slice (0x2BF20 quantum step seen in OE335 fails).
+			if (hCPU->instructionPointer >= 0x02FB41CC) // OE349o10: true zero-tail start (decompressed text end)
+			{
+				static uint32 s_oe349o9Count = 0;
+				if (s_oe349o9Count < 24)
+				{
+					s_oe349o9Count++;
+					cemuLog_log(LogType::Force, "OE349o9: ZERO-NOP blank-zone ip={:08x} lr={:08x} ctr={:08x} r12={:08x} r3={:08x} r17={:08x} r29={:08x} core={}",
+						hCPU->instructionPointer, hCPU->spr.LR, hCPU->spr.CTR, hCPU->gpr[12], hCPU->gpr[3], hCPU->gpr[17], hCPU->gpr[29], hCPU->spr.UPIR);
+				}
+				hCPU->remainingCycles = 0;
+			}
 			debug_printf("ZERO[NOP] | 0x%08X\n", (unsigned int)hCPU->instructionPointer);
 	#ifdef CEMU_DEBUG_ASSERT		
 			assert_dbg();

@@ -62,8 +62,41 @@ namespace coreinit
 		PPCCoreCallback(_osDynLoadFuncFree, _mem);
 	}
 
+	// OE349o48d: guest-thread level load lock. Two RPL load chains ran concurrently
+	// (erreula chain still inside its UpdateDependencies/Link when gfc worker called
+	// Acquire('swkbd.rpl'), depth=2) and RPL loader globals are unprotected -> UAF
+	// crash (PC=libc+0x86c90 twice, x0=x1/x8=freed-memory pointer, x7=0x7f fill).
+	// Owner is the guest thread (hCPU) VA so fibers sharing a host thread are
+	// distinguished; same-guest-thread re-entry is allowed.
+	static std::atomic<uint32> s_o48dLoadOwner{ 0 };
+	static void o48dRplLoadLock()
+	{
+		auto* hCPU = PPCInterpreter_getCurrentInstance();
+		if (!hCPU)
+			return; // non-guest context (early boot), nothing to serialize
+		uint32 self = memory_getVirtualOffsetFromPointer(hCPU);
+		uint32 expected = 0;
+		while (!s_o48dLoadOwner.compare_exchange_weak(expected, self))
+		{
+			if (expected == self)
+				return; // re-entry by the same guest thread is legal
+			expected = 0; // spin: owner runs on another host thread
+		}
+	}
+	static void o48dRplLoadUnlock()
+	{
+		auto* hCPU = PPCInterpreter_getCurrentInstance();
+		if (!hCPU)
+			return;
+		uint32 self = memory_getVirtualOffsetFromPointer(hCPU);
+		s_o48dLoadOwner.compare_exchange_strong(self, 0);
+	}
+
 	uint32 OSDynLoad_AcquireInternal(const char* libName, uint32be* moduleHandleOut, bool checkOnly)
 	{
+		static std::atomic<uint32> s_o48b_depth{ 0 };
+		uint32 o48bD = s_o48b_depth.fetch_add(1) + 1;
+		cemuLog_log(LogType::Force, "OE349o48b: Acquire enter '{}' checkOnly={} depth={}", libName ? libName : "(null)", checkOnly ? 1 : 0, o48bD);
 		// truncate path
 		sint32 fileNameStartIndex = 0;
 		sint32 tempLen = (sint32)strlen(libName);
@@ -88,28 +121,48 @@ namespace coreinit
 			}
 		}
 		// search for loaded modules with matching name
+		// OE349o48d: check+load under the guest-thread load lock
+		o48dRplLoadLock();
 		uint32 rplHandle = RPLLoader_GetHandleByModuleName(libName);
 		if (rplHandle == RPL_INVALID_HANDLE && !RPLLoader_HasDependency(libName))
 		{
 			if (checkOnly)
 			{
 				*moduleHandleOut = 0;
+				o48dRplLoadUnlock();
 				return 0;
 			}
+			cemuLog_log(LogType::Force, "OE349o48b: chain start '{}' dep->upd->link->entry (depth={})", libName, o48bD);
 			RPLLoader_AddDependency(libName);
+			cemuLog_log(LogType::Force, "OE349o48b: chain AddDependency done '{}'", libName);
 			RPLLoader_UpdateDependencies();
+			cemuLog_log(LogType::Force, "OE349o48b: chain UpdateDependencies done '{}'", libName);
 			RPLLoader_Link();
+			cemuLog_log(LogType::Force, "OE349o48b: chain Link done '{}'", libName);
 			RPLLoader_CallEntrypoints();
+			cemuLog_log(LogType::Force, "OE349o48b: chain CallEntrypoints done '{}'", libName);
 			rplHandle = RPLLoader_GetHandleByModuleName(libName);
 		}
+		o48dRplLoadUnlock(); // OE349o48d: load chain complete
 		if (rplHandle == RPL_INVALID_HANDLE)
 			*moduleHandleOut = 0;
 		else
 			*moduleHandleOut = rplHandle;
 		if (rplHandle == RPL_INVALID_HANDLE)
 		{
+			static std::atomic<uint32> s_o39_failCnt{ 0 };
+			uint32 fc = s_o39_failCnt.fetch_add(1) + 1;
+			if ((fc % 100) == 1)
+				cemuLog_log(LogType::Force, "OE349o39: DynLoad_Acquire FAILED '{}' (count={})", libName, fc);
 			cemuLog_logDebug(LogType::Force, "OSDynLoad_Acquire() failed to load module '{}'", libName);
+			s_o48b_depth.fetch_sub(1);
 			return 0xFFFCFFE9; // module not found
+		}
+		{
+			static std::atomic<uint32> s_o39_okCnt{ 0 };
+			uint32 oc = s_o39_okCnt.fetch_add(1) + 1;
+			if ((oc % 200) == 1)
+				cemuLog_log(LogType::Force, "OE349o39: DynLoad_Acquire ok '{}' (count={})", libName, oc);
 		}
 
 		for (const auto& cb : notifyCallbacks) 
@@ -139,6 +192,7 @@ namespace coreinit
 			OSDynLoad_AllocatorFree(notifyData);
 
 		}
+		s_o48b_depth.fetch_sub(1);
 		return 0;
 	}
 

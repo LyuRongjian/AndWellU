@@ -1,5 +1,10 @@
 #include "H264DecInternal.h"
 #include "util/highresolutiontimer/HighResolutionTimer.h"
+#include <thread>
+#include <cstdlib>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 extern "C"
 {
@@ -79,7 +84,34 @@ namespace H264
 			m_codecCtx->pv_fxns = (void*)&ih264d_api_function;
 			m_codecCtx->u4_size = sizeof(iv_obj_t);
 
-			SetDecoderCoreCount(1);
+			/* OE349o54: Wii U movies are commonly 1080p (MH3G uses 1920x1088 in movie/*.mp4).
+			   libopenh264 with a single host core cannot sustain 30fps on mobile ARM SoCs
+			   (measured on Unisoc: 195-245 frames per 10s window = ~20-24fps, with dips to 3-8fps),
+			   which is exactly the cutscene judder the game shows. libopenh264 does intra-frame
+			   (MB-row) parallel decoding for 1..4 cores. Valid range is clamped to 1..4.
+			   Runtime override for A/B testing: adb shell setprop debug.wellyou.h264cores N */
+			uint32 coreCount = std::thread::hardware_concurrency();
+			if (coreCount >= 8)
+				coreCount = 4;
+			else if (coreCount >= 4)
+				coreCount = 3;
+			else if (coreCount > 1)
+				coreCount = 2;
+			else
+				coreCount = 1;
+#ifdef __ANDROID__
+			{
+				char propVal[92]{};
+				if (__system_property_get("debug.wellyou.h264cores", propVal) > 0)
+				{
+					const int v = atoi(propVal);
+					if (v >= 1 && v <= 4)
+						coreCount = (uint32)v;
+				}
+			}
+#endif
+			SetDecoderCoreCount(coreCount);
+			cemuLog_log(LogType::H264, "H264: using {} decoder core(s)", coreCount);
 
 			m_isBufferedMode = isBufferedMode;
 
