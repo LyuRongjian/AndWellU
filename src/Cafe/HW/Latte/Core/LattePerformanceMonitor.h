@@ -199,6 +199,10 @@ typedef struct
 	uint32 wyRingPendHi{};
 	uint32 wyRingFill{}; // OE349o67
 	uint32 wyRingWrap{}; // OE349o67d: gen++ wrap events (slot reuse)
+	uint32 wyRingHop{}; // OE349fix: ring lap restarted while staying inside the free prefix
+	uint32 wyRingDecline{}; // OE349fix: no in-flight-safe ring slot -> legacy staging upload
+	uint32 wyBchInflight{}; // OE349fix2-diag: cache pages written again while an older frame may read them
+	uint32 wyBchSame{}; // OE349fix2-diag: cache pages written twice inside the same frame
 	// OE349o65 bufferCache upload site histogram (7 real sites, 8 slots)
 	uint32 wyUpSite[8]{};
 	uint32 wyUpBreak[8]{};

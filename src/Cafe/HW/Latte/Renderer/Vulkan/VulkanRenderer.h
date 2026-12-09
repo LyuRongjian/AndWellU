@@ -682,6 +682,18 @@ private:
 	uint32 m_wyRingPageCount = 0;
 	VkDeviceSize m_wyRingCur = 0;
 	uint32 m_wyRingGen = 0;
+	// OE349fix: ring cursor at the start of every frame, so a CPU memcpy into the ring can skip
+	// the byte range that draws submitted up to m_wyInflightDepth frames ago may still read.
+	uint32 m_wyRingFrameBase[16] = {};
+	uint64 m_wyRingFrameNo = 0;
+	uint32 m_wyInflightDepth = 1;
+	uint32 m_wyRingFrameLap[16] = {};
+	uint32 m_wyRingLapLimit = 0; // OE349fix: bytes of the current lap that may be written
+	// OE349fix2-diag: last frame whose CPU write landed in each host-visible cache page, so the
+	// in-place memcpy fast path can report writes into bytes an unfinished frame may still read.
+	uint16* m_bchPageFrame = nullptr;
+	uint32 m_bchPageCount = 0;
+	void bchTrackWrite(uint32 off, uint32 size);
 	bool m_wyRingActive = false;
 	uint32 m_wyRingCacheSize = 0; // OE349o66b: cache extent, for flush range checks
 	bool m_wyRingAlias = false; // OE349o68: ring == 1:1 host-visible alias of the cache (no cursor, no fill/spill)
@@ -709,6 +721,8 @@ private:
 	uint32 m_wyRingFillCur = 0;
 	void wyRingInit(sint32 bufferSize);
 	void wyRingShutdown();
+	bool wyRingReserve(uint64 aligned, uint32& outOff); // OE349fix in-flight aware cursor advance
+	uint32 wyRingInflightBegin() const;                 // OE349fix first byte of the live range
 	bool wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff);
 	void wyRingSpillIfNeeded(uint32 cacheOff, uint32 size);
 	void wyRingMarkFresh(uint32 cacheOff, uint32 size);

@@ -3340,10 +3340,17 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 				if (l_v >= 1 && l_v <= 8)
 					l_inflight = (uint64)l_v;
 			}
+			m_wyInflightDepth = (uint32)l_inflight; // OE349fix: ring allocator needs the real depth
 			const uint64 l_back = (l_inflight < s_wyFrameSeq) ? l_inflight : s_wyFrameSeq;
 			WaitCommandBufferFinished(s_wyFrameCmdIds[(s_wyFrameSeq - l_back) & 15]);
 		}
+		// OE349fix: a new frame starts recording right after this point. Snapshot where its ring
+		// uploads will begin and which lap they belong to, so wyRingReserve() can tell which byte
+		// range is still referenced by frames the GPU has not finished.
 		s_wyFrameSeq++;
+		m_wyRingFrameNo++;
+		m_wyRingFrameBase[m_wyRingFrameNo & 15] = (uint32)m_wyRingCur;
+		m_wyRingFrameLap[m_wyRingFrameNo & 15] = m_wyRingGen;
 		m_commandBufferIDOfPrevFrame = currentFrameCmdBufferID;
 	}
 
@@ -4449,6 +4456,8 @@ void VulkanRenderer::bufferCache_init(const sint32 bufferSize)
 			{
 				m_bchPtr = (uint8*)mapped;
 				m_bchSize = (uint32)bufferSize;
+				m_bchPageCount = (uint32)(bufferSize / kWyRingPageSize); // OE349fix2-diag
+				m_bchPageFrame = new uint16[m_bchPageCount]{};
 				cemuLog_log(LogType::Force, "OE349o68b: host-visible bufferCache ON (%u MB, no upload copies, no ring)", (uint32)(bufferSize / (1024 * 1024)));
 			}
 		}
@@ -4491,6 +4500,9 @@ void VulkanRenderer::wyRingInit(sint32 bufferSize)
 	m_wyRingAlias = l_alias; // OE349o68
 	m_wyRingCacheSize = (uint32)bufferSize; // OE349o66b
 	m_wyRingPageCount = (uint32)(((uint64)bufferSize) / kWyRingPageSize);
+	m_wyRingLapLimit = 0; // OE349fix: first reserve() establishes the lap limit
+	m_wyRingCur = 0;
+	m_wyRingFrameNo = 0;
 	m_wyRingPages = new WyRingPage[m_wyRingPageCount]{};
 	m_wyRingActive = true;
 	{ extern uint32_t g_wyRingOn; g_wyRingOn = 1; }
@@ -4543,6 +4555,89 @@ void VulkanRenderer::wyRingFlushIfPossible()
 	if (m_state.activeRenderpassFBO != nullptr)
 		return;
 	wyRingFlushPending();
+}
+
+// OE349fix2-diag: bookkeeping for the host-visible buffer cache fast path. m_bchPtr is the exact
+// buffer every in-flight draw binds, so a plain memcpy here replaces bytes a frame that has been
+// submitted but not finished may still read: the draw is not dropped, it just consumes the wrong
+// vertices/matrices for that frame. Page granularity matches the cache page size.
+void VulkanRenderer::bchTrackWrite(uint32 off, uint32 size)
+{
+	if (m_bchPageFrame == nullptr || size == 0)
+		return;
+	const uint32 l_first = off / kWyRingPageSize;
+	const uint32 l_last = (off + size + kWyRingPageSize - 1) / kWyRingPageSize;
+	if (l_last > m_bchPageCount)
+		return;
+	const uint16 l_now = (uint16)m_wyRingFrameNo;
+	const uint16 l_window = (uint16)(m_wyInflightDepth + 1);
+	for (uint32 i = l_first; i < l_last; ++i)
+	{
+		const uint16 l_prev = m_bchPageFrame[i];
+		if (l_prev == l_now)
+			performanceMonitor.wyBchSame++;
+		else if (l_prev != 0 && (uint16)(l_now - l_prev) <= l_window)
+			performanceMonitor.wyBchInflight++;
+		m_bchPageFrame[i] = l_now;
+	}
+}
+
+// OE349fix: first byte of the ring range that may still be referenced by in-flight draws.
+// Present() waits for the command buffer of frame (F-1-depth) at the end of frame F-1, so while the
+// CPU records frame F every frame <= F-1-depth is finished on the GPU. The frames that may still
+// read ring bytes are therefore F-depth .. F-1, i.e. everything written since the cursor stood at
+// base(F-depth). UINT32_MAX means "the live range reaches into an older lap and the current lap
+// head is live too" -> no byte may be reused yet.
+uint32 VulkanRenderer::wyRingInflightBegin() const
+{
+	if (m_wyInflightDepth == 0)
+		return 0;
+	if (m_wyRingFrameNo < m_wyInflightDepth)
+		return 0; // ramp-up: every upload so far can still be in flight
+	const uint32 l_idx = (uint32)((m_wyRingFrameNo - m_wyInflightDepth) & 15);
+	if (m_wyRingFrameLap[l_idx] != m_wyRingGen)
+		return UINT32_MAX;
+	return m_wyRingFrameBase[l_idx];
+}
+
+// OE349fix: hand out `aligned` ring bytes for a CPU memcpy without ever overwriting a byte that a
+// submitted-but-unfinished frame may still read. The old code only looked at the end of the ring
+// and reset the cursor to 0 there, so with debug.wellyou.inflight > 1 a memcpy could replace bytes
+// that draws recorded up to `inflight` frames earlier had not consumed: the draw count stays
+// correct, the vertex/uniform data is simply wrong for that one frame. A lap only restarts when
+// the free prefix of the previous lap is known, otherwise the caller falls back to the staging
+// allocator, which is copy-based and therefore queue-ordered.
+bool VulkanRenderer::wyRingReserve(uint64 aligned, uint32& outOff)
+{
+	if (!m_wyRingActive || m_wyRingPtr == nullptr || aligned == 0 || aligned > kWyRingSize)
+		return false;
+	const uint32 l_need = (uint32)aligned;
+	uint32 l_cur = (uint32)m_wyRingCur;
+	if (l_cur + l_need > m_wyRingLapLimit)
+	{
+		const uint32 l_live = wyRingInflightBegin();
+		if (l_live == UINT32_MAX || l_live < l_need)
+		{
+			performanceMonitor.wyRingDecline++;
+			return false; // nothing provably free this lap: use the staging allocator
+		}
+		if (m_state.activeRenderpassFBO != nullptr)
+			return false; // a lap restart must flush ring->mirror copies, impossible inside a pass
+		wyRingFlushPending(); // never wrap over data the mirror does not have
+		l_cur = 0;
+		m_wyRingGen++;
+		m_wyRingLapLimit = l_live;
+		performanceMonitor.wyRingWrap++;
+		performanceMonitor.wyRingHop++;
+		if (l_need > l_live)
+		{
+			performanceMonitor.wyRingDecline++;
+			return false;
+		}
+	}
+	outOff = l_cur;
+	m_wyRingCur = (uint64)l_cur + l_need;
+	return true;
 }
 
 // A bind can use a ring slot only if the entire range lies inside ONE upload of the current
@@ -4699,11 +4794,15 @@ void VulkanRenderer::wyRingFillUniform(uint32 cacheOff, uint32 size)
 	wyRingSpillIfNeeded(cacheOff, size); // authoritative bytes into the mirror (may end the pass)
 	draw_endRenderPass(); // guarded no-op when no pass is open
 	barrier_sequentializeTransfer(); // order the fill read after any spill write to the mirror
-	if (m_wyRingCur + l_aligned > kWyRingSize)
+	if (m_wyRingCur + l_aligned > m_wyRingLapLimit)
 	{
+		const uint32 l_liveF = wyRingInflightBegin(); // OE349fix: shared cursor, keep the lap limit honest
+		if (l_liveF == UINT32_MAX || l_liveF < l_aligned || m_state.activeRenderpassFBO != nullptr)
+			return;
 		wyRingFlushPending(); // OE349o66b: never wrap over data the mirror does not have
 		m_wyRingCur = 0;
 		m_wyRingGen++; // ring slots of older gens become invalid; fill snapshots die with their gen
+		m_wyRingLapLimit = l_liveF; // OE349fix
 		performanceMonitor.wyRingWrap++; // OE349o67d
 	}
 	const uint32 l_ringOff = (uint32)m_wyRingCur;
@@ -4807,6 +4906,7 @@ void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 buffe
 
 	if (m_bchost && m_bchPtr != nullptr && size > 0 && (uint64)bufferOffset + (uint64)size <= m_bchSize) // OE349o68b
 	{
+		bchTrackWrite(bufferOffset, (uint32)size); // OE349fix2-diag
 		memcpy(m_bchPtr + bufferOffset, buffer, (size_t)size);
 		performanceMonitor.wyRingUp++;
 		return; // CPU write only -> no copy command, no barrier, no pass break
@@ -4835,18 +4935,11 @@ void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 buffe
 		wyRingFlushIfPossible(); // OE349o66b: never let the mirror lag past one open pass
 		const uint64 l_aligned64 = ((uint64)size + 255ull) & ~255ull;
 		const bool l_passOpen = (m_state.activeRenderpassFBO != nullptr);
-		if (l_aligned64 <= kWyRingSize && (m_wyRingCur + l_aligned64 <= kWyRingSize || !l_passOpen))
+		uint32 l_ringOffFix = 0;
+		if (l_aligned64 <= kWyRingSize && wyRingReserve(l_aligned64, l_ringOffFix))
 		{
-			if (m_wyRingCur + l_aligned64 > kWyRingSize)
-			{
-				wyRingFlushPending(); // OE349o66b: never wrap over data the mirror does not have
-				m_wyRingCur = 0;
-				m_wyRingGen++; // OE349o67d NOTE: in-flight draws bound to old-gen slots read reused bytes; kept safe by the enlarged ring, see kWyRingSize
-				performanceMonitor.wyRingWrap++;
-			}
-			const uint32 l_ringOff = (uint32)m_wyRingCur;
+			const uint32 l_ringOff = l_ringOffFix;
 			memcpy(m_wyRingPtr + l_ringOff, buffer, (size_t)size);
-			m_wyRingCur += l_aligned64;
 			l_ringWrote = true; // OE349o67
 			performanceMonitor.wyRingUp++;
 			const uint32 l_first = bufferOffset / kWyRingPageSize;
@@ -4924,6 +5017,7 @@ void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32
 	if (m_bchost && m_bchPtr != nullptr && size > 0
 		&& (uint64)srcOffset + (uint64)size <= m_bchSize && (uint64)dstOffset + (uint64)size <= m_bchSize) // OE349o68b
 	{
+		bchTrackWrite(dstOffset, size); // OE349fix2-diag
 		memmove(m_bchPtr + dstOffset, m_bchPtr + srcOffset, (size_t)size);
 		performanceMonitor.wyRingUp++;
 		return;
