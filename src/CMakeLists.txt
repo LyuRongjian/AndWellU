@@ -78,7 +78,7 @@ if(ANDROID)
 
 	cemu_use_precompiled_header(CemuBin)
 
-	add_subdirectory(android/app/src/main/cpp)
+	add_subdirectory(../app/src/main/cpp "${CMAKE_BINARY_DIR}/app-cpp")
 else()
 add_executable(CemuBin
 	main.cpp

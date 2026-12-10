@@ -243,7 +243,7 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
 			cemu_assert_debug(physMipAddr != MPTR_NULL);
 		}
 		// check for changes
-		// WellYou: skip RAM reload when content was populated via relation-sync from a GPU-written same-phys counterpart (RAM is stale by design, e.g. Isaac GPU-composed atlas)
+		// AndWellU: skip RAM reload when content was populated via relation-sync from a GPU-written same-phys counterpart (RAM is stale by design, e.g. Isaac GPU-composed atlas)
 		if ((LatteTC_HasTextureChanged(textureView->baseTexture) && !textureView->baseTexture->wyDynSynced) || swizzleChanged)
 		{
 			debug_printf("Reload texture 0x%08x res %dx%d memRange %08x-%08x SwizzleChange: %s\n", textureView->baseTexture->physAddress, textureView->baseTexture->width, textureView->baseTexture->height, textureView->baseTexture->texDataPtrLow, textureView->baseTexture->texDataPtrHigh, swizzleChanged ? "yes" : "no");

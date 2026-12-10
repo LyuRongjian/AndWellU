@@ -1520,7 +1520,7 @@ void VulkanRenderer::draw_setRenderPass()
 	}
 
 	m_state.activeRenderpassFBO = fboVk;
-	// WellYou fix: vkCmdClearDepthStencilImage issued between renderpasses is not reliably
+	// AndWellU fix: vkCmdClearDepthStencilImage issued between renderpasses is not reliably
 	// observed by the next renderpass on Adreno 650 (tiled depth). If the depth texture that
 	// was just bound has a pending GX2 clear, re-issue it as an in-pass attachment clear,
 	// which every driver orders strictly before the draws of this pass.
@@ -1764,7 +1764,7 @@ void VulkanRenderer::draw_beginSequence()
 	}
 }
 
-// ---- WellYou diagnostic: read-only draw-state logger -----------------------------------------------
+// ---- AndWellU diagnostic: read-only draw-state logger -----------------------------------------------
 // Everything in this section only *reads* GX2 registers, emulated memory and already-bound
 // renderer objects, then writes to the log. It never modifies pipeline state, bindings, caches,
 // command buffers, GPU synchronization or any game-visible behaviour.
@@ -2017,7 +2017,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 			else
 				cemu_assert(false);
 			vkCmdBindIndexBuffer(m_state.currentCommandBuffer, indexReservation->vkBuffer, indexBufferOffset, vkType);
-			// WellYou: shadow-record for buffer_wyRebindIfOrphaned() (mid-draw submit repair)
+			// AndWellU: shadow-record for buffer_wyRebindIfOrphaned() (mid-draw submit repair)
 			m_state.wyIndexBoundBuffer = indexReservation->vkBuffer;
 			m_state.wyIndexBoundOffset = indexBufferOffset;
 			m_state.wyIndexBoundBufferIndex = indexBufferIndex;
@@ -2172,7 +2172,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 2, 1, &geometryDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsetsG, dynamicOffsetsG);
 	}
 	// draw
-	buffer_wyRebindIfOrphaned(); // WellYou: repair vertex/index binds orphaned by a mid-draw submit
+	buffer_wyRebindIfOrphaned(); // AndWellU: repair vertex/index binds orphaned by a mid-draw submit
 
 	if (hostIndexType != INDEX_TYPE::NONE)
 		vkCmdDrawIndexed(m_state.currentCommandBuffer, hostIndexCount, instanceCount, 0, baseVertex, baseInstance);
@@ -2290,7 +2290,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 			else
 				cemu_assert(false);
 			vkCmdBindIndexBuffer(m_state.currentCommandBuffer, indexReservation->vkBuffer, indexBufferOffset, vkType);
-			// WellYou: shadow-record for buffer_wyRebindIfOrphaned() (mid-draw submit repair)
+			// AndWellU: shadow-record for buffer_wyRebindIfOrphaned() (mid-draw submit repair)
 			m_state.wyIndexBoundBuffer = indexReservation->vkBuffer;
 			m_state.wyIndexBoundOffset = indexBufferOffset;
 			m_state.wyIndexBoundBufferIndex = indexBufferIndex;
@@ -2463,7 +2463,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	}
 
 	// draw
-	buffer_wyRebindIfOrphaned(); // WellYou: repair vertex/index binds orphaned by a mid-draw submit
+	buffer_wyRebindIfOrphaned(); // AndWellU: repair vertex/index binds orphaned by a mid-draw submit
 	if (hostIndexType != INDEX_TYPE::NONE)
 		vkCmdDrawIndexed(m_state.currentCommandBuffer, hostIndexCount, instanceCount, 0, baseVertex, baseInstance);
 	else

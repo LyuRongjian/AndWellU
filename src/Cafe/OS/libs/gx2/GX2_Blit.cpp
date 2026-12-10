@@ -133,7 +133,7 @@ namespace GX2
 			depthFirstSlice = depthBuffer->viewFirstSlice;
 			depthNumSlices = depthBuffer->viewNumSlices;
 		}
-		// WellYou diagnostic (read-only): rate limited log of every HLE clear operation
+		// AndWellU diagnostic (read-only): rate limited log of every HLE clear operation
 		{
 			static std::atomic<uint32> s_clearLogCount{0};
 			uint32 clearIndex = s_clearLogCount.fetch_add(1);

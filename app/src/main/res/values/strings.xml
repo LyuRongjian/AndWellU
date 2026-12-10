@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name" translatable="false">AndWellU</string>
+    <string name="upstream_authors" translatable="false">Exzap, Petergov</string>
+    <string name="source_code_url" translatable="false">https://github.com/LyuRongjian/AndWellU</string>
+    <string name="license_name" translatable="false">Mozilla Public License 2.0</string>
+    <string name="license_url" translatable="false">https://www.mozilla.org/MPL/2.0/</string>
+    <string name="cemu_online_guide" translatable="false">https://cemu.info/online-guide</string>
+</resources>

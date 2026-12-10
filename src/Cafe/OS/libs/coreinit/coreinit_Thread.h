@@ -630,7 +630,7 @@ namespace coreinit
 	bool OSTryLockActiveThreadList(std::span<OSThread_t*>& threadList);
 	void OSUnlockActiveThreadList();
 
-	// diagnostic guest PC sampler (WellYou Android)
+	// diagnostic guest PC sampler (AndWellU Android)
 
 	// internal
 	void __OSAddReadyThreadToRunQueue(OSThread_t* thread);

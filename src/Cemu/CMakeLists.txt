@@ -48,6 +48,9 @@ target_include_directories(CemuComponents PUBLIC "../")
 target_link_libraries(CemuComponents PRIVATE
 	CemuCommon
   CemuGui
+  CURL::libcurl
+  OpenSSL::SSL
+  OpenSSL::Crypto
 )
 
 # PUBLIC because fmt/format.h is included in ExpressionParser/ExpressionParser.h

@@ -1809,7 +1809,7 @@ void LatteBufferCache_incrementalCleanup()
 }
 
 // ==================================================================================================
-// WellYou: attrib buffer snapshots
+// AndWellU: attrib buffer snapshots
 //
 // Isaac composes room backgrounds via short-lived vertex batches allocated from a command-arena.
 // While the deferred GPU consumer is behind the game thread, the game reuses arena memory for the
@@ -2103,7 +2103,7 @@ uint32 LatteBufferCache_WyUploadSnapshot(MPTR physAddress, uint32 size, const vo
 	auto wyIsArenaProbe = [](MPTR a) {
 		return (a >= 0x13ce2800 && a <= 0x13cea400) || (a >= 0x13d01b80 && a <= 0x13d04600) || a == 0x13d85c80;
 	};
-	// WellYou: ranges holding GPU-written streamout data cannot be restored from RAM (or from our
+	// AndWellU: ranges holding GPU-written streamout data cannot be restored from RAM (or from our
 	// snapshot, which was taken before the GPU wrote them) - use the normal sync path for those.
 	if (!range->isRAMOnly())
 	{

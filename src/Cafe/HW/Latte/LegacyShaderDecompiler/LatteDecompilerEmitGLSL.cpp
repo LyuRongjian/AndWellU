@@ -3875,7 +3875,7 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 	// to texelFetch to bypass the filtering/LOD path.
 	if (ActiveSettings::IsAdrenoVulkan() && shaderContext->shaderBaseHash == 0xd2a97b2fb99411a5ULL)
 	{
-		cemuLog_log(LogType::Force, "WellYou: texelFetch macro for pixel shader d2a97b2fb99411a5");
+		cemuLog_log(LogType::Force, "AndWellU: texelFetch macro for pixel shader d2a97b2fb99411a5");
 		src->add("#define texture(s, uv) texelFetch(s, ivec2(clamp(uv, 0.0, 1.0) * vec2(max(textureSize(s, 0) - 1, 1))), 0)" _CRLF);
 	}
 #endif

@@ -244,7 +244,7 @@ static void ProfileDumpToFile(bool isFinal)
 		if (!s_o23_dumped && totalSamples > 2000)
 		{
 			s_o23_dumped = true;
-			FILE* f = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/o23_hotspot.bin", "wb");
+			FILE* f = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/o23_hotspot.bin", "wb");
 			if (f)
 			{
 				const uint32 o23_regions[] = { 0x032E5000, 0x03438000, 0x0344A000, 0x03484000, 0x034D1000, 0x03535000, 0x03692000 };
@@ -258,7 +258,7 @@ static void ProfileDumpToFile(bool isFinal)
 		}
 	}
 	char buf[256];
-	out << "===== WellYou JIT M0 profile (final=" << (isFinal ? 1 : 0) << ") =====\n";
+	out << "===== AndWellU JIT M0 profile (final=" << (isFinal ? 1 : 0) << ") =====\n";
 	snprintf(buf, sizeof(buf), "macroJumps(cross-block branches): %llu\n", (unsigned long long)macroJumps);
 	out << buf;
 	snprintf(buf, sizeof(buf), "attemptEnter(interpreter round-trips): %llu\n", (unsigned long long)attemptEnters);

@@ -20,7 +20,7 @@ struct
 		const void* lastPtr;
 		uint32 lastCount;
 		LattePrimitiveMode lastPrimitiveMode;
-		// WellYou: the game rewrites index arrays in its command-buffer arena in-place; without content
+		// AndWellU: the game rewrites index arrays in its command-buffer arena in-place; without content
 		// verification the cache would serve stale indices for draws whose (ptr,count,type) did not change
 		uint64 lastInputHash;
 		LatteIndexType lastIndexType;
@@ -65,7 +65,7 @@ uint64 LatteIndices_GetNextUsageIndex()
 	return LatteIndexCache.currentUsageCounter++;
 }
 
-// WellYou: content hash of the raw index input, used to detect in-place rewrites of index arrays
+// AndWellU: content hash of the raw index input, used to detect in-place rewrites of index arrays
 static uint64 LatteIndices_HashInput(const void* indexData, LatteIndexType indexType, uint32 count)
 {
 	uint32 bytes = 0;
@@ -687,7 +687,7 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
 	// [ ] better cache implementation, allow to cache across frames
 
 	// reuse from cache if data didn't change
-	// WellYou: content-hash verification DISABLED for differential test OE292 (hash verification regressed the room floor)
+	// AndWellU: content-hash verification DISABLED for differential test OE292 (hash verification regressed the room floor)
 	const uint64 wyInputHash = 0;
 	auto cacheEntry = std::find_if(LatteIndexCache.entry.begin(), LatteIndexCache.entry.end(), [indexData, count, primitiveMode, indexType, wyInputHash](const auto& entry)
 	{
@@ -703,7 +703,7 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
 		return;
 	}
 
-	// WellYou OE322: dump what the GPU consume path actually reads for the Isaac command-arena
+	// AndWellU OE322: dump what the GPU consume path actually reads for the Isaac command-arena
 	// index pools. Compare against WyIdxStage (captured fresh at GX2DrawIndexedEx time):
 	// if consumed values differ from staged values, the arena was overwritten before the draw.
 	{

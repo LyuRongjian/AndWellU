@@ -333,10 +333,10 @@ LatteTextureView* LatteMRT::GetColorAttachmentTexture(uint32 index, bool createN
 	// check for texture changes
 	if (checkForTextureChanges)
 	{
-		// WellYou: one-shot trace of the RT-attachment reload entry (is the compose RT ever seen here?)
+		// AndWellU: one-shot trace of the RT-attachment reload entry (is the compose RT ever seen here?)
 		static std::atomic<uint32> s_wyRtEntryLog{0};
 		if (s_wyRtEntryLog.fetch_add(1) < 6)
-			cemuLog_log(LogType::Force, "WellYouRTEntry#{}: GetColorAttachmentTexture addr {:08x} {}x{} tile {} rb {} dyn {}", s_wyRtEntryLog.load(), colorBufferView->baseTexture->physAddress, colorBufferView->baseTexture->width, colorBufferView->baseTexture->height, (uint32)colorBufferView->baseTexture->tileMode, colorBufferView->baseTexture->enableReadback, colorBufferView->baseTexture->wyDynSynced);
+			cemuLog_log(LogType::Force, "AndWellURTEntry#{}: GetColorAttachmentTexture addr {:08x} {}x{} tile {} rb {} dyn {}", s_wyRtEntryLog.load(), colorBufferView->baseTexture->physAddress, colorBufferView->baseTexture->width, colorBufferView->baseTexture->height, (uint32)colorBufferView->baseTexture->tileMode, colorBufferView->baseTexture->enableReadback, colorBufferView->baseTexture->wyDynSynced);
 		LatteTexture_UpdateDataToLatest(colorBufferView->baseTexture);
 	}
 	// mark as used
@@ -952,7 +952,7 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 			cemuLog_log(LogType::Force, "BackbufferCopy#{} pad={} phys={:08x} fmt={:04x} {}x{} lastUpdate={} tile={}", copyIndex, isPadView, textureView->baseTexture->physAddress, (uint32)textureView->baseTexture->format, effectiveWidth, effectiveHeight, textureView->baseTexture->lastUpdateEventCounter, (uint32)textureView->baseTexture->tileMode);
 		if (!isPadView && copyIndex == 1500 && textureView->baseTexture->physAddress == 0xf4000800)
 		{
-			FILE* dumpFile = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/screenbuf_1500.rgba", "wb");
+			FILE* dumpFile = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/screenbuf_1500.rgba", "wb");
 			if (dumpFile)
 			{
 				fwrite(memory_getPointerFromVirtualOffset(0xf4000800), 1, effectiveWidth * effectiveHeight * 4, dumpFile);

@@ -1078,7 +1078,7 @@ void LatteCP_processCommandBuffer_continuousDrawPass_impl(DrawPassContext& drawP
 					wyCaseTimer wyCT(wyTSet); // OE349a
 					LatteCP_itSetRegistersGeneric2<LATTE_REG_BASE_RESOURCE>(cmdData, nWords, [&drawPassCtx](uint32 registerStart, uint32 registerEnd, bool regValuesChanged)
 						{
-							// WellYou: vertex buffer slots are always re-marked dirty, even when the
+							// AndWellU: vertex buffer slots are always re-marked dirty, even when the
 							// register values are unchanged. The game refills the same arena addresses
 							// every frame and our snapshot-based binding must re-run to pick up the
 							// fresh data instead of keeping a stale binding that points at overwritten

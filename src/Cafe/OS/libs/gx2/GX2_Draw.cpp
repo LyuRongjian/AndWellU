@@ -18,10 +18,10 @@ namespace GX2
 	{
 		GX2ReserveCmdSpace(9);
 		MPTR physicalAddress = memory_virtualToPhysical(memory_getVirtualOffsetFromPointer(data));
-		// WellYou: capture the freshly written attrib data before the game can reuse its arena
+		// AndWellU: capture the freshly written attrib data before the game can reuse its arena
 		// (the deferred GPU consumer may otherwise read overwritten memory at draw time)
 		LatteBufferCache_WyCaptureAttribSnapshot(physicalAddress, memory_getPointerFromPhysicalOffset(physicalAddress), sizeInBytes);
-		// WellYou: trace attrib buffer setups, compare against registers seen at draw time
+		// AndWellU: trace attrib buffer setups, compare against registers seen at draw time
 		// OE320: count only bufferIndex==0 calls and raise the cap from 60000 to 600000 -
 		// the old cap was exhausted during menu load, hiding all in-room setups (the compose
 		// vertex arena setups happen exactly there).
@@ -38,7 +38,7 @@ namespace GX2
 			0xC0000000); // ukn
 	}
 
-	// WellYou OE322: capture what the game stages into the Isaac command-arena index pools.
+	// AndWellU OE322: capture what the game stages into the Isaac command-arena index pools.
 	// The GPU thread reads index data from live RAM at draw time (LatteIndices_decode) without
 	// any snapshot protection, while the arena is known to be reused by later batches.
 	// Comparing staged values vs consumed values proves/disproves arena-overwrite corruption.

@@ -35,11 +35,11 @@
 * compile-time configuration.
 */
 
+#include "md5.h"
+
 #ifndef HAVE_OPENSSL
 
 #include <string.h>
-
-#include "md5.h"
 
 /*
 * The basic MD5 functions.

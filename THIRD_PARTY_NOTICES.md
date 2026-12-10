@@ -1,12 +1,12 @@
 # Third-Party Notices
 
-WellYou is built on Cemu (MPL-2.0) and the SSimco Android port (MPL-2.0). The
+AndWellU is built on Cemu (MPL-2.0) and the SSimco Android port (MPL-2.0). The
 following components are included in, linked into, or used to build the Android
 APK. Full license texts for the common licenses are in `LICENSES/` and are also
 bundled in the APK under `assets/licenses/`.
 
 Kotlin/AndroidX dependency licenses are generated at build time by the
-AboutLibraries Gradle plugin and displayed in the in-app **About WellYou** screen.
+AboutLibraries Gradle plugin and displayed in the in-app **About AndWellU** screen.
 
 ## MPL-2.0 components
 
@@ -14,10 +14,10 @@ AboutLibraries Gradle plugin and displayed in the in-app **About WellYou** scree
 |---|---|---|---|
 | Cemu | Cemu contributors (Exzap, Petergov, et al.) | MPL-2.0 | Upstream: https://github.com/cemu-project/Cemu |
 | SSimco/Cemu Android port | SSimco and contributors | MPL-2.0 | Baseline: https://github.com/SSimco/Cemu |
-| WellYou modifications | WellYou contributors | MPL-2.0 | Same license as the files they modify |
+| AndWellU modifications | AndWellU contributors | MPL-2.0 | Same license as the files they modify |
 
 Modified MPL files remain under MPL-2.0. The complete corresponding source is
-published at <https://github.com/LyuRongjian/WellYou>.
+published at <https://github.com/LyuRongjian/AndWellU>.
 
 ## Native libraries
 
@@ -59,7 +59,7 @@ disabled on Android.
 
 | File | License |
 |---|---|
-| `lib/arm64-v8a/libWellYouAndroid.so` | MPL-2.0 plus the native libraries above linked into it |
+| `lib/arm64-v8a/libAndWellUAndroid.so` | MPL-2.0 plus the native libraries above linked into it |
 | `lib/arm64-v8a/libc++_shared.so` | Apache-2.0 with LLVM exception |
 | `lib/*/libandroidx.graphics.path.so` | Apache-2.0 |
 | `lib/*/libdatastore_shared_counter.so` | Apache-2.0 |
@@ -70,5 +70,5 @@ disabled on Android.
 
 ## Nintendo
 
-WellYou ships no Nintendo firmware, title keys, or game data. Wii and Wii U are
-trademarks of Nintendo. WellYou is not affiliated with Nintendo.
+AndWellU ships no Nintendo firmware, title keys, or game data. Wii and Wii U are
+trademarks of Nintendo. AndWellU is not affiliated with Nintendo.

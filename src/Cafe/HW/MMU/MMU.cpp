@@ -103,7 +103,7 @@ void MMURange::mapMem()
 		static int s_mem1Fd = -1;
 		if (s_mem1Fd < 0)
 		{
-			s_mem1Fd = (int)syscall(SYS_memfd_create, "WellYouMEM1", 0);
+			s_mem1Fd = (int)syscall(SYS_memfd_create, "AndWellUMEM1", 0);
 			if (s_mem1Fd >= 0 && ftruncate(s_mem1Fd, 0x02000000) != 0)
 			{
 				close(s_mem1Fd);

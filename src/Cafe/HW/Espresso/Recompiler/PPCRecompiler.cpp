@@ -659,7 +659,7 @@ bool PPCRecompiler_debugFindFunctionByHostPC(void* hostPC, uint32* ppcAddrOut, u
 				{
 					uint32 inBlockOff = (uint32)(pc - ep);
 					cemuLog_log(LogType::Force, "OE349g: JIT block ppc={:08x} hostOffInBlock={:#x} hostSize={:#x} ppcSize={:#x}", e.ppcAddr, inBlockOff, func->x86Size, func->ppcSize);
-					FILE* jf = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_jit_block.bin", "wb");
+					FILE* jf = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_jit_block.bin", "wb");
 					if (jf) { fwrite(base, 1, func->x86Size, jf); fclose(jf); }
 				}
 			}

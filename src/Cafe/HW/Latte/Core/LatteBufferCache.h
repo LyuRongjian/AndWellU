@@ -20,7 +20,7 @@ void LatteBufferCache_getStats(uint32& heapSize, uint32& allocationSize, uint32&
 
 void LatteBufferCache_notifySwapTVScanBuffer();
 
-// WellYou: the game reuses its command-arena vertex buffers while the deferred GPU consumer
+// AndWellU: the game reuses its command-arena vertex buffers while the deferred GPU consumer
 // is still behind, so the RAM content of an attrib buffer at draw-consume time can be garbage.
 // Snapshots are captured in GX2SetAttribBuffer (game thread, data freshly written) and used
 // at consume time instead of re-syncing from overwritten RAM.

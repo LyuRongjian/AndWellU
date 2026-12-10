@@ -666,6 +666,8 @@ target_link_libraries(CemuCafe PRIVATE
   ih264d
   zstd::zstd
   ${glslang_target}
+  glslang::SPIRV
+  PNG::PNG
   PUBLIC
   OpenSSL::SSL
 )

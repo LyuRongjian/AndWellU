@@ -44,8 +44,6 @@ if (ENABLE_VCPKG)
 		set(VCPKG_OVERLAY_PORTS "${CMAKE_CURRENT_LIST_DIR}/dependencies/vcpkg_overlay_ports_mac;${CMAKE_CURRENT_LIST_DIR}/dependencies/vcpkg_overlay_ports")
 	elseif(WIN32)
 		set(VCPKG_OVERLAY_PORTS "${CMAKE_CURRENT_LIST_DIR}/dependencies/vcpkg_overlay_ports_win;${CMAKE_CURRENT_LIST_DIR}/dependencies/vcpkg_overlay_ports")
-	elseif(VCPKG_TARGET_ANDROID)
-		set(VCPKG_OVERLAY_PORTS "${CMAKE_CURRENT_LIST_DIR}/dependencies/vcpkg_overlay_ports")
 	endif()
 
 	if(VCPKG_TARGET_ANDROID)
@@ -166,24 +164,158 @@ option(ENABLE_CUBEB "Enabled cubeb backend" ON)
 option(ENABLE_WXWIDGETS "Build with wxWidgets UI (Currently required)" ON)
 
 find_package(Threads REQUIRED)
-find_package(ZLIB REQUIRED)
+
+# ---------------------------------------------------------------------------
+# Third-party dependencies, vendored in dependencies/ (no vcpkg).
+# zlib comes from the NDK sysroot; TLS/crypto is vendored BoringSSL
+# (pinned commit, see dependencies/boringssl/PIN.txt), built in-tree.
+# ---------------------------------------------------------------------------
+set(VENDORED "${CMAKE_CURRENT_SOURCE_DIR}/dependencies")
+
+find_package(ZLIB REQUIRED) # NDK sysroot libz
 if(NOT TARGET ZLIB::ZLIB AND TARGET ZLIB::ZLIBSTATIC)
     add_library(ZLIB::ZLIB ALIAS ZLIB::ZLIBSTATIC)
 endif()
-find_package(CURL REQUIRED)
-find_package(pugixml REQUIRED)
-find_package(RapidJSON REQUIRED)
-find_package(Boost COMPONENTS program_options filesystem nowide REQUIRED)
-if(ANDROID)
-    find_package(Boost COMPONENTS context iostreams REQUIRED)
+
+# build every third-party lib static (single .so emulator)
+set(BUILD_SHARED_LIBS OFF)
+# CMake 4.x removed compatibility with cmake_minimum_required < 3.5; some
+# vendored libs (rapidjson 1.1.0) declare older versions.
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+
+# BoringSSL (pinned, built in-tree, pure CMake). Engine sources and curl both
+# consume it through OpenSSL::Crypto / OpenSSL::SSL names; curl auto-detects
+# BoringSSL via OPENSSL_IS_BORINGSSL and takes its own code paths.
+set(BORINGSSL_DIR "${VENDORED}/boringssl")
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(BORINGSSL_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${BORINGSSL_DIR}" "${CMAKE_BINARY_DIR}/thirdparty/boringssl" EXCLUDE_FROM_ALL)
+# global include path: several PCH-using targets include openssl headers
+# without linking the OpenSSL:: targets (same pattern as glm above)
+include_directories("${BORINGSSL_DIR}/include")
+# engine md5 shim uses the backend's MD5_* instead of its bundled implementation
+add_compile_definitions(HAVE_OPENSSL)
+# vendored rapidjson mis-detects C++11 on new clang (__has_feature(cxx_noexcept) removed)
+add_compile_definitions(RAPIDJSON_HAS_CXX11=1)
+if(NOT TARGET OpenSSL::Crypto)
+    add_library(OpenSSL::Crypto ALIAS crypto)
 endif()
-find_package(libzip REQUIRED)
-find_package(glslang REQUIRED)
-find_package(zstd MODULE REQUIRED) # MODULE so that zstd::zstd is available
-find_package(OpenSSL COMPONENTS Crypto SSL REQUIRED)
-find_package(glm REQUIRED)
-find_package(fmt 12.1 REQUIRED)
-find_package(PNG REQUIRED)
+if(NOT TARGET OpenSSL::SSL)
+    add_library(OpenSSL::SSL ALIAS ssl)
+endif()
+# curl's try_compile probes cannot see the in-tree OpenSSL:: aliases above;
+# pre-seed their results (all verified against this pinned BoringSSL).
+set(HAVE_BORINGSSL ON)      # OPENSSL_IS_BORINGSSL in openssl/base.h
+set(HAVE_AWSLC OFF)         # no OPENSSL_IS_AWSLC
+set(HAVE_LIBRESSL OFF)      # no LIBRESSL_VERSION_NUMBER
+set(HAVE_SSL_SET0_WBIO ON)  # SSL_set0_wbio exists
+set(HAVE_OPENSSL_SRP OFF)   # BoringSSL has no SRP (feature disabled)
+
+# glm is header-only here; the global include path is required because several
+# PCH-using targets (e.g. CemuResource) include glm/glm.hpp without linking it.
+set(GLM_BUILD_LIBRARY OFF CACHE BOOL "" FORCE)
+set(GLM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(GLM_BUILD_INSTALL OFF CACHE BOOL "" FORCE)
+add_subdirectory("${VENDORED}/glm" "${CMAKE_BINARY_DIR}/thirdparty/glm" EXCLUDE_FROM_ALL) # glm::glm
+include_directories("${VENDORED}/glm")
+add_subdirectory("${VENDORED}/fmt" "${CMAKE_BINARY_DIR}/thirdparty/fmt" EXCLUDE_FROM_ALL) # fmt::fmt
+include_directories("${VENDORED}/fmt/include")
+add_subdirectory("${VENDORED}/pugixml" "${CMAKE_BINARY_DIR}/thirdparty/pugixml" EXCLUDE_FROM_ALL)
+include_directories("${VENDORED}/pugixml/src")
+# Vulkan renderer uses glslang/rapidjson headers without linking their targets
+include_directories("${VENDORED}/glslang")
+include_directories("${VENDORED}/rapidjson/include")
+if(NOT TARGET pugixml::pugixml)
+    add_library(pugixml::pugixml ALIAS pugixml)
+endif()
+
+# rapidjson is header-only; its 1.1.0 CMakeLists is incompatible with modern
+# CMake, so just provide the include dir and a namespaced ALIAS target.
+set(RAPIDJSON_INCLUDE_DIRS "${VENDORED}/rapidjson/include")
+if(NOT TARGET RapidJSON::rapidjson)
+    add_library(rapidjson_iface INTERFACE)
+    target_include_directories(rapidjson_iface INTERFACE "${VENDORED}/rapidjson/include")
+    add_library(RapidJSON::rapidjson ALIAS rapidjson_iface)
+endif()
+
+# Boost subset via the superproject CMake (Boost::<lib> targets)
+set(BOOST_INCLUDE_LIBRARIES "program_options;filesystem;nowide;context;iostreams;algorithm;optional;signals2;ptr-container;static-string;tokenizer;container;random" CACHE STRING "" FORCE)
+set(BOOST_ENABLE_PYTHON OFF CACHE BOOL "" FORCE)
+add_subdirectory("${VENDORED}/boost" "${CMAKE_BINARY_DIR}/thirdparty/boost" EXCLUDE_FROM_ALL)
+
+# zstd (static)
+set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${VENDORED}/zstd/build/cmake" "${CMAKE_BINARY_DIR}/thirdparty/zstd" EXCLUDE_FROM_ALL)
+# minimal config so find_package(zstd CONFIG) (used by ZArchive) resolves to
+# the in-tree target. zstd_DIR is set explicitly because the NDK toolchain
+# re-roots find_package searches into the sysroot.
+set(zstd_DIR "${VENDORED}/zstd-config" CACHE PATH "" FORCE)
+list(APPEND CMAKE_PREFIX_PATH "${VENDORED}/zstd-config")
+if(NOT TARGET zstd::zstd)
+    add_library(zstd::zstd ALIAS libzstd_static)
+endif()
+
+# libpng (static, uses sysroot zlib)
+set(PNG_TESTS OFF CACHE BOOL "" FORCE)
+set(PNG_TOOLS OFF CACHE BOOL "" FORCE)
+set(PNG_EXECUTABLES OFF CACHE BOOL "" FORCE)
+set(PNG_SHARED OFF CACHE BOOL "" FORCE)
+set(PNG_STATIC ON CACHE BOOL "" FORCE)
+set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
+add_subdirectory("${VENDORED}/libpng" "${CMAKE_BINARY_DIR}/thirdparty/libpng" EXCLUDE_FROM_ALL)
+if(NOT TARGET PNG::PNG)
+    add_library(PNG::PNG ALIAS png_static)
+endif()
+
+# libzip (static; optional compressors off — zstd/bzip2/lzma not vendored)
+set(ENABLE_ZSTD OFF CACHE BOOL "" FORCE)
+set(ENABLE_BZIP2 OFF CACHE BOOL "" FORCE)
+set(ENABLE_LZMA OFF CACHE BOOL "" FORCE)
+set(ENABLE_OPENSSL OFF CACHE BOOL "" FORCE)
+set(BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(BUILD_REGRESS OFF CACHE BOOL "" FORCE)
+set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(BUILD_DOC OFF CACHE BOOL "" FORCE)
+add_subdirectory("${VENDORED}/libzip" "${CMAKE_BINARY_DIR}/thirdparty/libzip" EXCLUDE_FROM_ALL)
+if(NOT TARGET libzip::zip)
+    add_library(libzip::zip ALIAS zip)
+endif()
+
+# curl (static, OpenSSL for TLS)
+set(CURL_USE_OPENSSL ON CACHE BOOL "" FORCE)
+set(CURL_ENABLE_EXPORT_TARGET OFF CACHE BOOL "" FORCE)  # export set can't reference in-tree ssl/crypto targets
+set(CURL_USE_LIBSSH2 OFF CACHE BOOL "" FORCE)
+set(CURL_USE_LIBPSL OFF CACHE BOOL "" FORCE)
+set(CURL_BROTLI OFF CACHE BOOL "" FORCE)
+set(CURL_ZSTD OFF CACHE BOOL "" FORCE)
+set(BUILD_CURL_EXE OFF CACHE BOOL "" FORCE)
+set(BUILD_LIBCURL_DOCS OFF CACHE BOOL "" FORCE)
+set(ENABLE_CURL_MANUAL OFF CACHE BOOL "" FORCE)
+set(BUILD_TESTING OFF)
+add_subdirectory("${VENDORED}/curl" "${CMAKE_BINARY_DIR}/thirdparty/curl" EXCLUDE_FROM_ALL)
+if(NOT TARGET CURL::libcurl)
+    add_library(CURL::libcurl ALIAS libcurl_static)
+endif()
+
+# glslang (static, no SPIRV-Tools: ENABLE_OPT=OFF)
+set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+set(ENABLE_HLSL ON CACHE BOOL "" FORCE)
+set(ENABLE_GLSLANG_BINEXE OFF CACHE BOOL "" FORCE)
+set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
+set(BUILD_EXTERNAL OFF CACHE BOOL "" FORCE)
+set(SKIP_GLSLANG_INSTALL ON CACHE BOOL "" FORCE)
+set(ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${VENDORED}/glslang" "${CMAKE_BINARY_DIR}/thirdparty/glslang" EXCLUDE_FROM_ALL)
+if(NOT TARGET glslang::glslang)
+    add_library(glslang::glslang ALIAS glslang)
+endif()
+if(NOT TARGET glslang::SPIRV)
+    add_library(glslang::SPIRV ALIAS SPIRV)
+endif()
+set(glslang_VERSION "15.1.0")
 
 if(ENABLE_SDL)
 	find_package(SDL3 REQUIRED CONFIG REQUIRED COMPONENTS SDL3)
@@ -221,7 +353,8 @@ if (UNIX AND NOT APPLE AND NOT ANDROID)
 endif()
 
 if (ENABLE_VULKAN)
-	include_directories("dependencies/Vulkan-Headers/include")
+	# Vulkan headers come from the NDK sysroot (1.3.275); the vendored
+	# Vulkan-Headers 1.4.354 copy was verified unnecessary and removed.
 	add_compile_definitions(ENABLE_VULKAN)
 	add_compile_definitions(VK_NO_PROTOTYPES)
 endif()

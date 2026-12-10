@@ -1499,7 +1499,7 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 	// Re-evaluate on mobile: render pass breaks are ~100/frame in MH3G village.
 	{
 		char l_dynProp[92] = { 0 };
-		const bool l_dynOff = (__system_property_get("debug.wellyou.dynrender", l_dynProp) > 0 && l_dynProp[0] == '0');
+		const bool l_dynOff = (__system_property_get("debug.andwellu.dynrender", l_dynProp) > 0 && l_dynProp[0] == '0');
 		const bool l_wyDynAvailable = isExtensionAvailable(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
 		info.deviceExtensions.dynamic_rendering = (l_dynOff || !l_wyDynAvailable) ? false : true;
 	}
@@ -3324,7 +3324,7 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 
 	// OE349o55e-inflight: upstream waits for the *previous* frame to fully finish on the GPU
 	// before this swap returns, which pins the in-flight depth to 1 and serializes command issue
-	// against GPU execution. debug.wellyou.inflight N (1..8, default 1 = upstream behaviour) lets
+	// against GPU execution. debug.andwellu.inflight N (1..8, default 1 = upstream behaviour) lets
 	// the LatteThread run N frames deep so CPU issue and GPU exec overlap.
 	{
 		static uint64 s_wyFrameCmdIds[16];
@@ -3334,7 +3334,7 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 		{
 			uint64 l_inflight = 1;
 			char l_propVal[92];
-			if (__system_property_get("debug.wellyou.inflight", l_propVal) > 0)
+			if (__system_property_get("debug.andwellu.inflight", l_propVal) > 0)
 			{
 				const sint32 l_v = std::atoi(l_propVal);
 				if (l_v >= 1 && l_v <= 8)
@@ -3885,7 +3885,7 @@ void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceI
 void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex, float r, float g, float b, float a)
 {
 	auto vkTexture = (LatteTextureVk*)hostTexture;
-	// WellYou diagnostic (read-only): rate limited log of color clears reaching the backend
+	// AndWellU diagnostic (read-only): rate limited log of color clears reaching the backend
 	{
 		static std::atomic<uint32> s_colorClearLogCount{0};
 		uint32 clearIndex = s_colorClearLogCount.fetch_add(1);
@@ -3907,7 +3907,7 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 
 	auto vkTexture = (LatteTextureVk*)hostTexture;
 
-	// WellYou: GX2 games may pass depth clear values outside [0,1]
+	// AndWellU: GX2 games may pass depth clear values outside [0,1]
 	// (The Binding of Isaac clears every depth buffer with depthClear=-1000.0).
 	// vkCmdClearDepthStencilImage requires depth in [0,1]; passing -1000 through
 	// caused Adreno to misbehave (entire scene lost). Clamp to the nearest representable value.
@@ -3917,7 +3917,7 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 	else if (effectiveDepthValue > 1.0f)
 		effectiveDepthValue = 1.0f;
 
-	// WellYou diagnostic (read-only): rate limited log of every depth clear reaching the backend
+	// AndWellU diagnostic (read-only): rate limited log of every depth clear reaching the backend
 	{
 		static std::atomic<uint32> s_depthClearLogCount{0};
 		uint32 clearIndex = s_depthClearLogCount.fetch_add(1);
@@ -3968,8 +3968,8 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 
 	barrier_image<ANY_TRANSFER, ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE>(vkTexture, subresourceRange, vkTexture->GetDefaultLayout());
 
-	// WellYou fix: record pending clear for in-pass re-issue (see texture_setPendingDepthClear)
-	// Gated by debug.wellyou.inpassclear. Mode 0 keeps only the out-of-pass
+	// AndWellU fix: record pending clear for in-pass re-issue (see texture_setPendingDepthClear)
+	// Gated by debug.andwellu.inpassclear. Mode 0 keeps only the out-of-pass
 	// vkCmdClearDepthStencilImage above, i.e. the upstream behaviour.
 	if (wyInPassClearMode() != 0)
 		texture_setPendingDepthClear(hostTexture, effectiveDepthValue, stencilValue);
@@ -3977,8 +3977,8 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 	debug_noteDepthClearFrame(hostTexture->physAddress);
 }
 
-// WellYou fix: pending depth clears re-issued as in-pass vkCmdClearAttachments
-namespace WellYouPendingDepthClear
+// AndWellU fix: pending depth clears re-issued as in-pass vkCmdClearAttachments
+namespace AndWellUPendingDepthClear
 {
 static std::mutex s_mutex;
 struct Entry { float depthValue; uint32 stencilValue; uint32 frame; };
@@ -3990,7 +3990,7 @@ int VulkanRenderer::wyInPassClearMode()
 	static const int s_mode = []() {
 		char p[64] = { 0 };
 		int v = 1;
-		if (__system_property_get("debug.wellyou.inpassclear", p) > 0 && p[0] >= '0' && p[0] <= '2')
+		if (__system_property_get("debug.andwellu.inpassclear", p) > 0 && p[0] >= '0' && p[0] <= '2')
 			v = p[0] - '0';
 		return v;
 	}();
@@ -3999,19 +3999,19 @@ int VulkanRenderer::wyInPassClearMode()
 
 void VulkanRenderer::texture_setPendingDepthClear(LatteTexture* hostTexture, float depthValue, uint32 stencilValue)
 {
-	std::lock_guard<std::mutex> lock(WellYouPendingDepthClear::s_mutex);
+	std::lock_guard<std::mutex> lock(AndWellUPendingDepthClear::s_mutex);
 	// Bound the map: entries are only ever consumed by the pass that binds this texture as
 	// depth, so anything left over is stale. Mode 0 never records in the first place.
-	if (WellYouPendingDepthClear::s_map.size() > 64)
-		WellYouPendingDepthClear::s_map.clear();
-	WellYouPendingDepthClear::s_map[hostTexture] = { depthValue, stencilValue, LatteGPUState.frameCounter };
+	if (AndWellUPendingDepthClear::s_map.size() > 64)
+		AndWellUPendingDepthClear::s_map.clear();
+	AndWellUPendingDepthClear::s_map[hostTexture] = { depthValue, stencilValue, LatteGPUState.frameCounter };
 }
 
 bool VulkanRenderer::texture_takePendingDepthClear(LatteTexture* hostTexture, float& depthValue, uint32& stencilValue)
 {
-	std::lock_guard<std::mutex> lock(WellYouPendingDepthClear::s_mutex);
-	auto itr = WellYouPendingDepthClear::s_map.find(hostTexture);
-	if (itr == WellYouPendingDepthClear::s_map.end())
+	std::lock_guard<std::mutex> lock(AndWellUPendingDepthClear::s_mutex);
+	auto itr = AndWellUPendingDepthClear::s_map.find(hostTexture);
+	if (itr == AndWellUPendingDepthClear::s_map.end())
 		return false;
 	// Mode 2 (strict): a re-issued attachment clear lands on whatever depth slice the
 	// consuming pass happens to bind, and only the base texture is matched here. Honour an
@@ -4019,20 +4019,20 @@ bool VulkanRenderer::texture_takePendingDepthClear(LatteTexture* hostTexture, fl
 	// content of a later frame gets wiped for one whole frame.
 	if (wyInPassClearMode() == 2 && (LatteGPUState.frameCounter - itr->second.frame) > 1u)
 	{
-		WellYouPendingDepthClear::s_map.erase(itr);
+		AndWellUPendingDepthClear::s_map.erase(itr);
 		performanceMonitor.wyClrDSkip++;
 		return false;
 	}
 	depthValue = itr->second.depthValue;
 	stencilValue = itr->second.stencilValue;
-	WellYouPendingDepthClear::s_map.erase(itr);
+	AndWellUPendingDepthClear::s_map.erase(itr);
 	return true;
 }
 
 
 
-// WellYou diagnostic: track the frame counter of the last depth clear per depth texture
-namespace WellYouDepthClearTrace
+// AndWellU diagnostic: track the frame counter of the last depth clear per depth texture
+namespace AndWellUDepthClearTrace
 {
 static std::mutex s_depthClearFrameMutex;
 static std::unordered_map<uint32, uint32> s_depthClearFrameMap;
@@ -4040,17 +4040,17 @@ static std::unordered_map<uint32, uint32> s_depthClearFrameMap;
 
 uint32 VulkanRenderer::debug_lookupDepthClearFrame(uint32 physAddress)
 {
-	std::lock_guard<std::mutex> lock(WellYouDepthClearTrace::s_depthClearFrameMutex);
-	auto itr = WellYouDepthClearTrace::s_depthClearFrameMap.find(physAddress);
-	if (itr == WellYouDepthClearTrace::s_depthClearFrameMap.end())
+	std::lock_guard<std::mutex> lock(AndWellUDepthClearTrace::s_depthClearFrameMutex);
+	auto itr = AndWellUDepthClearTrace::s_depthClearFrameMap.find(physAddress);
+	if (itr == AndWellUDepthClearTrace::s_depthClearFrameMap.end())
 		return 0xFFFFFFFF;
 	return itr->second;
 }
 
 void VulkanRenderer::debug_noteDepthClearFrame(uint32 physAddress)
 {
-	std::lock_guard<std::mutex> lock(WellYouDepthClearTrace::s_depthClearFrameMutex);
-	WellYouDepthClearTrace::s_depthClearFrameMap[physAddress] = LatteGPUState.frameCounter;
+	std::lock_guard<std::mutex> lock(AndWellUDepthClearTrace::s_depthClearFrameMutex);
+	AndWellUDepthClearTrace::s_depthClearFrameMap[physAddress] = LatteGPUState.frameCounter;
 }
 
 void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize)
@@ -4334,7 +4334,7 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 		VkDeviceSize bindOffset = useOffset;
 		vkCmdBindVertexBuffers(m_state.currentCommandBuffer, binding.index, 1, &buffer, &bindOffset);
 	}
-	// WellYou: shadow-record the live bindings so a mid-draw submit (which begins a new command
+	// AndWellU: shadow-record the live bindings so a mid-draw submit (which begins a new command
 	// buffer and resets the dedup state without re-running this function) can be detected and
 	// repaired by buffer_wyRebindIfOrphaned() right before the draw
 	m_state.wyVertexBindGen = m_state.wyBindGeneration;
@@ -4354,7 +4354,7 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 	}
 }
 
-// WellYou: if a command buffer submit happened between the vertex/index binds and the draw,
+// AndWellU: if a command buffer submit happened between the vertex/index binds and the draw,
 // the draw would otherwise execute in a fresh command buffer with no vertex/index buffer
 // bound (undefined behavior; Adreno silently rasterizes nothing). Re-record the shadowed
 // bindings into the current command buffer.
@@ -4460,7 +4460,7 @@ void VulkanRenderer::bufferCache_init(const sint32 bufferSize)
 	}
 	*/
 	char l_bcHost[92] = { 0 }; // OE349o68b
-	m_bchost = (__system_property_get("debug.wellyou.bchost", l_bcHost) > 0 && l_bcHost[0] == '1');
+	m_bchost = (__system_property_get("debug.andwellu.bchost", l_bcHost) > 0 && l_bcHost[0] == '1');
 	if(!m_useHostMemoryForCache)
 	{
 		bool l_created = false;
@@ -4500,14 +4500,14 @@ void VulkanRenderer::bufferCache_init(const sint32 bufferSize)
 void VulkanRenderer::wyRingInit(sint32 bufferSize)
 {
 	char propVal[92] = { 0 };
-	if (__system_property_get("debug.wellyou.bcring", propVal) <= 0 || propVal[0] != '1')
+	if (__system_property_get("debug.andwellu.bcring", propVal) <= 0 || propVal[0] != '1')
 		return;
 	if (bufferSize <= 0 || m_bufferCache == VK_NULL_HANDLE)
 		return;
 	// OE349o68: alias mode gives the ring the full cache extent, so an upload lands at its own cache
-	// offset and neither fill nor spill has anything to reconcile. debug.wellyou.bcalias=1
+	// offset and neither fill nor spill has anything to reconcile. debug.andwellu.bcalias=1
 	char l_aliasVal[92] = { 0 };
-	const bool l_alias = (__system_property_get("debug.wellyou.bcalias", l_aliasVal) > 0 && l_aliasVal[0] == '1');
+	const bool l_alias = (__system_property_get("debug.andwellu.bcalias", l_aliasVal) > 0 && l_aliasVal[0] == '1');
 	const uint64 l_allocSize = l_alias ? ((uint64)(uint32)bufferSize + kWyRingSlack) : (kWyRingSize + kWyRingSlack);
 	if (!memoryManager->CreateBuffer(l_allocSize, // OE349o67: +64KB so a descriptor fixed range at the last slot stays in-bounds
 			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -4632,7 +4632,7 @@ uint32 VulkanRenderer::wyRingInflightBegin() const
 
 // OE349fix: hand out `aligned` ring bytes for a CPU memcpy without ever overwriting a byte that a
 // submitted-but-unfinished frame may still read. The old code only looked at the end of the ring
-// and reset the cursor to 0 there, so with debug.wellyou.inflight > 1 a memcpy could replace bytes
+// and reset the cursor to 0 there, so with debug.andwellu.inflight > 1 a memcpy could replace bytes
 // that draws recorded up to `inflight` frames earlier had not consumed: the draw count stays
 // correct, the vertex/uniform data is simply wrong for that one frame. A lap only restarts when
 // the free prefix of the previous lap is known, otherwise the caller falls back to the staging
@@ -4929,7 +4929,7 @@ void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 buffe
 
 	// OE349o63 ceiling probe: no upload at all, so no draw_endRenderPass() at all
 	{
-		static const int s_o63Skip = []() { char p[92] = { 0 }; return (__system_property_get("debug.wellyou.skipbcupload", p) > 0 && p[0] == '1') ? 1 : 0; }();
+		static const int s_o63Skip = []() { char p[92] = { 0 }; return (__system_property_get("debug.andwellu.skipbcupload", p) > 0 && p[0] == '1') ? 1 : 0; }();
 	if (s_o63Skip != 0)
 			return;
 	}

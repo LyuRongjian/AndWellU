@@ -1000,9 +1000,9 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 					cemuLog_log(LogType::Force, "OE349g: IMPORTS[{}] data[0:16]={}", t, h2);
 				}
 			}
-			FILE* f = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_symtab_runtime.bin", "wb");
+			FILE* f = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_symtab_runtime.bin", "wb");
 			if (f) { fwrite(symtabData, 1, symbolCount * symbolEntrySize, f); fclose(f); }
-			FILE* f2 = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_strtab_runtime.bin", "wb");
+			FILE* f2 = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_strtab_runtime.bin", "wb");
 			if (f2) { fwrite(strtabData, 1, strtabSize, f2); fclose(f2); }
 			cemuLog_log(LogType::Force, "OE349g: runtime dump written symtab={} strtab={:#x}", symbolCount * symbolEntrySize, strtabSize);
 		}
@@ -1062,9 +1062,9 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 					if (!s_o24_symdumped)
 					{
 						s_o24_symdumped = true;
-						FILE* f3 = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_symtab_after.bin", "wb");
+						FILE* f3 = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_symtab_after.bin", "wb");
 						if (f3) { fwrite(symtabData, 1, symbolCount * symbolEntrySize, f3); fclose(f3); }
-						FILE* f4 = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_strtab_after.bin", "wb");
+						FILE* f4 = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_strtab_after.bin", "wb");
 						if (f4) { fwrite(strtabData, 1, strtabSize, f4); fclose(f4); }
 						cemuLog_log(LogType::Force, "OE349o24: post-resolution symtab dump written symbols={}", symbolCount);
 					}
@@ -1840,7 +1840,7 @@ RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, std::string_vie
 	    if (!oe349f_dumped && size > 0x100000)
 	    {
 	        oe349f_dumped = true;
-	        FILE* oe349f_f = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_rpx.bin", "wb");
+	        FILE* oe349f_f = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_rpx.bin", "wb");
 	        if (oe349f_f)
 	        {
 	            fwrite(rplData, 1, size, oe349f_f);
@@ -1870,13 +1870,13 @@ RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, std::string_vie
 	    if (!oe349e_dumped && rpl->regionSize_text > 0x100000)
 	    {
 	        oe349e_dumped = true;
-	        FILE* oe349e_f = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_text.bin", "wb");
+	        FILE* oe349e_f = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_text.bin", "wb");
 	        if (oe349e_f)
 	        {
 	            fwrite(memory_base + rpl->regionMappingBase_text.GetMPTR(), 1, rpl->regionSize_text, oe349e_f);
             if (rpl->regionMappingBase_data && rpl->regionSize_data)
             {
-                FILE* oe349e_f2 = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_data.bin", "wb");
+                FILE* oe349e_f2 = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_data.bin", "wb");
                 if (oe349e_f2)
                 {
                     fwrite(memory_base + (uint32)rpl->regionMappingBase_data, 1, rpl->regionSize_data, oe349e_f2);
@@ -2043,7 +2043,7 @@ void RPLLoader_LinkSingleModule(RPLModule* rplLoaderContext, bool resolveOnlyExp
 		uint32 dumpBase = rplLoaderContext->regionMappingBase_text.GetMPTR() + (uint32)rplLoaderContext->fileInfo.trampolineAdjustment;
 		uint32 dumpSize = std::min<uint32>(rplLoaderContext->regionSize_text, 0x1712B70);
 		cemuLog_log(LogType::Force, "OE349g: dump after-link base={:08x} size={:08x}", dumpBase, dumpSize);
-		FILE* f = fopen("/sdcard/Android/data/dev.wellyou.emulator.debug/files/dump_after_link.bin", "wb");
+		FILE* f = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_after_link.bin", "wb");
 		if (f) { fwrite(memory_getPointerFromVirtualOffset(dumpBase), 1, dumpSize, f); fclose(f); }
 	}
 }

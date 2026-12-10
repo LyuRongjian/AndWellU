@@ -2,10 +2,9 @@
 
 enum class CafeConsoleRegion;
 
-/* OpenSSL forward declarations */
-typedef struct ec_key_st EC_KEY;
-typedef struct ec_point_st EC_POINT;
-typedef struct ECDSA_SIG_st ECDSA_SIG;
+/* OpenSSL forward declarations — pull in base.h so the typedefs match the
+ * real backend (BoringSSL names ECDSA_SIG's struct ecdsa_sig_st). */
+#include <openssl/base.h>
 
 namespace NCrypto
 {

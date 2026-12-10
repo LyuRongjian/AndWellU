@@ -82,7 +82,7 @@ bool LatteTiming_IsUsingHostDrivenVSync()
 // delivered at all, so the guest cannot queue the next frame and CPU/GPU ping-pong. Measured in
 // MH3G village: 59ms frame = 32ms in-frame + 27ms inter-frame, and wall time anti-correlates with
 // in-frame time (ft 16-23ms -> wall 62.6ms, ft 48-55ms -> wall 41.0ms) - the signature of a
-// handshake, not of exhausted throughput. debug.wellyou.vsyncpacer=1 moves the signalling onto its
+// handshake, not of exhausted throughput. debug.andwellu.vsyncpacer=1 moves the signalling onto its
 // own free-running thread so the guest always sees a 60Hz grid; the query/readback bookkeeping
 // stays on the LatteThread because it records Vulkan commands.
 static std::atomic<bool> s_wyVsyncPacerActive{false};
@@ -99,7 +99,7 @@ static bool WyVsyncPacerEnabled()
 	{
 		char propVal[92];
 		cached = 0;
-		if (__system_property_get("debug.wellyou.vsyncpacer", propVal) > 0)
+		if (__system_property_get("debug.andwellu.vsyncpacer", propVal) > 0)
 			cached = (std::atoi(propVal) != 0) ? 1 : 0;
 	}
 	return cached != 0;

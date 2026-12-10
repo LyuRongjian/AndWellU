@@ -349,7 +349,7 @@ public:
 	void bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size) override;
 
 	void buffer_bindVertexBuffers(std::span<BindBufferParam> bindings) override;
-	void buffer_wyRebindIfOrphaned(); // WellYou: re-record vertex/index binds orphaned by a mid-draw submit
+	void buffer_wyRebindIfOrphaned(); // AndWellU: re-record vertex/index binds orphaned by a mid-draw submit
 	void buffer_bindVertexStrideWorkaroundBuffer(VkBuffer fixedBuffer, uint32 offset, uint32 bufferIndex, uint32 size);
 	std::pair<VkBuffer, uint32> buffer_genStrideWorkaroundVertexBuffer(MPTR buffer, uint32 size, uint32 oldStride);
 	void buffer_bindUniformBuffer(LatteConst::ShaderType shaderType, uint32 bufferIndex, uint32 offset, uint32 size) override;
@@ -410,7 +410,7 @@ private:
 		uint32 activeIndexBufferIndex{};
 		uint32 activeIndexBufferOffset{};
 
-		// WellYou: mid-draw-submit orphan detection. Any SubmitCommandBuffer between the
+		// AndWellU: mid-draw-submit orphan detection. Any SubmitCommandBuffer between the
 		// vertex/index binds and the draw begins a new command buffer and resetCommandBufferState()
 		// clears the dedup state, so those binds are never re-recorded -> Adreno silently produces
 		// no fragments for the affected draw. The generation counter is bumped on every reset and
@@ -446,7 +446,7 @@ private:
 			activeIndexBufferIndex = std::numeric_limits<uint32>::max();
 			activeIndexBufferOffset = std::numeric_limits<uint32>::max();
 			feedbackLoopImageAspect = 0xFFFFFFFF;
-			wyBindGeneration++; // WellYou: bindings recorded before this reset are orphaned
+			wyBindGeneration++; // AndWellU: bindings recorded before this reset are orphaned
 		}
 
 		// invalidation / flushing
@@ -663,7 +663,7 @@ private:
 	VkBuffer m_bufferCache = VK_NULL_HANDLE;
 	VkDeviceMemory m_bufferCacheMemory = VK_NULL_HANDLE;
 
-	// OE349o66: host-visible upload ring (see bufferCache_upload). debug.wellyou.bcring=1
+	// OE349o66: host-visible upload ring (see bufferCache_upload). debug.andwellu.bcring=1
 	static constexpr uint32 kWyRingPageSize = 0x400; // == CACHE_PAGE_SIZE in LatteBufferCache
 	static constexpr uint64 kWyRingSize = 64ull * 1024 * 1024; // OE349o67d: was 8MB -- wrapped every ~3-6 frames (uploads+fills), inside the 3-frame in-flight window; in-flight draws bound to old slots read overwritten bytes. 64MB wraps every ~25-45 frames
 	static constexpr uint64 kWyRingSlack = 65536; // OE349o67: descriptor fixed 64KB range must stay in-bounds for end-of-ring slots
@@ -698,7 +698,7 @@ private:
 	uint32 m_wyRingCacheSize = 0; // OE349o66b: cache extent, for flush range checks
 	bool m_wyRingAlias = false; // OE349o68: ring == 1:1 host-visible alias of the cache (no cursor, no fill/spill)
 	// OE349o68b: host-visible buffer cache. Vertex/index binds reference m_bufferCache itself, so this is
-	// the only way to make uploads copy-free without touching every bind site. debug.wellyou.bchost=1
+	// the only way to make uploads copy-free without touching every bind site. debug.andwellu.bchost=1
 	bool m_bchost = false;
 	uint8* m_bchPtr = nullptr;
 	uint32 m_bchSize = 0;
@@ -812,15 +812,15 @@ private:
 	void draw_execute_first(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext);
 	void draw_execute_continued(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext);
 	void debug_recordDrawcall();
-	// WellYou diagnostic: frame counter of the last depth clear per depth texture phys address
+	// AndWellU diagnostic: frame counter of the last depth clear per depth texture phys address
 	uint32 debug_lookupDepthClearFrame(uint32 physAddress);
 	void debug_noteDepthClearFrame(uint32 physAddress);
-	// WellYou fix: pending depth clears re-issued as in-pass vkCmdClearAttachments.
+	// AndWellU fix: pending depth clears re-issued as in-pass vkCmdClearAttachments.
 	// vkCmdClearDepthStencilImage between renderpasses is not reliably observed by the
 	// next renderpass on Adreno 650 (tiled depth attachment + transfer-stage hazard),
 	// so each cleared depth texture stores its pending clear value and the next
 	// renderpass that binds it clears the attachment inside the pass.
-	// WellYou: gate for the in-pass pending depth clear re-issue, debug.wellyou.inpassclear
+	// AndWellU: gate for the in-pass pending depth clear re-issue, debug.andwellu.inpassclear
 	// 0 = never record/re-issue (upstream behaviour), 1 = legacy re-issue, 2 = strict re-issue.
 	static int wyInPassClearMode();
 	void texture_setPendingDepthClear(LatteTexture* hostTexture, float depthValue, uint32 stencilValue);

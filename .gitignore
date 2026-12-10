@@ -59,3 +59,20 @@ dist/
 build-oe*.log
 build-*.log
 *.apk
+
+# Android Studio / Gradle
+*.iml
+.gradle/
+.externalNativeBuild/
+.cxx/
+vcpkg_installed/
+captures/
+
+# Android Gradle project
+local.properties
+app/build/
+
+# Boost superproject junctions are Windows-only; recreate with
+# powershell -File tools\recreate-boost-junctions.ps1
+dependencies/boost/libs/**/include/boost/
+dependencies/boost/boost/include/

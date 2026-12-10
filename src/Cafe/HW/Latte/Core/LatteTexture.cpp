@@ -434,14 +434,14 @@ void LatteTexture_MarkDynamicTextureAsChanged(LatteTextureView* textureView, sin
 {
 	LatteTexture* baseTexture = textureView->baseTexture;
 	baseTexture->lastWriteEventCounter = eventCounter;
-	// WellYou: trace GPU writes to atlas surfaces
+	// AndWellU: trace GPU writes to atlas surfaces
 	if (baseTexture->physAddress == 0x144c2b00 || baseTexture->physAddress == 0x146c2c00 || baseTexture->physAddress == 0x1a24dc00)
 	{
 		static uint64 wyGwN = 0;
 		if (wyGwN < 120)
 		{
 			wyGwN++;
-			cemuLog_log(LogType::Force, "WellYouGPUWrite: phys={:08x} obj={:p} {}x{} event={} f={}",
+			cemuLog_log(LogType::Force, "AndWellUGPUWrite: phys={:08x} obj={:p} {}x{} event={} f={}",
 				baseTexture->physAddress, (void*)baseTexture, baseTexture->width, baseTexture->height, eventCounter, LatteGPUState.frameCounter);
 		}
 	}
@@ -456,7 +456,7 @@ void LatteTexture_MarkDynamicTextureAsChanged(LatteTextureView* textureView, sin
 
 void LatteTexture_SyncSlice(LatteTexture* srcTexture, sint32 srcSliceIndex, sint32 srcMipIndex, LatteTexture* dstTexture, sint32 dstSliceIndex, sint32 dstMipIndex)
 {
-	// WellYou: trace atlas slice sync
+	// AndWellU: trace atlas slice sync
 	if (srcTexture->physAddress == 0x144c2b00 || srcTexture->physAddress == 0x146c2c00 || srcTexture->physAddress == 0x1a24dc00 ||
 		dstTexture->physAddress == 0x144c2b00 || dstTexture->physAddress == 0x146c2c00 || dstTexture->physAddress == 0x1a24dc00)
 	{
@@ -464,7 +464,7 @@ void LatteTexture_SyncSlice(LatteTexture* srcTexture, sint32 srcSliceIndex, sint
 		if (wySsN < 200)
 		{
 			wySsN++;
-			cemuLog_log(LogType::Force, "WellYouSyncSlice: {:08x}({:p} {}x{}) -> {:08x}({:p} {}x{})",
+			cemuLog_log(LogType::Force, "AndWellUSyncSlice: {:08x}({:p} {}x{}) -> {:08x}({:p} {}x{})",
 				srcTexture->physAddress, (void*)srcTexture, srcTexture->width, srcTexture->height,
 				dstTexture->physAddress, (void*)dstTexture, dstTexture->width, dstTexture->height);
 		}
@@ -543,11 +543,11 @@ void LatteTexture_UpdateTextureFromDynamicChanges(LatteTexture* texture)
 	{
 		LatteTexture* baseTexture = texRel->baseTexture;
 		LatteTexture* subTexture = texRel->subTexture;
-		// WellYou: trace atlas relation sync
+		// AndWellU: trace atlas relation sync
 		const bool wyAtlasRel = (texture->physAddress == 0x144c2b00 || texture->physAddress == 0x146c2c00 || texture->physAddress == 0x1a24dc00 ||
 			baseTexture->physAddress == 0x144c2b00 || baseTexture->physAddress == 0x146c2c00 || baseTexture->physAddress == 0x1a24dc00);
 		if (wyAtlasRel && (LatteGPUState.frameCounter % 30) == 0)
-			cemuLog_log(LogType::Force, "WellYouSync: this={:08x}({:p}) base={:08x}({:p}) sub={:08x}({:p}) lduB={} lduS={}",
+			cemuLog_log(LogType::Force, "AndWellUSync: this={:08x}({:p}) base={:08x}({:p}) sub={:08x}({:p}) lduB={} lduS={}",
 				texture->physAddress, (void*)texture, baseTexture->physAddress, (void*)baseTexture, subTexture->physAddress, (void*)subTexture,
 				baseTexture->sliceMipInfo[0].lastDynamicUpdate, subTexture->sliceMipInfo[0].lastDynamicUpdate);
 		for (sint32 cMipIndex = 0; cMipIndex < texRel->mipCount; cMipIndex++)
@@ -583,7 +583,7 @@ void LatteTexture_UpdateTextureFromDynamicChanges(LatteTexture* texture)
 						subSliceMipInfo->lastDynamicUpdate = baseSliceMipInfo->lastDynamicUpdate;
 						if (baseTexture->isUpdatedOnGPU)
 							LatteTC_FlagSliceAsGPUUpdated(texture, subSliceMipInfo->sliceIndex, subSliceMipInfo->mipIndex);
-						// WellYou: content came from a GPU-written same-phys counterpart; RAM copy is stale, block future RAM reload wipes
+						// AndWellU: content came from a GPU-written same-phys counterpart; RAM copy is stale, block future RAM reload wipes
 						if (texRel->baseMipIndex == 0 && texRel->baseSliceIndex == 0 && baseTexture->physAddress == texture->physAddress && baseSliceMipInfo->lastDynamicUpdate > 0 && !texture->wyDynSynced)
 						{
 							texture->wyDynSynced = true;
@@ -591,7 +591,7 @@ void LatteTexture_UpdateTextureFromDynamicChanges(LatteTexture* texture)
 							if (wyGuardN < 20)
 							{
 								wyGuardN++;
-								cemuLog_log(LogType::Force, "WellYouGuard: arm RAM-reload suppression for {:08x} obj={:p} {}x{} (from {:p})", texture->physAddress, (void*)texture, texture->width, texture->height, (void*)baseTexture);
+								cemuLog_log(LogType::Force, "AndWellUGuard: arm RAM-reload suppression for {:08x} obj={:p} {}x{} (from {:p})", texture->physAddress, (void*)texture, texture->width, texture->height, (void*)baseTexture);
 							}
 						}
 					}
@@ -714,10 +714,10 @@ void LatteTexture_TrackTextureRelation(LatteTexture* texture1, LatteTexture* tex
 		rel->yOffset = 0; // todo
 		texture1->list_compatibleRelations.push_back(rel);
 		texture2->list_compatibleRelations.push_back(rel);
-		// WellYou: trace atlas relation formation
+		// AndWellU: trace atlas relation formation
 		if (texture1->physAddress == 0x144c2b00 || texture1->physAddress == 0x146c2c00 || texture1->physAddress == 0x1a24dc00 ||
 			texture2->physAddress == 0x144c2b00 || texture2->physAddress == 0x146c2c00 || texture2->physAddress == 0x1a24dc00)
-			cemuLog_log(LogType::Force, "WellYouRel: base={:08x}({:p} {}x{}) sub={:08x}({:p} {}x{}) f={}",
+			cemuLog_log(LogType::Force, "AndWellURel: base={:08x}({:p} {}x{}) sub={:08x}({:p} {}x{}) f={}",
 				texture1->physAddress, (void*)texture1, texture1->width, texture1->height,
 				texture2->physAddress, (void*)texture2, texture2->width, texture2->height, LatteGPUState.frameCounter);
 	}
@@ -827,7 +827,7 @@ void LatteTexture_GatherTextureRelations(LatteTexture* texture)
 							{
 								// pitch not compatible or format not compatible
 								if (texture->physAddress == 0x144c2b00 || texture->physAddress == 0x146c2c00 || texture->physAddress == 0x1a24dc00)
-									cemuLog_log(LogType::Force, "WellYouRelReject: tex={:08x}({}x{} p{} t{:02x} f{:04x}) vs {:08x}({}x{} p{} t{:02x} f{:04x})",
+									cemuLog_log(LogType::Force, "AndWellURelReject: tex={:08x}({}x{} p{} t{:02x} f{:04x}) vs {:08x}({}x{} p{} t{:02x} f{:04x})",
 										texture->physAddress, texture->width, texture->height, sliceMipInfo->pitch, (uint32)sliceMipInfo->tileMode, (uint32)texture->format,
 										itrTexture->physAddress, itrTexture->width, itrTexture->height, occupancy.sliceMipInfo->pitch, (uint32)occupancy.sliceMipInfo->tileMode, (uint32)itrTexture->format);
 							}
@@ -1141,11 +1141,11 @@ LatteTextureView* LatteTexture_CreateMapping(MPTR physAddr, MPTR physMipAddr, si
 	// create new texture
 	if (allowCreateNewDataTexture == false)
 		return nullptr;
-	// WellYou: log creation of new objects at the Isaac atlas phys addresses (shadowing of RT-composed content)
+	// AndWellU: log creation of new objects at the Isaac atlas phys addresses (shadowing of RT-composed content)
 	{
 		const uint32 phys = physAddr & ~0x700;
 		if (phys == 0x144c2b00 || phys == 0x1a24dc00 || phys == 0x13de4600 || phys == 0x19f4db00 || phys == 0x146c2c00)
-			cemuLog_log(LogType::Force, "WellYouTexCreate: phys={:08x} {}x{} pitch={} fmt={:04x} tile={} frame={}", phys, width, height, pitch, (uint32)format, (uint32)tileMode, LatteGPUState.frameCounter);
+			cemuLog_log(LogType::Force, "AndWellUTexCreate: phys={:08x} {}x{} pitch={} fmt={:04x} tile={} frame={}", phys, width, height, pitch, (uint32)format, (uint32)tileMode, LatteGPUState.frameCounter);
 	}
 	LatteTextureView* view = LatteTexture_CreateTexture(dimBase, physAddr, physMipAddr, format, width, height, depth, pitch, firstMip + numMip, swizzle, tileMode, isDepth);
 	LatteTexture* newTexture = view->baseTexture;
@@ -1226,7 +1226,7 @@ LatteTextureView* LatteTC_GetTextureSliceViewOrTryCreate(MPTR srcImagePtr, MPTR 
 
 void LatteTexture_UpdateDataToLatest(LatteTexture* texture)
 {
-	// WellYou: skip RAM reload when content was populated via relation-sync from a GPU-written same-phys counterpart (RAM is stale by design)
+	// AndWellU: skip RAM reload when content was populated via relation-sync from a GPU-written same-phys counterpart (RAM is stale by design)
 	// Isaac compose surfaces (1024-wide RGBA8, the room background chain) are CPU-composited
 	// every frame from readback content; their light hash (32 samples) never detects the writes
 	// (composited pixels ~= GPU output), and the FBO-cache bypasses the attachment reload path.
@@ -1238,8 +1238,8 @@ void LatteTexture_UpdateDataToLatest(LatteTexture* texture)
 	// relation-sync. Their RAM image is not a valid image of that content (a raw dump of it is a flat
 	// grey), so re-uploading it erased the freshly composed room background and left a uniform grey
 	// wall/floor with only the shadow overlay on top. Disabled, kept behind a switch for A/B tests.
-	static constexpr bool kWellYouForceComposeReload = false;
-	bool wyIsaacCompose = kWellYouForceComposeReload &&
+	static constexpr bool kAndWellUForceComposeReload = false;
+	bool wyIsaacCompose = kAndWellUForceComposeReload &&
 		texture->format == Latte::E_GX2SURFFMT::R8_G8_B8_A8_UNORM &&
 		texture->width == 1024 && texture->height >= 256 && texture->height <= 512 &&
 		texture->depth == 1 && texture->mipLevels == 1 &&
@@ -1248,7 +1248,7 @@ void LatteTexture_UpdateDataToLatest(LatteTexture* texture)
 		 texture->tileMode == Latte::E_HWTILEMODE::TM_2D_TILED_THIN1);
 	static std::atomic<uint32> s_wyRtSyncLog{0};
 	if (wyIsaacCompose && s_wyRtSyncLog.fetch_add(1) < 3)
-		cemuLog_log(LogType::Force, "WellYouRTSync: frame {} addr {:08x} {}x{} forced RAM->GPU reload", LatteGPUState.frameCounter, texture->physAddress, texture->width, texture->height);
+		cemuLog_log(LogType::Force, "AndWellURTSync: frame {} addr {:08x} {}x{} forced RAM->GPU reload", LatteGPUState.frameCounter, texture->physAddress, texture->width, texture->height);
 	if (wyIsaacCompose || (LatteTC_HasTextureChanged(texture) && (!texture->wyDynSynced || texture->enableReadback)))
 		LatteTexture_ReloadData(texture);
 
@@ -1330,7 +1330,7 @@ bool LatteTexture_ShouldEnableReadback(MPTR physAddress, Latte::E_GX2SURFFMT for
 		if (width == 64 && height == 64 && format == Latte::E_GX2SURFFMT::R8_G8_B8_A8_UNORM && CafeSystem::GetForegroundTitleCompatibility() == CafeSystem::TitleCompatibility::TekkenTagTournament2)
 			return true;
 	}
-	// WellYou: The Binding of Isaac composites its room background (walls+floor) on the CPU from the
+	// AndWellU: The Binding of Isaac composites its room background (walls+floor) on the CPU from the
 	// GPU output of the previous frame. The 1024-wide RGBA8 1D-tiled compose surfaces act as render
 	// targets whose RAM content is read back every frame, so the GPU result must be mirrored to RAM.
 	if (tileMode == Latte::E_HWTILEMODE::TM_1D_TILED_THIN1 && !isDepth && depth == 1 && mipLevels == 1 &&

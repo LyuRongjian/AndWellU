@@ -1510,12 +1510,12 @@ namespace oe349o36 {
 	}
 
 	// OE349o55: idle-pump throttle window in microseconds. 0 restores the legacy
-	// busy spin. Set with: adb shell setprop debug.wellyou.idlewait <us>, then restart.
+	// busy spin. Set with: adb shell setprop debug.andwellu.idlewait <us>, then restart.
 	static uint32 oe349o55_QueryIdleWaitUs()
 	{
 #if defined(__ANDROID__)
 		char value[92]{};
-		if (__system_property_get("debug.wellyou.idlewait", value) > 0)
+		if (__system_property_get("debug.andwellu.idlewait", value) > 0)
 		{
 			sint32 v = (sint32)atoi(value);
 			if (v < 0)
@@ -1530,12 +1530,12 @@ namespace oe349o36 {
 #endif
 	}
 	static const uint32 s_oe349o55IdleWaitUs = oe349o55_QueryIdleWaitUs();
-// OE349o55d-idle: deadline-aware idle sleep (default on). debug.wellyou.idlealarm=0 -> off.
+// OE349o55d-idle: deadline-aware idle sleep (default on). debug.andwellu.idlealarm=0 -> off.
 static bool oe349o55d_QueryIdleAlarm()
 {
 #if defined(__ANDROID__)
 	char value[92]{};
-	if (__system_property_get("debug.wellyou.idlealarm", value) > 0)
+	if (__system_property_get("debug.andwellu.idlealarm", value) > 0)
 		return atoi(value) != 0;
 	return true;
 #else
@@ -1578,7 +1578,7 @@ static const bool s_oe349o55dIdleAlarm = oe349o55d_QueryIdleAlarm();
 				// every pass re-read the PPCTimer through a global spinlock + 128bit divide).
 				// Wait on this core's run-queue semaphore instead: a thread becoming runnable
 				// wakes us immediately, and the pump is bounded to ~1/timeout.
-				// A/B override: setprop debug.wellyou.idlewait <us>  (0 = legacy spin).
+				// A/B override: setprop debug.andwellu.idlewait <us>  (0 = legacy spin).
 				if (s_oe349o55IdleWaitUs != 0 && g_isMulticoreMode)
 				{
 					// OE349o55d-idle: the fixed window bounds the pump rate, but it also delays
@@ -1587,7 +1587,7 @@ static const bool s_oe349o55dIdleAlarm = oe349o55d_QueryIdleAlarm();
 					// latency grew). Bound the sleep by the earliest pending alarm instead: the
 					// cap only ever *shortens* the wait, so alarm latency can get better but
 					// never worse than the plain window. Kill switch:
-					//   adb shell setprop debug.wellyou.idlealarm 0   (restart required)
+					//   adb shell setprop debug.andwellu.idlealarm 0   (restart required)
 					uint32 waitUs = s_oe349o55IdleWaitUs;
 					if (s_oe349o55dIdleAlarm)
 					{

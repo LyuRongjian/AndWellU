@@ -320,7 +320,7 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 			}
 #endif
 
-			// WellYou: prefer the snapshot captured at GX2SetAttribBuffer time; RAM content of this
+			// AndWellU: prefer the snapshot captured at GX2SetAttribBuffer time; RAM content of this
 			// buffer may already have been overwritten by the game's arena reuse before consumption
 			// OE345: uploads deduped per frame inside the snapshot bind path
 			uint32 bindOffset;

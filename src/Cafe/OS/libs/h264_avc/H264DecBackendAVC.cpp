@@ -89,7 +89,7 @@ namespace H264
 			   (measured on Unisoc: 195-245 frames per 10s window = ~20-24fps, with dips to 3-8fps),
 			   which is exactly the cutscene judder the game shows. libopenh264 does intra-frame
 			   (MB-row) parallel decoding for 1..4 cores. Valid range is clamped to 1..4.
-			   Runtime override for A/B testing: adb shell setprop debug.wellyou.h264cores N */
+			   Runtime override for A/B testing: adb shell setprop debug.andwellu.h264cores N */
 			uint32 coreCount = std::thread::hardware_concurrency();
 			if (coreCount >= 8)
 				coreCount = 4;
@@ -102,7 +102,7 @@ namespace H264
 #ifdef __ANDROID__
 			{
 				char propVal[92]{};
-				if (__system_property_get("debug.wellyou.h264cores", propVal) > 0)
+				if (__system_property_get("debug.andwellu.h264cores", propVal) > 0)
 				{
 					const int v = atoi(propVal);
 					if (v >= 1 && v <= 4)

@@ -13,7 +13,7 @@ public:
 	virtual ~RendererShader() = default;
 
 	ShaderType GetType() const { return m_type; }
-	// WellYou: read access to the shader base hash (valid if isGameShader)
+	// AndWellU: read access to the shader base hash (valid if isGameShader)
 	uint64 GetBaseHash() const { return m_baseHash; }
 	
 	virtual void PreponeCompilation(bool isRenderThread) = 0; // if shader not yet compiled, compile it synchronously (if possible) or alternatively wait for compilation. After this function IsCompiled() is guaranteed to be true
