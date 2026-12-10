@@ -358,7 +358,7 @@ public:
 		FileStream* fs = FileStream::openFile(filename.c_str());
 		if (!fs)
 		{
-			cemuLog_logDebug(LogType::Force, "XMLConfig::Load > failed \"{}\" with error {}", boost::nowide::narrow(filename), errno);
+			cemuLog_logDebug(LogType::Force, "XMLConfig::Load > failed \"{}\" with error {}", utf::narrow(filename), errno);
 			return false;
 		}
 		std::vector<uint8> xmlData;
@@ -411,11 +411,11 @@ public:
 #if BOOST_OS_WINDOWS
         file = _wfopen(tmp_name.c_str(), L"wb");
 #else
-		file = fopen(boost::nowide::narrow(tmp_name).c_str(), "wb");
+		file = fopen(utf::narrow(tmp_name).c_str(), "wb");
 #endif
         if (!file)
         {
-			cemuLog_logDebug(LogType::Force, "XMLConfig::Save > failed \"{}\" with error {}", boost::nowide::narrow(filename), errno);
+			cemuLog_logDebug(LogType::Force, "XMLConfig::Save > failed \"{}\" with error {}", utf::narrow(filename), errno);
             return false;
         }
 

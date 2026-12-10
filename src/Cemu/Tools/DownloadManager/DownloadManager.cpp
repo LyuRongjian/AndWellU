@@ -1245,7 +1245,7 @@ bool DownloadManager::asyncPackageInstallRecursiveExtractFiles(Package* package,
 	while (fstVolume->Next(dirItr, itr))
 	{
 		std::string_view nodeName = fstVolume->GetName(itr);
-		if(nodeName.empty() || boost::equals(nodeName, ".") || boost::equals(nodeName, "..") || boost::contains(nodeName, "/") || boost::contains(nodeName, "\\"))
+		if(nodeName.empty() || str::equals(nodeName, ".") || str::equals(nodeName, "..") || str::contains(nodeName, "/") || str::contains(nodeName, "\\"))
 			continue;
 		std::string sourceFilePath = sourcePath;
 		sourceFilePath.append(nodeName);

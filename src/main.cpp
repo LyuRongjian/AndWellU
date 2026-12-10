@@ -82,7 +82,7 @@ void reconfigureGLDrivers()
 	nvCacheDirEnvOption.append(_pathToUtf8(nvCacheDir));
 
 #if BOOST_OS_WINDOWS
-	std::wstring tmpW = boost::nowide::widen(nvCacheDirEnvOption);
+	std::wstring tmpW = utf::widen(nvCacheDirEnvOption);
 	_wputenv(tmpW.c_str());
 #else
     _putenvSafe(nvCacheDirEnvOption.c_str());

@@ -3,7 +3,6 @@
 #include "config/CemuConfig.h"
 #include "config/ActiveSettings.h"
 #include "openssl/sha.h"
-#include "boost/algorithm/string.hpp"
 #include "util/helpers/MapAdaptor.h"
 #include "util/helpers/StringParser.h"
 #include "util/helpers/StringHelpers.h"
@@ -68,7 +67,7 @@ void GraphicPack2::LoadGraphicPack(fs::path graphicPackPath)
 		cemuLog_log(LogType::Force, "{}: Does not contain any sections", _pathToUtf8(rulesPath));
 		return;
 	}
-	if (!boost::iequals(iniParser.GetCurrentSectionName(), "Definition"))
+	if (!str::iequals(iniParser.GetCurrentSectionName(), "Definition"))
 	{
 		cemuLog_log(LogType::Force, "{}: [Definition] must be the first section", _pathToUtf8(rulesPath));
 		return;
@@ -134,7 +133,7 @@ bool GraphicPack2::LoadGraphicPack(const fs::path& rulesPath, IniParser& rules)
 			bool enabled = true;
 			for (auto& kv : it->second)
 			{
-				if (boost::iequals(kv.first, "_disabled"))
+				if (str::iequals(kv.first, "_disabled"))
 				{
 					enabled = false;
 					continue;
@@ -306,11 +305,11 @@ GraphicPack2::GraphicPack2(fs::path rulesPath, IniParser& rules)
 	auto option_rendererFilter = rules.FindOption("rendererFilter");
 	if (option_rendererFilter)
 	{
-		if (boost::iequals(*option_rendererFilter, "vulkan"))
+		if (str::iequals(*option_rendererFilter, "vulkan"))
 			m_renderer_api = RendererAPI::Vulkan;
-		else if (boost::iequals(*option_rendererFilter, "opengl"))
+		else if (str::iequals(*option_rendererFilter, "opengl"))
 			m_renderer_api = RendererAPI::OpenGL;
-		else if (boost::iequals(*option_rendererFilter, "metal"))
+		else if (str::iequals(*option_rendererFilter, "metal"))
 			m_renderer_api = RendererAPI::Metal;
 		else
 			cemuLog_log(LogType::Force, "Unknown value '{}' for rendererFilter option", *option_rendererFilter);
@@ -319,26 +318,26 @@ GraphicPack2::GraphicPack2(fs::path rulesPath, IniParser& rules)
 	auto option_defaultEnabled = rules.FindOption("default");
 	if(option_defaultEnabled)
 	{
-		m_default_enabled = boost::iequals(*option_defaultEnabled, "true") || boost::iequals(*option_defaultEnabled, "1");
+		m_default_enabled = str::iequals(*option_defaultEnabled, "true") || str::iequals(*option_defaultEnabled, "1");
 		m_enabled = m_default_enabled;
 	}
 
 	auto option_allowRendertargetSizeOptimization = rules.FindOption("colorbufferOptimizationAware");
 	if (option_allowRendertargetSizeOptimization)
-		m_allowRendertargetSizeOptimization = boost::iequals(*option_allowRendertargetSizeOptimization, "true") || boost::iequals(*option_allowRendertargetSizeOptimization, "1");
+		m_allowRendertargetSizeOptimization = str::iequals(*option_allowRendertargetSizeOptimization, "true") || str::iequals(*option_allowRendertargetSizeOptimization, "1");
 
 	auto option_vendorFilter = rules.FindOption("vendorFilter");
 	if (option_vendorFilter)
 	{
-		if (boost::iequals(*option_vendorFilter, "amd"))
+		if (str::iequals(*option_vendorFilter, "amd"))
 			m_gfx_vendor = GfxVendor::AMD;
-		else if (boost::iequals(*option_vendorFilter, "intel"))
+		else if (str::iequals(*option_vendorFilter, "intel"))
 			m_gfx_vendor = GfxVendor::Intel;
-		else if (boost::iequals(*option_vendorFilter, "mesa"))
+		else if (str::iequals(*option_vendorFilter, "mesa"))
 			m_gfx_vendor = GfxVendor::Mesa;
-		else if (boost::iequals(*option_vendorFilter, "nvidia"))
+		else if (str::iequals(*option_vendorFilter, "nvidia"))
 			m_gfx_vendor = GfxVendor::Nvidia;
-		else if (boost::iequals(*option_vendorFilter, "apple"))
+		else if (str::iequals(*option_vendorFilter, "apple"))
 			m_gfx_vendor = GfxVendor::Apple;
 		else
 			cemuLog_log(LogType::Force, "Unknown value '{}' for vendorFilter", *option_vendorFilter);
@@ -379,11 +378,11 @@ GraphicPack2::GraphicPack2(fs::path rulesPath, IniParser& rules)
 	while (rules.NextSection())
 	{
 		auto currentSectionName = rules.GetCurrentSectionName();
-		if (boost::iequals(currentSectionName, "Default"))
+		if (str::iequals(currentSectionName, "Default"))
 		{
 			m_preset_vars = ParsePresetVars(rules);
 		}
-		else if (boost::iequals(currentSectionName, "Preset"))
+		else if (str::iequals(currentSectionName, "Preset"))
 		{
 			const auto preset_name = rules.FindOption("name");
 			if (!preset_name)
@@ -415,7 +414,7 @@ GraphicPack2::GraphicPack2(fs::path rulesPath, IniParser& rules)
 				cemuLog_log(LogType::Force, "Graphic pack \"{}\": Can't parse preset \"{}\": {}", GetNormalizedPathString(), *preset_name, ex.what());
 			}
 		}
-		else if (boost::iequals(currentSectionName, "RAM"))
+		else if (str::iequals(currentSectionName, "RAM"))
 		{
 			for (uint32 i = 0; i < 32; i++)
 			{
@@ -457,7 +456,7 @@ GraphicPack2::GraphicPack2(fs::path rulesPath, IniParser& rules)
 				}
 			}
 		}
-		else if (boost::iequals(currentSectionName, "Permissions")) 
+		else if (str::iequals(currentSectionName, "Permissions")) 
 		{
 			std::array<std::pair<std::string_view, CosCapabilityGroup>, 15> permissionTable
 			{{
@@ -1005,7 +1004,7 @@ bool GraphicPack2::Activate()
 		{
 			//const char* category_name = sPref_currentCategoryName(rules);
 			std::string_view category_name = rules.GetCurrentSectionName();
-			if (boost::iequals(category_name, "TextureRedefine"))
+			if (str::iequals(category_name, "TextureRedefine"))
 			{
 				TextureRule rule{};
 				ParseRule(parser, rules, "width", &rule.filter_settings.width);
@@ -1051,17 +1050,17 @@ bool GraphicPack2::Activate()
 				}
 				m_texture_rules.emplace_back(rule);
 			}
-			else if (boost::iequals(category_name, "Control"))
+			else if (str::iequals(category_name, "Control"))
 			{
 				ParseRule(parser, rules, "vsyncFrequency", &m_vsync_frequency);
 			}
-			else if (boost::iequals(category_name, "OutputShader"))
+			else if (str::iequals(category_name, "OutputShader"))
 			{
 				auto option_upscale = rules.FindOption("upscaleMagFilter");
-				if(option_upscale && boost::iequals(*option_upscale, "NearestNeighbor"))
+				if(option_upscale && str::iequals(*option_upscale, "NearestNeighbor"))
 					m_output_settings.upscale_filter = LatteTextureView::MagFilter::kNearestNeighbor;
 				auto option_downscale = rules.FindOption("downscaleMinFilter");
-				if (option_downscale && boost::iequals(*option_downscale, "NearestNeighbor"))
+				if (option_downscale && str::iequals(*option_downscale, "NearestNeighbor"))
 					m_output_settings.downscale_filter = LatteTextureView::MagFilter::kNearestNeighbor;
 			}
 		}

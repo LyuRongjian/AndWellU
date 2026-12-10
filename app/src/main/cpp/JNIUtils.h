@@ -1,6 +1,8 @@
 #pragma once
 
 #include <jni.h>
+#include "Common/utf.h"
+#include "Common/string_helpers.h"
 
 namespace JNIUtils
 {
@@ -28,7 +30,7 @@ namespace JNIUtils
 
 	inline jstring ToJString(JNIEnv* env, std::wstring_view str)
 	{
-		return ToJString(env, boost::nowide::narrow(str));
+		return ToJString(env, utf::narrow(str));
 	}
 
 	inline void HandleNativeException(JNIEnv* env, std::invocable auto fn)

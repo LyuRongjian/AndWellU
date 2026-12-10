@@ -1,5 +1,4 @@
 #pragma once
-#include "boost/nowide/convert.hpp"
 #include <charconv>
 
 // Definition for removed templates in Apple Clang 17
@@ -102,7 +101,7 @@ namespace StringHelpers
 			ptr++;
 			maxLength--;
 		}
-		return boost::nowide::narrow(result.str());
+		return utf::narrow(result.str());
 	}
 
 	static std::string ToUtf8(std::span<uint16be> input)
@@ -121,14 +120,14 @@ namespace StringHelpers
 			ptr++;
 			maxLength--;
 		}
-		return boost::nowide::narrow(result.str());
+		return utf::narrow(result.str());
 	}
 
 	// convert utf8 string to Wii U big-endian wchar_t string
 	static std::vector<uint16be> FromUtf8(std::string_view str)
 	{
 		std::vector<uint16be> tmpStr;
-		std::wstring w = boost::nowide::widen(str.data(), str.size());
+		std::wstring w = utf::widen(str.data(), str.size());
 		for (auto& c : w)
 			tmpStr.push_back((uint16)c);
 		return tmpStr;

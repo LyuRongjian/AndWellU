@@ -4,7 +4,6 @@
 #include "Cafe/HW/Latte/Core/LatteConst.h"
 #include "util/Zir/Core/IR.h"
 
-#include <boost/container/static_vector.hpp>
 
 namespace ZpIR
 {

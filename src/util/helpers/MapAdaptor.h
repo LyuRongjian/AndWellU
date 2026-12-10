@@ -2,28 +2,31 @@
 
 // https://ideone.com/k0H8Ei
 
-#include <iostream>
-#include <map>
-#include <boost/iterator/transform_iterator.hpp>
+#include <ranges>
+#include <utility>
 
 template <typename T, typename F>
 struct map_adaptor
 {
-	map_adaptor(const T& t, const F& f) : _t(t), _f(f) {}
+	using View = decltype(std::declval<const T&>() | std::views::transform(std::declval<F>()));
+
+	map_adaptor(const T& t, const F& f) : _view(t | std::views::transform(f)) {}
 	map_adaptor(map_adaptor& a) = delete;
 	map_adaptor(map_adaptor&& a) = default;
 
-	[[nodiscard]] auto begin() { return boost::make_transform_iterator(_t.begin(), _f); }
-	[[nodiscard]] auto end() { return boost::make_transform_iterator(_t.end(), _f); }
+	[[nodiscard]] auto begin() { return _view.begin(); }
+	[[nodiscard]] auto end() { return _view.end(); }
 
-	[[nodiscard]] auto cbegin() const { return boost::make_transform_iterator(_t.cbegin(), _f); }
-	[[nodiscard]] auto cend() const { return boost::make_transform_iterator(_t.cend(), _f); }
+	[[nodiscard]] auto begin() const { return _view.begin(); }
+	[[nodiscard]] auto end() const { return _view.end(); }
+
+	[[nodiscard]] auto cbegin() const { return _view.begin(); }
+	[[nodiscard]] auto cend() const { return _view.end(); }
 
 protected:
-	const T& _t;
-	F _f;
+	View _view;
+	F _f = {};
 };
-
 
 template <typename T, typename F>
 auto get_map_adaptor(const T& t, const F& f) { return map_adaptor<T, F>(t, f); }

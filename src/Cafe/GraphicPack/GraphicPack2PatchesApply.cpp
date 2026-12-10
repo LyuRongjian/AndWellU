@@ -79,7 +79,7 @@ double _cbResolveConstant(std::string_view varname)
 			return 0.0;
 		}
 	}
-	else if (varnameOnly.length() >= 7 && boost::iequals(varnameOnly.substr(0, 7), "import."))
+	else if (varnameOnly.length() >= 7 && str::iequals(varnameOnly.substr(0, 7), "import."))
 	{
 		// resolve import
 		std::string importName = varnameOnly.substr(7);

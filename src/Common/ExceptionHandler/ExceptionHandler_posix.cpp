@@ -13,6 +13,8 @@
 #include <string.h>
 #include <string>
 #include <exception>
+#include <cstdlib>
+#include <cxxabi.h>
 #include "config/CemuConfig.h"
 #include "util/helpers/StringHelpers.h"
 #include "ExceptionHandler.h"
@@ -157,7 +159,20 @@ void DemangleAndPrintBacktrace(char** backtrace, size_t size)
 
         CrashLog_WriteLine(traceLine.substr(0, parenthesesOpen+1), false);
 
-        CrashLog_WriteLine(boost::core::demangle(symbolName.empty() ? "" : symbolName.data()), false);
+        {
+            // demangle via libcxxabi (replaces boost::core::demangle)
+            std::string mangled(symbolName.empty() ? "" : symbolName.data());
+            int demangleStatus = 0;
+            char* demangled = abi::__cxa_demangle(mangled.c_str(), nullptr, nullptr, &demangleStatus);
+            if (demangleStatus == 0 && demangled)
+            {
+                std::string demangledStr(demangled);
+                free(demangled);
+                CrashLog_WriteLine(demangledStr, false);
+            }
+            else
+                CrashLog_WriteLine(mangled, false);
+        }
 
 		// print relative or existing symbol offset.
         CrashLog_WriteLine("+", false);

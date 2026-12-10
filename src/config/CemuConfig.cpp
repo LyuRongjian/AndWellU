@@ -58,9 +58,9 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 		try
 		{
 			GameEntry entry{};
-			entry.rpx_file = boost::nowide::widen(rpx);
+			entry.rpx_file = utf::widen(rpx);
 			entry.title_id = element.get<decltype(entry.title_id)>("title_id");
-			entry.legacy_name = boost::nowide::widen(element.get("name", ""));
+			entry.legacy_name = utf::widen(element.get("name", ""));
 			entry.custom_name = element.get("custom_name", "");
 			entry.legacy_region = element.get("region", 0);
 			entry.legacy_version = element.get("version", 0);
@@ -209,7 +209,7 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	const auto tv = audio.get("TVDevice", "");
 	try
 	{
-		tv_device = boost::nowide::widen(tv);
+		tv_device = utf::widen(tv);
 	}
 	catch (const std::exception&)
 	{
@@ -219,7 +219,7 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	const auto pad = audio.get("PadDevice", "");
 	try
 	{
-		pad_device = boost::nowide::widen(pad);
+		pad_device = utf::widen(pad);
 	}
 	catch (const std::exception&)
 	{
@@ -229,7 +229,7 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	const auto input_device_name = audio.get("InputDevice", "");
 	try
 	{
-		input_device = boost::nowide::widen(input_device_name);
+		input_device = utf::widen(input_device_name);
 	}
 	catch (const std::exception&)
 	{
@@ -239,7 +239,7 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	const auto portal_device_name = audio.get("PortalDevice", "");
 	try
 	{
-		portal_device = boost::nowide::widen(portal_device_name);
+		portal_device = utf::widen(portal_device_name);
 	}
 	catch (const std::exception&)
 	{
@@ -329,12 +329,12 @@ XMLConfigParser CemuConfig::Save(XMLConfigParser& parser)
 		auto entry = game_cache_parser.set("Entry");
 
 		entry.set("title_id", (sint64)game.title_id);
-		entry.set("name", boost::nowide::narrow(game.legacy_name).c_str());
+		entry.set("name", utf::narrow(game.legacy_name).c_str());
 		entry.set("custom_name", game.custom_name.c_str());
 		entry.set("region", (sint32)game.legacy_region);
 		entry.set("version", (sint32)game.legacy_update_version);
 		entry.set("dlc_version", (sint32)game.legacy_dlc_version);
-		entry.set("path", boost::nowide::narrow(game.rpx_file).c_str());
+		entry.set("path", utf::narrow(game.rpx_file).c_str());
 		entry.set("time_played", game.legacy_time_played);
 		entry.set("last_played", game.legacy_last_played);
 		entry.set("favorite", game.favorite);
@@ -349,7 +349,7 @@ XMLConfigParser CemuConfig::Save(XMLConfigParser& parser)
 		for(const auto& kv : game.second)
 		{
 			// TODO: less hacky pls
-			if(boost::iequals(kv.first, "_disabled"))
+			if(str::iequals(kv.first, "_disabled"))
 			{
 				entry.set_attribute("disabled", true);
 				continue;
@@ -416,10 +416,10 @@ XMLConfigParser CemuConfig::Save(XMLConfigParser& parser)
 	audio.set("PadVolume", pad_volume);
 	audio.set("InputVolume", input_volume);
 	audio.set("PortalVolume", portal_volume);
-	audio.set("TVDevice", boost::nowide::narrow(tv_device).c_str());
-	audio.set("PadDevice", boost::nowide::narrow(pad_device).c_str());
-	audio.set("InputDevice", boost::nowide::narrow(input_device).c_str());
-	audio.set("PortalDevice", boost::nowide::narrow(portal_device).c_str());
+	audio.set("TVDevice", utf::narrow(tv_device).c_str());
+	audio.set("PadDevice", utf::narrow(pad_device).c_str());
+	audio.set("InputDevice", utf::narrow(input_device).c_str());
+	audio.set("PortalDevice", utf::narrow(portal_device).c_str());
 
 	// account
 	auto acc = config.set("Account");

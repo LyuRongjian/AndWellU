@@ -1,6 +1,5 @@
 #pragma once
 #include "Cafe/OS/libs/coreinit/coreinit_IPC.h"
-#include <boost/container/static_vector.hpp>
 
 class IPCServiceClient
 {
@@ -181,11 +180,11 @@ public:
 		}
 
 		IPCServiceClient& m_client;
-		boost::container::static_vector<IOVectorBuffer, 8> m_paramBuffers;
-		boost::container::static_vector<IOVectorBuffer, 8> m_responseBuffers;
+		container::static_vector<IOVectorBuffer, 8> m_paramBuffers;
+		container::static_vector<IOVectorBuffer, 8> m_responseBuffers;
 		sint32 m_paramWriteIndex{0};
 		sint32 m_responseReadIndex{0};
-		boost::container::static_vector<BufferCopyOut, 16> m_bufferCopiesOut;
+		container::static_vector<BufferCopyOut, 16> m_bufferCopiesOut;
 	};
 
     IPCServiceClient()

@@ -1,5 +1,4 @@
 #pragma once
-#include <boost/container/small_vector.hpp>
 
 #define PPC_REC_CODE_AREA_START		(0x00000000) // lower bound of executable memory area. Recompiler expects this address to be 0
 #define PPC_REC_CODE_AREA_END		(0x10000000) // upper bound of executable memory area
@@ -28,8 +27,8 @@ struct PPCRecFunction_t
 	uint32 ppcSize; // ppc code size of function
 	void*  x86Code; // pointer to x86 code
 	size_t x86Size;
-	boost::container::small_vector<PPCRecRange, 2> list_ranges; // small vector because a large majority of functions will be 1 or 2 ranges
-	boost::container::small_vector<JumpTableEntry, 2> jumpTableEntries;
+	container::small_vector<PPCRecRange, 2> list_ranges; // small vector because a large majority of functions will be 1 or 2 ranges
+	container::small_vector<JumpTableEntry, 2> jumpTableEntries;
 };
 
 #include "Cafe/HW/Espresso/Recompiler/IML/IMLInstruction.h"

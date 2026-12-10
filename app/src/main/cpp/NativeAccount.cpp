@@ -1,4 +1,6 @@
 #include "util/helpers/SystemException.h"
+#include "Common/utf.h"
+#include "Common/string_helpers.h"
 #include "JNIUtils.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cemu/ncrypto/ncrypto.h"
@@ -7,7 +9,7 @@
 extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
 Java_dev_andwellu_emulator_nativeinterface_NativeAccount_createAccount(JNIEnv* env, [[maybe_unused]] jclass clazz, jint persistentId, jstring miiName)
 {
-	Account account(persistentId, boost::nowide::widen(JNIUtils::FromJString(env, miiName)));
+	Account account(persistentId, utf::widen(JNIUtils::FromJString(env, miiName)));
 	account.Save();
 	Account::RefreshAccounts();
 }
@@ -53,7 +55,7 @@ Java_dev_andwellu_emulator_nativeinterface_NativeAccount_saveAccount(JNIEnv* env
 	}
 
 	jstring miiNameJava = static_cast<jstring>(getAccountField("miiName", "Ljava/lang/String;", &JNIEnv::GetObjectField));
-	account.SetMiiName(boost::nowide::widen(JNIUtils::FromJString(env, miiNameJava)));
+	account.SetMiiName(utf::widen(JNIUtils::FromJString(env, miiNameJava)));
 	account.SetCountry(getAccountField("country", "I", &JNIEnv::GetIntField));
 	account.SetGender(getAccountField("gender", "B", &JNIEnv::GetByteField));
 	jstring emailJava = static_cast<jstring>(getAccountField("email", "Ljava/lang/String;", &JNIEnv::GetObjectField));
@@ -136,7 +138,7 @@ Java_dev_andwellu_emulator_nativeinterface_NativeAccount_getAccountCountries(JNI
 	for (int i = 0; i < NCrypto::GetCountryCount(); ++i)
 	{
 		const auto countryName = NCrypto::GetCountryAsString(i);
-		if (countryName && (i == 0 || !boost::equals(countryName, "NN")))
+		if (countryName && (i == 0 || !str::equals(countryName, "NN")))
 		{
 			countries.push_back({.index = i, .name = countryName});
 		}

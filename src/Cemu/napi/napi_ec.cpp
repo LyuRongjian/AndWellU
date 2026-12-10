@@ -261,7 +261,7 @@ namespace NAPI
 		result.accountId = responseNode.child_value("AccountId");
 		result.deviceToken = responseNode.child_value("DeviceToken");
 
-		if (boost::iequals(responseNode.child_value("DeviceTokenExpired"), "true"))
+		if (str::iequals(responseNode.child_value("DeviceTokenExpired"), "true"))
 			cemuLog_log(LogType::Force, "Unexpected server response: Device token expired");
 
 		/*
@@ -355,21 +355,21 @@ namespace NAPI
 			std::string_view url = serviceURLNode.child_value("URI");
 			if(serviceType.empty() || url.empty())
 				continue;
-			if (boost::iequals(serviceType, "ContentPrefixURL"))
+			if (str::iequals(serviceType, "ContentPrefixURL"))
 				result.serviceURLs.ContentPrefixURL = url;
-			else if (boost::iequals(serviceType, "UncachedContentPrefixURL"))
+			else if (str::iequals(serviceType, "UncachedContentPrefixURL"))
 				result.serviceURLs.UncachedContentPrefixURL = url;
-			else if (boost::iequals(serviceType, "SystemContentPrefixURL"))
+			else if (str::iequals(serviceType, "SystemContentPrefixURL"))
 				result.serviceURLs.SystemContentPrefixURL = url;
-			else if (boost::iequals(serviceType, "SystemUncachedContentPrefixURL"))
+			else if (str::iequals(serviceType, "SystemUncachedContentPrefixURL"))
 				result.serviceURLs.SystemUncachedContentPrefixURL = url;
-			else if (boost::iequals(serviceType, "EcsURL"))
+			else if (str::iequals(serviceType, "EcsURL"))
 				result.serviceURLs.EcsURL = url;
-			else if (boost::iequals(serviceType, "IasURL"))
+			else if (str::iequals(serviceType, "IasURL"))
 				result.serviceURLs.IasURL = url;
-			else if (boost::iequals(serviceType, "CasURL"))
+			else if (str::iequals(serviceType, "CasURL"))
 				result.serviceURLs.CasURL = url;
-			else if (boost::iequals(serviceType, "NusURL"))
+			else if (str::iequals(serviceType, "NusURL"))
 				result.serviceURLs.NusURL = url;
 			else
 				cemuLog_log(LogType::Force, "GetAccountStatus: Unknown service URI type {}", serviceType);

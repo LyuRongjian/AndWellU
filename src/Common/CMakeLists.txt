@@ -65,7 +65,6 @@ if(ANDROID)
     android/FilesystemAndroid.cpp
     android/FilesystemAndroid.h
   )
-  target_link_libraries(CemuCommon PRIVATE Boost::iostreams)
 endif()
 
 # CemuCommon always builts the precompiled header
@@ -80,13 +79,9 @@ if (UNIX AND NOT APPLE AND NOT ANDROID)
 	target_link_libraries(CemuCommon PRIVATE X11::X11 X11::Xrender X11::Xutil)
 endif()
 
-# PUBLIC because:
-# - boost/nowide/convert.hpp is included in precompiled.h
-# - boost/predef/os.h is included in platform.h
-# - fmt/core.h is included in precompiled.h
+# PUBLIC because fmt/core.h and boost headers (fcontext) are included from engine headers
 target_link_libraries(CemuCommon PUBLIC
 	Threads::Threads # necessary because some targets may need -pthreads
-	Boost::nowide
 	Boost::headers
 	fmt::fmt
 )

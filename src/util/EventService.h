@@ -2,8 +2,9 @@
 
 #include "util/helpers/Singleton.h"
 
-#include <boost/signals2.hpp>
-#include <boost/bind/placeholders.hpp>
+#include <functional>
+#include <memory>
+#include <vector>
 
 enum class Events : int32_t
 {
@@ -12,43 +13,63 @@ enum class Events : int32_t
 
 using ControllerChangedFunc = void(void);
 
+// Lightweight replacement for the boost::signals2 signal that was used here.
 class EventService : public Singleton<EventService>
 {
 	friend class Singleton<EventService>;
 	EventService() = default;
 
 public:
+	using Connection = std::shared_ptr<std::function<void()>>;
+
 	template <Events event, typename TFunc, typename TClass>
-	boost::signals2::connection connect(TFunc function, TClass thisptr)
+	Connection connect(TFunc function, TClass thisptr)
 	{
-		using namespace boost::placeholders;
 		if constexpr (event == Events::ControllerChanged)
-			return m_controller_changed_signal.connect(boost::bind(function, thisptr));
+		{
+			Connection slot = std::make_shared<std::function<void()>>([function, thisptr]() { (thisptr->*function)(); });
+			m_controller_changed_handlers.emplace_back(slot);
+			return slot;
+		}
 		else
 		{
 			cemu_assert_suspicious();
+			return {};
 		}
 	}
 
 	template <Events event>
-	void disconnect(const boost::signals2::connection& slot)
+	void disconnect(const Connection& slot)
 	{
-		using namespace boost::placeholders;
 		if constexpr (event == Events::ControllerChanged)
-			m_controller_changed_signal.disconnect(slot);
+		{
+			for (auto it = m_controller_changed_handlers.begin(); it != m_controller_changed_handlers.end(); ++it)
+			{
+				if (*it == slot)
+				{
+					m_controller_changed_handlers.erase(it);
+					return;
+				}
+			}
+		}
 		else
 		{
 			cemu_assert_suspicious();
 		}
 	}
 
-	template <Events event, typename ... TArgs>
+	template <Events event, typename... TArgs>
 	void signal(TArgs&&... args)
 	{
 		try
 		{
 			if constexpr (event == Events::ControllerChanged)
-				m_controller_changed_signal(std::forward<TArgs>(args)...);
+			{
+				// Iterate over copies so handlers may disconnect themselves safely.
+				auto handlers = m_controller_changed_handlers;
+				for (const auto& handler : handlers)
+					(*handler)(std::forward<TArgs>(args)...);
+			}
 			else
 			{
 				cemu_assert_suspicious();
@@ -61,6 +82,5 @@ public:
 	}
 
 private:
-	boost::signals2::signal<ControllerChangedFunc> m_controller_changed_signal;
-
+	std::vector<Connection> m_controller_changed_handlers;
 };

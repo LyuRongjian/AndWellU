@@ -144,7 +144,7 @@ T ConvertString(std::string_view str)
 	ltrim(str);
 	if constexpr (std::is_same_v<T, bool>)
 	{
-		return str == "1" || boost::iequals(str, "true");
+		return str == "1" || str::iequals(str, "true");
 	}
 	else if constexpr(std::is_floating_point_v<T>)
 	{

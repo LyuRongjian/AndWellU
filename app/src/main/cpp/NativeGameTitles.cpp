@@ -1,3 +1,4 @@
+#include <list>
 #include "AndroidGameTitleLoadedCallback.h"
 #include "Cafe/TitleList/SaveList.h"
 #include "Cafe/GameProfile/GameProfile.h"

@@ -1,7 +1,6 @@
 #pragma once
 #include <wchar.h>
 
-#include <boost/container/small_vector.hpp>
 
 #include "../fsc.h"
 
@@ -17,8 +16,8 @@ class FSCPath
 		uint16 len;
 	};
 
-	boost::container::small_vector<PathNode, 8> m_nodes;
-	boost::container::small_vector<char, 64> m_names;
+	container::small_vector<PathNode, 8> m_nodes;
+	container::small_vector<char, 64> m_names;
 	bool m_isAbsolute{};
 
 	inline bool isSlash(char c)

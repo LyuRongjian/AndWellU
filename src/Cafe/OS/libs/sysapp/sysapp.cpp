@@ -342,15 +342,15 @@ void sysappExport__SYSGetMiiStudioArgs(PPCInterpreter_t* hCPU)
 void cbDeserializeArg_SysSettings(deserializedArg_t* deserializedArg, void* customParam)
 {
 	sysSettingsArguments_t* settingsArgs = (sysSettingsArguments_t*)customParam;
-	if (boost::iequals(deserializedArg->argument, "jump_to"))
+	if (str::iequals(deserializedArg->argument, "jump_to"))
 	{
 		cemu_assert_unimplemented();
 	}
-	else if (boost::iequals(deserializedArg->argument, "first_boot_kind"))
+	else if (str::iequals(deserializedArg->argument, "first_boot_kind"))
 	{
 		cemu_assert_unimplemented();
 	}
-	else if (boost::iequals(deserializedArg->argument, "needs_return"))
+	else if (str::iequals(deserializedArg->argument, "needs_return"))
 	{
 		settingsArgs->needsReturn = 1;
 	}

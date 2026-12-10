@@ -16,7 +16,6 @@
 
 #include "Cafe/CafeSystem.h"
 
-#include <boost/container/small_vector.hpp>
 
 void LatteCP_DebugPrintCmdBuffer(uint32be* bufferPtr, uint32 size);
 
@@ -148,7 +147,7 @@ public:
 private:
 	bool m_drawPassActive{ false };
 	LatteDrawcallContext m_drawcallContext{};
-	boost::container::static_vector<CmdQueuePos, 4> m_queuePosStack;
+	container::static_vector<CmdQueuePos, 4> m_queuePosStack;
 };
 
 void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx);

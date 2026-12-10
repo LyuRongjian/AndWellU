@@ -15,8 +15,8 @@ void MergeShaderCacheFile(std::string fileName)
 	if (!fs::exists(mainPath) || !fs::exists(mergeSourcePath))
 		return;
 	// open both caches
-	FileCache* mainCache = FileCache::Open(boost::nowide::widen(mainPath));
-	FileCache* sourceCache = FileCache::Open(boost::nowide::widen(mergeSourcePath));
+	FileCache* mainCache = FileCache::Open(utf::widen(mainPath));
+	FileCache* sourceCache = FileCache::Open(utf::widen(mergeSourcePath));
 	if (!mainCache && !sourceCache)
 	{
 		printf("Failed to open cache files for %s\n", fileName.c_str());
@@ -62,8 +62,8 @@ void MergePipelineCacheFile(std::string fileName)
 		return;
 	// open both caches
 	const uint32 cacheFileVersion = 1;
-	FileCache* mainCache = FileCache::Open(boost::nowide::widen(mainPath));
-	FileCache* sourceCache = FileCache::Open(boost::nowide::widen(mergeSourcePath));
+	FileCache* mainCache = FileCache::Open(utf::widen(mainPath));
+	FileCache* sourceCache = FileCache::Open(utf::widen(mergeSourcePath));
 	if (!mainCache && !sourceCache)
 	{
 		printf("Failed to open cache files for %s\n", fileName.c_str());

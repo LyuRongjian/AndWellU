@@ -115,7 +115,7 @@ bool ScanForRPX()
 			sint32 dirItrPathLen = strlen(dirEntry.path);
 			if (dirItrPathLen < 4)
 				continue;
-			if (boost::iequals(dirEntry.path + dirItrPathLen - 4, ".rpx"))
+			if (str::iequals(dirEntry.path + dirItrPathLen - 4, ".rpx"))
 			{
 				rpxFound = true;
 				_pathToExecutable = fmt::format("/internal/current_title/code/{}", dirEntry.path);
@@ -699,7 +699,7 @@ namespace CafeSystem
 	{
 		for (const auto& [host_path, emulatedPath] : LaunchSettings::CosMounts())
 		{
-			FSCDeviceHostFS_Mount(boost::nowide::narrow(emulatedPath), _pathToUtf8(host_path), FSC_PRIORITY_BASE);
+			FSCDeviceHostFS_Mount(utf::narrow(emulatedPath), _pathToUtf8(host_path), FSC_PRIORITY_BASE);
 		}
 	}
 
@@ -707,7 +707,7 @@ namespace CafeSystem
 	{
 		for (const auto& [_, emulatedPath] : LaunchSettings::CosMounts())
 		{
-			fsc_unmount(boost::nowide::narrow(emulatedPath), FSC_PRIORITY_BASE);
+			fsc_unmount(utf::narrow(emulatedPath), FSC_PRIORITY_BASE);
 		}
 	}
 
@@ -933,7 +933,7 @@ namespace CafeSystem
 		cemuLog_log(LogType::Force, "Launching executable in standalone mode due to incorrect layout or missing meta files");
 		fs::path executablePath = path;
 		std::string dirName = _pathToUtf8(executablePath.parent_path().filename());
-		if (boost::iequals(dirName, "code"))
+		if (str::iequals(dirName, "code"))
 		{
 			// check for content folder
 			fs::path contentPath = executablePath.parent_path().parent_path().append("content");
@@ -1332,7 +1332,7 @@ namespace CafeSystem
 			FSCDirEntry dirEntry;
 			while (fsc_nextDir(dirIterator, &dirEntry))
 			{
-				if (dirEntry.isFile && boost::iends_with(dirEntry.path, ".rpl"))
+				if (dirEntry.isFile && str::iends_with(dirEntry.path, ".rpl"))
 					dumpFile(codeDirectory + dirEntry.path);
 			}
 			fsc_close(dirIterator);

@@ -1,7 +1,6 @@
 #pragma once
 
-#include <boost/predef/os.h>
-#include <boost/predef/platform.h>
+#include "Common/predef_compat.h"
 #include <cstdint>
 
 #if BOOST_OS_WINDOWS

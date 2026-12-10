@@ -458,7 +458,7 @@ void swkbd_render(bool mainWindow)
 	{
 		ImGui::Text("%s", _utf8WrapperPtr(ICON_FA_KEYBOARD));
 		ImGui::SameLine(70);
-		auto text = boost::nowide::narrow(fmt::format(L"{}", swkbdInternalState->formStringBuffer));
+		auto text = utf::narrow(fmt::format(L"{}", swkbdInternalState->formStringBuffer));
 
 		static std::chrono::steady_clock::time_point s_last_tick = tick_cached();
 		static bool s_blink_state = false;

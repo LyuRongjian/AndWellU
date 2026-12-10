@@ -184,11 +184,11 @@ bool TitleInfo::DetectFormat(const fs::path& path, fs::path& pathOut, TitleDataF
 	if (path.has_extension() && cemu::fs::is_file(path, ec))
 	{
 		std::string filenameStr = _pathToUtf8(path.filename());
-		if (boost::iends_with(filenameStr, ".rpx"))
+		if (str::iends_with(filenameStr, ".rpx"))
 		{
 			// is in code folder?
 			fs::path parentPath = path.parent_path();
-			if (boost::iequals(_pathToUtf8(parentPath.filename()), "code"))
+			if (str::iequals(_pathToUtf8(parentPath.filename()), "code"))
 			{
 				parentPath = parentPath.parent_path();
 				// next to content and meta?
@@ -201,21 +201,21 @@ bool TitleInfo::DetectFormat(const fs::path& path, fs::path& pathOut, TitleDataF
 				}
 			}
 		}
-		else if (boost::iends_with(filenameStr, ".wud") ||
-				 boost::iends_with(filenameStr, ".wux") ||
-				 boost::iends_with(filenameStr, ".iso"))
+		else if (str::iends_with(filenameStr, ".wud") ||
+				 str::iends_with(filenameStr, ".wux") ||
+				 str::iends_with(filenameStr, ".iso"))
 		{
 			formatOut = TitleDataFormat::WUD;
 			pathOut = path;
 			return true;
 		}
-		else if (boost::iequals(filenameStr, "title.tmd"))
+		else if (str::iequals(filenameStr, "title.tmd"))
 		{
 			formatOut = TitleDataFormat::NUS;
 			pathOut = path;
 			return true;
 		}
-		else if (boost::iends_with(filenameStr, ".wua"))
+		else if (str::iends_with(filenameStr, ".wua"))
 		{
 			formatOut = TitleDataFormat::WIIU_ARCHIVE;
 			pathOut = path;
@@ -250,7 +250,7 @@ bool TitleInfo::DetectFormat(const fs::path& path, fs::path& pathOut, TitleDataF
 			delete zar;
 			return foundBase;
 		}
-		else if (boost::iends_with(filenameStr, ".wuhb"))
+		else if (str::iends_with(filenameStr, ".wuhb"))
 		{
 			std::unique_ptr<WUHBReader> reader{WUHBReader::FromPath(path)};
 			if(reader)
@@ -480,7 +480,7 @@ void TitleInfo::Unmount(std::string_view virtualPath)
 {
 	for (auto& itr : m_mountpoints)
 	{
-		if (!boost::equals(itr.second, virtualPath))
+		if (!str::equals(itr.second, virtualPath))
 			continue;
 		fsc_unmount(itr.second.c_str(), itr.first);
 		std::erase(m_mountpoints, itr);

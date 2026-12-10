@@ -192,7 +192,7 @@ std::vector<IAudioInputAPI::DeviceDescriptionPtr> CubebInputAPI::GetDevices()
 		if (devices.device[i].state == CUBEB_DEVICE_STATE_ENABLED)
 		{
 			auto device = std::make_shared<CubebDeviceDescription>(devices.device[i].devid, devices.device[i].device_id,
-																   boost::nowide::widen(
+																   utf::widen(
 																	   devices.device[i].friendly_name));
 			result.emplace_back(device);
 		}

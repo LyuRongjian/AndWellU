@@ -14,7 +14,6 @@
 #include "util/helpers/StringBuf.h"
 
 #include <bitset>
-#include <boost/container/small_vector.hpp>
 
 #define _CRLF	"\r\n"
 
@@ -444,7 +443,7 @@ struct ALUClauseTemporariesState
 
 private:
 	PVPSAlias m_pvps[5]{};
-	boost::container::small_vector<GPRTemporary, 4> m_gprTemporaries;
+	container::small_vector<GPRTemporary, 4> m_gprTemporaries;
 };
 
 sint32 _getVertexShaderOutParamSemanticId(uint32* contextRegisters, sint32 index) // deprecated - move to LatteShaderPSInputTable

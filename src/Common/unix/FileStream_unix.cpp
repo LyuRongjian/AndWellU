@@ -14,7 +14,7 @@ fs::path findPathCI(const fs::path& path)
 
 	std::error_code listErr;
 	for (auto&& dirEntry : fs::directory_iterator(parentPath, listErr))
-		if (boost::iequals(dirEntry.path().filename().string(), fName.string()))
+		if (str::iequals(dirEntry.path().filename().string(), fName.string()))
 			return dirEntry;
 
 	return parentPath / fName;

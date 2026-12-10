@@ -9,7 +9,6 @@
 #include "FST.h"
 #include "KeyCache.h"
 
-#include "boost/range/adaptor/reversed.hpp"
 
 #define SET_FST_ERROR(__code) 	if (errorCodeOut) *errorCodeOut = ErrorCode::__code
 
@@ -774,7 +773,7 @@ std::string FSTVolume::GetPath(const FSTFileHandle& fileHandle) const
 	std::string path;
 	auto& entry = m_entries[fileHandle.m_fstIndex];
 	// get parent chain
-	boost::container::small_vector<uint32, 8> parentChain;
+	container::small_vector<uint32, 8> parentChain;
 	if (entry.HasNonRootNodeParent())
 	{
 		parentChain.emplace_back(entry.parentDirIndex);
@@ -788,7 +787,7 @@ std::string FSTVolume::GetPath(const FSTFileHandle& fileHandle) const
 	}
 	// build path
 	cemu_assert_debug(parentChain.size() <= 1); // test this case
-	for (auto& itr : parentChain | boost::adaptors::reversed)
+	for (auto& itr : parentChain | std::views::reverse)
 	{
 		const char* name = m_nameStringTable.data() + m_entries[itr].nameOffset;
 		path.append(name);

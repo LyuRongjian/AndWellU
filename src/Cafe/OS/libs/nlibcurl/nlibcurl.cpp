@@ -9,6 +9,7 @@
 
 #define CURL_STRICTER
 
+#include <unistd.h>
 #include "curl/curl.h"
 #include "Cafe/IOSU/legacy/iosu_crypto.h"
 #include "Cafe/OS/libs/nsysnet/nsysnet.h"

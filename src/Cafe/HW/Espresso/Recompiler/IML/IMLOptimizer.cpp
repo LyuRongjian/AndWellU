@@ -10,10 +10,6 @@
 
 #include "Common/FileStream.h"
 
-#include <boost/container/static_vector.hpp>
-#include <boost/container/small_vector.hpp>
-#include <boost/dynamic_bitset.hpp>
-
 IMLReg _FPRRegFromID(IMLRegID regId)
 {
 	return IMLReg(IMLRegFormat::F64, IMLRegFormat::F64, 0, regId);
@@ -26,7 +22,7 @@ void PPCRecompiler_optimizeDirectFloatCopiesScanForward(ppcImlGenContext_t* ppcI
 	IMLInstruction* imlInstructionLoad = imlSegment->imlList.data() + imlIndexLoad;
 	if (imlInstructionLoad->op_storeLoad.flags2.notExpanded)
 		return;
-	boost::container::static_vector<sint32, 4> trackedMoves; // only track up to 4 copies
+	container::static_vector<sint32, 4> trackedMoves; // only track up to 4 copies
 	IMLUsedRegisters registersUsed;
 	sint32 scanRangeEnd = std::min<sint32>(imlIndexLoad + 25, imlSegment->imlList.size()); // don't scan too far (saves performance and also the chances we can merge the load+store become low at high distances)
 	bool foundMatch = false;
@@ -467,8 +463,8 @@ sint32 IMLUtil_FindInstructionWhichWritesRegister(IMLSegment& seg, sint32 startI
 // initialIndex is inclusive, targetIndex is exclusive
 bool IMLUtil_CanMoveInstructionTo(IMLSegment& seg, sint32 initialIndex, sint32 targetIndex)
 {
-	boost::container::static_vector<IMLRegID, 8> regsWritten;
-	boost::container::static_vector<IMLRegID, 8> regsRead;
+	container::static_vector<IMLRegID, 8> regsWritten;
+	container::static_vector<IMLRegID, 8> regsRead;
 	// get list of read and written registers
 	IMLUsedRegisters registersUsed;
 	seg.imlList[initialIndex].CheckRegisterUsage(&registersUsed);
@@ -722,7 +718,57 @@ void IMLOptimizer_StandardOptimizationPass(ppcImlGenContext_t& ppcImlGenContext)
 	}
 }
 
-using IMLSinglePrecisionRegisters = boost::dynamic_bitset<uint64>;
+// Minimal replacement for boost::dynamic_bitset<uint64> with the API surface
+// used by the single-precision register analysis below.
+class IMLSinglePrecisionRegisters
+{
+  public:
+	explicit IMLSinglePrecisionRegisters(size_t bitCount = 0)
+		: m_bits(bitCount, false) {}
+
+	void set(size_t bit)
+	{
+		if (bit >= m_bits.size())
+			m_bits.resize(bit + 1, false);
+		m_bits[bit] = true;
+	}
+
+	void set() { m_bits.assign(m_bits.size(), true); }
+
+	void reset(size_t bit)
+	{
+		if (bit < m_bits.size())
+			m_bits[bit] = false;
+	}
+
+	void reset() { m_bits.assign(m_bits.size(), false); }
+
+	[[nodiscard]] bool test(size_t bit) const
+	{
+		return bit < m_bits.size() && m_bits[bit];
+	}
+
+	IMLSinglePrecisionRegisters& operator&=(const IMLSinglePrecisionRegisters& rhs)
+	{
+		assert(m_bits.size() == rhs.m_bits.size());
+		for (size_t i = 0; i < m_bits.size(); ++i)
+			m_bits[i] = m_bits[i] && rhs.m_bits[i];
+		return *this;
+	}
+
+	[[nodiscard]] bool operator==(const IMLSinglePrecisionRegisters& rhs) const
+	{
+		return m_bits == rhs.m_bits;
+	}
+
+	[[nodiscard]] bool operator!=(const IMLSinglePrecisionRegisters& rhs) const
+	{
+		return !(*this == rhs);
+	}
+
+  private:
+	std::vector<bool> m_bits;
+};
 
 static bool IMLIsSinglePrecisionRegister(const IMLSinglePrecisionRegisters& singlePrecisionRegisters, IMLReg reg)
 {

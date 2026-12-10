@@ -1,7 +1,6 @@
 #pragma once
 #include "IMLInstruction.h"
 
-#include <boost/container/small_vector.hpp>
 
 // special values to mark the index of ranges that reach across the segment border
 #define RA_INTER_RANGE_START	(-1)

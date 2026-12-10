@@ -136,7 +136,7 @@ namespace NativeEmulation
 				for (sint32 i = 0; i < 201; i++)
 				{
 					const char* countryCode = NCrypto::GetCountryAsString(i);
-					if (boost::iequals(countryCode, "NN"))
+					if (str::iequals(countryCode, "NN"))
 						fmt::println(file, "NULL,");
 					else
 						fmt::println(file, R"("{}",)", countryCode);

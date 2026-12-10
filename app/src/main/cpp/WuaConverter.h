@@ -5,8 +5,7 @@
 #include "JNIUtils.h"
 #include "CompressTitleCallbacks.h"
 
-#include <boost/iostreams/device/file_descriptor.hpp>
-#include <boost/iostreams/stream_buffer.hpp>
+#include "Common/android/FdStream.h"
 #include <zarchive/zarchivewriter.h>
 #include <zarchive/zarchivereader.h>
 

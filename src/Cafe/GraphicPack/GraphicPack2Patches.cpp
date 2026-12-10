@@ -5,7 +5,6 @@
 #include "util/helpers/StringParser.h"
 #include "Cemu/PPCAssembler/ppcAssembler.h"
 #include "Cafe/OS/RPL/rpl_structs.h"
-#include "boost/algorithm/string.hpp"
 
 // error handler
 void PatchErrorHandler::printError(class PatchGroup* patchGroup, sint32 lineNumber, std::string_view errorMsg)
@@ -82,7 +81,7 @@ bool GraphicPack2::LoadCemuPatches()
 		{
 			// check if filename matches
 			std::string filename = _pathToUtf8(path.filename());
-			if (boost::istarts_with(filename, "patch_") && boost::iends_with(filename, ".asm"))
+			if (str::istarts_with(filename, "patch_") && str::iends_with(filename, ".asm"))
 			{
 				FileStream* patchFile = FileStream::openFile2(path);
 				if (patchFile)

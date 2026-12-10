@@ -32,10 +32,10 @@ void raLivenessRange::SetPhysicalRegisterForCluster(IMLPhysReg physicalRegister)
 		range->physicalRegister = physicalRegister;
 }
 
-boost::container::small_vector<raLivenessRange*, 128> raLivenessRange::GetAllSubrangesInCluster()
+container::small_vector<raLivenessRange*, 128> raLivenessRange::GetAllSubrangesInCluster()
 {
 	uint32 iterationIndex = IMLRA_GetNextIterationIndex();
-	boost::container::small_vector<raLivenessRange*, 128> subranges;
+	container::small_vector<raLivenessRange*, 128> subranges;
 	subranges.push_back(this);
 	this->lastIterationIndex = iterationIndex;
 	size_t i = 0;

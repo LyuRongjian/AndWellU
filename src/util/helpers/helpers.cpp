@@ -7,7 +7,6 @@
 
 #include "config/ActiveSettings.h"
 
-#include <boost/random/uniform_int.hpp>
 
 #include <zlib.h>
 
@@ -124,7 +123,7 @@ void SetThreadName(const char* name)
 	{
 		size_t len = strlen(name) * 2 + 1;
 		auto threadDescription = new wchar_t[len];
-		if (boost::nowide::widen(threadDescription, len, name))
+		if (utf::widen(threadDescription, len, name))
 			pSetThreadDescription(GetCurrentThread(), threadDescription);
 		delete[] threadDescription;
 	}
@@ -418,8 +417,7 @@ std::string GenerateRandomString(const size_t length, const std::string_view cha
 	std::random_device rd;
 	std::mt19937 gen(rd());
      
-        // workaround for static asserts using boost
-        boost::random::uniform_int_distribution<decltype(characters.size())> index_dist(0, characters.size() - 1);
+        std::uniform_int_distribution<decltype(characters.size())> index_dist(0, characters.size() - 1);
 	std::generate_n(
 		result.begin(),
 		length,

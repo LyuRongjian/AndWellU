@@ -228,7 +228,7 @@ void WuaConverter::StartConversion(int fd, std::unique_ptr<CompressTitleCallback
 			return;
 		}
 
-		boost::iostreams::stream_buffer<boost::iostreams::file_descriptor_source> streamBuffer(fd, boost::iostreams::never_close_handle);
+		FdStreamBuf streamBuffer(fd, false);
 
 		// verify the created WUA file
 		ZArchiveReader* zreader = ZArchiveReader::OpenFromStream(std::make_unique<std::istream>(&streamBuffer));
@@ -246,6 +246,15 @@ void WuaConverter::StartConversion(int fd, std::unique_ptr<CompressTitleCallback
 	});
 }
 
+static void replaceAll(std::string& s, std::string_view from, std::string_view to)
+{
+	size_t pos = 0;
+	while ((pos = s.find(from, pos)) != std::string::npos)
+	{
+		s.replace(pos, from.size(), to);
+		pos += to.size();
+	}
+}
 std::string WuaConverter::GetCompressedFileName()
 {
 	CafeConsoleLanguage languageId = CafeConsoleLanguage::EN; // todo - use user's locale
@@ -259,13 +268,13 @@ std::string WuaConverter::GetCompressedFileName()
 
 	if (!shortName.empty())
 	{
-		boost::replace_all(shortName, ":", "");
+		replaceAll(shortName, ":", "");
 	}
 
 	// get the short name, which we will use as a suggested default file name
 	std::string defaultFileName = std::move(shortName);
-	boost::replace_all(defaultFileName, "/", "");
-	boost::replace_all(defaultFileName, "\\", "");
+	replaceAll(defaultFileName, "/", "");
+	replaceAll(defaultFileName, "\\", "");
 
 	CafeConsoleRegion region = CafeConsoleRegion::Auto;
 	if (m_titleInfo_base.IsValid() && m_titleInfo_base.HasValidXmlInfo())

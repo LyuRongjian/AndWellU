@@ -12,8 +12,6 @@
 #include "../BackendAArch64/BackendAArch64.h"
 #endif
 
-#include <boost/container/static_vector.hpp>
-#include <boost/container/small_vector.hpp>
 
 #include "Common/cpu_features.h"
 
@@ -70,8 +68,8 @@ struct IMLFixedRegisters
 		IMLReg reg;
 		IMLPhysRegisterSet physRegSet;
 	};
-	boost::container::small_vector<Entry, 4> listInput;	 // fixed register requirements for instruction input edge
-	boost::container::small_vector<Entry, 4> listOutput; // fixed register requirements for instruction output edge
+	container::small_vector<Entry, 4> listInput;	 // fixed register requirements for instruction input edge
+	container::small_vector<Entry, 4> listOutput; // fixed register requirements for instruction output edge
 };
 
 static void SetupCallingConvention(const IMLInstruction* instruction, IMLFixedRegisters& fixedRegs, const IMLPhysReg intParamToPhysReg[3], const IMLPhysReg floatParamToPhysReg[3], const IMLPhysReg intReturnPhysReg, const IMLPhysReg floatReturnPhysReg, IMLPhysRegisterSet volatileRegisters)
@@ -425,10 +423,10 @@ struct IMLRALivenessTimeline
 		return nullptr;
 	}
 
-	boost::container::small_vector<raLivenessRange*, 64> activeRanges;
+	container::small_vector<raLivenessRange*, 64> activeRanges;
 
   private:
-	boost::container::small_vector<raLivenessRange*, 16> expiredRanges;
+	container::small_vector<raLivenessRange*, 16> expiredRanges;
 };
 
 // mark occupied registers by any overlapping range as unavailable in physRegSet
@@ -561,9 +559,9 @@ std::vector<raFixedRegRequirementWithVGPR> IMLRA_BuildSegmentInstructionFixedReg
 	return frrList;
 }
 
-boost::container::small_vector<raLivenessRange*, 8> IMLRA_GetRangeWithFixedRegReservationOverlappingPos(IMLSegment* imlSegment, raInstructionEdge pos, IMLPhysReg physReg)
+container::small_vector<raLivenessRange*, 8> IMLRA_GetRangeWithFixedRegReservationOverlappingPos(IMLSegment* imlSegment, raInstructionEdge pos, IMLPhysReg physReg)
 {
-	boost::container::small_vector<raLivenessRange*, 8> rangeList;
+	container::small_vector<raLivenessRange*, 8> rangeList;
 	for (raLivenessRange* currentRange = imlSegment->raInfo.linkedList_allSubranges; currentRange; currentRange = currentRange->link_allSegmentRanges.next)
 	{
 		if (!currentRange->interval.ContainsEdge(pos))
@@ -638,7 +636,7 @@ void IMLRA_HandleFixedRegisters(ppcImlGenContext_t* ppcImlGenContext, IMLSegment
 			if (!vgprHasChanged)
 				continue;
 
-			boost::container::small_vector<raLivenessRange*, 8> overlappingRanges = IMLRA_GetRangeWithFixedRegReservationOverlappingPos(imlSegment, entry.pos, physReg);
+			container::small_vector<raLivenessRange*, 8> overlappingRanges = IMLRA_GetRangeWithFixedRegReservationOverlappingPos(imlSegment, entry.pos, physReg);
 			if (entry.regId != IMLRegID_INVALID)
 				cemu_assert_debug(!overlappingRanges.empty()); // there should always be at least one range that overlaps corresponding to the fixed register requirement, except for IMLRegID_INVALID which is used to indicate reserved registers
 
@@ -1923,7 +1921,7 @@ inline IMLReg _MakeNativeReg(IMLRegFormat baseFormat, IMLRegID regId)
 void IMLRA_RewriteRegisters(IMLRegisterAllocatorContext& ctx, IMLSegment* imlSegment)
 {
 	std::unordered_map<IMLRegID, IMLRegID> virtId2PhysReg;
-	boost::container::small_vector<raLivenessRange*, 64> activeRanges;
+	container::small_vector<raLivenessRange*, 64> activeRanges;
 	raLivenessRange* currentRange = imlSegment->raInfo.linkedList_allSubranges;
 	raInstructionEdge currentEdge;
 	for (size_t i = 0; i < imlSegment->imlList.size(); i++)
@@ -2028,7 +2026,7 @@ void IMLRA_GenerateSegmentMoveInstructions2(IMLRegisterAllocatorContext& ctx, IM
 	}
 #endif
 
-	boost::container::small_vector<raLivenessRange*, 64> activeRanges;
+	container::small_vector<raLivenessRange*, 64> activeRanges;
 	// first we add all the ranges that extend from the previous segment, some of these will end immediately at the first instruction so we might need to store them early
 	raLivenessRange* currentRange = imlSegment->raInfo.linkedList_allSubranges;
 	// make all ranges active that start on RA_INTER_RANGE_START

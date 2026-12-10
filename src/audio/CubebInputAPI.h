@@ -13,7 +13,7 @@ public:
 		CubebDeviceDescription(cubeb_devid devid, std::string device_id, const std::wstring& name)
 			: DeviceDescription(name), m_devid(devid), m_device_id(std::move(device_id)) { }
 
-		std::wstring GetIdentifier() const override { return  boost::nowide::widen(m_device_id); }
+		std::wstring GetIdentifier() const override { return  utf::widen(m_device_id); }
 		cubeb_devid GetDeviceId() const { return m_devid; }
 
 	private:

@@ -4,8 +4,6 @@
 #include "Cemu/ExpressionParser/ExpressionParser.h"
 #include "util/helpers/helpers.h"
 
-#include <boost/container/small_vector.hpp>
-#include <boost/static_string/static_string.hpp>
 
 struct ppcAssemblerStr_t
 {
@@ -18,7 +16,7 @@ struct ppcAssemblerStr_t
 struct PPCAssemblerContext
 {
 	PPCAssemblerInOut* ctx;
-	boost::container::small_vector<ppcAssemblerStr_t, 8> listOperandStr;
+	container::small_vector<ppcAssemblerStr_t, 8> listOperandStr;
 	struct PPCInstructionDef* iDef;
 	uint32 opcode;
 };
@@ -2471,7 +2469,7 @@ void _ppcAssembler_emitAlignDirective(PPCAssemblerContext& internalInfo, sint32 
 	}
 }
 
-void _ppcAssembler_translateAlias(boost::static_string<32>& instructionName)
+void _ppcAssembler_translateAlias(std::string& instructionName)
 {
 	if (instructionName.compare("BNL") == 0)
 		instructionName.assign("BGT");
@@ -2510,10 +2508,10 @@ bool ppcAssembler_assembleSingleInstruction(char const* text, PPCAssemblerInOut*
 		currentPtr++;
 	}
 	// parse name of instruction
-	boost::static_string<32> instructionName;
+	std::string instructionName;
 	while (*currentPtr != ' ' && *currentPtr != '\t' && currentPtr < endPtr)
 	{
-		if (instructionName.size() >= instructionName.capacity())
+		if (instructionName.size() >= 32)
 		{
 			ppcAssembler_setError(ctx, "Instruction name exceeds maximum allowed length");
 			return false;

@@ -1,7 +1,6 @@
 #pragma once
 #include "Cafe/HW/Latte/Core/LatteConst.h"
 #include "Cafe/HW/Latte/Renderer/RendererShader.h"
-#include <boost/container/static_vector.hpp>
 
 namespace LatteDecompiler
 {
@@ -154,7 +153,7 @@ struct LatteDecompilerShader
 		uint32 index : 8;
 		uint32 size : 24;
 	};
-	boost::container::static_vector<QuickBufferEntry, LATTE_NUM_MAX_UNIFORM_BUFFERS> list_quickBufferList;
+	container::static_vector<QuickBufferEntry, LATTE_NUM_MAX_UNIFORM_BUFFERS> list_quickBufferList;
 	uint8 textureUnitList[LATTE_NUM_MAX_TEX_UNITS];
 	uint8 textureUnitListCount{ 0 };
 	// input

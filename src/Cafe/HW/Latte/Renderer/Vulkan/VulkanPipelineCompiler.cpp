@@ -993,7 +993,7 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 
 	VkPipelineCreationFeedbackCreateInfoEXT creationFeedbackInfo;
 	VkPipelineCreationFeedbackEXT creationFeedback;
-	boost::container::static_vector<VkPipelineCreationFeedbackEXT, 3> creationStageFeedback;
+	container::static_vector<VkPipelineCreationFeedbackEXT, 3> creationStageFeedback;
 	if (vkRenderer->m_featureControl.deviceExtensions.pipeline_feedback)
 	{
 		creationFeedback = {};

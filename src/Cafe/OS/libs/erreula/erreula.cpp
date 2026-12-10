@@ -315,10 +315,10 @@ namespace erreula
 		// OE349o38: log dialog content to identify what the game complains about
 		{
 			std::string t, b1, b2, ti;
-			if (arg->text) t = boost::nowide::narrow(GetText(arg->text.GetPtr()));
-			if (arg->button1Text) b1 = boost::nowide::narrow(GetText(arg->button1Text.GetPtr()));
-			if (arg->button2Text) b2 = boost::nowide::narrow(GetText(arg->button2Text.GetPtr()));
-			if (arg->title) ti = boost::nowide::narrow(GetText(arg->title.GetPtr()));
+			if (arg->text) t = utf::narrow(GetText(arg->text.GetPtr()));
+			if (arg->button1Text) b1 = utf::narrow(GetText(arg->button1Text.GetPtr()));
+			if (arg->button2Text) b2 = utf::narrow(GetText(arg->button2Text.GetPtr()));
+			if (arg->title) ti = utf::narrow(GetText(arg->title.GetPtr()));
 			cemuLog_log(LogType::Force, "OE349o38: AppearError type={} code={} title=\"{}\" text=\"{}\" b1=\"{}\" b2=\"{}\"",
 				(uint32)(ErrorDialogType)arg->errorType, (uint32)arg->errorCode, ti, t, b1, b2);
 		}
@@ -436,7 +436,7 @@ namespace erreula
 
 		std::string title;
 		if (appearArg.title)
-			title = boost::nowide::narrow(GetText(appearArg.title.GetPtr()));
+			title = utf::narrow(GetText(appearArg.title.GetPtr()));
 		if (title.empty()) // ImGui doesn't allow empty titles, so set one if appearArg.title is not set or empty
 			title = "ErrEula";
 
@@ -469,7 +469,7 @@ namespace erreula
 			{
 				std::string txtTmp = "Unknown Error";
 				if (appearArg.text)
-					txtTmp = boost::nowide::narrow(GetText(appearArg.text.GetPtr()));
+					txtTmp = utf::narrow(GetText(appearArg.text.GetPtr()));
 
 				text += txtTmp;
 				ImGui::TextUnformatted(text.c_str(), text.c_str() + text.size());
@@ -483,7 +483,7 @@ namespace erreula
 			{
 				std::string txtTmp = "Unknown Error";
 				if (appearArg.text)
-					txtTmp = boost::nowide::narrow(GetText(appearArg.text.GetPtr()));
+					txtTmp = utf::narrow(GetText(appearArg.text.GetPtr()));
 
 				text += txtTmp;
 				ImGui::TextUnformatted(text.c_str(), text.c_str() + text.size());
@@ -491,7 +491,7 @@ namespace erreula
 
 				std::string button1 = "Yes";
 				if (appearArg.button1Text)
-					button1 = boost::nowide::narrow(GetText(appearArg.button1Text.GetPtr()));
+					button1 = utf::narrow(GetText(appearArg.button1Text.GetPtr()));
 
 				float width = std::max(100.0f, ImGui::CalcTextSize(button1.c_str()).x + 10.0f);
 				ImGui::SetCursorPosX(startx - (width / 2.0f));
@@ -502,7 +502,7 @@ namespace erreula
 			{
 				std::string txtTmp = "Unknown Error";
 				if (appearArg.text)
-					txtTmp = boost::nowide::narrow(GetText(appearArg.text.GetPtr()));
+					txtTmp = utf::narrow(GetText(appearArg.text.GetPtr()));
 
 				text += txtTmp;
 				ImGui::TextUnformatted(text.c_str(), text.c_str() + text.size());
@@ -510,10 +510,10 @@ namespace erreula
 
 				std::string button1 = "Yes";
 				if (appearArg.button1Text)
-					button1 = boost::nowide::narrow(GetText(appearArg.button1Text.GetPtr()));
+					button1 = utf::narrow(GetText(appearArg.button1Text.GetPtr()));
 				std::string button2 = "No";
 				if (appearArg.button2Text)
-					button2 = boost::nowide::narrow(GetText(appearArg.button2Text.GetPtr()));
+					button2 = utf::narrow(GetText(appearArg.button2Text.GetPtr()));
 
 				float width1 = std::max(100.0f, ImGui::CalcTextSize(button1.c_str()).x + 10.0f);
 				float width2 = std::max(100.0f, ImGui::CalcTextSize(button2.c_str()).x + 10.0f);

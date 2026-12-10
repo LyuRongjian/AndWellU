@@ -606,7 +606,7 @@ bool debugger_CanStepOverInstruction(MPTR address)
 
 void debugger_handleLoggingBreakpoint(PPCInterpreter_t* hCPU, DebuggerBreakpoint* bp)
 {
-	std::string comment = !bp->comment.empty() ? boost::nowide::narrow(bp->comment) : fmt::format("Breakpoint at 0x{:08X} (no comment)", bp->address);
+	std::string comment = !bp->comment.empty() ? utf::narrow(bp->comment) : fmt::format("Breakpoint at 0x{:08X} (no comment)", bp->address);
 
 	auto replacePlaceholders = [&](const std::string& prefix, const auto& formatFunc)
 	{

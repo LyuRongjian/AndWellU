@@ -2,7 +2,7 @@
 
 FileStream* FileStream::openFile(std::string_view path)
 {
-	HANDLE hFile = CreateFileW(boost::nowide::widen(path.data(), path.size()).c_str(), FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0);
+	HANDLE hFile = CreateFileW(utf::widen(path.data(), path.size()).c_str(), FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0);
 	if (hFile == INVALID_HANDLE_VALUE)
 		return nullptr;
 	return new FileStream(hFile);
@@ -31,7 +31,7 @@ FileStream* FileStream::createFile(const wchar_t* path)
 
 FileStream* FileStream::createFile(std::string_view path)
 {
-	auto w = boost::nowide::widen(path.data(), path.size());
+	auto w = utf::widen(path.data(), path.size());
 	HANDLE hFile = CreateFileW(w.c_str(), FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, 0);
 	if (hFile == INVALID_HANDLE_VALUE)
 		return nullptr;

@@ -9,7 +9,6 @@
 
 #include "Cafe/GraphicPack/GraphicPack2.h"
 
-#include <boost/container/small_vector.hpp>
 
 struct TexMemOccupancyEntry
 {
@@ -1051,7 +1050,7 @@ LatteTextureView* LatteTexture_CreateMapping(MPTR physAddr, MPTR physMipAddr, si
 	// todo, depth and numSlice are redundant
 
 	sint32 sliceCount = firstSlice + numSlice;
-	boost::container::small_vector<LatteTexture*, 16> list_overlappingTextures;
+	container::small_vector<LatteTexture*, 16> list_overlappingTextures;
 	for (sint32 sliceIndex = 0; sliceIndex < sliceCount; sliceIndex++)
 	{
 		sint32 mipIndex = 0;

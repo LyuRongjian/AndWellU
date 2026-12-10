@@ -237,7 +237,8 @@ if(NOT TARGET RapidJSON::rapidjson)
 endif()
 
 # Boost subset via the superproject CMake (Boost::<lib> targets)
-set(BOOST_INCLUDE_LIBRARIES "program_options;filesystem;nowide;context;iostreams;algorithm;optional;signals2;ptr-container;static-string;tokenizer;container;random" CACHE STRING "" FORCE)
+# Only boost::context (fcontext) is still used directly (PPC fiber scheduling).
+set(BOOST_INCLUDE_LIBRARIES "context" CACHE STRING "" FORCE)
 set(BOOST_ENABLE_PYTHON OFF CACHE BOOL "" FORCE)
 add_subdirectory("${VENDORED}/boost" "${CMAKE_BINARY_DIR}/thirdparty/boost" EXCLUDE_FROM_ALL)
 

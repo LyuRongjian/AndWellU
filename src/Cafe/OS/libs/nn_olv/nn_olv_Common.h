@@ -185,7 +185,7 @@ namespace nn
 			{
 				// todo
 			}
-			std::wstring ws = boost::nowide::widen(sv);
+			std::wstring ws = utf::widen(sv);
 			size_t copyLen = std::min<size_t>(TLength-1, ws.size());
 			for(size_t i=0; i<copyLen; i++)
 				str[i] = ws[i];

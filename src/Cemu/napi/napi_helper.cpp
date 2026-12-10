@@ -442,7 +442,7 @@ namespace NAPI
 	{
 		for (auto& itr : doc.children())
 		{
-			if (boost::iequals(itr.name(), name))
+			if (str::iequals(itr.name(), name))
 			{
 				nodeOut = itr;
 				return true;

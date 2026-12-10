@@ -96,7 +96,7 @@ bool DirectInputController::connect()
 	if (SUCCEEDED(m_device->GetDeviceInfo(&idi)))
 	{
 		// overwrite guid name with "real" display name
-		m_display_name = boost::nowide::narrow(idi.tszProductName);
+		m_display_name = utf::narrow(idi.tszProductName);
 	}
 
 	// set data format

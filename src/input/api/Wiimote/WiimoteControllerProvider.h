@@ -9,7 +9,6 @@
 
 #include <list>
 #include <variant>
-#include <boost/ptr_container/ptr_vector.hpp>
 
 #define WIIMOTE_DEBUG 1
 
@@ -94,7 +93,7 @@ private:
 		std::atomic_uint32_t data_delay = kDefaultPacketDelay;
 		std::chrono::high_resolution_clock::time_point data_ts{};
 	};
-	boost::ptr_vector<Wiimote> m_wiimotes;
+	std::vector<std::unique_ptr<Wiimote>> m_wiimotes;
 
 	std::list<std::pair<size_t,std::vector<uint8>>> m_write_queue;
 	std::mutex m_writer_mutex;

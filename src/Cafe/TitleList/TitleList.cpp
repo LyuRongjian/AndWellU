@@ -216,7 +216,7 @@ void _RemoveTitleFromMultimap(TitleInfo* titleInfo)
 // in the special case that path points to a WUA file, all contained titles will be added
 void CafeTitleList::AddTitleFromPath(fs::path path)
 {
-	if (path.has_extension() && boost::iequals(_pathToUtf8(path.extension()), ".wua"))
+	if (path.has_extension() && str::iequals(_pathToUtf8(path.extension()), ".wua"))
 	{
 		ZArchiveReader* zar = ZArchiveHelpers::OpenReader(path);
 		if (!zar)
@@ -357,11 +357,11 @@ void CafeTitleList::ScanGamePath(const fs::path& path)
 	bool hasContentFolder = false, hasCodeFolder = false, hasMetaFolder = false;
 	auto checkForTitleFolders = [&](std::string_view dirName)
 	{
-		if (boost::iequals(dirName, "content"))
+		if (str::iequals(dirName, "content"))
 			hasContentFolder = true;
-		else if (boost::iequals(dirName, "code"))
+		else if (str::iequals(dirName, "code"))
 			hasCodeFolder = true;
-		else if (boost::iequals(dirName, "meta"))
+		else if (str::iequals(dirName, "meta"))
 			hasMetaFolder = true;
 	};
 #if BOOST_PLAT_ANDROID
@@ -423,9 +423,9 @@ void CafeTitleList::ScanGamePath(const fs::path& path)
 			for (auto& it : dirsInDirectory)
 			{
 				std::string dirName = _pathToUtf8(it.filename());
-				if (!boost::iequals(dirName, "content") &&
-					!boost::iequals(dirName, "code") &&
-					!boost::iequals(dirName, "meta"))
+				if (!str::iequals(dirName, "content") &&
+					!str::iequals(dirName, "code") &&
+					!str::iequals(dirName, "meta"))
 					ScanGamePath(it);
 			}
 		}

@@ -312,7 +312,7 @@ struct raLivenessRange
 	raLivenessRange* subrangeBranchTaken;
 	raLivenessRange* subrangeBranchNotTaken;
 	// reverse counterpart of BranchTaken/BranchNotTaken
-	boost::container::small_vector<raLivenessRange*, 4> previousRanges;
+	container::small_vector<raLivenessRange*, 4> previousRanges;
 	// processing
 	uint32 lastIterationIndex;
 	// instruction read/write locations
@@ -329,7 +329,7 @@ struct raLivenessRange
 	// register allocator result
 	IMLPhysReg physicalRegister;
 
-	boost::container::small_vector<raLivenessRange*, 128> GetAllSubrangesInCluster();
+	container::small_vector<raLivenessRange*, 128> GetAllSubrangesInCluster();
 	bool GetAllowedRegistersEx(IMLPhysRegisterSet& allowedRegisters); // if the cluster has fixed register requirements in any instruction this returns the combined register mask. Otherwise returns false in which case allowedRegisters is left undefined
 	IMLPhysRegisterSet GetAllowedRegisters(IMLPhysRegisterSet regPool); // return regPool with fixed register requirements filtered out
 

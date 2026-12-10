@@ -50,7 +50,7 @@ char* rplSymbolStorage_storeLibname(const char* libName)
 	rplSymbolLib_t* libItr = rplSymbolStorage.libs;
 	while (libItr)
 	{
-		if (boost::iequals(libItr->libName, libName))
+		if (str::iequals(libItr->libName, libName))
 			return libItr->libName;
 		// next
 		libItr = libItr->next;

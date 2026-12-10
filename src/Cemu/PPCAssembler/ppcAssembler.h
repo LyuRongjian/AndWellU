@@ -1,6 +1,5 @@
 #pragma once
 
-#include <boost/container/small_vector.hpp>
 
 #define PPCASM_OPERAND_COUNT		5
 
@@ -360,7 +359,7 @@ struct PPCAssemblerInOut
 	uint32 virtualAddress;
 	bool forceNoAlignment{}; // if set, alignment will always be set to 1 (even for .align directive!)
 	// out
-	boost::container::small_vector<uint8, 16> outputData;
+	container::small_vector<uint8, 16> outputData;
 	std::vector<PPCAssemblerReloc> list_relocs;
 	std::string errorMsg;
 	uint32 alignmentRequirement{}; // alignment requirement, 0 if none

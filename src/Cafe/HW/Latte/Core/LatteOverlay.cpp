@@ -160,7 +160,7 @@ void LatteOverlay_RenderNotifications(ImVec2& position, ImVec2& pivot, sint32 di
 					{
 						auto tmp_view = Account::GetAccount(ActiveSettings::GetPersistentId()).GetMiiName();
 						std::wstring tmp{ tmp_view };
-						s_mii_name = boost::nowide::narrow(tmp);
+						s_mii_name = utf::narrow(tmp);
 					}
 					ImGui::TextUnformatted(s_mii_name.c_str());
 

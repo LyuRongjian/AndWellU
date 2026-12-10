@@ -25,7 +25,7 @@ std::vector<std::shared_ptr<ControllerBase>> DirectInputControllerProvider::get_
 		{
 			auto* controllers = (decltype(&result))pvRef;
 
-			std::string display_name = boost::nowide::narrow(lpddi->tszProductName);
+			std::string display_name = utf::narrow(lpddi->tszProductName);
 			controllers->emplace_back(std::make_shared<DirectInputController>(lpddi->guidInstance, display_name));
 
 			return DIENUM_CONTINUE;

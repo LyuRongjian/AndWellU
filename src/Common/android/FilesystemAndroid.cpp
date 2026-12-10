@@ -1,9 +1,5 @@
 #include "FilesystemAndroid.h"
 
-#include <boost/iostreams/device/file_descriptor.hpp>
-#include <boost/iostreams/stream_buffer.hpp>
-
-using namespace boost::iostreams;
 
 namespace FilesystemAndroid
 {

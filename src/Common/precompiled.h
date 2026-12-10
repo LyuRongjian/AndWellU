@@ -68,13 +68,14 @@
 #include <ranges>
 #include <variant>
 
-#include <boost/predef.h>
-#include <boost/nowide/convert.hpp>
-#include <boost/algorithm/string.hpp>
+#include "Common/predef_compat.h"
+#include "Common/string_helpers.h"
+#include "Common/utf.h"
+#include "Common/small_vector.h"
 #include <glm/glm.hpp>
 
 namespace fs = std::filesystem;
-#if BOOST_PLAT_ANDROID
+#if __ANDROID__
 #include "Common/android/FilesystemAndroid.h"
 #endif
 

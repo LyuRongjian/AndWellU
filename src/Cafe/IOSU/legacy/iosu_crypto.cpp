@@ -330,7 +330,7 @@ bool iosuCrypto_loadCertificate(uint32 id, std::wstring_view mlcSubpath, std::ws
 	cert = d2i_X509(nullptr, (const unsigned char**)&tempPtr, certData->size());
 	if (cert == nullptr)
 	{
-		cemuLog_log(LogType::Force, "IOSU_CRYPTO: Unable to load certificate \"{}\"", boost::nowide::narrow(std::wstring(mlcSubpath)));
+		cemuLog_log(LogType::Force, "IOSU_CRYPTO: Unable to load certificate \"{}\"", utf::narrow(std::wstring(mlcSubpath)));
 		return false;
 	}
 	// load optional rsa key
@@ -349,7 +349,7 @@ bool iosuCrypto_loadCertificate(uint32 id, std::wstring_view mlcSubpath, std::ws
 		pkeyRSA = d2i_RSAPrivateKey(nullptr, (const unsigned char **)&pkeyTempPtr, pkeyData->size());
 		if (pkeyRSA == nullptr)
 		{
-			cemuLog_log(LogType::Force, "IOSU_CRYPTO: Unable to decrypt private key \"{}\"", boost::nowide::narrow(std::wstring(pkeyMlcSubpath)));
+			cemuLog_log(LogType::Force, "IOSU_CRYPTO: Unable to decrypt private key \"{}\"", utf::narrow(std::wstring(pkeyMlcSubpath)));
 			return false;
 		}
 		// encode private key as DER
@@ -544,7 +544,7 @@ void iosuCrypto_loadSSLCertificates()
 
 		if (iosuCrypto_loadCertificate(c.id, certFilePath, keyFilePath) == false)
 		{
-			cemuLog_log(LogType::Force, "Unable to load certificate \"{}\"", boost::nowide::narrow(certFilePath));
+			cemuLog_log(LogType::Force, "Unable to load certificate \"{}\"", utf::narrow(certFilePath));
 			hasAllCertificates = false;
 		}
 	}
@@ -635,7 +635,7 @@ sint32 iosuCrypt_checkRequirementsForOnlineMode(std::string& additionalErrorInfo
 	
 	for (const auto& c : g_certificates)
 	{
-		std::string subPath = fmt::format("sys/title/0005001b/10054000/content/{}", boost::nowide::narrow(c.name));
+		std::string subPath = fmt::format("sys/title/0005001b/10054000/content/{}", utf::narrow(c.name));
 		if (iosuCrypto_checkRequirementMLCFile(subPath, additionalErrorInfo) == false)
 		{
 			cemuLog_log(LogType::Force, "Missing dumped file for online mode: {}", subPath);
@@ -644,7 +644,7 @@ sint32 iosuCrypt_checkRequirementsForOnlineMode(std::string& additionalErrorInfo
 
 		if (*c.key)
 		{
-			std::string subPath = fmt::format("sys/title/0005001b/10054000/content/{}", boost::nowide::narrow(c.key));
+			std::string subPath = fmt::format("sys/title/0005001b/10054000/content/{}", utf::narrow(c.key));
 			if (iosuCrypto_checkRequirementMLCFile(subPath, additionalErrorInfo) == false)
 			{
 				cemuLog_log(LogType::Force, "Missing dumped file for online mode: {}", subPath);

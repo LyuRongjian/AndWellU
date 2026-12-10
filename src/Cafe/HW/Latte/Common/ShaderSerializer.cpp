@@ -1,5 +1,4 @@
 #include "Cafe/HW/Latte/Common/ShaderSerializer.h"
-#include <boost/container/small_vector.hpp>
 #include <zstd.h>
 #include <zlib.h>
 
@@ -13,7 +12,7 @@ namespace Latte
 	{
 		memWriter.writeBE<uint8>(1); // version
 		// compress shader using zstd level 6
-		boost::container::small_vector<uint8, 4096> compressedBuf;
+		container::small_vector<uint8, 4096> compressedBuf;
 		compressedBuf.resize(ZSTD_compressBound(size));
 		ZSTD_CCtx* const cctx = ZSTD_createCCtx();
 		size_t compressedSize = ZSTD_compress_usingCDict(cctx, compressedBuf.data(), compressedBuf.size(), shaderProg, size, s_c_shaderDict);

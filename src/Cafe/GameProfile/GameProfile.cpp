@@ -1,7 +1,6 @@
 #include "Cafe/GameProfile/GameProfile.h"
 #include "util/helpers/helpers.h"
 
-#include "boost/nowide/convert.hpp"
 
 #include "config/ActiveSettings.h"
 #include "Common/FileStream.h"
@@ -30,13 +29,13 @@ bool gameProfile_loadBooleanOption(IniParser* iniParser, char* optionName, gameP
 	if (!option_value)
 		return false;
 	// parse option
-	if (boost::iequals(*option_value, "false") || boost::iequals(*option_value, "0"))
+	if (str::iequals(*option_value, "false") || str::iequals(*option_value, "0"))
 	{
 		option->isPresent = true;
 		option->value = false;
 		return true;
 	}
-	else if (boost::iequals(*option_value, "true") || boost::iequals(*option_value, "1"))
+	else if (str::iequals(*option_value, "true") || str::iequals(*option_value, "1"))
 	{
 		option->isPresent = true;
 		option->value = true;
@@ -53,12 +52,12 @@ bool gameProfile_loadBooleanOption2(IniParser& iniParser, const char* optionName
 	auto option_value = iniParser.FindOption(optionName);
 	if (!option_value)
 		return false;
-	if (boost::iequals(*option_value, "1") || boost::iequals(*option_value, "true"))
+	if (str::iequals(*option_value, "1") || str::iequals(*option_value, "true"))
 	{
 		option = true;
 		return true;
 	}
-	else if (boost::iequals(*option_value, "0") || boost::iequals(*option_value, "false"))
+	else if (str::iequals(*option_value, "0") || str::iequals(*option_value, "false"))
 	{
 		option = false;
 		return true;
@@ -140,14 +139,14 @@ bool gameProfile_loadEnumOption(IniParser& iniParser, const char* optionName, T&
 	for(const T& v : T())
 	{
 		// test integer option
-		if (boost::iequals(fmt::format("{}", fmt::underlying(v)), *option_value))
+		if (str::iequals(fmt::format("{}", fmt::underlying(v)), *option_value))
 		{
 			option = v;
 			return true;
 		}
 
 		// test enum name
-		if(boost::iequals(fmt::format("{}", v), *option_value))
+		if(str::iequals(fmt::format("{}", v), *option_value))
 		{
 			option = v;
 			return true;
@@ -213,12 +212,12 @@ bool GameProfile::Load(uint64_t title_id)
 	// parse ini
 	while (iniParser.NextSection())
 	{
-		if (boost::iequals(iniParser.GetCurrentSectionName(), "General"))
+		if (str::iequals(iniParser.GetCurrentSectionName(), "General"))
 		{
 			gameProfile_loadBooleanOption2(iniParser, "loadSharedLibraries", m_loadSharedLibraries);
 			gameProfile_loadBooleanOption2(iniParser, "startWithPadView", m_startWithPadView);
 		}
-		else if (boost::iequals(iniParser.GetCurrentSectionName(), "Graphics"))
+		else if (str::iequals(iniParser.GetCurrentSectionName(), "Graphics"))
 		{
 			gameProfileIntegerOption_t graphicsApi;
 			gameProfile_loadIntegerOption(&iniParser, "graphics_api", &graphicsApi, -1, 0, 1);
@@ -236,9 +235,9 @@ bool GameProfile::Load(uint64_t title_id)
 			auto option_precompiledShaders = iniParser.FindOption("precompiledShaders");
 			if (option_precompiledShaders)
 			{
-				if (boost::iequals(*option_precompiledShaders, "1") || boost::iequals(*option_precompiledShaders, "true"))
+				if (str::iequals(*option_precompiledShaders, "1") || str::iequals(*option_precompiledShaders, "true"))
 					m_precompiledShaders = PrecompiledShaderOption::Enable;
-				else if (boost::iequals(*option_precompiledShaders, "0") || boost::iequals(*option_precompiledShaders, "false"))
+				else if (str::iequals(*option_precompiledShaders, "0") || str::iequals(*option_precompiledShaders, "false"))
 					m_precompiledShaders = PrecompiledShaderOption::Disable;
 				else
 					m_precompiledShaders = PrecompiledShaderOption::Auto;
@@ -246,11 +245,11 @@ bool GameProfile::Load(uint64_t title_id)
 			else
 				m_precompiledShaders = PrecompiledShaderOption::Auto;
 		}
-		else if (boost::iequals(iniParser.GetCurrentSectionName(), "Audio"))
+		else if (str::iequals(iniParser.GetCurrentSectionName(), "Audio"))
 		{
 			gameProfile_loadBooleanOption2(iniParser, "disableAudio", m_disableAudio);
 		}
-		else if (boost::iequals(iniParser.GetCurrentSectionName(), "CPU"))
+		else if (str::iequals(iniParser.GetCurrentSectionName(), "CPU"))
 		{
 			gameProfile_loadIntegerOption(iniParser, "threadQuantum", m_threadQuantum, 1000U, 536870912U);
 			if (!gameProfile_loadEnumOption(iniParser, "cpuMode", m_cpuMode))
@@ -265,7 +264,7 @@ bool GameProfile::Load(uint64_t title_id)
 				}
 			}
 		}
-		else if (boost::iequals(iniParser.GetCurrentSectionName(), "Controller"))
+		else if (str::iequals(iniParser.GetCurrentSectionName(), "Controller"))
 		{
 			for (int i = 0; i < 8; ++i)
 			{
@@ -276,7 +275,7 @@ bool GameProfile::Load(uint64_t title_id)
 
 		}
 #if BOOST_PLAT_ANDROID
-		else if (boost::iequals(iniParser.GetCurrentSectionName(), "AndroidDriver"))
+		else if (str::iequals(iniParser.GetCurrentSectionName(), "AndroidDriver"))
 		{
 			gameProfile_loadEnumOption(iniParser, "mode", m_driverSetting.mode);
 
