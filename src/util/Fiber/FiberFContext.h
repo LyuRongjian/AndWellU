@@ -1,6 +1,6 @@
 #pragma once
 
-#include <boost/context/detail/fcontext.hpp>
+#include "util/context/detail/fcontext.hpp"
 
 class Fiber
 {
@@ -13,10 +13,10 @@ class Fiber
 	static void* GetFiberPrivateData();
 
   private:
-	static void Start(boost::context::detail::transfer_t transfer);
+	static void Start(context::detail::transfer_t transfer);
 	Fiber(void* privateData); // fiber from current thread
 
-	boost::context::detail::fcontext_t m_context{};
+	context::detail::fcontext_t m_context{};
 
 	void (*m_entryPoint)(void* userParam){};
 	void* m_userParam{};

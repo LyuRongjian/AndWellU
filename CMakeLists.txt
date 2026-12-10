@@ -236,12 +236,6 @@ if(NOT TARGET RapidJSON::rapidjson)
     add_library(RapidJSON::rapidjson ALIAS rapidjson_iface)
 endif()
 
-# Boost subset via the superproject CMake (Boost::<lib> targets)
-# Only boost::context (fcontext) is still used directly (PPC fiber scheduling).
-set(BOOST_INCLUDE_LIBRARIES "context" CACHE STRING "" FORCE)
-set(BOOST_ENABLE_PYTHON OFF CACHE BOOL "" FORCE)
-add_subdirectory("${VENDORED}/boost" "${CMAKE_BINARY_DIR}/thirdparty/boost" EXCLUDE_FROM_ALL)
-
 # zstd (static)
 set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
 set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)

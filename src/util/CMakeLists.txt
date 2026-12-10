@@ -76,8 +76,13 @@ if(WIN32)
 	target_sources(CemuUtil PRIVATE SystemInfo/SystemInfoWin.cpp)
 elseif(UNIX)
   if(ANDROID)
-    target_sources(CemuUtil PRIVATE Fiber/FiberFContext.cpp)
-    target_link_libraries(CemuUtil PRIVATE Boost::context)
+    enable_language(ASM)
+    target_sources(CemuUtil PRIVATE
+      Fiber/FiberFContext.cpp
+      context/asm/make_arm64_aapcs_elf_gas.S
+      context/asm/jump_arm64_aapcs_elf_gas.S
+      context/asm/ontop_arm64_aapcs_elf_gas.S
+    )
   else()
     target_sources(CemuUtil PRIVATE Fiber/FiberUContext.cpp)
   endif()

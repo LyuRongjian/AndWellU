@@ -2,7 +2,7 @@
 
 thread_local Fiber* sCurrentFiber = nullptr;
 
-using namespace boost::context::detail;
+using namespace context::detail;
 
 Fiber::Fiber(void (*fiberEntryPoint)(void* userParam), void* userParam, void* privateData)
 	: m_entryPoint(fiberEntryPoint),
