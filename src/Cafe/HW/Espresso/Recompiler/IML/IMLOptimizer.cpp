@@ -4,7 +4,9 @@
 
 #include "../PPCRecompiler.h"
 #include "../PPCRecompilerIml.h"
+#if defined(ARCH_X86_64)
 #include "../BackendX64/BackendX64.h"
+#endif
 
 #include "Common/FileStream.h"
 

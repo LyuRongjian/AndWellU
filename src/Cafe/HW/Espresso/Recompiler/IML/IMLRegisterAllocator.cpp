@@ -5,7 +5,9 @@
 #include "IMLRegisterAllocator.h"
 #include "IMLRegisterAllocatorRanges.h"
 
+#if defined(ARCH_X86_64)
 #include "../BackendX64/BackendX64.h"
+#endif
 #ifdef __aarch64__
 #include "../BackendAArch64/BackendAArch64.h"
 #endif
