@@ -17,6 +17,7 @@
 .idea/
 
 build/
+!dependencies/zstd/build/
 cmake-build-*/
 out/
 .cache/
