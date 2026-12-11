@@ -1,6 +1,7 @@
 #include "Cafe/OS/libs/h264_avc/H264DecInternal.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cemu/Logging/CemuLogging.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 
 #include <sys/system_properties.h>
 #include <media/NdkMediaCodec.h>
@@ -487,6 +488,8 @@ namespace H264
 				AMediaCodec_releaseOutputBuffer(m_codec, (size_t)outIdx, false);
 				if (!frame.empty())
 				{
+					// OE349o86: probe - codec produced a frame (a=pts low32, b=backlog size after push)
+					FPSTrace_VideoEvent(1, (uint32)(info.presentationTimeUs & 0xFFFFFFFF), (uint32)(m_frameBacklog.size() + 1), 0);
 					std::unique_lock _l(m_decodeQueueMtx);
 					m_backlogStride = bytesPerRow;
 					m_backlogWidth = frameWidth;
@@ -559,6 +562,8 @@ namespace H264
 			if (!frame.empty())
 			{
 				// backlog frames are already in the guest's expected NV12 layout
+				// OE349o86: probe - frame delivered to guest (a=backlog depth before, b=depth after)
+				FPSTrace_VideoEvent(2, (uint32)backlogDepth, (uint32)(backlogDepth > 0 ? backlogDepth - 1 : 0), 0);
 				std::memcpy(decodedSlice.result.imageOutput, frame.data(), frame.size());
 				std::unique_lock _l(m_decodeQueueMtx);
 				decodedSlice.result.isDecoded = true;
@@ -587,6 +592,8 @@ namespace H264
 				// count) and must never show an uninitialized (green) buffer
 				m_underrunCount.fetch_add(1);
 				o56::LogBacklog((uint32)backlogDepth, m_underrunCount.load());
+				// OE349o86: probe - guest Execute starved (no backlog frame)
+				FPSTrace_VideoEvent(3, (uint32)backlogDepth, 0, 0);
 				FillBlackFrame(decodedSlice.result.imageOutput);
 				std::unique_lock _l(m_decodeQueueMtx);
 				decodedSlice.result.isDecoded = true;

@@ -267,5 +267,11 @@ struct WyHleTimer
 void LattePerformanceMonitor_frameEnd();
 void LattePerformanceMonitor_frameBegin();
 
+// OE349o86: video decode delivery probe - writes [V] lines to fps_trace.txt.
+// tag 1 = decoded output frame pulled from codec, tag 2 = frame delivered to guest,
+// tag 3 = guest Execute with empty backlog (starved). Gaps between tag-2 lines
+// reveal periods where the CG movie texture is not updating.
+void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c);
+
 #define beginPerfMonProfiling(__obj) if( THasProfiling ) __obj.beginMeasuring()
 #define endPerfMonProfiling(__obj) if( THasProfiling ) __obj.endMeasuring()

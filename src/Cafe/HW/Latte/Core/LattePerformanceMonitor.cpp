@@ -40,6 +40,21 @@ static FILE* FPSTrace_Open()
 	return s_file;
 }
 
+// OE349o86: video decode delivery probe. Called from the H264 decode backend on
+// every codec output frame (tag 1) and every guest delivery (tag 2/3). The
+// intervals between tag-2 lines are the true cadence of the CG movie texture
+// updates; seconds-scale gaps there mean the decode/delivery layer stalled
+// while the renderer kept presenting.
+void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c)
+{
+	FILE* f = FPSTrace_Open();
+	if (!f)
+		return;
+	char tbuf[32];
+	FPSTrace_GetWallclock(tbuf, sizeof(tbuf));
+	fprintf(f, "[V] %s tag=%u a=%u b=%u c=%u\n", tbuf, tag, a, b, c);
+}
+
 static void FPSTrace_RecordFrame()
 {
 	FILE* f = FPSTrace_Open();
