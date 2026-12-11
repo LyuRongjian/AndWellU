@@ -3,6 +3,7 @@
 #include "iosu_fsa.h"
 #include "Cafe/IOSU/kernel/iosu_kernel.h"
 #include "Cafe/Filesystem/fsc.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "util/helpers/helpers.h"
 
 #include "Cafe/OS/libs/coreinit/coreinit_FS.h"	 // get rid of this dependency, requires reworking some of the IPC stuff. See locations where we use coreinit::FSCmdBlockBody_t
@@ -478,6 +479,12 @@ namespace iosu
 			uint32 bytesSuccessfullyRead = fsc_readFile(fscFile, destPtr, bytesToRead);
 			auto readEnd = std::chrono::steady_clock::now();
 			uint64 readMs = (uint64)std::chrono::duration_cast<std::chrono::milliseconds>(readEnd - readStart).count();
+			// OE349o86: [R] probe - log every substantial read (>=8KB) to fps_trace.txt
+			// with latency and file position, to map the CG streaming pattern. Video
+			// chunks are 256KB, audio (dspw) chunks 32KB; the pos delta identifies
+			// which stream kept moving during a video-freeze window.
+			if (bytesToRead >= 8192)
+				FPSTrace_VideoEvent(4, (uint32)readMs, bytesToRead, filePos);
 			if (cemuLog_spam()) cemuLog_log(LogType::Force, "FSRead#{} done handle={} pos={} size={} bytes={} ms={}", readSeq, fileHandle, filePos, bytesToRead, bytesSuccessfullyRead, readMs);
 			if (transferElementSize == 0)
 				return FSA_RESULT::OK;

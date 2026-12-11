@@ -2,6 +2,7 @@
 #include <sys/system_properties.h>
 #endif
 #include "Cafe/OS/common/OSCommon.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "Cafe/OS/RPL/rpl.h"
 #include "Cafe/OS/RPL/rpl_structs.h"
@@ -799,6 +800,24 @@ namespace oe349o36 {
 
 	uint64 MaybeShrinkSleep(uint64 ticks, uint32 lr)
 	{
+		// OE349o86: [S2] probe - guest sleeps in the 25-128ms band (movie gfc loader
+		// crawls at 40ms/element). Streams to fps_trace so a freeze window shows the
+		// sleep crawl directly (a: requested ticks, b: LR, c: whether throttled).
+		if (ticks >= 200000 && ticks <= 1000000 && lr != 0)
+			FPSTrace_VideoEvent(6, (uint32)ticks, lr, 0);
+#if defined(__ANDROID__)
+		// OE349o86: A/B kill switch - setprop debug.andwellu.o36 0 (restart required)
+		// disables sleep collapsing entirely, restoring vanilla sleep pacing.
+		static const bool s_o36Enabled = []()
+		{
+			char v[92]{};
+			if (__system_property_get("debug.andwellu.o36", v) > 0)
+				return atoi(v) != 0;
+			return true;
+		}();
+		if (!s_o36Enabled)
+			return ticks;
+#endif
 		if (ticks < kMinTicks || lr == 0)
 			return ticks;
 		SleepLrRec* rec = nullptr;

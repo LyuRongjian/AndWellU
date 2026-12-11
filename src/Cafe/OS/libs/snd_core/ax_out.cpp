@@ -3,6 +3,14 @@
 #include "audio/IAudioAPI.h"
 #include "config/CemuConfig.h"
 #include "Common/CafeStaticVar.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
+#include "Cemu/Logging/CemuLogging.h"
+#include <chrono>
+#include <ctime>
+#include <cstdlib>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 namespace snd_core
 {
@@ -526,6 +534,27 @@ namespace snd_core
 				AXOut_updateDevicePlayState(true);
 				snd_core::AXIst_QueueFrame();
 				numQueuedFramesSndGeneric++;
+				// OE349o86: [A] probe - AX frame cadence, one line per second. Gaps in the
+				// audio clock during CG freeze windows prove/disprove idle-pump starvation.
+				static uint64 s_lastUs = 0;
+				static uint32 s_framesSinceLast = 0;
+				s_framesSinceLast++;
+				const auto nowUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+				if (s_lastUs == 0 || nowUs - s_lastUs >= 1000000)
+				{
+					FPSTrace_VideoEvent(5, s_framesSinceLast, additional_blocks_required ? 1u : 0u, 0);
+					s_lastUs = nowUs;
+					s_framesSinceLast = 0;
+#if defined(__ANDROID__)
+					// live logspam toggle: refresh the gate once per second so the firehose
+					// can be turned on mid-run exactly when a freeze starts
+					{
+						char v[92]{};
+						if (__system_property_get("debug.andwellu.logspam", v) > 0)
+							cemuLog_spamEnabled.store((uint32)atoi(v));
+					}
+#endif
+				}
 			}
 		}
 	}
