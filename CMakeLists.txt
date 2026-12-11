@@ -1,6 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
 
-option(ENABLE_VCPKG "Enable the vcpkg package manager" ON)
 option(MACOS_BUNDLE "The executable when built on macOS will be created as an application bundle" OFF)
 option(ALLOW_PORTABLE "Allow Cemu to be run in portable mode" ON)
 
@@ -9,7 +8,7 @@ set(EMULATOR_VERSION_MAJOR "0" CACHE STRING "")
 set(EMULATOR_VERSION_MINOR "0" CACHE STRING "")
 set(EMULATOR_VERSION_PATCH "0" CACHE STRING "")
 
-set(THREADS_PREFER_PTHREAD_FLAG true) # needs to be set before vcpkg
+set(THREADS_PREFER_PTHREAD_FLAG true)
 
 execute_process(
 		COMMAND git log --format=%h -1
@@ -18,55 +17,6 @@ execute_process(
 		OUTPUT_STRIP_TRAILING_WHITESPACE
 )
 add_definitions(-DEMULATOR_HASH=${GIT_HASH})
-
-if (ENABLE_VCPKG)
-	# check if vcpkg is shallow and unshallow it if necessary
-	execute_process(
-	COMMAND git rev-parse --is-shallow-repository
-	WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/dependencies/vcpkg
-	OUTPUT_VARIABLE is_vcpkg_shallow
-	OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
-
-	if(is_vcpkg_shallow STREQUAL "true")
-		message(STATUS "vcpkg is shallow. Unshallowing it now...")
-		execute_process(
-			COMMAND git fetch --unshallow
-			WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/dependencies/vcpkg"
-			RESULT_VARIABLE result
-			OUTPUT_VARIABLE output
-		)
-	endif()
-
-	if(UNIX AND NOT APPLE AND NOT VCPKG_TARGET_ANDROID)
-		set(VCPKG_OVERLAY_PORTS "${CMAKE_CURRENT_LIST_DIR}/dependencies/vcpkg_overlay_ports_linux;${CMAKE_CURRENT_LIST_DIR}/dependencies/vcpkg_overlay_ports")
-	elseif(APPLE)
-		set(VCPKG_OVERLAY_PORTS "${CMAKE_CURRENT_LIST_DIR}/dependencies/vcpkg_overlay_ports_mac;${CMAKE_CURRENT_LIST_DIR}/dependencies/vcpkg_overlay_ports")
-	elseif(WIN32)
-		set(VCPKG_OVERLAY_PORTS "${CMAKE_CURRENT_LIST_DIR}/dependencies/vcpkg_overlay_ports_win;${CMAKE_CURRENT_LIST_DIR}/dependencies/vcpkg_overlay_ports")
-	endif()
-
-	if(VCPKG_TARGET_ANDROID)
-		message("Configuring for Android with ABI ${ANDROID_ABI}")
-		if(ANDROID_ABI MATCHES "arm64-v8a")
-			set(VCPKG_TARGET_TRIPLET "arm64-android" CACHE STRING "" FORCE)
-		elseif(ANDROID_ABI MATCHES "x86_64")
-			set(VCPKG_TARGET_TRIPLET "x64-android" CACHE STRING "" FORCE)
-		else()
-			message(FATAL_ERROR "Unsupported ANDROID_ABI '${ANDROID_ABI}'")
-		endif()
-		set(ENV{ANDROID_NDK_HOME} ${ANDROID_NDK})
-		set(VCPKG_CHAINLOAD_TOOLCHAIN_FILE ${ANDROID_NDK}/build/cmake/android.toolchain.cmake)
-	endif()
-
-	set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/vcpkg/scripts/buildsystems/vcpkg.cmake")
-	# Set this so that all the various find_package() calls don't need an explicit
-	# CONFIG option
-	set(CMAKE_FIND_PACKAGE_PREFER_CONFIG TRUE)
-	if (WIN32)
-		set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "")
-	endif()
-endif()
 
 project(Cemu VERSION 2.0.0)
 
@@ -385,9 +335,7 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
 endif()
 
 if (ENABLE_CUBEB)
-	if (NOT ENABLE_VCPKG)
-	    find_package(cubeb)
-	endif()
+	find_package(cubeb)
 	if (NOT cubeb_FOUND)
 		option(BUILD_TESTS "" OFF)
 		option(BUILD_TOOLS "" OFF)
