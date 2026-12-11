@@ -397,6 +397,14 @@ VkPresentModeKHR SwapchainInfoVk::ChoosePresentMode(const std::vector<VkPresentM
 			return VK_PRESENT_MODE_IMMEDIATE_KHR;
 
 		cemuLog_log(LogType::Force, "Vulkan: Can't find immediate present mode");
+#if BOOST_PLAT_ANDROID
+		// Android/BLAST: FIFO with maxQueued=1 blocks AcquireImage for up to a full
+		// vsync every frame, producing a bimodal 16/33ms present cadence that is
+		// visible as CG judder (measured 40fps on Adreno 650). MAILBOX never blocks
+		// acquire and stays aligned to the composer's vsync.
+		if (std::find(modes.cbegin(), modes.cend(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.cend())
+			return VK_PRESENT_MODE_MAILBOX_KHR;
+#endif
 	}
 	else if (vsyncState == VSync::SYNC_AND_LIMIT)
 	{

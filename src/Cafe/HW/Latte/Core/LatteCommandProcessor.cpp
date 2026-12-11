@@ -208,6 +208,7 @@ void LatteCP_skipWords(uint32 wordsToSkip)
 
 LatteCMDPtr LatteCP_itSurfaceSync(LatteCMDPtr cmd)
 {
+	WyHleTimer wyHleT(6); // OE350b
 	Latte::E_COHER_CNTL invalidationFlags = static_cast<Latte::E_COHER_CNTL>(LatteReadCMD());
 	uint32 size = LatteReadCMD() << 8;
 	MPTR addressPhys = LatteReadCMD() << 8;
@@ -867,6 +868,7 @@ LatteCMDPtr LatteCP_itHLEBottomOfPipeCB(LatteCMDPtr cmd, uint32 nWords)
 // GPU-side handler for GX2CopySurface/GX2CopySurfaceEx and similar
 LatteCMDPtr LatteCP_itHLECopySurfaceNew(LatteCMDPtr cmd, uint32 nWords)
 {
+	WyHleTimer wyHleT(1); // OE350b
 	cemu_assert_debug(nWords == 4+9*2);
 	// copy rect
 	LatteSurfaceCopyRect copyRect;
@@ -957,6 +959,7 @@ LatteCMDPtr LatteCP_itHLEClearColorDepthStencil(LatteCMDPtr cmd, uint32 nWords)
 
 LatteCMDPtr LatteCP_itHLERequestSwapBuffers(LatteCMDPtr cmd, uint32 nWords)
 {
+	WyHleTimer wyHleT(5); // OE350b
 	catchOpenGLError();
 	cemu_assert_debug(nWords == 1);
 	MPTR reserved1 = LatteReadCMD();
@@ -976,6 +979,7 @@ LatteCMDPtr LatteCP_itHLESwapScanBuffer(LatteCMDPtr cmd, uint32 nWords)
 
 LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
 {
+	WyHleTimer wyHleT(4); // OE350b (includes the spin wait!)
 	catchOpenGLError();
 	cemu_assert_debug(nWords == 1);
 	MPTR reserved1 = LatteReadCMD(); // reserved
@@ -1523,11 +1527,15 @@ namespace wyCmdParse
 	struct Timer // OE346: per-PM4-command parse+execute timing (includes nested draw_execute)
 	{
 		uint64 t0;
-		Timer() : t0(PPCTimer_getRawTsc()) {}
+		uint32 op; // OE350: opcode bucket (255 = non-type3 header)
+		Timer(uint32 _op) : t0(PPCTimer_getRawTsc()), op(_op & 0xFF) {}
 		~Timer()
 		{
-			performanceMonitor.cmdParseNsAccum += PPCTimer_getRawTsc() - t0;
+			uint64 dt = PPCTimer_getRawTsc() - t0;
+			performanceMonitor.cmdParseNsAccum += dt;
 			performanceMonitor.cmdParseCount++;
+			performanceMonitor.cmdParseOpNs[op] += dt;
+			performanceMonitor.cmdParseOpN[op]++;
 		}
 	};
 }
@@ -1540,7 +1548,7 @@ void LatteCP_ProcessRingbuffer()
 	{
 		uint32 itHeader = LatteCP_readU32Deprc();
 		uint32 itHeaderType = (itHeader >> 30) & 3;
-		wyCmdParse::Timer wyCmdTimer; // OE346: after blocking read, measures parse+execute only
+		wyCmdParse::Timer wyCmdTimer((itHeaderType == 3) ? ((itHeader >> 8) & 0xFF) : 0xFF); // OE346/350: after blocking read, measures parse+execute only
 		if (itHeaderType == 3)
 		{
 			uint32 itCode = (itHeader >> 8) & 0xFF;

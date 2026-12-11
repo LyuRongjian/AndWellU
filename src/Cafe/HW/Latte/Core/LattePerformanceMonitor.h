@@ -154,6 +154,15 @@ typedef struct
 	// OE346: command parse + snapshot upload counters (accumulated per stat cycle)
 	uint64 cmdParseNsAccum{};
 	uint32 cmdParseCount{};
+	// OE350: per-opcode parse+execute time (index 0..254 = PM4 itCode, 255 = other header types)
+	uint64 cmdParseOpNs[256]{};
+	uint32 cmdParseOpN[256]{};
+	// OE350b: HLE op-level timing inside (nested) command buffers
+	// [0]=ClearColor [1]=CopySurfaceNew [2]=CopyToScanBuffer [3]=SwapScanBuffer(present)
+	// [4]=WaitForFlip(spin) [5]=RequestSwapBuffers [6]=SurfaceSync [7]=textureUpdateData(scanCpy)
+	// [8]=scanCpy DrawBackbufferQuad(acquire+submit+quad) [9]=scanCpy ImGui/overlay
+	uint64 wyHleNs[16]{};
+	uint32 wyHleN[16]{};
 	uint64 wySnapUploadBytes{};
 	uint32 wySnapUploadCnt{};
 	uint32 wySnapUploadFullCnt{};
@@ -241,6 +250,19 @@ typedef struct
 }performanceMonitor_t;
 
 extern performanceMonitor_t performanceMonitor;
+
+// OE350b: RAII timer for HLE ops inside (nested) command buffers
+struct WyHleTimer
+{
+	uint64 t0;
+	uint32 idx;
+	WyHleTimer(uint32 i) : t0(PPCTimer_getRawTsc()), idx(i) {}
+	~WyHleTimer()
+	{
+		performanceMonitor.wyHleNs[idx & 15] += PPCTimer_getRawTsc() - t0;
+		performanceMonitor.wyHleN[idx & 15]++;
+	}
+};
 
 void LattePerformanceMonitor_frameEnd();
 void LattePerformanceMonitor_frameBegin();

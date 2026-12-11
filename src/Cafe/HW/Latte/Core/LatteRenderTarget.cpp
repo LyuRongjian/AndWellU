@@ -728,6 +728,7 @@ void LatteRenderTarget_trackUpdates()
 
 void LatteRenderTarget_itHLESwapScanBuffer()
 {
+	WyHleTimer wyHleT(3); // OE350b (includes frame end + present)
 	performanceMonitor.cycle[performanceMonitor.cycleIndex].frameCounter++;
 	if(LatteGPUState.frameCounter > 5)
 		performanceMonitor.gpuTime_frameTime.endMeasuring();
@@ -784,10 +785,12 @@ void LatteRenderTarget_applyTextureDepthClear(LatteTexture* texture, uint32 slic
 }
 
 void LatteRenderTarget_itHLEClearColorDepthStencil(uint32 clearMask,
+
 												   MPTR colorBufferMPTR, Latte::E_GX2SURFFMT colorBufferFormat, Latte::E_HWTILEMODE colorBufferTilemode, uint32 colorBufferWidth, uint32 colorBufferHeight, uint32 colorBufferPitch, uint32 colorBufferViewFirstSlice, uint32 colorBufferViewNumSlice,
 												   MPTR depthBufferMPTR, Latte::E_GX2SURFFMT depthBufferFormat, Latte::E_HWTILEMODE depthBufferTileMode, sint32 depthBufferWidth, sint32 depthBufferHeight, sint32 depthBufferPitch, sint32 depthBufferViewFirstSlice, sint32 depthBufferViewNumSlice,
 												   float r, float g, float b, float a, float clearDepth, uint32 clearStencil)
 {
+	WyHleTimer wyHleT(0); // OE350b
 	uint32 depthBufferMipIndex = 0; // todo
 	uint32 colorBufferMipIndex = 0; // todo
 
@@ -937,7 +940,10 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 	}
 	// make sure texture is updated to latest data in cache
 	if (textureView->baseTexture->physAddress == 0xF4000800)
+	{
+		WyHleTimer wyHleTexUp(7); // OE350b: scanCpy texture re-upload cost
 		LatteTexture_UpdateDataToLatest(textureView->baseTexture);
+	}
 	if (isPadView)
 		LatteRenderTarget_setPadSurfacePhys(textureView->baseTexture->physAddress);
 	// mark source texture as still in use
@@ -1057,18 +1063,25 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 		}
 	}
 	cemu_assert(shader);
-	g_renderer->DrawBackbufferQuad(textureView, shader, filter==LatteTextureView::MagFilter::kLinear, imageX, imageY, imageWidth, imageHeight, isPadView, clearBackground);
+	{
+		WyHleTimer wyHleT(8); // OE350b: scanCpy backbuffer quad (acquire+submit+record)
+		g_renderer->DrawBackbufferQuad(textureView, shader, filter==LatteTextureView::MagFilter::kLinear, imageX, imageY, imageWidth, imageHeight, isPadView, clearBackground);
+	}
 	g_renderer->HandleScreenshotRequest(textureView, isPadView);
-	if (!g_renderer->ImguiBegin(!isPadView))
-		return;
-	swkbd_render(!isPadView);
-	nn::erreula::render(!isPadView);
-	LatteOverlay_render(isPadView);
-	g_renderer->ImguiEnd();
+	{
+		WyHleTimer wyHleT(9); // OE350b: scanCpy imgui/overlay
+		if (!g_renderer->ImguiBegin(!isPadView))
+			return;
+		swkbd_render(!isPadView);
+		nn::erreula::render(!isPadView);
+		LatteOverlay_render(isPadView);
+		g_renderer->ImguiEnd();
+	}
 }
 
 void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uint32 colorBufferWidth, uint32 colorBufferHeight, uint32 colorBufferSliceIndex, uint32 colorBufferFormat, uint32 colorBufferPitch, Latte::E_HWTILEMODE colorBufferTilemode, uint32 colorBufferSwizzle, uint32 renderTarget)
 {
+	WyHleTimer wyHleT(2); // OE350b
 	{
 		static std::atomic<uint32> s_scanCopyLog{0};
 		uint32 callIndex = s_scanCopyLog.fetch_add(1);

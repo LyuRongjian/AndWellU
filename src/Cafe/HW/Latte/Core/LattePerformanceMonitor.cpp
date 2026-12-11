@@ -232,6 +232,53 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			(performanceMonitor.wyFsPassCnt ? (double)performanceMonitor.wyFsCmdSum / (double)performanceMonitor.wyFsPassCnt : 0.0),
 			performanceMonitor.wyNbSameFbo, performanceMonitor.wyNbForced, performanceMonitor.wyNbSwitch, performanceMonitor.wyFboN, erBuf, upSBuf, upBBuf, g_wyRingOn, performanceMonitor.wyRingUp, performanceMonitor.wyRingSpill, performanceMonitor.wyRingFall, performanceMonitor.wyRingPendHi, performanceMonitor.wyRingFlush, performanceMonitor.wyRingFill, performanceMonitor.wyRingWrap, performanceMonitor.wyRingHop, performanceMonitor.wyRingDecline, performanceMonitor.wyBchInflight, performanceMonitor.wyBchSame,
 		performanceMonitor.wySkSecTot, performanceMonitor.wySkSecPipe, performanceMonitor.wySkSecRast, performanceMonitor.wySkSecNoRT, performanceMonitor.wyClrDRe, performanceMonitor.wyClrDSkip);
+	// OE350b: HLE op-level breakdown this cycle
+	{
+		static const char* wyHleNames[16] = { "clr", "cpySurf", "scanCpy", "swapScan", "waitFlip", "reqSwap", "surfSync", "texUp", "quad", "imgui", "h10", "h11", "h12", "h13", "h14", "h15" };
+		fprintf(f, "[P] %s", tbuf);
+		for (uint32 i = 0; i < 16; ++i)
+		{
+			if (performanceMonitor.wyHleN[i] == 0) continue;
+			fprintf(f, " %s=%.1fms/%u", wyHleNames[i],
+				(double)(PPCTimer_tscToMicroseconds(performanceMonitor.wyHleNs[i]) / 1000.0),
+				performanceMonitor.wyHleN[i]);
+		}
+		fprintf(f, "\n");
+		for (uint32 i = 0; i < 16; ++i) { performanceMonitor.wyHleNs[i] = 0; performanceMonitor.wyHleN[i] = 0; }
+	}
+	// OE350: top-6 opcodes by parse+execute time this cycle
+	{
+		uint32 tIdx[6] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+		uint64 tNs[6] = { 0, 0, 0, 0, 0, 0 };
+		for (uint32 i = 0; i < 256; ++i)
+		{
+			const uint64 ns = performanceMonitor.cmdParseOpNs[i];
+			if (ns == 0) continue;
+			for (int j = 0; j < 6; ++j)
+			{
+				if (ns > tNs[j])
+				{
+					for (int k = 5; k > j; --k) { tNs[k] = tNs[k - 1]; tIdx[k] = tIdx[k - 1]; }
+					tNs[j] = ns; tIdx[j] = i;
+					break;
+				}
+			}
+		}
+		char opBuf[160];
+		opBuf[0] = 0;
+		int pos = 0;
+		for (int j = 0; j < 6; ++j)
+		{
+			if (tIdx[j] == 0xFFFFFFFFu) break;
+			const uint32 idx = tIdx[j];
+			pos += snprintf(opBuf + pos, sizeof(opBuf) - pos, "%s%02X:%.1fms/%u",
+				(j ? "," : ""), idx,
+				(double)(PPCTimer_tscToMicroseconds(performanceMonitor.cmdParseOpNs[idx]) / 1000.0),
+				performanceMonitor.cmdParseOpN[idx]);
+		}
+		fprintf(f, "[O] %s opTop=%s\n", tbuf, (pos ? opBuf : "none"));
+		for (uint32 i = 0; i < 256; ++i) { performanceMonitor.cmdParseOpNs[i] = 0; performanceMonitor.cmdParseOpN[i] = 0; }
+	}
 	performanceMonitor.wySkSecTot = 0; performanceMonitor.wySkSecPipe = 0; performanceMonitor.wySkSecRast = 0; performanceMonitor.wySkSecNoRT = 0;
 	performanceMonitor.wyRingUp = 0; performanceMonitor.wyRingFlush = 0; performanceMonitor.wyRingFlushItems = 0; performanceMonitor.wyRingPendHi = 0; performanceMonitor.wyRingSpill = 0; performanceMonitor.wyRingFall = 0; performanceMonitor.wyRingFill = 0; performanceMonitor.wyRingWrap = 0; performanceMonitor.wyRingHop = 0; performanceMonitor.wyRingDecline = 0; performanceMonitor.wyBchInflight = 0; performanceMonitor.wyBchSame = 0; performanceMonitor.wyClrDRe = 0; performanceMonitor.wyClrDSkip = 0;
 	s_lastBc = performanceMonitor.wyBcBytes; s_lastBcN = performanceMonitor.wyBcCnt;
