@@ -209,6 +209,12 @@ namespace H264
 		uint32 pic_width_in_luma_samples{};
 		uint32 pic_height_in_map_units_x16{};
 		uint8 frame_mbs_only_flag{};
+		// raw SPS frame-cropping offsets (2 luma pixels per unit for 4:2:0
+		// progressive); passed through to the guest like the software decoder does
+		uint32 crop_left_offset{};
+		uint32 crop_right_offset{};
+		uint32 crop_top_offset{};
+		uint32 crop_bottom_offset{};
 	};
 
 	void H264Dec_parseScalingList(RBSPInputBitstream& stream, sint32 size)
@@ -298,10 +304,10 @@ namespace H264
 		stream.readBit(); // direct_8x8_inference_flag
 		if (stream.readBit()) // frame_cropping_flag
 		{
-			stream.readUV_E(); // frame_crop_left_offset
-			stream.readUV_E(); // frame_crop_right_offset
-			stream.readUV_E(); // frame_crop_top_offset
-			stream.readUV_E(); // frame_crop_bottom_offset
+			ps.crop_left_offset = stream.readUV_E(); // frame_crop_left_offset
+			ps.crop_right_offset = stream.readUV_E(); // frame_crop_right_offset
+			ps.crop_top_offset = stream.readUV_E(); // frame_crop_top_offset
+			ps.crop_bottom_offset = stream.readUV_E(); // frame_crop_bottom_offset
 		}
 		stream.readBit(); // vui_parameters_present_flag
 		// vui parsing unnecessary as we currently dont need any of the fields
@@ -410,8 +416,10 @@ namespace o35 {
 }
 
 
-	// OE349o56: helper for the MediaCodec backend — extract coded dimensions from an SPS
-	bool ParseSPSDimensions(uint8* data, uint32 length, uint32& widthOut, uint32& heightOut)
+	// OE349o56: helper for the MediaCodec backend — extract coded dimensions and
+	// frame-cropping offsets from an SPS
+	bool ParseSPSDimensions(uint8* data, uint32 length, uint32& widthOut, uint32& heightOut,
+		uint32& cropTopOut, uint32& cropBottomOut, uint32& cropLeftOut, uint32& cropRightOut)
 	{
 		H264Dec_SeqParameterSet psp;
 		RBSPInputBitstream rbspStream(data, length, false);
@@ -421,6 +429,10 @@ namespace o35 {
 		heightOut = psp.pic_height_in_map_units_x16;
 		if (!psp.frame_mbs_only_flag)
 			heightOut *= 2;
+		cropTopOut = psp.crop_top_offset;
+		cropBottomOut = psp.crop_bottom_offset;
+		cropLeftOut = psp.crop_left_offset;
+		cropRightOut = psp.crop_right_offset;
 		return widthOut > 0 && heightOut > 0;
 	}
 
@@ -749,6 +761,10 @@ namespace o35 {
 			{
 				if(session->GetFrameOutputIfReady(decodeResult))
 				{
+					// NOTE: the callback must fire for every Execute in non-buffered
+					// mode — the game's video player advances on callback count, so
+					// skipping it stalls playback. Slices completed without a frame
+					// carry a cleared (black) buffer instead of garbage.
 					H264DoFrameOutputCallback(ctx, decodeResult);
 					break;
 				}

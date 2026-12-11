@@ -25,6 +25,7 @@ cemu_use_precompiled_header(AndWellUAndroid)
 
 target_link_libraries(AndWellUAndroid PRIVATE
         -landroid
+        -lmediandk
         CemuCommon
         CemuAudio
         CemuComponents

@@ -23,7 +23,6 @@ import dev.andwellu.emulator.emulation.input.ControllerMotionHandler
 import dev.andwellu.emulator.emulation.input.DeviceControllerCallbacks
 import dev.andwellu.emulator.emulation.input.DeviceMotionHandler
 import dev.andwellu.emulator.emulation.input.HotkeyManager
-import dev.andwellu.emulator.nativeinterface.HardwareVideoDecoder
 import dev.andwellu.emulator.emulation.input.InputHandler
 import dev.andwellu.emulator.emulation.input.NativeInputDeviceListener
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -117,16 +116,6 @@ class EmulationActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         inputManager = InputDelegateManager(this)
-
-        // Initialize the MediaCodec JNI bridge on this (Java) thread — see
-        // HardwareVideoDecoder.nativeInitBridge() for why this cannot happen on
-        // threads attached from native code.
-        try {
-            android.util.Log.d("odin2c", "nativeInitBridge -> " + HardwareVideoDecoder.nativeInitBridge())
-        } catch (t: Throwable) {
-            android.util.Log.d("odin2c", "nativeInitBridge failed", t)
-            // bridge unavailable; the hardware decoder path will fall back to software
-        }
 
         setupHotkeys()
 

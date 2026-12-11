@@ -1,10 +1,12 @@
 #include "Cafe/OS/libs/h264_avc/H264DecInternal.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
-#include "JNIUtils.h"
 #include "Cemu/Logging/CemuLogging.h"
 
 #include <sys/system_properties.h>
-#include <jni.h>
+#include <media/NdkMediaCodec.h>
+#include <media/NdkMediaFormat.h>
+#include <media/NdkMediaError.h>
+#include <atomic>
 #include <cstring>
 #include <cstdlib>
 #include <atomic>
@@ -14,13 +16,28 @@
 #include <string>
 #include <cstdio>
 
-// OE349o56: MediaCodec hardware AVC decoder backend.
+// OE349o57: MediaCodec hardware AVC decoder backend (pure NDK implementation).
 //
-// The game's H264 HLE contract requires decoded frames in guest memory (NV12,
-// 256-aligned stride), so MediaCodec must run in ByteBuffer mode and we copy from
-// the Image planes (see HardwareVideoDecoder.kt). The backend shares the same
-// asynchronous session model as the software backend: QueueForDecode enqueues,
-// a decode thread drives MediaCodec and pushes display-ready results.
+// Previous revision drove MediaCodec through a Java wrapper (HardwareVideoDecoder.kt)
+// over JNI. That design required attaching the decode thread to the JVM and left the
+// process vulnerable to ART aborts on the decode thread (observed as SIGABRT on
+// "Thread-10" right after cutscene playback finished, with no guest involvement).
+// This revision uses the NDK synchronous API (libmediandk) exclusively: no JNI, no
+// JVM attachment, no Java exceptions. The decoding contract is unchanged:
+//
+// - QueueForDecode enqueues one access unit per slice; a decode thread drives
+//   AMediaCodec in ByteBuffer mode and copies NV12 frames into guest memory.
+// - Hardware decoders emit frames with a fixed pipeline latency, so every produced
+//   frame is copied into an internal backlog (freeing the codec output buffer
+//   immediately to keep the codec consuming input) and each incoming slice is
+//   completed with the oldest backlog frame. Playback is shifted by a constant
+//   pipeline depth which is invisible for cutscenes.
+// - During pipeline warm-up (no frame available yet) the slice is completed with a
+//   black frame and correct metadata: the callback must fire for every Execute in
+//   non-buffered mode (the game's player advances on callback count) and the guest
+//   must never see an uninitialized (green) buffer.
+// - Display cropping from the SPS is passed through to the guest like the software
+//   decoder does (coded size delivered, e.g. 1920x1088 with 1080 visible).
 //
 // Fallback: if the device has no usable AVC hardware decoder, or output turns out
 // to be permanently unusable, the backend creates the software backend and swaps
@@ -28,190 +45,6 @@
 
 namespace H264
 {
-	// JNI bridge to dev.andwellu.emulator.nativeinterface.HardwareVideoDecoder
-	class MCJni
-	{
-	  public:
-		static bool Init()
-		{
-			std::unique_lock _l(s_mutex);
-			if (s_initialized)
-				return true;
-			JNIEnv* env = JNIUtils::GetEnv();
-			try
-			{
-				s_class = new JNIUtils::Scopedjclass("dev/andwellu/emulator/nativeinterface/HardwareVideoDecoder");
-				// FindClass on threads attached from native code fails with a pending
-				// Java exception (system classloader); clear it instead of aborting later.
-				if (env->ExceptionCheck())
-				{
-					env->ExceptionClear();
-					return false;
-				}
-				jclass cls = **s_class;
-				s_m_create = env->GetStaticMethodID(cls, "create", "([BII)Ldev/andwellu/emulator/nativeinterface/HardwareVideoDecoder;");
-				s_m_feed = env->GetMethodID(cls, "feed", "([BJ)Z");
-				s_m_dequeue = env->GetMethodID(cls, "dequeue", "()I");
-				s_m_renderFrame = env->GetMethodID(cls, "renderFrame", "(Ljava/nio/ByteBuffer;III)Z");
-				s_m_dropFrame = env->GetMethodID(cls, "dropFrame", "()Z");
-				s_m_flush = env->GetMethodID(cls, "flush", "()Z");
-				s_m_release = env->GetMethodID(cls, "release", "()V");
-				s_f_frameIndex = env->GetFieldID(cls, "frameIndex", "I");
-				s_f_frameWidth = env->GetFieldID(cls, "frameWidth", "I");
-				s_f_frameHeight = env->GetFieldID(cls, "frameHeight", "I");
-				s_f_framePts = env->GetFieldID(cls, "framePts", "J");
-				s_initialized = s_m_create && s_m_feed && s_m_dequeue && s_m_renderFrame && s_m_dropFrame && s_m_flush && s_m_release && s_f_frameIndex && s_f_frameWidth && s_f_frameHeight && s_f_framePts;
-				if (env->ExceptionCheck())
-				{
-					env->ExceptionClear();
-					s_initialized = false;
-				}
-				return s_initialized;
-			}
-			catch (...)
-			{
-				return false;
-			}
-		}
-
-		// creates the Java decoder, returns a global ref or nullptr
-		static bool IsInitialized() { return s_initialized; }
-
-		static jobject Create(JNIEnv* env, const uint8* csd, uint32 csdLen, uint32 width, uint32 height)
-		{
-			jbyteArray arr = env->NewByteArray(csdLen);
-			env->SetByteArrayRegion(arr, 0, csdLen, (const jbyte*)csd);
-			jobject local = env->CallStaticObjectMethod(**s_class, s_m_create, arr, (jint)width, (jint)height);
-			env->DeleteLocalRef(arr);
-			jobject result = nullptr;
-			if (local && !env->ExceptionCheck())
-				result = env->NewGlobalRef(local);
-			if (local)
-				env->DeleteLocalRef(local);
-			return result;
-		}
-
-		static bool Feed(JNIEnv* env, jobject obj, const uint8* data, uint32 len, jlong pts)
-		{
-			jbyteArray arr = env->NewByteArray(len);
-			env->SetByteArrayRegion(arr, 0, len, (const jbyte*)data);
-			jboolean r = env->CallBooleanMethod(obj, s_m_feed, arr, pts);
-			env->DeleteLocalRef(arr);
-			return r;
-		}
-
-		static jint Dequeue(JNIEnv* env, jobject obj) { return env->CallIntMethod(obj, s_m_dequeue); }
-
-		static bool RenderFrame(JNIEnv* env, jobject obj, void* dst, uint32 dstStride, uint32 width, uint32 height)
-		{
-			jobject dstBuf = env->NewDirectByteBuffer(dst, dstStride * height * 3 / 2);
-			jboolean r = env->CallBooleanMethod(obj, s_m_renderFrame, dstBuf, (jint)dstStride, (jint)width, (jint)height);
-			env->DeleteLocalRef(dstBuf);
-			return r;
-		}
-
-		static void Flush(JNIEnv* env, jobject obj) { env->CallVoidMethod(obj, s_m_flush); }
-
-		static void Release(JNIEnv* env, jobject obj) { env->CallVoidMethod(obj, s_m_release); }
-
-		static jint GetFrameIndex(JNIEnv* env, jobject obj) { return env->GetIntField(obj, s_f_frameIndex); }
-		static jint GetFrameWidth(JNIEnv* env, jobject obj) { return env->GetIntField(obj, s_f_frameWidth); }
-		static jint GetFrameHeight(JNIEnv* env, jobject obj) { return env->GetIntField(obj, s_f_frameHeight); }
-		static jlong GetFramePts(JNIEnv* env, jobject obj) { return env->GetLongField(obj, s_f_framePts); }
-		// releases the output buffer of the last dequeued frame without copying it
-		static void DropFrame(JNIEnv* env, jobject obj)
-		{
-			env->CallBooleanMethod(obj, s_m_dropFrame);
-			if (env->ExceptionCheck())
-				env->ExceptionClear();
-		}
-
-	  private:
-		static inline JNIUtils::Scopedjclass* s_class = nullptr;
-		static inline jmethodID s_m_create = nullptr;
-		static inline jmethodID s_m_feed = nullptr;
-		static inline jmethodID s_m_dequeue = nullptr;
-		static inline jmethodID s_m_renderFrame = nullptr;
-		static inline jmethodID s_m_dropFrame = nullptr;
-		static inline jmethodID s_m_flush = nullptr;
-		static inline jmethodID s_m_release = nullptr;
-		static inline jfieldID s_f_frameIndex = nullptr;
-		static inline jfieldID s_f_frameWidth = nullptr;
-		static inline jfieldID s_f_frameHeight = nullptr;
-		static inline jfieldID s_f_framePts = nullptr;
-		static inline std::mutex s_mutex;
-		static inline bool s_initialized = false;
-	};
-
-	// Called from Kotlin (a Java thread) early in the app lifecycle: caches the JNI
-	// class/method IDs so that decode threads attached from native code can use them.
-	// Exported under BOTH symbols ART may resolve for the companion @JvmStatic
-	// external fun: the outer-class static and the $Companion instance form.
-	extern "C" JNIEXPORT jboolean JNICALL
-	Java_dev_andwellu_emulator_nativeinterface_HardwareVideoDecoder_nativeInitBridge(JNIEnv* env, jclass)
-	{
-		return MCJni::Init();
-	}
-
-	extern "C" JNIEXPORT jboolean JNICALL
-	Java_dev_andwellu_emulator_nativeinterface_HardwareVideoDecoder_00024Companion_nativeInitBridge(JNIEnv* env, jobject)
-	{
-		return MCJni::Init();
-	}
-
-	// JNI implementation of HardwareVideoDecoder.copyYuv (YUV_420888 planes -> NV12)
-	extern "C" JNIEXPORT jboolean JNICALL
-	Java_dev_andwellu_emulator_nativeinterface_HardwareVideoDecoder_copyYuv(
-		JNIEnv* env, jobject thiz,
-		jobject yBuf, jint yRowStride, jint yPixelStride,
-		jobject uBuf, jint uRowStride, jint uPixelStride,
-		jobject vBuf, jint vRowStride, jint vPixelStride,
-		jobject dstBuf, jint dstStride, jint width, jint height)
-	{
-		auto getAddr = [&](jobject buf) -> uint8* {
-			uint8* p = (uint8*)env->GetDirectBufferAddress(buf);
-			return p;
-		};
-		uint8* y = getAddr(yBuf);
-		uint8* u = getAddr(uBuf);
-		uint8* v = getAddr(vBuf);
-		uint8* dst = getAddr(dstBuf);
-		if (!y || !u || !v || !dst || width <= 0 || height <= 0)
-			return false;
-		uint32 uvHeight = (uint32)(height / 2);
-		// Y plane
-		for (sint32 row = 0; row < height; row++)
-			memcpy(dst + (size_t)row * dstStride, y + (size_t)row * yRowStride, width);
-		// UV plane(s)
-		uint8* dstUv = dst + (size_t)dstStride * height;
-		if (uPixelStride == 2 && vPixelStride == 2)
-		{
-			// interleaved UV (NV12-like): a row of `width` bytes starting at U covers U,V pairs
-			for (uint32 row = 0; row < uvHeight; row++)
-				memcpy(dstUv + (size_t)row * dstStride, u + (size_t)row * uRowStride, width);
-		}
-		else if (uPixelStride == 1 && vPixelStride == 1)
-		{
-			// planar I420: interleave U and V
-			for (uint32 row = 0; row < uvHeight; row++)
-			{
-				const uint8* uRow = u + (size_t)row * uRowStride;
-				const uint8* vRow = v + (size_t)row * vRowStride;
-				uint8* dstRow = dstUv + (size_t)row * dstStride;
-				for (sint32 x = 0; x < width / 2; x++)
-				{
-					dstRow[x * 2] = uRow[x];
-					dstRow[x * 2 + 1] = vRow[x];
-				}
-			}
-		}
-		else
-		{
-			return false;
-		}
-		return true;
-	}
-
 	class H264MCDecoder : public H264DecoderBackend
 	{
 		static constexpr int RESULT_TRY_AGAIN = -2;
@@ -221,10 +54,7 @@ namespace H264
 	  public:
 		H264MCDecoder()
 		{
-			// NOTE: never run MCJni::Init() here. The backend is created on a guest thread
-			// (H264DECOpen) whose stack is only ~20KB (OSCreateThreadInternal2 size=0x5000);
-			// JVM attach + FindClass + method lookups overflow it (stack corruption with
-			// random victim threads). Do all JNI work on m_decoderThread instead.
+			// all codec work happens on this thread; guest threads never touch AMediaCodec
 			m_decoderThread = std::thread(&H264MCDecoder::DecoderThread, this);
 		}
 
@@ -252,12 +82,17 @@ namespace H264
 	  private:
 		void DestroyCodec()
 		{
-			if (!m_javaDecoder)
-				return;
-			JNIEnv* env = JNIUtils::GetEnv();
-			MCJni::Release(env, m_javaDecoder);
-			env->DeleteGlobalRef(m_javaDecoder);
-			m_javaDecoder = nullptr;
+			if (m_codec)
+			{
+				AMediaCodec_stop(m_codec);
+				AMediaCodec_delete(m_codec);
+				m_codec = nullptr;
+			}
+			if (m_format)
+			{
+				AMediaFormat_delete(m_format);
+				m_format = nullptr;
+			}
 		}
 
 		void fallbackToSoftware(DecodedSlice& currentSlice)
@@ -353,7 +188,7 @@ namespace H264
 
 		bool TryCreateCodec()
 		{
-			if (m_javaDecoder)
+			if (m_codec)
 				return true;
 			if (m_sps.empty() || m_pps.empty())
 				return false;
@@ -364,19 +199,134 @@ namespace H264
 			m_csd.insert(m_csd.end(), {0, 0, 0, 1});
 			m_csd.insert(m_csd.end(), m_pps.begin(), m_pps.end());
 			uint32 spsWidth = 0, spsHeight = 0;
-			if (!ParseSPSDimensions((uint8*)m_sps.data() + 1, (uint32)m_sps.size() - 1, spsWidth, spsHeight))
+			uint32 spsCropTop = 0, spsCropBottom = 0, spsCropLeft = 0, spsCropRight = 0;
+			if (!ParseSPSDimensions((uint8*)m_sps.data() + 1, (uint32)m_sps.size() - 1, spsWidth, spsHeight,
+				spsCropTop, spsCropBottom, spsCropLeft, spsCropRight))
 			{
 				cemuLog_log(LogType::Force, "H264MC: failed to parse SPS dimensions");
 				return false;
 			}
-			JNIEnv* env = JNIUtils::GetEnv();
-			m_javaDecoder = MCJni::Create(env, m_csd.data(), (uint32)m_csd.size(), (uint32)spsWidth, (uint32)spsHeight);
-			if (!m_javaDecoder)
+			m_cropTop = spsCropTop;
+			m_cropBottom = spsCropBottom;
+			m_cropLeft = spsCropLeft;
+			m_cropRight = spsCropRight;
+			// guest frame buffer geometry (NV12, 256-aligned stride)
+			m_guestFrameWidth = spsWidth;
+			m_guestFrameHeight = spsHeight;
+			m_guestFrameStride = (spsWidth + 0xFF) & ~0xFF;
+			m_guestFrameSize = (size_t)m_guestFrameStride * spsHeight * 3 / 2;
+
+			m_format = AMediaFormat_new();
+			AMediaFormat_setString(m_format, AMEDIAFORMAT_KEY_MIME, "video/avc");
+			AMediaFormat_setInt32(m_format, AMEDIAFORMAT_KEY_WIDTH, (int32_t)spsWidth);
+			AMediaFormat_setInt32(m_format, AMEDIAFORMAT_KEY_HEIGHT, (int32_t)spsHeight);
+			AMediaFormat_setInt32(m_format, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 256 * 1024);
+			AMediaFormat_setBuffer(m_format, "csd-0", m_csd.data(), (size_t)m_csd.size());
+
+			m_codec = AMediaCodec_createDecoderByType("video/avc");
+			if (!m_codec)
 			{
-				cemuLog_log(LogType::Force, "H264MC: MediaCodec init failed ({}x{})", spsWidth, spsHeight);
+				cemuLog_log(LogType::Force, "H264MC: AMediaCodec_createDecoderByType failed");
+				AMediaFormat_delete(m_format);
+				m_format = nullptr;
+				return false;
+			}
+			media_status_t st = AMediaCodec_configure(m_codec, m_format, nullptr, nullptr, 0);
+			if (st != AMEDIA_OK)
+			{
+				cemuLog_log(LogType::Force, "H264MC: configure failed ({})", (int)st);
+				AMediaCodec_delete(m_codec);
+				m_codec = nullptr;
+				AMediaFormat_delete(m_format);
+				m_format = nullptr;
+				return false;
+			}
+			st = AMediaCodec_start(m_codec);
+			if (st != AMEDIA_OK)
+			{
+				cemuLog_log(LogType::Force, "H264MC: start failed ({})", (int)st);
+				AMediaCodec_delete(m_codec);
+				m_codec = nullptr;
+				AMediaFormat_delete(m_format);
+				m_format = nullptr;
 				return false;
 			}
 			cemuLog_log(LogType::Force, "H264MC: MediaCodec session started ({}x{}, buffered={})", spsWidth, spsHeight, m_isBufferedMode);
+			return true;
+		}
+
+		// parses the codec output layout from the output format. In ByteBuffer mode the
+		// NDK hands us a raw buffer without plane descriptors, so the vendor-specific
+		// stride/slice-height/color-format keys are the only reliable source of geometry.
+		bool QueryOutputFormat()
+		{
+			AMediaFormat* fmt = AMediaCodec_getOutputFormat(m_codec);
+			if (!fmt)
+				return false;
+			int32_t stride = 0, sliceHeight = 0, colorFormat = 0;
+			AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_STRIDE, &stride);
+			AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_SLICE_HEIGHT, &sliceHeight);
+			AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, &colorFormat);
+			AMediaFormat_delete(fmt);
+			// vendor fallbacks: some decoders omit the keys; assume sane aligned defaults
+			if (stride <= 0)
+				stride = (m_guestFrameWidth + 0xF) & ~0xF;
+			if (sliceHeight <= 0)
+				sliceHeight = (m_guestFrameHeight + 0xF) & ~0xF;
+			if (stride < (int32_t)m_guestFrameWidth || sliceHeight < (int32_t)m_guestFrameHeight)
+			{
+				cemuLog_log(LogType::Force, "H264MC: bogus output geometry stride={} sliceHeight={}", stride, sliceHeight);
+				return false;
+			}
+			m_outStride = (uint32)stride;
+			m_outSliceHeight = (uint32)sliceHeight;
+			// 19 = OMX_COLOR_FormatYUV420Planar (I420), 21 = YUV420SemiPlanar (NV12).
+			// Most hardware decoders emit semi-planar; treat unknown formats as NV12
+			// but remember the choice so planar layouts get interleaved on copy.
+			m_outPlanar = (colorFormat == 19);
+			cemuLog_log(LogType::Force, "H264MC: output format stride={} sliceHeight={} colorFormat={} planar={}", stride, sliceHeight, colorFormat, m_outPlanar);
+			return true;
+		}
+
+		// copies one raw codec output buffer (I420 or NV12 with vendor stride) into an NV12 guest buffer
+		bool CopyOutputToNV12(const uint8* src, size_t srcSize, uint8* dst, uint32 dstStride, uint32 width, uint32 height)
+		{
+			uint32 stride = m_outStride;
+			uint32 sliceHeight = m_outSliceHeight;
+			size_t needed = (size_t)stride * sliceHeight * 3 / 2;
+			if (srcSize < needed || width == 0 || height == 0)
+				return false;
+			uint32 uvHeight = height / 2;
+			uint32 uvWidth = width / 2;
+			uint32 uvStride = stride / 2;
+			// Y plane
+			for (uint32 row = 0; row < height; row++)
+				memcpy(dst + (size_t)row * dstStride, src + (size_t)row * stride, width);
+			// UV planes -> interleaved NV12
+			uint8* dstUv = dst + (size_t)dstStride * height;
+			const uint8* uSrc = src + (size_t)stride * sliceHeight;
+			const uint8* vSrc = uSrc + (size_t)uvStride * (sliceHeight / 2);
+			if (!m_outPlanar)
+			{
+				// semi-planar NV12: UV interleaved in place
+				for (uint32 row = 0; row < uvHeight; row++)
+					memcpy(dstUv + (size_t)row * dstStride, uSrc + (size_t)row * uvStride, width);
+			}
+			else
+			{
+				// planar I420: interleave U and V
+				for (uint32 row = 0; row < uvHeight; row++)
+				{
+					const uint8* uRow = uSrc + (size_t)row * uvStride;
+					const uint8* vRow = vSrc + (size_t)row * uvStride;
+					uint8* dstRow = dstUv + (size_t)row * dstStride;
+					for (uint32 x = 0; x < uvWidth; x++)
+					{
+						dstRow[x * 2] = uRow[x];
+						dstRow[x * 2 + 1] = vRow[x];
+					}
+				}
+			}
 			return true;
 		}
 
@@ -384,14 +334,14 @@ namespace H264
 		{
 			if (m_initFailed)
 			{
-				// hardware path is unusable (JNI bridge failed to initialize)
+				// hardware path is unusable (codec creation failed early)
 				fallbackToSoftware(decodedSlice);
 				return;
 			}
 			const uint8* data = decodedSlice.dataToDecode.m_data;
 			uint32 len = decodedSlice.dataToDecode.m_length;
 			bool hasIDR = ExtractNalUnits(data, len);
-			if (!m_javaDecoder)
+			if (!m_codec)
 			{
 				if (!TryCreateCodec())
 				{
@@ -409,65 +359,69 @@ namespace H264
 					return;
 				}
 			}
-			JNIEnv* env = JNIUtils::GetEnv();
 			auto sliceIndex = std::distance(m_decodedSliceArray.data(), &decodedSlice);
-			if (!MCJni::Feed(env, m_javaDecoder, data, len, sliceIndex))
+			// feed the access unit (fragmented across input buffers if needed)
+			if (!FeedCodec(data, len, (int64_t)sliceIndex))
 			{
 				cemuLog_log(LogType::Force, "H264MC: feed failed, falling back to software");
 				fallbackToSoftware(decodedSlice);
 				return;
 			}
-			// this slice is the delivery target for the oldest backlog frame
-			// drain all available outputs. Hardware decoders emit frames with a fixed
-			// pipeline latency, so frames arrive while a different slice than their
-			// producer is being processed. We copy every produced frame into an
-			// internal backlog (freeing the MediaCodec output buffer immediately to
-			// avoid stalling the codec) and deliver the oldest backlog frame to each
-			// incoming slice. The video content is shifted by a constant pipeline
-			// depth which is invisible for playback, and every Execute call gets a
-			// timely result instead of triggering the guest's decoder recovery path.
+			// drain all available outputs into the backlog. Hardware decoders emit frames
+			// with a fixed pipeline latency, so frames arrive while a different slice than
+			// their producer is being processed. We copy every produced frame into an
+			// internal backlog (freeing the MediaCodec output buffer immediately to avoid
+			// stalling the codec) and deliver the oldest backlog frame to each incoming
+			// slice. See file header for the delivery contract.
 			while (true)
 			{
-				jint r = MCJni::Dequeue(env, m_javaDecoder);
-				if (r == RESULT_TRY_AGAIN)
+				AMediaCodecBufferInfo info{};
+				ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(m_codec, &info, 0);
+				if (outIdx == AMEDIACODEC_INFO_TRY_AGAIN_LATER)
 					break;
-				if (r == RESULT_FORMAT_CHANGED)
-					continue;
-				if (r == RESULT_ERROR)
+				if (outIdx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED)
 				{
-					m_errorCount++;
-					cemuLog_log(LogType::Force, "H264MC: dequeue error ({} total)", m_errorCount);
-					if (m_errorCount >= 30)
+					if (!QueryOutputFormat())
+					{
+						m_errorCount.fetch_add(1);
+						cemuLog_log(LogType::Force, "H264MC: output format unusable ({} total)", m_errorCount.load());
+						if (m_errorCount.load() >= 30)
+						{
+							fallbackToSoftware(decodedSlice);
+							return;
+						}
+					}
+					continue;
+				}
+				if (outIdx < 0)
+				{
+					m_errorCount.fetch_add(1);
+					cemuLog_log(LogType::Force, "H264MC: dequeue error ({}) idx={}", m_errorCount.load(), (int)outIdx);
+					if (m_errorCount.load() >= 30)
 					{
 						fallbackToSoftware(decodedSlice);
 						return;
 					}
 					continue;
 				}
-				m_errorCount = 0;
-				uint32 frameWidth = (uint32)MCJni::GetFrameWidth(env, m_javaDecoder);
-				uint32 frameHeight = (uint32)MCJni::GetFrameHeight(env, m_javaDecoder);
-				if (frameWidth == 0 || frameHeight == 0)
+				m_errorCount.store(0);
+				size_t outSize = 0;
+				uint8* outBuf = AMediaCodec_getOutputBuffer(m_codec, (size_t)outIdx, &outSize);
+				uint32 frameWidth = m_guestFrameWidth;
+				uint32 frameHeight = m_guestFrameHeight;
+				uint32 bytesPerRow = m_guestFrameStride;
+				std::vector<uint8> frame;
+				if (outBuf && outSize > 0 && m_outStride > 0)
 				{
-					cemuLog_log(LogType::Force, "H264MC: dropping unusable frame w={} h={}", frameWidth, frameHeight);
-					MCJni::DropFrame(env, m_javaDecoder);
-					continue;
-				}
-				uint32 bytesPerRow = (frameWidth + 0xFF) & ~0xFF;
-				// copy the frame into the backlog; renderFrame() releases the codec's
-				// output buffer in the process so the codec keeps consuming input
-				std::vector<uint8> frame((size_t)bytesPerRow * frameHeight * 3 / 2);
-				if (!MCJni::RenderFrame(env, m_javaDecoder, frame.data(), bytesPerRow, frameWidth, frameHeight))
-				{
-					m_errorCount++;
-					cemuLog_log(LogType::Force, "H264MC: renderFrame failed ({} total)", m_errorCount);
-					if (m_errorCount >= 30)
+					frame.resize((size_t)bytesPerRow * frameHeight * 3 / 2);
+					if (!CopyOutputToNV12(outBuf + info.offset, outSize, frame.data(), bytesPerRow, frameWidth, frameHeight))
 					{
-						fallbackToSoftware(decodedSlice);
-						return;
+						cemuLog_log(LogType::Force, "H264MC: output copy failed ({}x{})", frameWidth, frameHeight);
+						frame.clear();
 					}
-					continue;
 				}
+				AMediaCodec_releaseOutputBuffer(m_codec, (size_t)outIdx, false);
+				if (!frame.empty())
 				{
 					std::unique_lock _l(m_decodeQueueMtx);
 					m_backlogStride = bytesPerRow;
@@ -483,57 +437,107 @@ namespace H264
 			// both cases (the callback shows the previous image buffer when empty),
 			// so it never enters its decoder recovery path; frames catch up on
 			// subsequent Execute calls.
+			DeliverResult(decodedSlice, (uint32)sliceIndex);
+		}
+
+		bool FeedCodec(const uint8* data, uint32 len, int64_t pts)
+		{
+			uint32 offset = 0;
+			int retries = 0;
+			while (offset < len)
 			{
-				std::vector<uint8> frame;
-				uint32 stride = 0, width = 0, height = 0;
+				ssize_t inIdx = AMediaCodec_dequeueInputBuffer(m_codec, 10000 /*us*/);
+				if (inIdx == AMEDIACODEC_INFO_TRY_AGAIN_LATER)
 				{
-					std::unique_lock _l(m_decodeQueueMtx);
-					if (!m_frameBacklog.empty() && decodedSlice.result.imageOutput != nullptr)
-					{
-						frame = std::move(m_frameBacklog.front());
-						m_frameBacklog.pop_front();
-						stride = m_backlogStride;
-						width = m_backlogWidth;
-						height = m_backlogHeight;
-					}
+					// input backpressured (output buffers not yet recycled); retry with a
+					// bounded budget instead of spinning forever and freezing the caller
+					if (++retries > 100)
+						return false;
+					continue;
 				}
-				if (!frame.empty())
+				if (inIdx < 0)
+					return false;
+				size_t capacity = 0;
+				uint8* buf = AMediaCodec_getInputBuffer(m_codec, (size_t)inIdx, &capacity);
+				if (!buf || capacity == 0)
+					return false;
+				uint32 chunk = std::min<uint32>((uint32)capacity, len - offset);
+				memcpy(buf, data + offset, chunk);
+				media_status_t st = AMediaCodec_queueInputBuffer(m_codec, (size_t)inIdx, 0, chunk, pts, 0);
+				if (st != AMEDIA_OK)
+					return false;
+				offset += chunk;
+			}
+			return true;
+		}
+
+		void DeliverResult(DecodedSlice& decodedSlice, uint32 sliceIndex)
+		{
+			std::vector<uint8> frame;
+			uint32 stride = 0, width = 0, height = 0;
+			{
+				std::unique_lock _l(m_decodeQueueMtx);
+				if (!m_frameBacklog.empty() && decodedSlice.result.imageOutput != nullptr)
 				{
-					// backlog frames are already in the guest's expected NV12 layout
-					std::memcpy(decodedSlice.result.imageOutput, frame.data(), frame.size());
-					std::unique_lock _l(m_decodeQueueMtx);
-					decodedSlice.result.isDecoded = true;
-					decodedSlice.result.hasFrame = true;
-					decodedSlice.result.frameWidth = width;
-					decodedSlice.result.frameHeight = height;
-					decodedSlice.result.bytesPerRow = stride;
-					decodedSlice.result.cropEnable = false;
-					decodedSlice.result.cropTop = 0;
-					decodedSlice.result.cropBottom = 0;
-					decodedSlice.result.cropLeft = 0;
-					decodedSlice.result.cropRight = 0;
-					m_displayQueue.push_back((uint32)sliceIndex);
-					_l.unlock();
-					coreinit::OSSignalEvent(m_displayQueueEvt);
+					frame = std::move(m_frameBacklog.front());
+					m_frameBacklog.pop_front();
+					stride = m_backlogStride;
+					width = m_backlogWidth;
+					height = m_backlogHeight;
 				}
-				else
-				{
-					std::unique_lock _l(m_decodeQueueMtx);
-					decodedSlice.result.isDecoded = true;
-					decodedSlice.result.hasFrame = false;
-					m_displayQueue.push_back((uint32)sliceIndex);
-					_l.unlock();
-					coreinit::OSSignalEvent(m_displayQueueEvt);
-				}
+			}
+			if (!frame.empty())
+			{
+				// backlog frames are already in the guest's expected NV12 layout
+				std::memcpy(decodedSlice.result.imageOutput, frame.data(), frame.size());
+				std::unique_lock _l(m_decodeQueueMtx);
+				decodedSlice.result.isDecoded = true;
+				decodedSlice.result.hasFrame = true;
+				decodedSlice.result.frameWidth = (sint32)width;
+				decodedSlice.result.frameHeight = (sint32)height;
+				decodedSlice.result.bytesPerRow = stride;
+				// pass the stream's display cropping through to the guest like the
+				// software decoder does (coded size is delivered, display size may
+				// be smaller, e.g. 1920x1080 cropped from 1920x1088)
+				decodedSlice.result.cropEnable = (m_cropTop | m_cropBottom | m_cropLeft | m_cropRight) != 0;
+				decodedSlice.result.cropTop = m_cropTop;
+				decodedSlice.result.cropBottom = m_cropBottom;
+				decodedSlice.result.cropLeft = m_cropLeft;
+				decodedSlice.result.cropRight = m_cropRight;
+				m_displayQueue.push_back(sliceIndex);
+				_l.unlock();
+				coreinit::OSSignalEvent(m_displayQueueEvt);
+			}
+			else
+			{
+				// pipeline warm-up: complete without a frame but still fill the
+				// guest's buffer with black and report correct metadata — the
+				// callback always fires (the game's player advances on callback
+				// count) and must never show an uninitialized (green) buffer
+				if (decodedSlice.result.imageOutput && m_guestFrameSize > 0)
+					std::memset(decodedSlice.result.imageOutput, 0, m_guestFrameSize);
+				std::unique_lock _l(m_decodeQueueMtx);
+				decodedSlice.result.isDecoded = true;
+				decodedSlice.result.hasFrame = false;
+				decodedSlice.result.frameWidth = (sint32)m_guestFrameWidth;
+				decodedSlice.result.frameHeight = (sint32)m_guestFrameHeight;
+				decodedSlice.result.bytesPerRow = m_guestFrameStride;
+				decodedSlice.result.cropEnable = (m_cropTop | m_cropBottom | m_cropLeft | m_cropRight) != 0;
+				decodedSlice.result.cropTop = m_cropTop;
+				decodedSlice.result.cropBottom = m_cropBottom;
+				decodedSlice.result.cropLeft = m_cropLeft;
+				decodedSlice.result.cropRight = m_cropRight;
+				m_displayQueue.push_back(sliceIndex);
+				_l.unlock();
+				coreinit::OSSignalEvent(m_displayQueueEvt);
 			}
 		}
 
 		void FlushMC()
 		{
-			if (m_javaDecoder)
+			if (m_codec)
 			{
-				JNIEnv* env = JNIUtils::GetEnv();
-				MCJni::Flush(env, m_javaDecoder);
+				AMediaCodec_flush(m_codec);
 			}
 			std::unique_lock _l(m_decodeQueueMtx);
 			for (auto& slice : m_decodedSliceArray)
@@ -544,12 +548,6 @@ namespace H264
 
 		void DecoderThread()
 		{
-			// JNI bridge init must happen on this thread (large stack), not on guest threads
-			if (!MCJni::Init())
-			{
-				cemuLog_log(LogType::Force, "H264MC: JNI bridge unavailable");
-				m_initFailed = true;
-			}
 			while (!m_threadShouldExit)
 			{
 				m_decodeSem.decrementWithWait();
@@ -574,13 +572,18 @@ namespace H264
 			}
 		}
 
-		jobject m_javaDecoder = nullptr;
+		AMediaCodec* m_codec = nullptr;
+		AMediaFormat* m_format = nullptr;
+		// codec output geometry (from the output format; NV12 unless the vendor codec is planar)
+		uint32 m_outStride = 0;
+		uint32 m_outSliceHeight = 0;
+		bool m_outPlanar = false;
 		uint32 m_sessionHandle = 0;
 		bool m_isBufferedMode = false;
 		bool m_initFailed = false;
 		bool m_detached = false;
 		bool m_fallbackDone = false;
-		sint32 m_errorCount = 0;
+		std::atomic<sint32> m_errorCount{0};
 		std::vector<uint8> m_sps;
 		std::vector<uint8> m_pps;
 		// decoded NV12 frames awaiting delivery; hardware decoders emit frames with
@@ -590,6 +593,16 @@ namespace H264
 		uint32 m_backlogStride = 0;
 		uint32 m_backlogWidth = 0;
 		uint32 m_backlogHeight = 0;
+		// display cropping from the SPS (raw offsets, passed through to the guest)
+		uint32 m_cropTop = 0;
+		uint32 m_cropBottom = 0;
+		uint32 m_cropLeft = 0;
+		uint32 m_cropRight = 0;
+		// guest frame buffer geometry for warm-up black frames
+		uint32 m_guestFrameWidth = 0;
+		uint32 m_guestFrameHeight = 0;
+		uint32 m_guestFrameStride = 0;
+		size_t m_guestFrameSize = 0;
 		std::vector<uint8> m_csd;
 		std::thread m_decoderThread;
 		std::atomic_bool m_threadShouldExit{false};
@@ -597,7 +610,6 @@ namespace H264
 
 	H264DecoderBackend* CreateMCDecoderBackend()
 	{
-		cemuLog_log(LogType::Force, "H264MC: creating backend (JNI bridge initialized={})", MCJni::IsInitialized());
 		H264MCDecoder* backend = new H264MCDecoder();
 		if (backend->IsFailed())
 		{
