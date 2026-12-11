@@ -6,6 +6,11 @@
 #include "util/highresolutiontimer/HighResolutionTimer.h"
 #include "Cafe/CafeSystem.h"
 
+// OE349o86: fps-trace probe (declared in LattePerformanceMonitor.cpp) for the
+// CG freeze: tag17 on every H264DECExecute entry (a=framesInFlight, b=recovering,
+// c=bitstream length), tag18 on the 200-poll timeout path (a=waitCount).
+void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c);
+
 #include "h264dec.h"
 
 enum class H264DEC_STATUS : uint32
@@ -740,13 +745,16 @@ namespace o35 {
 			if (isIDR)
 			{
 				ctx->decoderState.isTryingToRecover = false;
+				FPSTrace_VideoEvent(19, 1, 0, ctx->BitStream.length); // IDR ends recovery
 			}
 			else
 			{
+				FPSTrace_VideoEvent(19, 0, 0x400, ctx->BitStream.length); // still recovering, dropping frame
 				return 0x400; // error (figure out exact error code. Bit 0x80 indicates presence of frame?)
 			}
 		}
 		// feed data to backend
+		FPSTrace_VideoEvent(17, ctx->decoderState.numFramesInFlight, ctx->decoderState.isTryingToRecover ? 1 : 0, ctx->BitStream.length);
 		session->QueueForDecode((uint8*)ctx->BitStream.ptr.GetPtr(), ctx->BitStream.length, ctx->BitStream.timestamp, imageOutput);
 		ctx->decoderState.numFramesInFlight++;
 		// H264DECExecute is synchronous and will return a frame after either every call (non-buffered) or after 6 calls (buffered)
@@ -775,6 +783,7 @@ namespace o35 {
 				if (++waitCount > 200) // ~2s at 10ms per poll
 				{
 					cemuLog_log(LogType::Force, "H264DECExecute(): frame output timeout, returning error to guest");
+					FPSTrace_VideoEvent(18, waitCount, 0x400, ctx->decoderState.numFramesInFlight);
 					return 0x400;
 				}
 				coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 100); // 10ms

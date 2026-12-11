@@ -1,4 +1,5 @@
 #include "Cafe/HW/MMU/MMU.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include <atomic>
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/OS/libs/coreinit/coreinit.h"
@@ -131,6 +132,25 @@ namespace coreinit
 	void OSWaitEvent(OSEvent* event)
 	{
 		__OSLockScheduler();
+		if (event->state != OSEvent::EVENT_STATE::STATE_SIGNALED)
+		{
+			// OE349o86: [E] probe - guest thread blocking on an event wait. Events were
+			// the one wait primitive without instrumentation; the CG movie loader thread
+			// goes silent during the 34s freeze windows, so log where event waits happen.
+			// c = current guest thread ptr so waits can be correlated across probes.
+			LR_GET
+			OSThread_t* o86thr = OSGetCurrentThread();
+			FPSTrace_VideoEvent(7, memory_getVirtualOffsetFromPointer(event), o44lr, MEMPTR<void>(o86thr).GetMPTR());
+			// sampled name log (gated by logspam toggle) to identify spinning waiters
+			static std::atomic<uint32> g_o86n{0};
+			uint32 o86n = g_o86n.fetch_add(1);
+			if ((o86n % 200) == 1 && cemuLog_spam())
+			{
+				const char* o86tn = OSGetThreadName(o86thr);
+				if (!o86tn) o86tn = "?";
+				cemuLog_log(LogType::Force, "OE349o86: EVWAIT thr={:08x} tname={} ev={:08x} state={} mode={} lr={:08x} n={}", MEMPTR<void>(o86thr).GetMPTR(), o86tn, memory_getVirtualOffsetFromPointer(event), event->state.value(), event->mode.value(), o44lr, o86n);
+			}
+		}
 		OSWaitEventInternal(event);
 		__OSUnlockScheduler();
 	}
@@ -156,6 +176,11 @@ namespace coreinit
 	bool OSWaitEventWithTimeout(OSEvent* event, uint64 timeout)
 	{
 		__OSLockScheduler();
+		// OE349o86: [E] probe tag8 - timed event wait. A thread was seen polling an
+		// event ~50x/s (~20ms cadence) during the 34s CG freeze; log LR + timeout so
+		// the polling thread can be identified and the wait traced.
+		LR_GET
+		FPSTrace_VideoEvent(8, memory_getVirtualOffsetFromPointer(event), o44lr, (uint32)timeout);
 		const char* waitingThreadName = OSGetThreadName(OSGetCurrentThread());
 		if (waitingThreadName && strcmp(waitingThreadName, "UnityPreload") == 0)
 		{
@@ -204,7 +229,18 @@ namespace coreinit
 	{
 		cemu_assert_debug(__OSHasSchedulerLock());
 		uint32 eventAddr = memory_getVirtualOffsetFromPointer(event);
-		if (eventAddr == g_unityPreloadEvent.load())
+		// OE349o86: [E] probe tag13 - signal-side trace of the gfc loader's event pair.
+		// The loader threads (0x28ABFCC0/0x28AC00E0) wait on OSThreadQueues at
+		// 0x38A71EF8/0x38A71F48 (events at -0x10) and 0x38A6BF48, but NOT via
+		// OSWaitEvent, so the wait side is invisible. Signals to these three events
+		// reveal who drives the loader pipeline and whether the stream stalls here.
+		if (eventAddr == 0x38A71F38 || eventAddr == 0x38A71EE8 || eventAddr == 0x38A6BF38)
+		{
+			LR_GET
+			FPSTrace_VideoEvent(13, eventAddr, o44lr, static_cast<uint32>(event->state.value()));
+		}
+		uint32 eventAddr2 = eventAddr;
+		if (eventAddr2 == g_unityPreloadEvent.load())
 			cemuLog_log(LogType::Force, "EVSIGNAL event={:08x} by={} state={} waiters={}", eventAddr, OSGetThreadName(OSGetCurrentThread()), event->state.value(), event->threadQueue.isEmpty() ? 0 : 1);
 		if (event->state == OSEvent::EVENT_STATE::STATE_SIGNALED)
 		{

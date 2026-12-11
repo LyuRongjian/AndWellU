@@ -800,11 +800,151 @@ namespace oe349o36 {
 
 	uint64 MaybeShrinkSleep(uint64 ticks, uint32 lr)
 	{
-		// OE349o86: [S2] probe - guest sleeps in the 25-128ms band (movie gfc loader
-		// crawls at 40ms/element). Streams to fps_trace so a freeze window shows the
-		// sleep crawl directly (a: requested ticks, b: LR, c: whether throttled).
-		if (ticks >= 200000 && ticks <= 1000000 && lr != 0)
-			FPSTrace_VideoEvent(6, (uint32)ticks, lr, 0);
+		// OE349o86: wait-queue object dump for the gfc loader threads. Their wait queue
+		// (0x38A71EF8/0x38A71F48 pair, 0x38A6BF48) never touches OSEvent/OSSleepThread
+		// APIs, so dump the bytes around it while queued to identify the object type.
+		static uint32 s_qdumpCount = 0;
+		static uint32 s_qdumpMatch = 0;
+		if (lr != 0 && cemuLog_spam() && s_qdumpCount < 5)
+		{
+			OSThread_t* o86t = OSGetCurrentThread();
+			if (o86t)
+			{
+				uint32 tptr = MEMPTR<void>(o86t).GetMPTR();
+				if (tptr == 0x28ABFCC0 || tptr == 0x28AC00E0)
+				{
+					if (s_qdumpMatch < 3)
+					{
+						s_qdumpMatch++;
+						cemuLog_log(LogType::Force, "OE349o86: match thr={:08x} wq={:08x} ticks={:08x} lr={:08x}", tptr, o86t->currentWaitQueue.GetBEValue(), (uint32)ticks, lr);
+					}
+					uint32 wq = o86t->currentWaitQueue.GetBEValue();
+					if (wq >= 0x10000000 && wq < 0x7F000000)
+					{
+						s_qdumpCount++;
+						cemuLog_log(LogType::Force, "OE349o86: loader waitQ={:08x} thr={:08x} ticks={:08x} lr={:08x} n={}", wq, tptr, (uint32)ticks, lr, s_qdumpCount);
+						for (int off = -0x30; off < 0x30; off += 32)
+						{
+							uint32 base = wq + off;
+							cemuLog_log(LogType::Force, "OE349o86: qdump {:08x}: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+								base, memory_readU32(base), memory_readU32(base+4), memory_readU32(base+8), memory_readU32(base+12),
+								memory_readU32(base+16), memory_readU32(base+20), memory_readU32(base+24), memory_readU32(base+28));
+						}
+					}
+				}
+			}
+		}
+		// OE349o86: [S2] probe - guest sleeps in the 3.2-160ms band (movie gfc loader
+		// crawls at 40ms/element; H264DECExecute frame-wait polls at exactly 10ms =
+		// 6215620 ticks, previously invisible above the old 48ms cutoff).
+		// [S3] tag9 catches sub-3.2ms sleeps: during the 34s freeze the loader thread
+		// stops sleeping in the tag6 band entirely, so check if it switched to tiny
+		// sleeps or busy-waiting (a: ticks, b: LR, c: thread ptr).
+		// OE349o86: [P] tag10 - register snapshot at the movie player's 100ms poll
+		// sleep (lr 0x2C8D2E0). The thread polls an in-memory condition 343x/34.3s
+		// during the CG freeze; register deltas across samples reveal what it waits on.
+		// (Must run before the band checks below: its ticks fall inside the tag6 band.)
+		if (ticks == 6215625 && lr == 46694016)
+		{
+			auto ppcInst = PPCInterpreter_getCurrentInstance();
+			if (ppcInst)
+				FPSTrace_VideoEvent(10, (uint32)ppcInst->gpr[3], (uint32)ppcInst->gpr[4], (uint32)ppcInst->gpr[5]);
+			FPSTrace_VideoEvent(6, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR());
+		}
+		// OE349o86: [POLL] the gfc loader's poll loop (lr 0x295DCE4): normal ~405/s with
+		// ~2.5ms work, during the CG freeze 1.9/s with ~520ms of unaccounted work between
+		// 10ms sleeps. Dump GPRs + guest caller stack once per second to identify it.
+		else if (lr == 43375844 && cemuLog_spam())
+		{
+			auto ppcInst = PPCInterpreter_getCurrentInstance();
+			static uint32 s_pollDumpLastMs = 0;
+			uint32 nowMs = (uint32)(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+			if (ppcInst && nowMs - s_pollDumpLastMs > 1000)
+			{
+				s_pollDumpLastMs = nowMs;
+				uint32 polThr = MEMPTR<void>(OSGetCurrentThread()).GetMPTR();
+				cemuLog_log(LogType::Force, "OE349o86: poll thr={:08x} ticks={:08x} gpr1={:08x} r3={:08x} r4={:08x} r5={:08x} r6={:08x} r7={:08x} r8={:08x} r9={:08x} r10={:08x} r11={:08x} r12={:08x}",
+					polThr, (uint32)ticks, (uint32)ppcInst->gpr[1], (uint32)ppcInst->gpr[3], (uint32)ppcInst->gpr[4], (uint32)ppcInst->gpr[5],
+					(uint32)ppcInst->gpr[6], (uint32)ppcInst->gpr[7], (uint32)ppcInst->gpr[8], (uint32)ppcInst->gpr[9],
+					(uint32)ppcInst->gpr[10], (uint32)ppcInst->gpr[11], (uint32)ppcInst->gpr[12]);
+				uint32 r1 = (uint32)ppcInst->gpr[1];
+				if (r1 > 0x10000000 && r1 < 0x7F000000)
+				{
+					for (uint32 off = 0; off < 0x100; off += 32)
+					{
+						uint32 base = r1 + off;
+						cemuLog_log(LogType::Force, "OE349o86: plstk {:08x}: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+							base, memory_readU32(base), memory_readU32(base+4), memory_readU32(base+8), memory_readU32(base+12),
+							memory_readU32(base+16), memory_readU32(base+20), memory_readU32(base+24), memory_readU32(base+28));
+					}
+				}
+			}
+		}
+		else if (ticks >= 200000 && ticks <= 10000000 && lr != 0)
+			FPSTrace_VideoEvent(6, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR());
+		else if (ticks == 62156 && lr == 43378924)
+		{
+			auto ppcInst = PPCInterpreter_getCurrentInstance();
+			if (ppcInst)
+			{
+				FPSTrace_VideoEvent(11, (uint32)ppcInst->gpr[3], (uint32)ppcInst->gpr[4], (uint32)ppcInst->gpr[5]);
+				FPSTrace_VideoEvent(12, (uint32)ppcInst->gpr[6], (uint32)ppcInst->gpr[7], (uint32)ppcInst->gpr[8]);
+				// OE349o86: [STACK] the gfc loader crawls here during the CG freeze with
+				// ~19ms of unaccounted work per iteration and no FS reads. Dump the guest
+				// stack (caller frames) + remaining GPRs once per second while the loader
+				// is in this state to identify the loop it is stuck in.
+				static uint32 s_loaderStackLastMs = 0;
+				uint32 loaderThr = MEMPTR<void>(OSGetCurrentThread()).GetMPTR();
+				if ((loaderThr == 0x28ABFCC0 || loaderThr == 0x28AC00E0) && cemuLog_spam())
+				{
+					uint32 nowMs = (uint32)(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+					if (nowMs - s_loaderStackLastMs > 1000)
+					{
+						s_loaderStackLastMs = nowMs;
+						cemuLog_log(LogType::Force, "OE349o86: ldstack thr={:08x} gpr1={:08x} r3={:08x} r4={:08x} r5={:08x} r6={:08x} r7={:08x} r8={:08x} r9={:08x} r10={:08x} r11={:08x} r12={:08x}",
+							loaderThr, (uint32)ppcInst->gpr[1], (uint32)ppcInst->gpr[3], (uint32)ppcInst->gpr[4], (uint32)ppcInst->gpr[5],
+							(uint32)ppcInst->gpr[6], (uint32)ppcInst->gpr[7], (uint32)ppcInst->gpr[8], (uint32)ppcInst->gpr[9],
+							(uint32)ppcInst->gpr[10], (uint32)ppcInst->gpr[11], (uint32)ppcInst->gpr[12]);
+						uint32 r1 = (uint32)ppcInst->gpr[1];
+						if (r1 > 0x10000000 && r1 < 0x7F000000)
+						{
+							for (uint32 off = 0; off < 0x180; off += 32)
+							{
+								uint32 base = r1 + off;
+								cemuLog_log(LogType::Force, "OE349o86: lstk {:08x}: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+									base, memory_readU32(base), memory_readU32(base+4), memory_readU32(base+8), memory_readU32(base+12),
+									memory_readU32(base+16), memory_readU32(base+20), memory_readU32(base+24), memory_readU32(base+28));
+							}
+						}
+					}
+				}
+				// sample the wait queue only while the loader thread is actually queued
+				// on a sync object (wq != 0); 5 samples spread over the session
+				static uint32 s_qdumpCount = 0;
+				if (s_qdumpCount < 5 && cemuLog_spam())
+				{
+					OSThread_t* o86t = OSGetCurrentThread();
+					uint32 wq = o86t->currentWaitQueue.GetBEValue();
+					if (wq != 0)
+					{
+						s_qdumpCount++;
+						cemuLog_log(LogType::Force, "OE349o86: loader waitQ={:08x} thr={:08x} n={}", wq, MEMPTR<void>(o86t).GetMPTR(), s_qdumpCount);
+						if (wq >= 0x10000000 && wq < 0x7F000000)
+						{
+							for (int off = -0x30; off < 0x30; off += 32)
+							{
+								uint32 base = wq + off;
+								cemuLog_log(LogType::Force, "OE349o86: qdump {:08x}: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+									base, memory_readU32(base), memory_readU32(base+4), memory_readU32(base+8), memory_readU32(base+12),
+									memory_readU32(base+16), memory_readU32(base+20), memory_readU32(base+24), memory_readU32(base+28));
+							}
+						}
+					}
+				}
+			}
+		}
+		else if (ticks >= 4000 && ticks < 200000 && lr != 0)
+			FPSTrace_VideoEvent(9, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR());
 #if defined(__ANDROID__)
 		// OE349o86: A/B kill switch - setprop debug.andwellu.o36 0 (restart required)
 		// disables sleep collapsing entirely, restoring vanilla sleep pacing.
@@ -1123,6 +1263,17 @@ namespace oe349o36 {
 
 	void OSSleepThread(OSThreadQueue* threadQueue)
 	{
+		// OE349o86: [Q] tag14/15 - the gfc loader waits via OSSleepThread on custom
+		// queues 0x38A71EF8/0x38A71F48 (double-buffer event pair) and 0x38A6BF48;
+		// these never touch OSEvent APIs so event probes never saw them.
+		{
+			uint32 qAddr = memory_getVirtualOffsetFromPointer(threadQueue);
+			if (qAddr == 0x38A71EF8 || qAddr == 0x38A71F48 || qAddr == 0x38A6BF48)
+			{
+				uint32 q14lr = PPCInterpreter_getCurrentInstance() ? PPCInterpreter_getCurrentInstance()->spr.LR : 0;
+				FPSTrace_VideoEvent(14, qAddr, q14lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR());
+			}
+		}
 		g_o27_sleepThreadCalls.fetch_add(1);
 		if ((g_o27_sleepThreadCalls.load() % 500) == 1)
 		{
@@ -1138,6 +1289,15 @@ namespace oe349o36 {
 
 	void OSWakeupThread(OSThreadQueue* threadQueue)
 	{
+		// OE349o86: [Q] tag16 - signal side of the loader's custom queue pair
+		{
+			uint32 qAddr = memory_getVirtualOffsetFromPointer(threadQueue);
+			if (qAddr == 0x38A71EF8 || qAddr == 0x38A71F48 || qAddr == 0x38A6BF48)
+			{
+				uint32 q16lr = PPCInterpreter_getCurrentInstance() ? PPCInterpreter_getCurrentInstance()->spr.LR : 0;
+				FPSTrace_VideoEvent(16, qAddr, q16lr, 0);
+			}
+		}
 		__OSLockScheduler();
 		threadQueue->wakeupEntireWaitQueue(true);
 		__OSUnlockScheduler();
@@ -2224,3 +2384,4 @@ void oe349o33_ForceWakeCheck()
 	__OSUnlockScheduler();
 	cemuLog_log(LogType::Force, "OE349o33: wake done, state now {}", static_cast<int>(mainT->state.value()));
 }
+

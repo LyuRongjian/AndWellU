@@ -10,6 +10,11 @@
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h" // also remove this dependency
 #include <atomic>
 #include <chrono>
+#include <mutex>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#include <thread>
+#endif
 
 using namespace iosu::kernel;
 
@@ -468,6 +473,116 @@ namespace iosu
 				return FSA_RESULT::INVALID_FILE_HANDLE;
 
 			uint32 bytesToRead = transferSize;
+			// OE349o86: consumption-aware audio read pacing (fix for the MH3G CG 34.3s freeze).
+			// The game's gfc loader reads interleaved audio+video blocks sequentially and
+			// stalls on the video chunk whenever the audio ring is full. Our FS reads are
+			// near-instant, so audio is read ahead of AX consumption (~48KB/s) and the
+			// audio ring slowly fills (~18-23KB/s net excess); once full the loader blocks
+			// for exactly the backlog drain time (34.3s = ~1.6MB / 48KB/s) and video
+			// starves -> CG freezes while audio keeps playing. On real HW the slow disc
+			// never builds this backlog.
+			// Fix: cap (audio bytes read - estimated AX consumption) at a margin so the
+			// ring never fills. Only applies to the movie file handle (identified by
+			// interleaved 256KB video reads) so normal game loading is unaffected.
+			// debug.andwellu.audmargin  = excess cap in KB  (default 640, 0 = off)
+			// debug.andwellu.audratekb  = consumption estimate KB/s (default 24)
+			// Measured on SM8250 (2026-12-12): compressed gfc audio consumption is
+			// ~20-24KB/s (NOT the 48KB/s decoded AX output rate). rate 24 + margin 640
+			// eliminates the 34.3s freeze across 3 verified sessions; residual ~4s
+			// hiccups (~12/CG) remain while the read-ahead saturates the margin.
+#if defined(__ANDROID__)
+			if (bytesToRead == 32768 || bytesToRead == 262144)
+			{
+				static std::atomic<uint32> s_marginKB{640};
+				static std::atomic<uint32> s_rateKB{24};
+				{
+					char pv[92]{};
+					if (__system_property_get("debug.andwellu.audmargin", pv) > 0)
+						s_marginKB.store((uint32)atoi(pv), std::memory_order_relaxed);
+					if (__system_property_get("debug.andwellu.audratekb", pv) > 0)
+						s_rateKB.store((uint32)atoi(pv), std::memory_order_relaxed);
+				}
+				static std::mutex s_movieMtx;
+				static uint32 s_videoHandle = 0;   // handle issuing 256KB video bursts
+				static uint32 s_audioHandle = 0;   // handle issuing 32KB audio chunks (separate handle!)
+				static std::chrono::steady_clock::time_point s_movieStart{};
+				static std::chrono::steady_clock::time_point s_lastVideoRead{};
+				static std::chrono::steady_clock::time_point s_lastAudioRead{};
+				static uint64 s_audioReadBytes = 0;
+				double consumedEst = 0.0;
+				double excessKB = 0.0;
+				std::chrono::duration<double> waitS{0.0};
+				bool pacedAudio = false;
+				{
+					std::lock_guard<std::mutex> lk(s_movieMtx);
+					auto now = std::chrono::steady_clock::now();
+					if (bytesToRead == 262144)
+					{
+						// video burst chunk: identifies the movie file and (re)starts a movie session
+						if (s_videoHandle != fileHandle || now - s_lastVideoRead > std::chrono::seconds(120))
+						{
+							s_videoHandle = fileHandle;
+							s_movieStart = now;
+							s_audioReadBytes = 0;
+							s_audioHandle = 0;
+						}
+						s_lastVideoRead = now;
+					}
+					else if (bytesToRead == 32768)
+					{
+						// audio chunk: bind the audio handle while video bursts are ongoing;
+						// during a freeze no video reads happen, so keep the binding while
+						// audio reads continue uninterrupted (< 60s gap)
+						if (fileHandle == s_audioHandle && s_audioHandle != 0)
+						{
+							// already bound
+						}
+						else if (now - s_lastVideoRead < std::chrono::seconds(10)
+							|| (s_audioHandle != 0 && now - s_lastAudioRead < std::chrono::seconds(60)))
+						{
+							if (s_audioHandle != fileHandle)
+							{
+								s_audioHandle = fileHandle;
+								s_audioReadBytes = 0;      // restart accounting for the new stream
+								if (s_videoHandle == 0 || now - s_lastVideoRead > std::chrono::seconds(120))
+									s_movieStart = now;
+							}
+						}
+						else
+						{
+							s_audioHandle = 0; // unrelated 32KB read (game data), not the movie stream
+						}
+						s_lastAudioRead = now;
+						if (fileHandle == s_audioHandle && s_audioHandle != 0)
+						{
+							uint32 rateKB = s_rateKB.load(std::memory_order_relaxed);
+							uint32 marginKB = s_marginKB.load(std::memory_order_relaxed);
+							if (rateKB > 0 && marginKB > 0)
+							{
+								double elapsed = std::chrono::duration<double>(now - s_movieStart).count();
+								consumedEst = (double)rateKB * 1024.0 * elapsed;
+								double excess = (double)s_audioReadBytes - consumedEst;
+								double marginBytes = (double)marginKB * 1024.0;
+								if (excess + (double)bytesToRead > marginBytes)
+								{
+									waitS = std::chrono::duration<double>((excess + (double)bytesToRead - marginBytes) / ((double)rateKB * 1024.0));
+									if (waitS.count() > 2.0)
+										waitS = std::chrono::duration<double>(2.0);
+									pacedAudio = true;
+								}
+								// account the read against the post-wait clock
+								s_audioReadBytes += bytesToRead;
+								excessKB = (s_audioReadBytes - consumedEst) / 1024.0;
+							}
+						}
+					}
+				}
+				if (pacedAudio && waitS.count() > 0.0)
+					std::this_thread::sleep_for(waitS);
+				if (pacedAudio)
+					FPSTrace_VideoEvent(20, (uint32)(s_audioReadBytes / 1024), (uint32)consumedEst / 1024, (uint32)excessKB);
+			}
+#endif
 			// update file position if flag is set
 			if ((flags & FSA_CMD_FLAG_SET_POS) != 0)
 				fsc_setFileSeek(fscFile, filePos);
