@@ -2,6 +2,7 @@
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "Cafe/OS/libs/h264_avc/parser/H264Parser.h"
 #include "Cafe/OS/libs/h264_avc/H264DecInternal.h"
+#include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "util/highresolutiontimer/HighResolutionTimer.h"
 #include "Cafe/CafeSystem.h"
 
@@ -16,6 +17,17 @@ enum class H264DEC_STATUS : uint32
 
 namespace H264
 {
+	H264DecoderBackend* CreateAVCDecoder();
+
+	// OE349o56: MediaCodec hardware decoder backend, implemented in the Android app layer. Returns nullptr on non-Android builds.
+	H264DecoderBackend* CreateMCDecoderBackend();
+
+	// replaces the backend object associated with a session handle (used when the hardware backend falls back to software)
+	void ReplaceDecoderSession(uint32 handle, H264DecoderBackend* backend);
+
+	// parses dimensions from an SPS NAL (payload without start code)
+	bool ParseSPSDimensions(uint8* data, uint32 length, uint32& widthOut, uint32& heightOut);
+
 	bool H264_IsBotW()
 	{
 		// Cemuhook has a hack where it always returns a small size for H264DECMemoryRequirement (256 bytes)
@@ -398,11 +410,35 @@ namespace o35 {
 }
 
 
+	// OE349o56: helper for the MediaCodec backend — extract coded dimensions from an SPS
+	bool ParseSPSDimensions(uint8* data, uint32 length, uint32& widthOut, uint32& heightOut)
+	{
+		H264Dec_SeqParameterSet psp;
+		RBSPInputBitstream rbspStream(data, length, false);
+		if (!H264Dec_parseSequencePS(rbspStream, psp))
+			return false;
+		widthOut = psp.pic_width_in_luma_samples;
+		heightOut = psp.pic_height_in_map_units_x16;
+		if (!psp.frame_mbs_only_flag)
+			heightOut *= 2;
+		return widthOut > 0 && heightOut > 0;
+	}
+
+	// OE349o56: swap a session's backend (hardware backend falls back to software)
+	void ReplaceDecoderSession(uint32 handle, H264DecoderBackend* backend)
+	{
+		std::unique_lock _lock(sDecoderSessionsMutex);
+		auto it = sDecoderSessions.find(handle);
+		if (it != sDecoderSessions.end())
+			it->second = backend;
+	}
+
 	static H264DecoderBackend* _CreateDecoderSession(uint32& handleOut)
 	{
 		std::unique_lock _lock(sDecoderSessionsMutex);
 		handleOut = sCurrentSessionHandle.fetch_add(1);
 		H264DecoderBackend* session = CreateAVCDecoder();
+		session->SetSessionHandle(handleOut);
 		sDecoderSessions.try_emplace(handleOut, session);
 		return session;
 	}
@@ -441,10 +477,12 @@ namespace o35 {
 
 	uint32 H264DECOpen(void* workMemory)
 	{
+		cemuLog_log(LogType::Force, "H264DECOpen(): creating decoder session");
 		H264Context* ctx = (H264Context*)workMemory;
 		uint32 sessionHandle;
 		_CreateDecoderSession(sessionHandle);
 		ctx->sessionHandle = sessionHandle;
+		cemuLog_log(LogType::Force, "H264DECOpen(): session {} created", sessionHandle);
 		return 0;
 	}
 
@@ -705,15 +743,25 @@ namespace o35 {
 		if(ctx->decoderState.numFramesInFlight > numFramesToBuffer)
 		{
 			ctx->decoderState.numFramesInFlight--;
+			H264DecoderBackend::DecodeResult decodeResult;
+			sint32 waitCount = 0;
 			while(true)
 			{
-				coreinit::OSEvent& evt = session->GetFrameOutputEvent();
-				coreinit::OSWaitEvent(&evt);
-				H264DecoderBackend::DecodeResult decodeResult;
-				if( !session->GetFrameOutputIfReady(decodeResult) )
-					continue;
-				H264DoFrameOutputCallback(ctx, decodeResult);
-				break;
+				if(session->GetFrameOutputIfReady(decodeResult))
+				{
+					H264DoFrameOutputCallback(ctx, decodeResult);
+					break;
+				}
+				// OE349o56: bounded wait. A healthy backend answers within milliseconds; if it
+				// never does (e.g. the session was replaced by the hardware->software fallback
+				// while we were waiting) return an error instead of hanging forever. The game
+				// already handles the 0x400 error path (recovery via next IDR frame).
+				if (++waitCount > 200) // ~2s at 10ms per poll
+				{
+					cemuLog_log(LogType::Force, "H264DECExecute(): frame output timeout, returning error to guest");
+					return 0x400;
+				}
+				coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 100); // 10ms
 			}
 		}
 		_ReleaseDecoderSession(session);

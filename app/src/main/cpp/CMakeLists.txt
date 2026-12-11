@@ -3,6 +3,7 @@ add_library(AndWellUAndroid SHARED
         AndroidInputHelpers.cpp
         CompressTitleCallbacks.cpp
         GameTitleLoader.cpp
+        H264DecBackendMC.cpp
         Image.cpp
         JNIUtils.cpp
         NativeAccount.cpp

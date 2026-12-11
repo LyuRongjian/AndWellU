@@ -8,6 +8,16 @@
 
 namespace H264
 {
+	class H264DecoderBackend;
+	// OE349o56: MediaCodec hardware decoder backend (implemented in the Android app layer, returns nullptr elsewhere)
+	H264DecoderBackend* CreateMCDecoderBackend();
+	// unconditionally creates the software backend (used by the hardware backend for fallback)
+	H264DecoderBackend* CreateSWDecoderBackend();
+	// replaces the backend object associated with a session handle (hardware -> software fallback)
+	void ReplaceDecoderSession(uint32 handle, H264DecoderBackend* backend);
+	// parses coded dimensions from an SPS NAL payload (without start code)
+	bool ParseSPSDimensions(uint8* data, uint32 length, uint32& widthOut, uint32& heightOut);
+
 	class H264DecoderBackend
 	{
 	  protected:
@@ -59,6 +69,9 @@ namespace H264
 		};
 
 		virtual void Init(bool isBufferedMode) = 0;
+
+		// called right after session creation, used by backends that may replace themselves at runtime (OE349o56 hardware backend)
+		virtual void SetSessionHandle(uint32 handle) {}
 
 		void QueueForDecode(uint8* data, uint32 length, double timestamp, void* imagePtr)
 		{
