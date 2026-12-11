@@ -181,6 +181,14 @@ object NativeInput {
     @JvmStatic
     external fun isControllerDisabled(index: Int): Boolean
 
+    /**
+     * Creates a default Wii U GamePad (VPAD) emulated controller for [controllerIndex]
+     * if none exists yet (fresh installs have no controller profile file, which would
+     * keep the input overlay empty). Idempotent.
+     */
+    @JvmStatic
+    external fun ensureDefaultEmulatedController(controllerIndex: Int)
+
     @JvmStatic
     external fun getControllerType(index: Int): Int
 

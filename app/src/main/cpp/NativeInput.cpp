@@ -265,6 +265,17 @@ Java_dev_andwellu_emulator_nativeinterface_NativeInput_isControllerDisabled([[ma
 }
 
 extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeInput_ensureDefaultEmulatedController([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz, jint index)
+{
+	// Fresh installs have no controllerProfiles/controller0.xml, which keeps the
+	// input overlay empty (it only builds buttons when an emulated controller
+	// exists). Create a default Wii U GamePad on demand; idempotent.
+	auto& controller = EmulatedControllerManager::GetController(index);
+	if (controller.GetControllerPtr() == nullptr)
+		controller.SetType(EmulatedController::Type::VPAD);
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
 Java_dev_andwellu_emulator_nativeinterface_NativeInput_setControllerMapping(JNIEnv* env, [[maybe_unused]] jclass clazz, jstring deviceDescriptor, jstring deviceName, jint index, jint mappingId, jint buttonId)
 {
 	auto controller = ControllerFactory::CreateController(InputAPI::Android, JNIUtils::FromJString(env, deviceDescriptor), JNIUtils::FromJString(env, deviceName));

@@ -22,6 +22,7 @@ import dev.andwellu.emulator.common.settings.OverlayInputConfig
 import dev.andwellu.emulator.nativeinterface.NativeEmulation
 import dev.andwellu.emulator.nativeinterface.NativeEmulation.PrepareTitleResult
 import dev.andwellu.emulator.nativeinterface.NativeException
+import dev.andwellu.emulator.nativeinterface.NativeInput
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -88,6 +89,11 @@ class EmulationViewModel(
             )
 
     init {
+        // Fresh installs have no controller profile; without one the input overlay
+        // renders no buttons. Create a default VPAD (idempotent) before anything
+        // reads the controller state.
+        NativeInput.ensureDefaultEmulatedController(0)
+
         viewModelScope.launch {
             val settings = dataStore.data.first()
             _sideMenuState.update { it.copy(isInputOverlayVisible = settings.inputOverlaySettings.isOverlayEnabled) }
