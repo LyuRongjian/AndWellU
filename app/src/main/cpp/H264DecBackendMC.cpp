@@ -52,7 +52,7 @@ namespace H264
 		void LogBacklog(uint32 depth, uint32 underruns)
 		{
 			uint32 total = g_backlogLogged.fetch_add(1) + 1;
-			if (total <= 8 || total % 300 == 1)
+			if (total <= 20 || total % 10 == 1)
 				cemuLog_log(LogType::Force, "H264o56: backlog={} events={} probe={}", depth, underruns, total);
 		}
 	}
@@ -341,23 +341,27 @@ namespace H264
 				return false;
 			uint32 uvHeight = height / 2;
 			uint32 uvWidth = width / 2;
-			uint32 uvStride = stride / 2;
 			// Y plane
 			for (uint32 row = 0; row < height; row++)
 				memcpy(dst + (size_t)row * dstStride, src + (size_t)row * stride, width);
-			// UV planes -> interleaved NV12
+			// chroma planes -> interleaved NV12
 			uint8* dstUv = dst + (size_t)dstStride * height;
-			const uint8* uSrc = src + (size_t)stride * sliceHeight;
-			const uint8* vSrc = uSrc + (size_t)uvStride * (sliceHeight / 2);
+			const uint8* chroma = src + (size_t)stride * sliceHeight;
 			if (!m_outPlanar)
 			{
-				// semi-planar NV12: UV interleaved in place
+				// semi-planar NV12: the UV plane has the SAME row pitch as the Y plane
+				// (stride bytes per row = width/2 interleaved U/V pairs), per the NV12
+				// fourcc definition. Using stride/2 here shifts every chroma row and
+				// produces severe color distortion / chroma smearing.
 				for (uint32 row = 0; row < uvHeight; row++)
-					memcpy(dstUv + (size_t)row * dstStride, uSrc + (size_t)row * uvStride, width);
+					memcpy(dstUv + (size_t)row * dstStride, chroma + (size_t)row * stride, width);
 			}
 			else
 			{
-				// planar I420: interleave U and V
+				// planar I420: separate U and V planes with half-stride rows
+				uint32 uvStride = stride / 2;
+				const uint8* uSrc = chroma;
+				const uint8* vSrc = uSrc + (size_t)uvStride * (sliceHeight / 2);
 				for (uint32 row = 0; row < uvHeight; row++)
 				{
 					const uint8* uRow = uSrc + (size_t)row * uvStride;
