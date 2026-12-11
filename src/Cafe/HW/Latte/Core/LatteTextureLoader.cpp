@@ -669,7 +669,7 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 			idx = s_uploadCount[physImagePtr]++;
 		}
 		if (idx < 4 || (idx % 300) == 0)
-			cemuLog_log(LogType::Force, "TexUpload #{}: f={} {}x{} fmt={:04x} tile={:02x} pitch={} phys={:08x} mip={} slice={} srcOff={:08x} srcSize={} imgSize={} gpuUpdated={} obj={:p}",
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "TexUpload #{}: f={} {}x{} fmt={:04x} tile={:02x} pitch={} phys={:08x} mip={} slice={} srcOff={:08x} srcSize={} imgSize={} gpuUpdated={} obj={:p}",
 				idx, LatteGPUState.frameCounter, width, height, (uint32)format, (uint32)tileMode, textureLoader.pitch, physImagePtr, mipIndex, sliceIndex, sourceOffset, sourceSize, imageSize, (int)tex->isUpdatedOnGPU, (void*)tex);
 	}
 	// A physical address of zero is a valid "texture not yet written" case in
@@ -683,7 +683,7 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 	{
 		static std::atomic<uint32> s_invalidTextureCount{0};
 		uint32 invalidIndex = s_invalidTextureCount.fetch_add(1);
-		cemuLog_log(LogType::Force, "TexUpload: skipping unbacked source #{} {}x{} fmt={:04x} tile={:02x} phys={:08x} srcOff={:08x} size={} ({} bytes)", invalidIndex, width, height, (uint32)format, (uint32)tileMode, physImagePtr, sourceOffset, sourceSize, imageSize);
+		if (cemuLog_spam()) cemuLog_log(LogType::Force, "TexUpload: skipping unbacked source #{} {}x{} fmt={:04x} tile={:02x} phys={:08x} srcOff={:08x} size={} ({} bytes)", invalidIndex, width, height, (uint32)format, (uint32)tileMode, physImagePtr, sourceOffset, sourceSize, imageSize);
 		// Keep whatever the host texture already contains.
 		return;
 	}

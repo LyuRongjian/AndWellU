@@ -473,12 +473,12 @@ namespace iosu
 			// todo: File permissions
 			static std::atomic<uint32> s_fsReadSeq{0};
 			uint32 readSeq = s_fsReadSeq.fetch_add(1);
-			cemuLog_log(LogType::Force, "FSRead#{} begin handle={} pos={} size={} el={}", readSeq, fileHandle, filePos, bytesToRead, transferElementSize);
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "FSRead#{} begin handle={} pos={} size={} el={}", readSeq, fileHandle, filePos, bytesToRead, transferElementSize);
 			auto readStart = std::chrono::steady_clock::now();
 			uint32 bytesSuccessfullyRead = fsc_readFile(fscFile, destPtr, bytesToRead);
 			auto readEnd = std::chrono::steady_clock::now();
 			uint64 readMs = (uint64)std::chrono::duration_cast<std::chrono::milliseconds>(readEnd - readStart).count();
-			cemuLog_log(LogType::Force, "FSRead#{} done handle={} pos={} size={} bytes={} ms={}", readSeq, fileHandle, filePos, bytesToRead, bytesSuccessfullyRead, readMs);
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "FSRead#{} done handle={} pos={} size={} bytes={} ms={}", readSeq, fileHandle, filePos, bytesToRead, bytesSuccessfullyRead, readMs);
 			if (transferElementSize == 0)
 				return FSA_RESULT::OK;
 

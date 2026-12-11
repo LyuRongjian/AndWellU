@@ -351,7 +351,7 @@ namespace coreinit
 						LR_GET
 						const char* o44tn = OSGetThreadName(OSGetCurrentThread());
 						if (!o44tn) o44tn = "?";
-						cemuLog_log(LogType::Force, "OE44WAIT mx thr={:08x} tname={} mtx={:08x} owner={:08x} lr={:08x} n={}", MEMPTR<void>(OSGetCurrentThread()).GetMPTR(), o44tn, memory_getVirtualOffsetFromPointer(mutex), MEMPTR<void>(mutex->owner.GetPtr()).GetMPTR(), o44lr, o44n);
+						if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE44WAIT mx thr={:08x} tname={} mtx={:08x} owner={:08x} lr={:08x} n={}", MEMPTR<void>(OSGetCurrentThread()).GetMPTR(), o44tn, memory_getVirtualOffsetFromPointer(mutex), MEMPTR<void>(mutex->owner.GetPtr()).GetMPTR(), o44lr, o44n);
 					}
 				}
 				currentThread->waitingForMutex = mutex;
@@ -462,7 +462,7 @@ namespace coreinit
 				LR_GET
 				const char* o44tn = OSGetThreadName(OSGetCurrentThread());
 				if (!o44tn) o44tn = "?";
-				cemuLog_log(LogType::Force, "OE44WAIT cond thr={:08x} tname={} cond={:08x} mtx={:08x} lr={:08x} n={}", MEMPTR<void>(OSGetCurrentThread()).GetMPTR(), o44tn, memory_getVirtualOffsetFromPointer(cond), memory_getVirtualOffsetFromPointer(mutex), o44lr, o44n);
+				if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE44WAIT cond thr={:08x} tname={} cond={:08x} mtx={:08x} lr={:08x} n={}", MEMPTR<void>(OSGetCurrentThread()).GetMPTR(), o44tn, memory_getVirtualOffsetFromPointer(cond), memory_getVirtualOffsetFromPointer(mutex), o44lr, o44n);
 			}
 		}
 		__OSLockScheduler();
@@ -526,7 +526,7 @@ namespace coreinit
 					LR_GET
 					const char* o44tn = OSGetThreadName(OSGetCurrentThread());
 					if (!o44tn) o44tn = "?";
-					cemuLog_log(LogType::Force, "OE44WAIT sem thr={:08x} tname={} sem={:08x} count={} lr={:08x} n={}", MEMPTR<void>(OSGetCurrentThread()).GetMPTR(), o44tn, memory_getVirtualOffsetFromPointer(semaphore), prevCount, o44lr, o44n);
+					if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE44WAIT sem thr={:08x} tname={} sem={:08x} count={} lr={:08x} n={}", MEMPTR<void>(OSGetCurrentThread()).GetMPTR(), o44tn, memory_getVirtualOffsetFromPointer(semaphore), prevCount, o44lr, o44n);
 				}
 			}
 			semaphore->threadQueue.queueAndWait(OSGetCurrentThread());

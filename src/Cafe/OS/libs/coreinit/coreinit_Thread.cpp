@@ -832,7 +832,7 @@ namespace oe349o36 {
 				shrunk = 128;
 			uint32 sc = rec->shrunk.fetch_add(1, std::memory_order_relaxed) + 1;
 			if ((sc % kLogEvery) == 1)
-				cemuLog_log(LogType::Force, "OE349o36: throttled LR={:08x} shrunk {:08x}->{:08x} (total shrunk={})", lr, (uint32)ticks, (uint32)shrunk, s_confirmedCount.load());
+				if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o36: throttled LR={:08x} shrunk {:08x}->{:08x} (total shrunk={})", lr, (uint32)ticks, (uint32)shrunk, s_confirmedCount.load());
 			if (lr == 0x02ae803c || lr == 0x02b15b90 || lr == 0x02ae8038)
 				oe349o37_DumpCtx(lr, ticks);
 			return shrunk;
@@ -860,7 +860,7 @@ namespace oe349o36 {
 				if (rec->state.compare_exchange_strong(st, 1))
 				{
 					s_confirmedCount.fetch_add(1);
-					cemuLog_log(LogType::Force, "OE349o36: confirmed throttle LR={:08x} rate={}/s lastTicks={:08x} (confirmed={})", lr, rate, (uint32)ticks, s_confirmedCount.load());
+					if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o36: confirmed throttle LR={:08x} rate={}/s lastTicks={:08x} (confirmed={})", lr, rate, (uint32)ticks, s_confirmedCount.load());
 				}
 			}
 		}
@@ -901,7 +901,7 @@ namespace oe349o36 {
 			uint32 o28lr = 0;
 			if (PPCInterpreter_getCurrentInstance())
 				o28lr = PPCInterpreter_getCurrentInstance()->spr.LR;
-			cemuLog_log(LogType::Force, "OE349o27: OSSleepTicks #{} ticks={:016x} core={} lr={:08x}", g_o27_sleepTicksCalls.load(), ticks, PPCInterpreter_getCurrentCoreIndex(), o28lr);
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o27: OSSleepTicks #{} ticks={:016x} core={} lr={:08x}", g_o27_sleepTicksCalls.load(), ticks, PPCInterpreter_getCurrentCoreIndex(), o28lr);
 		}
 		cemu_assert_debug(__OSHasSchedulerLock() == false);
 		StackAllocator<OSThreadQueue> _threadQueue;
@@ -1110,7 +1110,7 @@ namespace oe349o36 {
 			uint32 o28lr2 = 0;
 			if (PPCInterpreter_getCurrentInstance())
 				o28lr2 = PPCInterpreter_getCurrentInstance()->spr.LR;
-			cemuLog_log(LogType::Force, "OE349o27: OSSleepThread #{} queue={:08x} core={} lr={:08x}", g_o27_sleepThreadCalls.load(), memory_getVirtualOffsetFromPointer(threadQueue), PPCInterpreter_getCurrentCoreIndex(), o28lr2);
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o27: OSSleepThread #{} queue={:08x} core={} lr={:08x}", g_o27_sleepThreadCalls.load(), memory_getVirtualOffsetFromPointer(threadQueue), PPCInterpreter_getCurrentCoreIndex(), o28lr2);
 		}
 		__OSLockScheduler();
 		threadQueue->queueAndWait(OSGetCurrentThread());
@@ -2118,14 +2118,14 @@ namespace GX2
 void oe349o27_DumpThreadsAndCounters()
 {
 	namespace ci = coreinit;
-	cemuLog_log(LogType::Force, "OE349o27: sleepTicks={} sleepThread={} yield={}",
+	if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o27: sleepTicks={} sleepThread={} yield={}",
 		ci::g_o27_sleepTicksCalls.load(), ci::g_o27_sleepThreadCalls.load(), ci::g_o27_yieldCalls.load());
-	cemuLog_log(LogType::Force, "OE349o27: vsyncQueue={:08x} flipQueue={:08x}",
+	if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o27: vsyncQueue={:08x} flipQueue={:08x}",
 		GX2::g_o27_vsyncQueueAddr.load(), GX2::g_o27_flipQueueAddr.load());
 	ci::OSThreadQueueInternal* q = (ci::OSThreadQueueInternal*)ci::g_activeThreadQueue.GetPtr();
 	if (!q)
 		return;
-	cemuLog_log(LogType::Force, "OE349o27: activeThreadQueue head={:08x} tail={:08x}",
+	if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o27: activeThreadQueue head={:08x} tail={:08x}",
 		q->head.GetBEValue(), q->tail.GetBEValue());
 	uint32 cur = q->head.GetBEValue();
 	uint32 prev = 0;
@@ -2174,7 +2174,7 @@ void oe349o27_DumpThreadsAndCounters()
 		prev = cur;
 		cur = t->activeThreadChain.next.GetBEValue();
 	}
-	cemuLog_log(LogType::Force, "OE349o27: dumped {} threads", n);
+	if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o27: dumped {} threads", n);
 }
 
 

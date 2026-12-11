@@ -905,7 +905,7 @@ LatteCMDPtr LatteCP_itHLECopySurfaceNew(LatteCMDPtr cmd, uint32 nWords)
 		uint32 copyIndex = s_surfaceCopyCmdLog.fetch_add(1);
 		if (copyIndex < 40 || (copyRect.width == 1920 && copyRect.height == 1080) || src.physDataAddr == 0xF4000800 || dst.physDataAddr == 0xF4000800)
 		{
-			cemuLog_log(LogType::Force, "GX2CopySurface#{} src={:08x} fmt={:04x} pitch={} h={} slice={} dim={} tile={} aa={} -> dst={:08x} fmt={:04x} pitch={} h={} slice={} dim={} tile={} aa={} rect={}x{}+{},{}",
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "GX2CopySurface#{} src={:08x} fmt={:04x} pitch={} h={} slice={} dim={} tile={} aa={} -> dst={:08x} fmt={:04x} pitch={} h={} slice={} dim={} tile={} aa={} rect={}x{}+{},{}",
 				copyIndex, src.physDataAddr, (uint32)src.surfaceFormat, src.pitch, src.heightInTexels, src.sliceIndex, (uint32)src.dim, (uint32)src.tilemode, src.aa,
 				dst.physDataAddr, (uint32)dst.surfaceFormat, dst.pitch, dst.heightInTexels, dst.sliceIndex, (uint32)dst.dim, (uint32)dst.tilemode, dst.aa,
 				copyRect.width, copyRect.height, copyRect.x, copyRect.y);
@@ -1633,7 +1633,7 @@ void LatteCP_ProcessRingbuffer()
 			{
 				DrawPassContext drawPassCtx;
 				drawPassCtx.beginDrawPass();
-				cemuLog_log(LogType::Force, "[TopLevel] DrawIndex2");
+				if (cemuLog_spam()) cemuLog_log(LogType::Force, "[TopLevel] DrawIndex2");
 				LatteCP_itDrawIndex2(cmd, nWords, drawPassCtx);
 				drawPassCtx.endDrawPass();
 				timerRecheck += CP_TIMER_RECHECK / 64;
@@ -1643,7 +1643,7 @@ void LatteCP_ProcessRingbuffer()
 			{
 				DrawPassContext drawPassCtx;
 				drawPassCtx.beginDrawPass();
-				cemuLog_log(LogType::Force, "[TopLevel] DrawIndexAuto");
+				if (cemuLog_spam()) cemuLog_log(LogType::Force, "[TopLevel] DrawIndexAuto");
 				LatteCP_itDrawIndexAuto(cmd, nWords, drawPassCtx);
 				drawPassCtx.endDrawPass();
 				timerRecheck += CP_TIMER_RECHECK / 512;
@@ -1653,7 +1653,7 @@ void LatteCP_ProcessRingbuffer()
 			{
 				DrawPassContext drawPassCtx;
 				drawPassCtx.beginDrawPass();
-				cemuLog_log(LogType::Force, "[TopLevel] DrawIndexImm");
+				if (cemuLog_spam()) cemuLog_log(LogType::Force, "[TopLevel] DrawIndexImm");
 				LatteCP_itDrawImmediate(cmd, nWords, drawPassCtx);
 				drawPassCtx.endDrawPass();
 				timerRecheck += CP_TIMER_RECHECK / 64;

@@ -227,7 +227,7 @@ namespace GX2
 		uint32 ddIdx = s_drawDoneLog.fetch_add(1);
 		bool ddLog = ddIdx < 20 || (ddIdx % 100) == 0;
 		if (ddLog)
-			cemuLog_log(LogType::Force, "GX2DrawDone: enter #{}", ddIdx);
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "GX2DrawDone: enter #{}", ddIdx);
 		// optional force full sync (texture readback and occlusion queries)
 		bool forceFullSync = false;
 		if (g_renderer && g_renderer->GetType() == RendererAPI::Vulkan)
@@ -244,10 +244,10 @@ namespace GX2
 
 		uint64 ts = GX2GetLastSubmittedTimeStamp();
 		if (ddLog)
-			cemuLog_log(LogType::Force, "GX2DrawDone: waiting ts={} #{}", ts, ddIdx);
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "GX2DrawDone: waiting ts={} #{}", ts, ddIdx);
 		bool result = GX2WaitTimeStamp(ts);
 		if (ddLog)
-			cemuLog_log(LogType::Force, "GX2DrawDone: done result={} #{}", result, ddIdx);
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "GX2DrawDone: done result={} #{}", result, ddIdx);
 		return result;
 	}
 

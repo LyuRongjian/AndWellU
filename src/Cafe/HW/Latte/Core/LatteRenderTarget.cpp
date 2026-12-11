@@ -926,7 +926,7 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 	if (kUsePresentHeuristics && !isPadView && textureView->baseTexture->physAddress == 0xF4000800 && LatteRenderTarget_isLastTVContentActive())
 	{
 		uint32 lastTVPhys = s_lastTVColorPhys.load();
-		cemuLog_log(LogType::Force, "BackbufferTVCheck: srcPhys={:08x} lastTV={:08x} lastTVActive=1", textureView->baseTexture->physAddress, lastTVPhys);
+		if (cemuLog_spam()) cemuLog_log(LogType::Force, "BackbufferTVCheck: srcPhys={:08x} lastTV={:08x} lastTVActive=1", textureView->baseTexture->physAddress, lastTVPhys);
 		if (lastTVPhys != 0 && lastTVPhys != 0xF4000800)
 		{
 			std::vector<LatteTexture*> lastTVTextures;
@@ -934,7 +934,7 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 			if (!lastTVTextures.empty() && lastTVTextures[0]->baseView)
 			{
 				textureView = lastTVTextures[0]->baseView;
-				cemuLog_log(LogType::Force, "BackbufferUseLastTV: lastTVPhys={:08x} {}x{}", lastTVPhys, textureView->baseTexture->width, textureView->baseTexture->height);
+				if (cemuLog_spam()) cemuLog_log(LogType::Force, "BackbufferUseLastTV: lastTVPhys={:08x} {}x{}", lastTVPhys, textureView->baseTexture->width, textureView->baseTexture->height);
 			}
 		}
 	}
@@ -955,7 +955,7 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 		static std::atomic<uint32> s_copyLog{0};
 	uint32 copyIndex = s_copyLog.fetch_add(1);
 		if (copyIndex < 20 || (copyIndex % 300) == 0)
-			cemuLog_log(LogType::Force, "BackbufferCopy#{} pad={} phys={:08x} fmt={:04x} {}x{} lastUpdate={} tile={}", copyIndex, isPadView, textureView->baseTexture->physAddress, (uint32)textureView->baseTexture->format, effectiveWidth, effectiveHeight, textureView->baseTexture->lastUpdateEventCounter, (uint32)textureView->baseTexture->tileMode);
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "BackbufferCopy#{} pad={} phys={:08x} fmt={:04x} {}x{} lastUpdate={} tile={}", copyIndex, isPadView, textureView->baseTexture->physAddress, (uint32)textureView->baseTexture->format, effectiveWidth, effectiveHeight, textureView->baseTexture->lastUpdateEventCounter, (uint32)textureView->baseTexture->tileMode);
 		if (!isPadView && copyIndex == 1500 && textureView->baseTexture->physAddress == 0xf4000800)
 		{
 			FILE* dumpFile = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/screenbuf_1500.rgba", "wb");
@@ -963,7 +963,7 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 			{
 				fwrite(memory_getPointerFromVirtualOffset(0xf4000800), 1, effectiveWidth * effectiveHeight * 4, dumpFile);
 				fclose(dumpFile);
-				cemuLog_log(LogType::Force, "ScreenbufDump: wrote {}x{} at copyIndex {}", effectiveWidth, effectiveHeight, copyIndex);
+				if (cemuLog_spam()) cemuLog_log(LogType::Force, "ScreenbufDump: wrote {}x{} at copyIndex {}", effectiveWidth, effectiveHeight, copyIndex);
 			}
 		}
 	}
@@ -1086,7 +1086,7 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 		static std::atomic<uint32> s_scanCopyLog{0};
 		uint32 callIndex = s_scanCopyLog.fetch_add(1);
 		if (callIndex < 40 || colorBufferWidth >= 1920 || colorBufferHeight >= 1080 || colorBufferPtr == 0xF4000800)
-			cemuLog_log(LogType::Force, "CopyColorBufferToScanBuffer#{} phys={:08x} {}x{} fmt={:04x} rt={:08x}", callIndex, colorBufferPtr, colorBufferWidth, colorBufferHeight, colorBufferFormat, renderTarget);
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "CopyColorBufferToScanBuffer#{} phys={:08x} {}x{} fmt={:04x} rt={:08x}", callIndex, colorBufferPtr, colorBufferWidth, colorBufferHeight, colorBufferFormat, renderTarget);
 	}
 	cemu_assert_debug(colorBufferSliceIndex == 0); // todo - support for non-zero slice
 	LatteTextureView* texView = LatteTC_GetTextureSliceViewOrTryCreate(colorBufferPtr, MPTR_NULL, (Latte::E_GX2SURFFMT)colorBufferFormat, colorBufferTilemode, colorBufferWidth, colorBufferHeight, 1, colorBufferPitch, colorBufferSwizzle, 0, 0, true);
@@ -1096,7 +1096,7 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 		static std::atomic<uint32> s_o49NullLog{0};
 		uint32 o49NullIdx = s_o49NullLog.fetch_add(1);
 		if (o49NullIdx < 20 || (o49NullIdx % 600) == 0)
-			cemuLog_log(LogType::Force, "OE349o49: ScanCopyNoView phys={:08x} {}x{} pitch={} tile={} swz={} n={}", colorBufferPtr, colorBufferWidth, colorBufferHeight, colorBufferPitch, (uint32)colorBufferTilemode, colorBufferSwizzle, o49NullIdx);
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o49: ScanCopyNoView phys={:08x} {}x{} pitch={} tile={} swz={} n={}", colorBufferPtr, colorBufferWidth, colorBufferHeight, colorBufferPitch, (uint32)colorBufferTilemode, colorBufferSwizzle, o49NullIdx);
 		return;
 	}
 	// OE349o49: same-phys alias convergence - present the most recently GPU-updated texture.
@@ -1117,7 +1117,7 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 			static std::atomic<uint32> s_o49AliasLog{0};
 			uint32 o49AliasIdx = s_o49AliasLog.fetch_add(1);
 			if (o49AliasIdx < 20 || (o49AliasIdx % 600) == 0)
-				cemuLog_log(LogType::Force, "OE349o49: AliasSwitch copyPhys={:08x} old={:08x}({}x{} lu={}) new={:08x}({}x{} lu={}) n={}",
+				if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o49: AliasSwitch copyPhys={:08x} old={:08x}({}x{} lu={}) new={:08x}({}x{} lu={}) n={}",
 					colorBufferPtr, texView->baseTexture->physAddress, texView->baseTexture->width, texView->baseTexture->height, texView->baseTexture->lastUpdateEventCounter,
 					o49Best->physAddress, o49Best->width, o49Best->height, o49Best->lastUpdateEventCounter, o49AliasIdx);
 			texView = o49Best->baseView;
@@ -1126,7 +1126,7 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 	LatteTextureView* activeC0 = LatteMRT::GetColorAttachment(0);
 	if (kUsePresentHeuristics && activeC0)
 	{
-		cemuLog_log(LogType::Force, "ScanActiveC0: copyPhys={:08x} activePhys={:08x} activeFmt={:04x} active={}x{}", colorBufferPtr, activeC0->baseTexture->physAddress, (uint32)activeC0->baseTexture->format, activeC0->baseTexture->width, activeC0->baseTexture->height);
+		if (cemuLog_spam()) cemuLog_log(LogType::Force, "ScanActiveC0: copyPhys={:08x} activePhys={:08x} activeFmt={:04x} active={}x{}", colorBufferPtr, activeC0->baseTexture->physAddress, (uint32)activeC0->baseTexture->format, activeC0->baseTexture->width, activeC0->baseTexture->height);
 		if (activeC0->baseTexture->physAddress != colorBufferPtr &&
 			activeC0->baseTexture->width == (sint32)colorBufferWidth &&
 			activeC0->baseTexture->height == (sint32)colorBufferHeight &&
@@ -1146,7 +1146,7 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 			if (!lastTVTextures.empty() && lastTVTextures[0]->baseView)
 			{
 				texView = lastTVTextures[0]->baseView;
-				cemuLog_log(LogType::Force, "ScanPresentLastTV: copyPhys={:08x} lastTVPhys={:08x} {}x{}", colorBufferPtr, lastTVPhys, texView->baseTexture->width, texView->baseTexture->height);
+				if (cemuLog_spam()) cemuLog_log(LogType::Force, "ScanPresentLastTV: copyPhys={:08x} lastTVPhys={:08x} {}x{}", colorBufferPtr, lastTVPhys, texView->baseTexture->width, texView->baseTexture->height);
 			}
 		}
 	}

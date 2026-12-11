@@ -179,7 +179,7 @@ void GX2CopySurfaceInternal(GX2Surface* srcSurface, uint32 srcMip, uint32 srcSli
 		static std::atomic<uint32> s_internalLog{0};
 		uint32 internalIndex = s_internalLog.fetch_add(1);
 		if (internalIndex < 40 || (uint32)srcSurface->imagePtr == 0xF4000800u || (uint32)dstSurface->imagePtr == 0xF4000800u || srcWidth >= 1920 || dstWidth >= 1920)
-			cemuLog_log(LogType::Force, "GX2CopySurfaceInternal#{} src={:08x} {}x{} mip={} lv={} fmt={:04x} -> dst={:08x} {}x{} mip={} lv={} fmt={:04x} sizeMatch={}",
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "GX2CopySurfaceInternal#{} src={:08x} {}x{} mip={} lv={} fmt={:04x} -> dst={:08x} {}x{} mip={} lv={} fmt={:04x} sizeMatch={}",
 				internalIndex, (uint32)srcSurface->imagePtr, srcWidth, srcHeight, srcMip, (uint32)srcSurface->numLevels, (uint32)srcSurface->format.value(),
 				(uint32)dstSurface->imagePtr, dstWidth, dstHeight, dstMip, (uint32)dstSurface->numLevels, (uint32)dstSurface->format.value(),
 				(dstMipWidth == srcMipWidth && dstMipHeight == srcMipHeight));
@@ -210,7 +210,7 @@ void GX2CopySurfaceInternal(GX2Surface* srcSurface, uint32 srcMip, uint32 srcSli
 	if( surfOutSrc.bpp != surfOutDst.bpp )
 	{
 		if ((uint32)srcSurface->imagePtr == 0xF4000800u || (uint32)dstSurface->imagePtr == 0xF4000800u || srcWidth >= 1920 || dstWidth >= 1920)
-			cemuLog_log(LogType::Force, "GX2CopySurfaceInternal: bpp mismatch src={:08x} bpp={} dst={:08x} bpp={}", (uint32)srcSurface->imagePtr, surfOutSrc.bpp, (uint32)dstSurface->imagePtr, surfOutDst.bpp);
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "GX2CopySurfaceInternal: bpp mismatch src={:08x} bpp={} dst={:08x} bpp={}", (uint32)srcSurface->imagePtr, surfOutSrc.bpp, (uint32)dstSurface->imagePtr, surfOutDst.bpp);
 		cemuLog_logDebug(LogType::Force, "GX2CopySurface(): Format bpp mismatch (src=0x{:04x} dst=0x{:04x})", (sint32)srcFormat, (sint32)dstFormat);
 		return;
 	}
@@ -345,7 +345,7 @@ void gx2Export_GX2CopySurface(PPCInterpreter_t* hCPU)
 		static std::atomic<uint32> s_copyCallLog{0};
 		uint32 callIndex = s_copyCallLog.fetch_add(1);
 		if (callIndex < 40 || (uint32)srcSurface->width == 1920 || (uint32)dstSurface->width == 1920 || (uint32)dstSurface->imagePtr == 0xF4000800 || (uint32)srcSurface->imagePtr == 0xF4000800)
-			cemuLog_log(LogType::Force, "GX2CopySurfaceCall#{} src={:08x} {}x{} -> dst={:08x} {}x{}", callIndex, (uint32)srcSurface->imagePtr, (uint32)srcSurface->width, (uint32)srcSurface->height, (uint32)dstSurface->imagePtr, (uint32)dstSurface->width, (uint32)dstSurface->height);
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "GX2CopySurfaceCall#{} src={:08x} {}x{} -> dst={:08x} {}x{}", callIndex, (uint32)srcSurface->imagePtr, (uint32)srcSurface->width, (uint32)srcSurface->height, (uint32)dstSurface->imagePtr, (uint32)dstSurface->width, (uint32)dstSurface->height);
 	}
 	gx2Surface_GX2CopySurface(srcSurface, srcMip, srcSlice, dstSurface, dstMip, dstSlice);
 	osLib_returnFromFunction(hCPU, 0);
@@ -381,7 +381,7 @@ void gx2Export_GX2CopySurfaceEx(PPCInterpreter_t* hCPU)
 		static std::atomic<uint32> s_copyExCallLog{0};
 		uint32 callIndex = s_copyExCallLog.fetch_add(1);
 		if (callIndex < 40 || (uint32)srcSurface->width == 1920 || (uint32)dstSurface->width == 1920 || (uint32)dstSurface->imagePtr == 0xF4000800 || (uint32)srcSurface->imagePtr == 0xF4000800)
-			cemuLog_log(LogType::Force, "GX2CopySurfaceExCall#{} src={:08x} {}x{} -> dst={:08x} {}x{} rects={}", callIndex, (uint32)srcSurface->imagePtr, (uint32)srcSurface->width, (uint32)srcSurface->height, (uint32)dstSurface->imagePtr, (uint32)dstSurface->width, (uint32)dstSurface->height, rectCount);
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "GX2CopySurfaceExCall#{} src={:08x} {}x{} -> dst={:08x} {}x{} rects={}", callIndex, (uint32)srcSurface->imagePtr, (uint32)srcSurface->width, (uint32)srcSurface->height, (uint32)dstSurface->imagePtr, (uint32)dstSurface->width, (uint32)dstSurface->height, rectCount);
 	}
 
 	GX2Rect_t* rectSrc = (GX2Rect_t*)memory_getPointerFromVirtualOffset(rectSrcArrayMPTR);

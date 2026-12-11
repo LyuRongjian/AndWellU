@@ -81,7 +81,7 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 		g_o23_flipReq.store(_swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE));
 		g_o23_flipExec.store(_swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE));
 		if (idx < 8 || (idx % 300) == 0)
-			cemuLog_log(LogType::Force, "OE349o23: SwapScanBuffers #{} core={} flipReq={} flipExec={}", idx, coreIndex, g_o23_flipReq.load(), g_o23_flipExec.load());
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o23: SwapScanBuffers #{} core={} flipReq={} flipExec={}", idx, coreIndex, g_o23_flipReq.load(), g_o23_flipExec.load());
 	}
 
 	gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_REQUEST_SWAP_BUFFERS, 1));

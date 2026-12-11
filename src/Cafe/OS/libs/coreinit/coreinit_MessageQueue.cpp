@@ -51,7 +51,7 @@ namespace coreinit
 						LR_GET
 						const char* o44tn = OSGetThreadName(OSGetCurrentThread());
 						if (!o44tn) o44tn = "?";
-						cemuLog_log(LogType::Force, "OE44WAIT msgq thr={:08x} tname={} q={:08x} used={} lr={:08x} n={}", MEMPTR<void>(OSGetCurrentThread()).GetMPTR(), o44tn, memory_getVirtualOffsetFromPointer(msgQueue), (uint32)msgQueue->usedCount, o44lr, o44n);
+						if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE44WAIT msgq thr={:08x} tname={} q={:08x} used={} lr={:08x} n={}", MEMPTR<void>(OSGetCurrentThread()).GetMPTR(), o44tn, memory_getVirtualOffsetFromPointer(msgQueue), (uint32)msgQueue->usedCount, o44lr, o44n);
 					}
 				}
 				msgQueue->threadQueueReceive.queueAndWait(OSGetCurrentThread());

@@ -8,6 +8,10 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#include <cstdlib>
+#if BOOST_PLAT_ANDROID
+#include <sys/system_properties.h>
+#endif
 
 #include <fmt/printf.h>
 
@@ -92,6 +96,8 @@ struct _LogContext
 	}
 }LogContext;
 
+std::atomic<uint32> cemuLog_spamEnabled{ 0 }; // OE350c: default off, see CemuLogging.h
+
 const std::map<LogType, std::string> g_logging_window_mapping
 {
 	{LogType::UnsupportedAPI,     "Unsupported API calls"},
@@ -162,6 +168,15 @@ void cemuLog_createLogFile(bool triggeredByCrash)
 	std::unique_lock lock(LogContext.log_mutex);
 	if (LogContext.file_stream.is_open())
 		return;
+
+#if BOOST_PLAT_ANDROID
+	// OE350c: debug.andwellu.logspam=1 re-enables the high-frequency OE349 debug logs
+	{
+		char spamProp[92] = { 0 };
+		if (__system_property_get("debug.andwellu.logspam", spamProp) > 0)
+			cemuLog_spamEnabled.store((uint32)atoi(spamProp), std::memory_order::relaxed);
+	}
+#endif
 
 	const auto path = cemuLog_GetLogFilePath();
 	LogContext.file_stream.open(path, std::ios::out | std::ios::app);

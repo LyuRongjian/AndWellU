@@ -492,7 +492,7 @@ namespace coreinit
 		if (op == 0xE) // OPENFILE
 		{
 			const char* p = (const char*)shimBuffer->request.cmdOpenFile.path;
-			cemuLog_log(LogType::Force, "OE349o42: OPENFILE \"{}\" flags={:08x}", p, (uint32)shimBuffer->request.cmdOpenFile.openFlags);
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o42: OPENFILE \"{}\" flags={:08x}", p, (uint32)shimBuffer->request.cmdOpenFile.openFlags);
 		}
 		else if (op == 0xF) // READ
 		{
@@ -501,7 +501,7 @@ namespace coreinit
 			auto it = oe42_fdPath.find(fd);
 			uint32 bytes = (uint32)shimBuffer->request.cmdReadFile.size * (uint32)shimBuffer->request.cmdReadFile.count;
 			if ((c % 2) == 1)
-				cemuLog_log(LogType::Force, "OE349o42: READ fd={:08x} bytes={} (n={}) {}", fd, bytes, c, it != oe42_fdPath.end() ? it->second.c_str() : "?");
+				if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o42: READ fd={:08x} bytes={} (n={}) {}", fd, bytes, c, it != oe42_fdPath.end() ? it->second.c_str() : "?");
 		}
 		if (shimBuffer->ipcReqType == 0)
 		{
@@ -780,7 +780,7 @@ namespace coreinit
 				else
 					std::this_thread::sleep_for(std::chrono::milliseconds(10));
 			}
-			cemuLog_log(LogType::Force, "OE349o47: SubmitResult sent status={:08x} q={:08x}", (uint32)result, (uint32)(uintptr_t)ioMsgQueue); // o47
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o47: SubmitResult sent status={:08x} q={:08x}", (uint32)result, (uint32)(uintptr_t)ioMsgQueue); // o47
 		}
 		else
 		{
@@ -795,7 +795,7 @@ namespace coreinit
 	void __FSAIoctlResponseCallback(PPCInterpreter_t* hCPU)
 	{
 		oe349o40::g_ipcDone.fetch_add(1); // o40 ipcDone
-		cemuLog_log(LogType::Force, "OE349o47: FSAcb enter r3={:08x} r4={:08x}", hCPU->gpr[3], hCPU->gpr[4]); // o47
+		if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o47: FSAcb enter r3={:08x} r4={:08x}", hCPU->gpr[3], hCPU->gpr[4]); // o47
 		ppcDefineParamU32(iosResult, 0);
 		ppcDefineParamPtr(cmd, FSCmdBlockBody, 1);
 		{
@@ -806,7 +806,7 @@ namespace coreinit
 			{
 				uint32 fd = (uint32)cmd->fsaShimBuffer.response.cmdOpenFile.fileHandleOutput;
 				oe42_fdPath[fd] = std::string((const char*)cmd->fsaShimBuffer.request.cmdOpenFile.path);
-				cemuLog_log(LogType::Force, "OE349o42: OPENED fd={:08x} \"{}\"", fd, oe42_fdPath[fd]);
+				if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o42: OPENED fd={:08x} \"{}\"", fd, oe42_fdPath[fd]);
 			}
 			else if (op == 0x15)
 			{

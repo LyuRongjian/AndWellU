@@ -3891,7 +3891,7 @@ void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 s
 		static std::atomic<uint32> s_colorClearLogCount{0};
 		uint32 clearIndex = s_colorClearLogCount.fetch_add(1);
 		if (clearIndex < 40 || (clearIndex % 100) == 0)
-			cemuLog_log(LogType::Force, "VKColorClear #{}: f={} phys={:08x} {}x{}x{} fmt={:04x} mip={} slice={} rgba=({:.3f},{:.3f},{:.3f},{:.3f})",
+			if (cemuLog_spam()) cemuLog_log(LogType::Force, "VKColorClear #{}: f={} phys={:08x} {}x{}x{} fmt={:04x} mip={} slice={} rgba=({:.3f},{:.3f},{:.3f},{:.3f})",
 				clearIndex, LatteGPUState.frameCounter, hostTexture->physAddress, hostTexture->width, hostTexture->height, hostTexture->depth,
 				(uint32)hostTexture->format, mipIndex, sliceIndex, (double)r, (double)g, (double)b, (double)a);
 	}

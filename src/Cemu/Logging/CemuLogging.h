@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 extern uint64 s_loggingFlagMask;
 
 enum class LogType : sint32
@@ -118,6 +120,14 @@ inline bool cemuLog_logDebug(LogType type, std::string_view message)
 
 // utility function for logging binary data as a hex dump
 void cemuLog_logHexDump(LogType type, const void* data, size_t size, size_t lineSize = 16);
+
+// OE350c: gate for high-frequency OE349 debug logging (GX2CopySurface/FSRead/IPC/
+// VKColorClear/OSSleepTicks ...). During CG these sites emitted >1M lines per run
+// into log.txt on FUSE /sdcard; the periodic write pressure stalls guest file
+// reads (movie audio dspw prefetch) for 30-90ms -> visible hitch every few
+// seconds. Enabled via system property debug.andwellu.logspam=1.
+extern std::atomic<uint32> cemuLog_spamEnabled;
+inline bool cemuLog_spam() { return cemuLog_spamEnabled.load(std::memory_order::relaxed) != 0; }
 
 // cafe lib calls
 bool cemuLog_advancedPPCLoggingEnabled();
