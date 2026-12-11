@@ -45,6 +45,18 @@
 
 namespace H264
 {
+	// OE349o56: backlog diagnostics (rate-limited) — backlog depth after each drain
+	// pass and underrun count (warm-up/black deliveries) for stutter investigation
+	namespace o56 {
+		std::atomic<uint32> g_backlogLogged{0};
+		void LogBacklog(uint32 depth, uint32 underruns)
+		{
+			uint32 total = g_backlogLogged.fetch_add(1) + 1;
+			if (total <= 8 || total % 300 == 1)
+				cemuLog_log(LogType::Force, "H264o56: backlog={} events={} probe={}", depth, underruns, total);
+		}
+	}
+
 	class H264MCDecoder : public H264DecoderBackend
 	{
 		static constexpr int RESULT_TRY_AGAIN = -2;
@@ -186,24 +198,20 @@ namespace H264
 			return hasIDR;
 		}
 
-		bool TryCreateCodec()
+		// parses guest frame geometry from the stored SPS as soon as it is available.
+		// This must not depend on codec creation: slices arriving before the codec is
+		// up still need correct warm-up metadata (see DecodeMC's early-return path).
+		bool UpdateGuestGeometry()
 		{
-			if (m_codec)
-				return true;
-			if (m_sps.empty() || m_pps.empty())
+			if (m_guestFrameWidth != 0)
+				return true; // already computed
+			if (m_sps.empty())
 				return false;
-			// csd-0 = SPS + PPS with start codes
-			m_csd.clear();
-			m_csd.insert(m_csd.end(), {0, 0, 0, 1});
-			m_csd.insert(m_csd.end(), m_sps.begin(), m_sps.end());
-			m_csd.insert(m_csd.end(), {0, 0, 0, 1});
-			m_csd.insert(m_csd.end(), m_pps.begin(), m_pps.end());
 			uint32 spsWidth = 0, spsHeight = 0;
 			uint32 spsCropTop = 0, spsCropBottom = 0, spsCropLeft = 0, spsCropRight = 0;
 			if (!ParseSPSDimensions((uint8*)m_sps.data() + 1, (uint32)m_sps.size() - 1, spsWidth, spsHeight,
 				spsCropTop, spsCropBottom, spsCropLeft, spsCropRight))
 			{
-				cemuLog_log(LogType::Force, "H264MC: failed to parse SPS dimensions");
 				return false;
 			}
 			m_cropTop = spsCropTop;
@@ -215,6 +223,41 @@ namespace H264
 			m_guestFrameHeight = spsHeight;
 			m_guestFrameStride = (spsWidth + 0xFF) & ~0xFF;
 			m_guestFrameSize = (size_t)m_guestFrameStride * spsHeight * 3 / 2;
+			return true;
+		}
+
+		// fills a guest NV12 buffer with proper video-range black. A plain memset(0)
+		// renders GREEN (Y=0, U=V=0) — the source of the green flash at playback
+		// start. Correct black is Y=16 (studio range) with neutral chroma U=V=128.
+		void FillBlackFrame(void* dst)
+		{
+			if (!dst || m_guestFrameSize == 0)
+				return;
+			uint8* p = (uint8*)dst;
+			size_t ySize = (size_t)m_guestFrameStride * m_guestFrameHeight;
+			memset(p, 0x10, ySize);                // Y = 16
+			memset(p + ySize, 0x80, m_guestFrameSize - ySize); // UV = 128
+		}
+
+		bool TryCreateCodec()
+		{
+			if (m_codec)
+				return true;
+			if (m_sps.empty() || m_pps.empty())
+				return false;
+			if (!UpdateGuestGeometry())
+			{
+				cemuLog_log(LogType::Force, "H264MC: failed to parse SPS dimensions");
+				return false;
+			}
+			uint32 spsWidth = m_guestFrameWidth;
+			uint32 spsHeight = m_guestFrameHeight;
+			// csd-0 = SPS + PPS with start codes
+			m_csd.clear();
+			m_csd.insert(m_csd.end(), {0, 0, 0, 1});
+			m_csd.insert(m_csd.end(), m_sps.begin(), m_sps.end());
+			m_csd.insert(m_csd.end(), {0, 0, 0, 1});
+			m_csd.insert(m_csd.end(), m_pps.begin(), m_pps.end());
 
 			m_format = AMediaFormat_new();
 			AMediaFormat_setString(m_format, AMEDIAFORMAT_KEY_MIME, "video/avc");
@@ -341,20 +384,37 @@ namespace H264
 			const uint8* data = decodedSlice.dataToDecode.m_data;
 			uint32 len = decodedSlice.dataToDecode.m_length;
 			bool hasIDR = ExtractNalUnits(data, len);
+			// geometry must be available before any slice completes so every warm-up
+			// callback can describe (and black-fill) the guest buffer correctly
+			UpdateGuestGeometry();
 			if (!m_codec)
 			{
 				if (!TryCreateCodec())
 				{
 					// drop data until we have SPS/PPS + IDR to start a clean session
-					if (hasIDR)
+					if (hasIDR && m_sps.size() > 2)
 					{
 						// IDR present but codec creation failed -> hardware is unusable
 						fallbackToSoftware(decodedSlice);
 						return;
 					}
+					// complete without a frame but with a proper black buffer and valid
+					// metadata — the callback contract (1:1 in non-buffered mode) still
+					// holds and the guest must never see garbage (green flash)
+					FillBlackFrame(decodedSlice.result.imageOutput);
 					std::unique_lock _l(m_decodeQueueMtx);
 					decodedSlice.result.isDecoded = true;
 					decodedSlice.result.hasFrame = false;
+					decodedSlice.result.frameWidth = (sint32)m_guestFrameWidth;
+					decodedSlice.result.frameHeight = (sint32)m_guestFrameHeight;
+					decodedSlice.result.bytesPerRow = m_guestFrameStride;
+					decodedSlice.result.cropEnable = (m_cropTop | m_cropBottom | m_cropLeft | m_cropRight) != 0;
+					decodedSlice.result.cropTop = m_cropTop;
+					decodedSlice.result.cropBottom = m_cropBottom;
+					decodedSlice.result.cropLeft = m_cropLeft;
+					decodedSlice.result.cropRight = m_cropRight;
+					m_displayQueue.push_back((uint32)std::distance(m_decodedSliceArray.data(), &decodedSlice));
+					_l.unlock();
 					coreinit::OSSignalEvent(m_displayQueueEvt);
 					return;
 				}
@@ -429,7 +489,11 @@ namespace H264
 					m_backlogHeight = frameHeight;
 					m_frameBacklog.emplace_back(std::move(frame));
 					if (m_frameBacklog.size() > 6)
+					{
 						m_frameBacklog.pop_front(); // consumer stalled; keep the freshest frames
+						m_dropCount.fetch_add(1);
+						o56::LogBacklog(6, m_dropCount.load());
+					}
 				}
 			}
 			// deliver the oldest backlog frame to this slice, or complete it without
@@ -475,8 +539,10 @@ namespace H264
 		{
 			std::vector<uint8> frame;
 			uint32 stride = 0, width = 0, height = 0;
+			size_t backlogDepth = 0;
 			{
 				std::unique_lock _l(m_decodeQueueMtx);
+				backlogDepth = m_frameBacklog.size();
 				if (!m_frameBacklog.empty() && decodedSlice.result.imageOutput != nullptr)
 				{
 					frame = std::move(m_frameBacklog.front());
@@ -511,11 +577,13 @@ namespace H264
 			else
 			{
 				// pipeline warm-up: complete without a frame but still fill the
-				// guest's buffer with black and report correct metadata — the
+				// guest's buffer with proper video-range black (Y=16, UV=128 — a
+				// plain memset(0) renders GREEN) and report correct metadata — the
 				// callback always fires (the game's player advances on callback
 				// count) and must never show an uninitialized (green) buffer
-				if (decodedSlice.result.imageOutput && m_guestFrameSize > 0)
-					std::memset(decodedSlice.result.imageOutput, 0, m_guestFrameSize);
+				m_underrunCount.fetch_add(1);
+				o56::LogBacklog((uint32)backlogDepth, m_underrunCount.load());
+				FillBlackFrame(decodedSlice.result.imageOutput);
 				std::unique_lock _l(m_decodeQueueMtx);
 				decodedSlice.result.isDecoded = true;
 				decodedSlice.result.hasFrame = false;
@@ -604,6 +672,8 @@ namespace H264
 		uint32 m_guestFrameStride = 0;
 		size_t m_guestFrameSize = 0;
 		std::vector<uint8> m_csd;
+		std::atomic<uint32> m_underrunCount{0};
+		std::atomic<uint32> m_dropCount{0};
 		std::thread m_decoderThread;
 		std::atomic_bool m_threadShouldExit{false};
 	};
