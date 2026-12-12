@@ -1,6 +1,9 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/HW/MMU/MMU.h" // OE349p10d: read guest trampoline words
 #include <chrono> // OE349p6 delivery pacing
+#if defined(__ANDROID__)
+#include <sys/system_properties.h> // OE349p12: vpacing mode property
+#endif
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "Cafe/OS/libs/h264_avc/parser/H264Parser.h"
 #include "Cafe/OS/libs/h264_avc/H264DecInternal.h"
@@ -76,6 +79,7 @@ namespace H264
 			uint32 numFramesInFlight{0};
 			bool isFirstBegin{true};
 			bool isTryingToRecover{false};
+			std::chrono::steady_clock::time_point nextDeliveryTime{}; // OE349p6: wall-clock pacing schedule (mode 0)
 			uint32 lastDeliveryFlipCount = 0; // OE349p11: flip count at the last successful pop
 			uint32 flipPulldownDebt = 0; // OE349p11: 2:2:2:3 pulldown accumulator (2001 flips / 1000 frames)
 		}decoderState;
@@ -809,35 +813,60 @@ namespace o35 {
 			sint32 waitCount = 0;
 			while(true)
 			{
+				// OE349p12: selectable movie frame pacing, mode via system property
+				// debug.andwellu.vpacing (read per pop, cheap):
+				//   0 = wall-clock 33ms slots (OE349p6, DEFAULT — known good overall,
+				//       residual opening judder from flip-phase rotation)
+				//   1 = flip-locked 2:2:2:3 pulldown (OE349p11 — perfect cadence theory,
+				//       but real-device A/B showed whole-movie judder, likely because
+				//       the rigid quota defeats the game's own catch-up pacing)
+				//   2 = no pacing at all (diagnostic)
+				int vpacingMode = 0;
+#if defined(__ANDROID__)
+				{
+					char pv[16]{};
+					if (__system_property_get("debug.andwellu.vpacing", pv) > 0)
+						vpacingMode = atoi(pv);
+				}
+#endif
+				if (vpacingMode == 0)
+				{
+					// OE349p6: wall-clock pacing. The game presents every delivered
+					// frame immediately; 33ms slots spread delivery evenly.
+					using clock = std::chrono::steady_clock;
+					auto& nextT = ctx->decoderState.nextDeliveryTime;
+					const auto frameTime = std::chrono::milliseconds(33);
+					auto now = clock::now();
+					if (nextT.time_since_epoch().count() != 0)
+					{
+						if (now >= nextT + frameTime)
+							nextT = now; // fell behind (pause/stall): restart pacing
+						else if (now < nextT)
+						{
+							while (clock::now() < nextT)
+								coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 300); // ~3.3ms
+						}
+					}
+				}
 				if(session->GetFrameOutputIfReady(decodeResult))
 				{
-					// OE349p11: flip-locked pulldown pacing. The movie is 29.97fps on
-					// a 60Hz display and the game polls (10ms sleep loop) then presents
-					// every frame immediately, so the visible cadence equals our pop
-					// cadence. Wall-clock slots (OE349p6) beat against the flip cycle
-					// (phase rotates with a ~16s period), giving an irregular 2/3-flip
-					// presentation — the low-motion CG opening makes that judder very
-					// visible. Instead, hold the decoded frame until the game has
-					// flipped through an exact pulldown quota: 2 flips per frame with
-					// an extra flip every ~500 frames (2001 flips / 1000 frames =
-					// exactly 29.97fps in 60Hz flip units, drift-free). Popping always
-					// right after a fresh flip keeps every frame at whole flips.
-					// Bounded: if flips stall (no vsync), deliver anyway after ~150ms.
+					if (vpacingMode == 1)
 					{
+						// OE349p11: flip-locked pulldown, applied at pop time. Hold the
+						// decoded frame until the game has flipped through an exact
+						// pulldown quota (2001 flips / 1000 frames = exactly 29.97fps in
+						// 60Hz flip units, drift-free), popping right after a fresh flip.
+						// Bounded by a 150ms stall fallback if flips stop advancing.
 						using clock = std::chrono::steady_clock;
 						uint32& lastFlip = ctx->decoderState.lastDeliveryFlipCount;
 						uint32& debt = ctx->decoderState.flipPulldownDebt;
-						uint32 flipsNow = H264::g_movieFlipCount.load(std::memory_order_relaxed);
-						if (lastFlip != 0)
-						{
-							debt += 2001;
-							uint32 need = debt / 1000;
-							debt %= 1000;
-							uint32 target = lastFlip + need;
-							const auto deadline = clock::now() + std::chrono::milliseconds(150);
-							while (H264::g_movieFlipCount.load(std::memory_order_relaxed) < target && clock::now() < deadline)
-								coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 300); // ~3.3ms
-						}
+						debt += 2001;
+						uint32 need = debt / 1000;
+						debt %= 1000;
+						uint32 target = lastFlip + need;
+						const auto deadline = clock::now() + std::chrono::milliseconds(150);
+						while (lastFlip != 0 && H264::g_movieFlipCount.load(std::memory_order_relaxed) < target && clock::now() < deadline)
+							coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 300); // ~3.3ms
 						lastFlip = H264::g_movieFlipCount.load(std::memory_order_relaxed);
 					}
 					// NOTE: the callback must fire for every Execute in non-buffered
@@ -847,6 +876,17 @@ namespace o35 {
 					H264DoFrameOutputCallback(ctx, decodeResult);
 					// OE349p9b: decoded frame output buffer ptr (low16) for compositor correlation (tag25)
 					FPSTrace_VideoEvent(25, (uint32)(((uintptr_t)decodeResult.imageOutput) & 0xFFFF), 0, 0);
+					if (vpacingMode == 0)
+					{
+						// mode 0 bookkeeping: advance the schedule by one slot
+						using clock = std::chrono::steady_clock;
+						auto& nextT = ctx->decoderState.nextDeliveryTime;
+						auto now = clock::now();
+						if (nextT.time_since_epoch().count() == 0 || now >= nextT)
+							nextT = now + std::chrono::milliseconds(33);
+						else
+							nextT += std::chrono::milliseconds(33);
+					}
 					break;
 				}
 				// OE349o56: bounded wait. A healthy backend answers within milliseconds; if it
