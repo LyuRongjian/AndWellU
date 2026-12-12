@@ -1,6 +1,8 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "GX2.h"
+#include <chrono> // OE349p8 flip probe
+#include "Cafe/OS/libs/h264_avc/H264DecInternal.h" // OE349p8 flip probe (g_movieExecuteUntilMs)
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Latte/Core/LattePM4.h"
@@ -82,6 +84,25 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 		g_o23_flipExec.store(_swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE));
 		if (idx < 8 || (idx % 300) == 0)
 			if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o23: SwapScanBuffers #{} core={} flipReq={} flipExec={}", idx, coreIndex, g_o23_flipReq.load(), g_o23_flipExec.load());
+	}
+
+	// OE349p8: present-cadence probe during CG movie playback. tag22 a=ms since
+	// previous flip (0 on first), b=core, c=flipExecuteCount. The H264 decode
+	// delivery is already proven frame-perfect, so any gap seen here is a
+	// present/GPU-side issue.
+	void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c); // OE349p8
+	{
+		int64_t movieUntilMs = H264::g_movieExecuteUntilMs.load(std::memory_order_relaxed);
+		int64_t nowMs = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		static thread_local int64_t s_lastMovieFlipMs = 0;
+		if (nowMs < movieUntilMs)
+		{
+			int64_t dt = s_lastMovieFlipMs ? (nowMs - s_lastMovieFlipMs) : 0;
+			s_lastMovieFlipMs = nowMs;
+			FPSTrace_VideoEvent(22, (uint32)dt, coreIndex, _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE));
+		}
+		else
+			s_lastMovieFlipMs = 0;
 	}
 
 	gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_REQUEST_SWAP_BUFFERS, 1));

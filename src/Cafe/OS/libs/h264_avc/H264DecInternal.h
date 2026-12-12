@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include "util/helpers/Semaphore.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/OS/libs/coreinit/coreinit_SysHeap.h"
@@ -8,6 +10,11 @@
 
 namespace H264
 {
+	// OE349p8: steady_clock ms timestamp until which a movie decode session is
+	// considered active (refreshed on every H264DECExecute). Used by the GX2
+	// flip probe to gate present-cadence tracing to CG playback only.
+	extern std::atomic<int64_t> g_movieExecuteUntilMs;
+
 	class H264DecoderBackend;
 	// OE349o56: MediaCodec hardware decoder backend (implemented in the Android app layer, returns nullptr elsewhere)
 	H264DecoderBackend* CreateMCDecoderBackend();

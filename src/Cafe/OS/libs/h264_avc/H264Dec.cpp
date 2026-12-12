@@ -12,6 +12,9 @@
 // c=bitstream length), tag18 on the 200-poll timeout path (a=waitCount).
 void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c);
 
+// OE349p8: movie-activity marker for the GX2 flip probe (see H264DecInternal.h)
+std::atomic<int64_t> H264::g_movieExecuteUntilMs{ 0 };
+
 #include "h264dec.h"
 
 enum class H264DEC_STATUS : uint32
@@ -757,6 +760,8 @@ namespace o35 {
 		}
 		// feed data to backend
 		FPSTrace_VideoEvent(17, ctx->decoderState.numFramesInFlight, ctx->decoderState.isTryingToRecover ? 1 : 0, ctx->BitStream.length);
+		// OE349p8: mark movie session active for the GX2 flip probe
+		H264::g_movieExecuteUntilMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() + 3000, std::memory_order_relaxed);
 		session->QueueForDecode((uint8*)ctx->BitStream.ptr.GetPtr(), ctx->BitStream.length, ctx->BitStream.timestamp, imageOutput);
 		ctx->decoderState.numFramesInFlight++;
 		// H264DECExecute is synchronous and will return a frame after either every call (non-buffered) or after 6 calls (buffered)
