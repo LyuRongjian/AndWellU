@@ -854,6 +854,46 @@ namespace oe349o36 {
 		}
 		else if (ticks >= 200000 && ticks <= 10000000 && lr != 0)
 			FPSTrace_VideoEvent(6, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR());
+		// OE349p14: movie ctx diff probe. The 10ms poll wrapper sleeps with
+		// return LR 0x295E740 and preserves the main loop's r31 = movie context
+		// pointer. Snapshot-diff ctx[0x000..0x0D40] every 10th sleep (~100ms) so
+		// fields advancing at clock/audio rate (the A/V sync variable) stand out
+		// as consistently-changing words. tag14 a=ctx offset, b=old, c=new.
+		// NOTE: must run BEFORE the generic tag28 movie-region branch below.
+		else if (lr == 0x295E740)
+		{
+			auto ppcInst = PPCInterpreter_getCurrentInstance();
+			if (ppcInst && cemuLog_spam())
+			{
+				uint32 ctxAddr = (uint32)ppcInst->gpr[31];
+				static uint32 s_ctxBase = 0;
+				static std::vector<uint32> s_prev;
+				static uint32 s_count = 0;
+				if (s_ctxBase != ctxAddr || s_prev.empty())
+				{
+					s_ctxBase = ctxAddr;
+					s_prev.assign(848, 0);
+					s_count = 0;
+					FPSTrace_VideoEvent(14, 0xF0000001, ctxAddr, 0);
+				}
+				const uint32* mem = (const uint32*)memory_getPointerFromVirtualOffset(ctxAddr);
+				if ((s_count++ % 10) == 0)
+				{
+					for (uint32 i = 0; i < 848; i++)
+					{
+						if (mem[i] != s_prev[i])
+						{
+							FPSTrace_VideoEvent(14, i * 4, s_prev[i], mem[i]);
+							s_prev[i] = mem[i];
+						}
+					}
+				}
+				// OE349p15: log the movie playback clock (ctx+0x2EC, ~1/1024s units,
+				// discovered by the diff above) at EVERY 10ms poll — measures whether
+				// the game's media time advances smoothly or in audio-burst jumps.
+				FPSTrace_VideoEvent(15, 0x2EC, _swapEndianU32(mem[0x2EC / 4]), s_count);
+			}
+		}
 		// OE349p10b: movie player thread wait probe - LR inside the MH3G movie
 		// player module (0x2950000-0x2960000, where the gfc loader/poll loop and
 		// the frame callback 0x295C260 live). Logs every sleep from that code so

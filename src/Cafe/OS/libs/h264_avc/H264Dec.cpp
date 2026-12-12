@@ -821,6 +821,9 @@ namespace o35 {
 				//       but real-device A/B showed whole-movie judder, likely because
 				//       the rigid quota defeats the game's own catch-up pacing)
 				//   2 = no pacing at all (diagnostic)
+				//   3 = wall-clock 33ms slots + pop aligned to a fresh flip boundary
+				//       (no rigid quota, catch-up preserved; removes mid-flip pops
+				//       that land one flip late = opening judder)
 				int vpacingMode = 0;
 #if defined(__ANDROID__)
 				{
@@ -867,6 +870,24 @@ namespace o35 {
 						const auto deadline = clock::now() + std::chrono::milliseconds(150);
 						while (lastFlip != 0 && H264::g_movieFlipCount.load(std::memory_order_relaxed) < target && clock::now() < deadline)
 							coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 300); // ~3.3ms
+						lastFlip = H264::g_movieFlipCount.load(std::memory_order_relaxed);
+					}
+					else if (vpacingMode == 3)
+					{
+						// OE349p13: flip-boundary-aligned pop on top of the wall-clock
+						// schedule. No quota/accumulator: if we are behind schedule the
+						// frame pops as soon as a flip passes (catch-up intact); only
+						// pops that would land mid-flip wait for the next boundary.
+						// Bounded by 100ms in case flips stall.
+						using clock = std::chrono::steady_clock;
+						uint32& lastFlip = ctx->decoderState.lastDeliveryFlipCount;
+						uint32 flipsNow = H264::g_movieFlipCount.load(std::memory_order_relaxed);
+						if (lastFlip != 0 && flipsNow == lastFlip)
+						{
+							const auto deadline = clock::now() + std::chrono::milliseconds(100);
+							while (H264::g_movieFlipCount.load(std::memory_order_relaxed) == lastFlip && clock::now() < deadline)
+								coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 300); // ~3.3ms
+						}
 						lastFlip = H264::g_movieFlipCount.load(std::memory_order_relaxed);
 					}
 					// NOTE: the callback must fire for every Execute in non-buffered
