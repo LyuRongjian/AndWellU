@@ -162,6 +162,7 @@ namespace H264
 			result.result.cropRight = s_dec_op.u1_frame_cropping_rect_right_ofst;
 
 			m_displayQueue.push_back(s_dec_op.u4_ts);
+			m_frameReadyCv.notify_one(); // OE349p19: wake Execute's event-driven handoff
 
 			_l.unlock();
 			coreinit::OSSignalEvent(m_displayQueueEvt);

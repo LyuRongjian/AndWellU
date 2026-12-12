@@ -432,6 +432,7 @@ namespace H264
 					decodedSlice.result.cropLeft = m_cropLeft;
 					decodedSlice.result.cropRight = m_cropRight;
 					m_displayQueue.push_back((uint32)std::distance(m_decodedSliceArray.data(), &decodedSlice));
+					m_frameReadyCv.notify_one(); // OE349p19: wake Execute's event-driven handoff
 					_l.unlock();
 					coreinit::OSSignalEvent(m_displayQueueEvt);
 					return;
@@ -621,6 +622,7 @@ namespace H264
 				decodedSlice.result.cropLeft = m_cropLeft;
 				decodedSlice.result.cropRight = m_cropRight;
 				m_displayQueue.push_back(sliceIndex);
+				m_frameReadyCv.notify_one(); // OE349p19: wake Execute's event-driven handoff
 				_l.unlock();
 				coreinit::OSSignalEvent(m_displayQueueEvt);
 			}
@@ -648,6 +650,7 @@ namespace H264
 				decodedSlice.result.cropLeft = m_cropLeft;
 				decodedSlice.result.cropRight = m_cropRight;
 				m_displayQueue.push_back(sliceIndex);
+				m_frameReadyCv.notify_one(); // OE349p19: wake Execute's event-driven handoff
 				_l.unlock();
 				coreinit::OSSignalEvent(m_displayQueueEvt);
 			}
@@ -666,6 +669,7 @@ namespace H264
 			for (auto& slice : m_decodedSliceArray)
 				slice.isUsed = false;
 			m_displayQueue.clear();
+			m_frameReadyCv.notify_all(); // OE349p19: waiters re-check and keep waiting on the empty queue
 			m_frameBacklog.clear();
 		}
 

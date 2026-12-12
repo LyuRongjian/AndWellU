@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include "util/helpers/Semaphore.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
@@ -123,6 +124,27 @@ namespace H264
 			return true;
 		}
 
+		// OE349p19: event-driven handoff. Blocks until a completed slice is available
+		// (workers notify m_frameReadyCv right after pushing the display queue under
+		// the same mutex) or the timeout elapses. Replaces the 10ms polling loop in
+		// H264DECExecute, which quantized frame handoff to the poll grid and added
+		// ~5ms per frame on average (4.4% slowdown vs the audio clock -> the game's
+		// A/V sync loop periodically dropped frames = opening judder).
+		bool WaitForFrameOutput(DecodeResult& result, int timeoutMs)
+		{
+			std::unique_lock _l(m_decodeQueueMtx);
+			bool ok = m_frameReadyCv.wait_for(_l, std::chrono::milliseconds(timeoutMs),
+				[&]() { return !m_displayQueue.empty(); });
+			if (!ok)
+				return false;
+			uint32 sliceIndex = m_displayQueue.front();
+			DecodedSlice& ds = m_decodedSliceArray[sliceIndex];
+			std::swap(result, ds.result);
+			ds.isUsed = false;
+			m_displayQueue.erase(m_displayQueue.begin());
+			return true;
+		}
+
 		coreinit::OSEvent& GetFrameOutputEvent()
 		{
 			return *m_displayQueueEvt;
@@ -131,6 +153,8 @@ namespace H264
 		// OE349p17: pump available codec outputs into the backlog from the guest's
 		// Execute wait loop. No-op for backends that don't need it.
 		virtual void PumpOutput() {}
+
+		std::condition_variable m_frameReadyCv; // OE349p19: signaled with m_decodeQueueMtx held whenever the display queue changes
 
 		coreinit::OSEvent& GetFlushEvent()
 		{
