@@ -92,6 +92,9 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 	// present/GPU-side issue.
 	void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c); // OE349p8
 	{
+		// OE349p11: count every flip so H264 delivery can align its pops to flip
+		// boundaries (irregular 2/3-flip presentation cadence = opening judder)
+		H264::g_movieFlipCount.fetch_add(1, std::memory_order_relaxed);
 		int64_t movieUntilMs = H264::g_movieExecuteUntilMs.load(std::memory_order_relaxed);
 		int64_t nowMs = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 		static thread_local int64_t s_lastMovieFlipMs = 0;

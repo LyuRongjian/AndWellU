@@ -1,4 +1,5 @@
 #include "Cafe/OS/common/OSCommon.h"
+#include "Cafe/HW/MMU/MMU.h" // OE349p10d: read guest trampoline words
 #include <chrono> // OE349p6 delivery pacing
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "Cafe/OS/libs/h264_avc/parser/H264Parser.h"
@@ -14,6 +15,9 @@ void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c);
 
 // OE349p8: movie-activity marker for the GX2 flip probe (see H264DecInternal.h)
 std::atomic<int64_t> H264::g_movieExecuteUntilMs{ 0 };
+// OE349p11: global flip counter (incremented in GX2SwapScanBuffers) used to
+// align movie frame delivery to display flip boundaries
+std::atomic<uint32_t> H264::g_movieFlipCount{ 0 };
 
 #include "h264dec.h"
 
@@ -72,7 +76,8 @@ namespace H264
 			uint32 numFramesInFlight{0};
 			bool isFirstBegin{true};
 			bool isTryingToRecover{false};
-			std::chrono::steady_clock::time_point nextDeliveryTime{}; // OE349p6: realtime delivery pacing
+			uint32 lastDeliveryFlipCount = 0; // OE349p11: flip count at the last successful pop
+			uint32 flipPulldownDebt = 0; // OE349p11: 2:2:2:3 pulldown accumulator (2001 flips / 1000 frames)
 		}decoderState;
 	};
 
@@ -667,6 +672,20 @@ namespace o35 {
 	void H264DoFrameOutputCallback(H264Context* ctx, H264DecoderBackend::DecodeResult& decodeResult)
 	{
 	o35::LogFrameOut((uint32)decodeResult.frameWidth, (uint32)decodeResult.frameHeight, (uint32)(uintptr_t)decodeResult.imageOutput);
+		// OE349p10: poll the game's movie stream gate flags. userMemoryParam is the
+		// user param passed to the frame-output callback, which the MH3G loader
+		// loop analysis identified as the stream context (gate flag at +0x30A,
+		// decoder result at +0x35C). Correlate with recorded screen stalls.
+		{
+			uint32 up = ctx->Param.userMemoryParam.GetBEValue();
+			if (up >= 0x10000000 && up < 0x7F000000)
+			{
+				uint8 gateA = *(uint8*)(memory_getPointerFromVirtualOffset(up + 0x30A));
+				uint32 resultC = memory_readU32(up + 0x35C);
+				uint32 decInst = memory_readU32(up + 0x348);
+				FPSTrace_VideoEvent(26, gateA, resultC, decInst & 0xFFFF);
+			}
+		}
 		sint32 outputFrameCount = 1;
 
 		cemu_assert(outputFrameCount < 8);
@@ -762,6 +781,22 @@ namespace o35 {
 		FPSTrace_VideoEvent(17, ctx->decoderState.numFramesInFlight, ctx->decoderState.isTryingToRecover ? 1 : 0, ctx->BitStream.length);
 		// OE349p8: mark movie session active for the GX2 flip probe
 		H264::g_movieExecuteUntilMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() + 3000, std::memory_order_relaxed);
+		// OE349p10d: one-shot — resolve the two unresolved HLE trampolines the movie
+		// loader calls in its poll loop (0x295DD60: bl 0x2A007F8 / bl 0x2A00B64),
+		// plus the names of the HLE table around the gate-setter (idx 0x1AD).
+		static bool s_p10dDone = false;
+		if (!s_p10dDone)
+		{
+			s_p10dDone = true;
+			for (uint32 stubAddr : {0x3A007F8u, 0x3A00B64u, 0x3A05510u})
+			{
+				uint32 w = memory_readU32(stubAddr);
+				uint32 idx = w & 0x03FFFFFF;
+				cemuLog_log(LogType::Force, "OE349p10d: stub {:08x} = {:08x} idx {:x} = {}", stubAddr, w, idx, osLib_getHleName((sint32)idx));
+				for (uint32 n = idx >= 4 ? idx - 4 : 0; n <= idx + 4; n++)
+					cemuLog_log(LogType::Force, "OE349p10d: hle {:x} = {}", n, osLib_getHleName((sint32)n));
+			}
+		}
 		session->QueueForDecode((uint8*)ctx->BitStream.ptr.GetPtr(), ctx->BitStream.length, ctx->BitStream.timestamp, imageOutput);
 		ctx->decoderState.numFramesInFlight++;
 		// H264DECExecute is synchronous and will return a frame after either every call (non-buffered) or after 6 calls (buffered)
@@ -774,45 +809,44 @@ namespace o35 {
 			sint32 waitCount = 0;
 			while(true)
 			{
-				// OE349p6: pace frame delivery to the stream's realtime rate (~30fps).
-				// The game's streamer delivers over a second of content per audio-read
-				// release and presents every delivered frame immediately; without pacing
-				// a burst of frames plays at double speed and then the picture freezes
-				// until the next release (the residual periodic stutter). Delaying the
-				// pop until the next 33ms slot spreads delivery evenly while keeping
-				// the 1:1 callback contract intact.
-				{
-					using clock = std::chrono::steady_clock;
-					auto& nextT = ctx->decoderState.nextDeliveryTime;
-					const auto frameTime = std::chrono::milliseconds(33);
-					auto now = clock::now();
-					if (nextT.time_since_epoch().count() != 0)
-					{
-						if (now >= nextT + frameTime)
-							nextT = now; // fell behind (pause/stall): restart pacing instead of bursting
-						else if (now < nextT)
-						{
-							while (clock::now() < nextT)
-								coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 300); // ~3.3ms
-						}
-					}
-				}
 				if(session->GetFrameOutputIfReady(decodeResult))
 				{
+					// OE349p11: flip-locked pulldown pacing. The movie is 29.97fps on
+					// a 60Hz display and the game polls (10ms sleep loop) then presents
+					// every frame immediately, so the visible cadence equals our pop
+					// cadence. Wall-clock slots (OE349p6) beat against the flip cycle
+					// (phase rotates with a ~16s period), giving an irregular 2/3-flip
+					// presentation — the low-motion CG opening makes that judder very
+					// visible. Instead, hold the decoded frame until the game has
+					// flipped through an exact pulldown quota: 2 flips per frame with
+					// an extra flip every ~500 frames (2001 flips / 1000 frames =
+					// exactly 29.97fps in 60Hz flip units, drift-free). Popping always
+					// right after a fresh flip keeps every frame at whole flips.
+					// Bounded: if flips stall (no vsync), deliver anyway after ~150ms.
+					{
+						using clock = std::chrono::steady_clock;
+						uint32& lastFlip = ctx->decoderState.lastDeliveryFlipCount;
+						uint32& debt = ctx->decoderState.flipPulldownDebt;
+						uint32 flipsNow = H264::g_movieFlipCount.load(std::memory_order_relaxed);
+						if (lastFlip != 0)
+						{
+							debt += 2001;
+							uint32 need = debt / 1000;
+							debt %= 1000;
+							uint32 target = lastFlip + need;
+							const auto deadline = clock::now() + std::chrono::milliseconds(150);
+							while (H264::g_movieFlipCount.load(std::memory_order_relaxed) < target && clock::now() < deadline)
+								coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 300); // ~3.3ms
+						}
+						lastFlip = H264::g_movieFlipCount.load(std::memory_order_relaxed);
+					}
 					// NOTE: the callback must fire for every Execute in non-buffered
 					// mode — the game's video player advances on callback count, so
 					// skipping it stalls playback. Slices completed without a frame
 					// carry a cleared (black) buffer instead of garbage.
 					H264DoFrameOutputCallback(ctx, decodeResult);
-					{
-						using clock = std::chrono::steady_clock;
-						auto& nextT = ctx->decoderState.nextDeliveryTime;
-						auto now = clock::now();
-						if (nextT.time_since_epoch().count() == 0 || now >= nextT)
-							nextT = now + std::chrono::milliseconds(33);
-						else
-							nextT += std::chrono::milliseconds(33);
-					}
+					// OE349p9b: decoded frame output buffer ptr (low16) for compositor correlation (tag25)
+					FPSTrace_VideoEvent(25, (uint32)(((uintptr_t)decodeResult.imageOutput) & 0xFFFF), 0, 0);
 					break;
 				}
 				// OE349o56: bounded wait. A healthy backend answers within milliseconds; if it

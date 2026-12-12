@@ -1,6 +1,10 @@
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteDraw.h"
 #include "Cafe/OS/common/OSCommon.h"
+#include <chrono>
+#include "Cafe/OS/libs/h264_avc/H264DecInternal.h" // OE349p9 CG stall probe
+void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c); // OE349p9
+
 #include "Cafe/HW/Latte/Core/LattePM4.h"
 #include "Cafe/OS/libs/coreinit/coreinit.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
@@ -299,7 +303,22 @@ namespace GX2
 
 	void GX2Flush()
 	{
+		// OE349p9: CG-side stall probe (tag23 funcId 4)
+		int64_t _p8t0 = 0, _p8prev = 0;
+		bool _p8movie = false;
+		{
+			int64_t nowMs = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+			_p8movie = nowMs < H264::g_movieExecuteUntilMs.load(std::memory_order_relaxed);
+			if (_p8movie)
+			{
+				_p8t0 = nowMs;
+				static thread_local int64_t s_lastCallMs = 0;
+				_p8prev = s_lastCallMs ? (nowMs - s_lastCallMs) : 0;
+				s_lastCallMs = nowMs;
+			}
+		}
 		GX2Command_Flush(256, true);
+		if (_p8movie) FPSTrace_VideoEvent(23, 4, (uint32)((int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - _p8t0), (uint32)_p8prev);
 	}
 
 	uint64 GX2GetLastSubmittedTimeStamp()

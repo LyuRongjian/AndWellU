@@ -1,4 +1,8 @@
 #include "Cafe/OS/common/OSCommon.h"
+#include <chrono>
+#include "Cafe/OS/libs/h264_avc/H264DecInternal.h" // OE349p9 CG stall probe
+void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c); // OE349p9
+
 #include "Cafe/HW/Latte/Core/LattePM4.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteAsyncCommands.h"
@@ -335,6 +339,21 @@ void gx2Surface_GX2CopySurface(GX2Surface* srcSurface, uint32 srcMip, uint32 src
 
 void gx2Export_GX2CopySurface(PPCInterpreter_t* hCPU)
 {
+	// OE349p9: CG-side stall probe (tag23 funcId 3)
+	void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c);
+	int64_t _p8t0 = 0, _p8prev = 0;
+	bool _p8movie = false;
+	{
+		int64_t nowMs = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		_p8movie = nowMs < H264::g_movieExecuteUntilMs.load(std::memory_order_relaxed);
+		if (_p8movie)
+		{
+			_p8t0 = nowMs;
+			static thread_local int64_t s_lastCallMs = 0;
+			_p8prev = s_lastCallMs ? (nowMs - s_lastCallMs) : 0;
+			s_lastCallMs = nowMs;
+		}
+	}
 	GX2Surface* srcSurface = (GX2Surface*)memory_getPointerFromVirtualOffset(hCPU->gpr[3]);
 	uint32 srcMip = hCPU->gpr[4];
 	uint32 srcSlice = hCPU->gpr[5];
@@ -348,6 +367,12 @@ void gx2Export_GX2CopySurface(PPCInterpreter_t* hCPU)
 			if (cemuLog_spam()) cemuLog_log(LogType::Force, "GX2CopySurfaceCall#{} src={:08x} {}x{} -> dst={:08x} {}x{}", callIndex, (uint32)srcSurface->imagePtr, (uint32)srcSurface->width, (uint32)srcSurface->height, (uint32)dstSurface->imagePtr, (uint32)dstSurface->width, (uint32)dstSurface->height);
 	}
 	gx2Surface_GX2CopySurface(srcSurface, srcMip, srcSlice, dstSurface, dstMip, dstSlice);
+	if (_p8movie)
+	{
+		// OE349p9b: frame-repeat detector - src/dst surface image pointers per copy
+		FPSTrace_VideoEvent(24, (uint32)srcSurface->imagePtr & 0xFFFF, (uint32)dstSurface->imagePtr & 0xFFFF, (uint32)((uint32)srcSurface->width & 0xFFFF));
+		FPSTrace_VideoEvent(23, 3, (uint32)((int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - _p8t0), (uint32)_p8prev);
+	}
 	osLib_returnFromFunction(hCPU, 0);
 }
 

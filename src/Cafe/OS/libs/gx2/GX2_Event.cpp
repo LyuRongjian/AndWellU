@@ -1,4 +1,8 @@
 #include "Cafe/OS/common/OSCommon.h"
+#include <chrono>
+#include "Cafe/OS/libs/h264_avc/H264DecInternal.h" // OE349p9 CG stall probe
+void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c); // OE349p9
+
 #include "GX2_Command.h"
 #include "GX2_Event.h"
 #include "Cafe/HW/Latte/Core/LattePM4.h"
@@ -208,8 +212,25 @@ namespace GX2
 
 	void GX2WaitForFlip()
 	{
+		// OE349p9: CG-side stall probe (tag23 a=funcId, b=durationMs, c=msSincePrevCall)
+		int64_t _p8t0 = 0, _p8prev = 0;
+		bool _p8movie = false;
+		{
+			int64_t nowMs = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+			_p8movie = nowMs < H264::g_movieExecuteUntilMs.load(std::memory_order_relaxed);
+			if (_p8movie)
+			{
+				_p8t0 = nowMs;
+				static thread_local int64_t s_lastCallMs = 0;
+				_p8prev = s_lastCallMs ? (nowMs - s_lastCallMs) : 0;
+				s_lastCallMs = nowMs;
+			}
+		}
 		if ((sint32)(_swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) == _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE)))
+		{
+			if (_p8movie) FPSTrace_VideoEvent(23, 2, (uint32)((int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - _p8t0), (uint32)_p8prev);
 			return; // dont wait if no flip is requested
+		}
 		static std::atomic<uint32> s_flipWaitLog{0};
 		uint32 idx = s_flipWaitLog.fetch_add(1);
 		if (idx < 20 || (idx % 500) == 0)
@@ -217,12 +238,27 @@ namespace GX2
 		__OSLockScheduler();
 		g_flipThreadQueue.GetPtr()->queueAndWait(coreinit::OSGetCurrentThread());
 		__OSUnlockScheduler();
+		if (_p8movie) FPSTrace_VideoEvent(23, 2, (uint32)((int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - _p8t0), (uint32)_p8prev);
 		if (idx < 20 || (idx % 500) == 0)
 			cemuLog_log(LogType::Force, "GX2WaitForFlip: woke #{}", idx);
 	}
 
 	bool GX2DrawDone()
 	{
+		// OE349p9: CG-side stall probe (tag23 funcId 1)
+		int64_t _p8t0 = 0, _p8prev = 0;
+		bool _p8movie = false;
+		{
+			int64_t nowMs = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+			_p8movie = nowMs < H264::g_movieExecuteUntilMs.load(std::memory_order_relaxed);
+			if (_p8movie)
+			{
+				_p8t0 = nowMs;
+				static thread_local int64_t s_lastCallMs = 0;
+				_p8prev = s_lastCallMs ? (nowMs - s_lastCallMs) : 0;
+				s_lastCallMs = nowMs;
+			}
+		}
 		static std::atomic<uint32> s_drawDoneLog{0};
 		uint32 ddIdx = s_drawDoneLog.fetch_add(1);
 		bool ddLog = ddIdx < 20 || (ddIdx % 100) == 0;
@@ -246,6 +282,7 @@ namespace GX2
 		if (ddLog)
 			if (cemuLog_spam()) cemuLog_log(LogType::Force, "GX2DrawDone: waiting ts={} #{}", ts, ddIdx);
 		bool result = GX2WaitTimeStamp(ts);
+		if (_p8movie) FPSTrace_VideoEvent(23, 1, (uint32)((int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - _p8t0), (uint32)_p8prev);
 		if (ddLog)
 			if (cemuLog_spam()) cemuLog_log(LogType::Force, "GX2DrawDone: done result={} #{}", result, ddIdx);
 		return result;

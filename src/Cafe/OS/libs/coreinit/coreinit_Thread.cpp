@@ -854,6 +854,12 @@ namespace oe349o36 {
 		}
 		else if (ticks >= 200000 && ticks <= 10000000 && lr != 0)
 			FPSTrace_VideoEvent(6, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR());
+		// OE349p10b: movie player thread wait probe - LR inside the MH3G movie
+		// player module (0x2950000-0x2960000, where the gfc loader/poll loop and
+		// the frame callback 0x295C260 live). Logs every sleep from that code so
+		// the stall windows show exactly which wait the player thread sits in.
+		else if (lr >= 0x2950000 && lr < 0x2960000 && lr != 0)
+			FPSTrace_VideoEvent(28, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR());
 		else if (ticks == 62156 && lr == 43378924)
 		{
 			auto ppcInst = PPCInterpreter_getCurrentInstance();

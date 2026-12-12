@@ -14,6 +14,9 @@ namespace H264
 	// considered active (refreshed on every H264DECExecute). Used by the GX2
 	// flip probe to gate present-cadence tracing to CG playback only.
 	extern std::atomic<int64_t> g_movieExecuteUntilMs;
+	// OE349p11: global flip counter (incremented in GX2SwapScanBuffers) used to
+	// align movie frame delivery to display flip boundaries
+	extern std::atomic<uint32_t> g_movieFlipCount;
 
 	class H264DecoderBackend;
 	// OE349o56: MediaCodec hardware decoder backend (implemented in the Android app layer, returns nullptr elsewhere)
