@@ -18,6 +18,8 @@
 #include "Cafe/CafeSystem.h" // OE349o6
 #include "util/crypto/crc32.h" // OE349o6
 #include <cstdio> // OE349o6
+#include <chrono> // OE349p16
+#include <atomic> // OE349p16
 #include "config/ActiveSettings.h"
 
 #include "util/helpers/Semaphore.h"
@@ -1555,6 +1557,37 @@ namespace oe349o36 {
 		thread->context.srr0 = hCPU->instructionPointer;
 	}
 
+	// OE349p16: A/B gate + hold-time probe for the OE349j driver atomic timeslice.
+	// Hypothesis: OE349j (commit 1bb55f95, inside the OE345-OE349 window) hands every
+	// thread with basePriority < 32 a near-infinite timeslice; while such a thread holds
+	// the core the quantum scheduler cannot schedule ANY newly-ready thread, including the
+	// MH3G movie polling thread -> periodic frame delivery displacement (CG opening judder).
+	// debug.andwellu.atomicdrv: unset or "1" -> OE349j behavior; "0" -> pre-OE349j quantum scheduling.
+	static std::atomic<int> s_atomicDrvMode{ -1 };
+	static bool AtomicDrvEnabled()
+	{
+		int cached = s_atomicDrvMode.load(std::memory_order_relaxed);
+		if (cached < 0)
+		{
+			cached = 1;
+#if defined(__ANDROID__)
+			char propVal[92];
+			if (__system_property_get("debug.andwellu.atomicdrv", propVal) > 0 && propVal[0] == '0')
+				cached = 0;
+#endif
+			s_atomicDrvMode.store(cached, std::memory_order_relaxed);
+			cemuLog_log(LogType::Force, "OE349p16: atomicdrv mode={} (restart app after setprop)", cached);
+		}
+		return cached != 0;
+	}
+	// per-core grant bookkeeping: wall-clock tick of the most recent atomic grant + granted thread
+	static std::atomic<uint64> s_atomicGrantTickUs[PPC_CORE_COUNT]{};
+	static OSThread_t* s_atomicGrantThread[PPC_CORE_COUNT]{};
+	static uint64 OeP16NowUs()
+	{
+		return (uint64)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
 	void __OSStoreThread(OSThread_t* thread, PPCInterpreter_t* hCPU)
 	{
 		if (thread->state == OSThread_t::THREAD_STATE::STATE_RUNNING)
@@ -1581,6 +1614,26 @@ namespace oe349o36 {
 		else
 			executedCycles -= hCPU->skippedCycles;
 		thread->totalCycles += (uint64)executedCycles;
+		// OE349p16: measure how long a driver-atomic timeslice actually held the core
+		{
+			uint32 coreIdxStore = OSGetCoreId();
+			if (s_atomicGrantThread[coreIdxStore] == thread && s_atomicGrantTickUs[coreIdxStore].load(std::memory_order_relaxed) != 0)
+			{
+				uint64 holdUs = OeP16NowUs() - s_atomicGrantTickUs[coreIdxStore].load(std::memory_order_relaxed);
+				s_atomicGrantTickUs[coreIdxStore].store(0, std::memory_order_relaxed);
+				s_atomicGrantThread[coreIdxStore] = nullptr;
+				static std::atomic<uint32> s_p16HoldCount{ 0 };
+				uint32 hc = s_p16HoldCount.fetch_add(1);
+				if (holdUs > 4000)
+				{
+					const char* tname = thread->threadName ? thread->threadName.GetPtr() : "(null)";
+					cemuLog_log(LogType::Force, "OE349p16: atomic hold name={} core={} pri={} holdUs={} idx={}",
+						tname ? tname : "(null)", coreIdxStore, (int)thread->basePriority, holdUs, hc);
+				}
+				if ((hc % 2000) == 0)
+					cemuLog_log(LogType::Force, "OE349p16: atomic grant stats grants={} lastHoldUs={}", hc + 1, holdUs);
+			}
+		}
 		// store context and set current thread to null
 		__OSThreadStoreContext(hCPU, thread);
 		OSSetCurrentThread(OSGetCoreId(), nullptr);
@@ -1613,6 +1666,7 @@ namespace oe349o36 {
 
 	uint32 s_lehmer_lcg[PPC_CORE_COUNT] = { 0 };
 
+
 	void __OSThreadStartTimeslice(OSThread_t* thread, PPCInterpreter_t* hCPU)
 	{
 		uint32 coreIndex = PPCInterpreter_getCoreIndex(hCPU);
@@ -1625,8 +1679,14 @@ namespace oe349o36 {
 		// the driver frame callback being atomic (Bayonetta 2 AK::EventManager read of a half-
 		// written table crashed with a NULL deref). The driver thread yields by itself once its
 		// frame is done (it waits on the next frame message), so this cannot starve other threads.
-		if ((sint32)thread->basePriority < 32)
+		if (AtomicDrvEnabled() && (sint32)thread->basePriority < 32)
+		{
+			// OE349j: near-infinite timeslice for driver-priority threads
 			hCPU->remainingCycles += 0x40000000;
+			// OE349p16: remember grant so __OSStoreThread can measure the real hold time
+			s_atomicGrantTickUs[coreIndex].store(OeP16NowUs(), std::memory_order_relaxed);
+			s_atomicGrantThread[coreIndex] = thread;
+		}
 		// we add a slight randomized variance to the thread quantum to avoid getting stuck in repeated code sequences where one or multiple threads always unload inside a lock
 		// this was seen in Mario Party 10 during early boot where several OSLockMutex operations would align in such a way that one thread would never successfully acquire the lock
 		if (s_lehmer_lcg[coreIndex] == 0)
