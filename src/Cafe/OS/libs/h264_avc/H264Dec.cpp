@@ -921,6 +921,11 @@ namespace o35 {
 					return 0x400;
 				}
 				coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 100); // 10ms
+				// OE349p17: pump codec outputs while waiting. MediaCodec output readiness
+				// fluctuates (0-70ms); draining only in the slice worker left frames
+				// unreleased until the next slice, so the pacing metronome frequently
+				// popped from an empty backlog (33/40ms cadence wobble -> visible judder)
+				session->PumpOutput();
 			}
 		}
 		_ReleaseDecoderSession(session);

@@ -85,6 +85,16 @@ namespace H264
 
 		void SetSessionHandle(uint32 handle) override { m_sessionHandle = handle; }
 
+		// OE349p17: let the guest's Execute wait loop pump codec outputs between slices.
+		// MediaCodec output readiness fluctuates (0-70ms pipeline latency); draining only
+		// inside the worker (slice-driven) left finished frames unreleased until the next
+		// slice arrived, starving the delivery metronome. The mutex makes codec access
+		// safe from both the decoder thread and guest threads.
+		void PumpOutput() override
+		{
+			DrainAvailableOutputs();
+		}
+
 		bool IsFailed() const { return m_initFailed; }
 
 		void Init(bool isBufferedMode)
@@ -95,6 +105,7 @@ namespace H264
 	  private:
 		void DestroyCodec()
 		{
+			std::lock_guard _codecLock(m_codecMtx); // OE349p17
 			if (m_codec)
 			{
 				AMediaCodec_stop(m_codec);
@@ -242,6 +253,7 @@ namespace H264
 
 		bool TryCreateCodec()
 		{
+			std::lock_guard _codecLock(m_codecMtx); // OE349p18b: guest PumpOutput may drain concurrently; never expose a half-configured codec
 			if (m_codec)
 				return true;
 			if (m_sps.empty() || m_pps.empty())
@@ -260,41 +272,42 @@ namespace H264
 			m_csd.insert(m_csd.end(), {0, 0, 0, 1});
 			m_csd.insert(m_csd.end(), m_pps.begin(), m_pps.end());
 
-			m_format = AMediaFormat_new();
-			AMediaFormat_setString(m_format, AMEDIAFORMAT_KEY_MIME, "video/avc");
-			AMediaFormat_setInt32(m_format, AMEDIAFORMAT_KEY_WIDTH, (int32_t)spsWidth);
-			AMediaFormat_setInt32(m_format, AMEDIAFORMAT_KEY_HEIGHT, (int32_t)spsHeight);
-			AMediaFormat_setInt32(m_format, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 256 * 1024);
-			AMediaFormat_setBuffer(m_format, "csd-0", m_csd.data(), (size_t)m_csd.size());
+			AMediaFormat* format = AMediaFormat_new();
+			AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, "video/avc");
+			AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, (int32_t)spsWidth);
+			AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, (int32_t)spsHeight);
+			AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 256 * 1024);
+			AMediaFormat_setBuffer(format, "csd-0", m_csd.data(), (size_t)m_csd.size());
 
-			m_codec = AMediaCodec_createDecoderByType("video/avc");
-			if (!m_codec)
+			// OE349p18b: build entirely on a local handle. m_codec stays nullptr until the
+			// codec is started, so concurrent PumpOutput from the guest Execute wait loop
+			// (which runs during the boot self-test before any slice exists) can never
+			// touch a codec that is still configuring (SIGSEGV inside libmediandk).
+			AMediaCodec* codec = AMediaCodec_createDecoderByType("video/avc");
+			if (!codec)
 			{
 				cemuLog_log(LogType::Force, "H264MC: AMediaCodec_createDecoderByType failed");
-				AMediaFormat_delete(m_format);
-				m_format = nullptr;
+				AMediaFormat_delete(format);
 				return false;
 			}
-			media_status_t st = AMediaCodec_configure(m_codec, m_format, nullptr, nullptr, 0);
+			media_status_t st = AMediaCodec_configure(codec, format, nullptr, nullptr, 0);
 			if (st != AMEDIA_OK)
 			{
 				cemuLog_log(LogType::Force, "H264MC: configure failed ({})", (int)st);
-				AMediaCodec_delete(m_codec);
-				m_codec = nullptr;
-				AMediaFormat_delete(m_format);
-				m_format = nullptr;
+				AMediaCodec_delete(codec);
+				AMediaFormat_delete(format);
 				return false;
 			}
-			st = AMediaCodec_start(m_codec);
+			st = AMediaCodec_start(codec);
 			if (st != AMEDIA_OK)
 			{
 				cemuLog_log(LogType::Force, "H264MC: start failed ({})", (int)st);
-				AMediaCodec_delete(m_codec);
-				m_codec = nullptr;
-				AMediaFormat_delete(m_format);
-				m_format = nullptr;
+				AMediaCodec_delete(codec);
+				AMediaFormat_delete(format);
 				return false;
 			}
+			m_format = format;
+			m_codec = codec;
 			cemuLog_log(LogType::Force, "H264MC: MediaCodec session started ({}x{}, buffered={})", spsWidth, spsHeight, m_isBufferedMode);
 			return true;
 		}
@@ -425,6 +438,17 @@ namespace H264
 				}
 			}
 			auto sliceIndex = std::distance(m_decodedSliceArray.data(), &decodedSlice);
+			// OE349p17: recycle any outputs produced by earlier slices BEFORE feeding the
+			// next access unit. MediaCodec only returns input buffers when the consumer
+			// releases outputs, so feeding with a full input pool blocks in
+			// dequeueInputBuffer while finished frames sit unreleased -- the source of the
+			// burst/drought output cadence (70-80ms droughts followed by 0ms double-push).
+			DrainAvailableOutputs();
+			if (m_errorCount.load() >= 30)
+			{
+				fallbackToSoftware(decodedSlice);
+				return;
+			}
 			// feed the access unit (fragmented across input buffers if needed)
 			if (!FeedCodec(data, len, (int64_t)sliceIndex))
 			{
@@ -438,6 +462,36 @@ namespace H264
 			// internal backlog (freeing the MediaCodec output buffer immediately to avoid
 			// stalling the codec) and deliver the oldest backlog frame to each incoming
 			// slice. See file header for the delivery contract.
+			DrainAvailableOutputs();
+			if (m_errorCount.load() >= 30)
+			{
+				fallbackToSoftware(decodedSlice);
+				return;
+			}
+			// deliver the oldest backlog frame to this slice, or complete it without
+			// a frame (pipeline warm-up). The guest still receives a success code in
+			// both cases (the callback shows the previous image buffer when empty),
+			// so it never enters its decoder recovery path; frames catch up on
+			// subsequent Execute calls.
+			DeliverResult(decodedSlice, (uint32)sliceIndex);
+		}
+
+		// OE349p17: recycle available codec output buffers into the backlog without
+		// touching slice completion. MediaCodec input buffers are only returned when
+		// the consumer releases outputs, so a full input pool (dequeueInput
+		// TRY_AGAIN_LATER) must be resolved by draining outputs, not by blocking on
+		// the input pool. Also callable from FeedCodec's backpressure path (caller
+		// holds m_codecMtx) and from PumpOutput (guest thread, takes the lock).
+		void DrainAvailableOutputs()
+		{
+			std::lock_guard _codecLock(m_codecMtx);
+			DrainOutputsLocked();
+		}
+
+		void DrainOutputsLocked()
+		{
+			if (!m_codec) // OE349p18b: PumpOutput can run before the worker created the codec (boot self-test)
+				return;
 			while (true)
 			{
 				AMediaCodecBufferInfo info{};
@@ -450,11 +504,6 @@ namespace H264
 					{
 						m_errorCount.fetch_add(1);
 						cemuLog_log(LogType::Force, "H264MC: output format unusable ({} total)", m_errorCount.load());
-						if (m_errorCount.load() >= 30)
-						{
-							fallbackToSoftware(decodedSlice);
-							return;
-						}
 					}
 					continue;
 				}
@@ -462,11 +511,6 @@ namespace H264
 				{
 					m_errorCount.fetch_add(1);
 					cemuLog_log(LogType::Force, "H264MC: dequeue error ({}) idx={}", m_errorCount.load(), (int)outIdx);
-					if (m_errorCount.load() >= 30)
-					{
-						fallbackToSoftware(decodedSlice);
-						return;
-					}
 					continue;
 				}
 				m_errorCount.store(0);
@@ -503,25 +547,22 @@ namespace H264
 					}
 				}
 			}
-			// deliver the oldest backlog frame to this slice, or complete it without
-			// a frame (pipeline warm-up). The guest still receives a success code in
-			// both cases (the callback shows the previous image buffer when empty),
-			// so it never enters its decoder recovery path; frames catch up on
-			// subsequent Execute calls.
-			DeliverResult(decodedSlice, (uint32)sliceIndex);
 		}
 
 		bool FeedCodec(const uint8* data, uint32 len, int64_t pts)
 		{
+			std::lock_guard _codecLock(m_codecMtx); // OE349p17: codec access is now shared with PumpOutput
 			uint32 offset = 0;
 			int retries = 0;
 			while (offset < len)
 			{
-				ssize_t inIdx = AMediaCodec_dequeueInputBuffer(m_codec, 10000 /*us*/);
+				ssize_t inIdx = AMediaCodec_dequeueInputBuffer(m_codec, 2000 /*us*/);
 				if (inIdx == AMEDIACODEC_INFO_TRY_AGAIN_LATER)
 				{
-					// input backpressured (output buffers not yet recycled); retry with a
-					// bounded budget instead of spinning forever and freezing the caller
+					// OE349p17: input backpressure means output buffers were not recycled;
+					// drain outputs to free the codec pipeline instead of burning the
+					// full 10ms dequeueInput wait per retry
+					DrainOutputsLocked();
 					if (++retries > 100)
 						return false;
 					continue;
@@ -614,9 +655,12 @@ namespace H264
 
 		void FlushMC()
 		{
-			if (m_codec)
 			{
-				AMediaCodec_flush(m_codec);
+				std::lock_guard _codecLock(m_codecMtx); // OE349p18b: PumpOutput may drain concurrently
+				if (m_codec)
+				{
+					AMediaCodec_flush(m_codec);
+				}
 			}
 			std::unique_lock _l(m_decodeQueueMtx);
 			for (auto& slice : m_decodedSliceArray)
@@ -652,6 +696,7 @@ namespace H264
 		}
 
 		AMediaCodec* m_codec = nullptr;
+		std::mutex m_codecMtx; // OE349p17: guards m_codec against decoder thread + guest PumpOutput
 		AMediaFormat* m_format = nullptr;
 		// codec output geometry (from the output format; NV12 unless the vendor codec is planar)
 		uint32 m_outStride = 0;

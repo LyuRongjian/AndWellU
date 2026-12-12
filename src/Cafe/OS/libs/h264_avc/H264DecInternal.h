@@ -128,6 +128,10 @@ namespace H264
 			return *m_displayQueueEvt;
 		}
 
+		// OE349p17: pump available codec outputs into the backlog from the guest's
+		// Execute wait loop. No-op for backends that don't need it.
+		virtual void PumpOutput() {}
+
 		coreinit::OSEvent& GetFlushEvent()
 		{
 			return *m_flushEvt;
