@@ -18,6 +18,7 @@
 #include "Cafe/CafeSystem.h" // OE349o6
 #include "util/crypto/crc32.h" // OE349o6
 #include <cstdio> // OE349o6
+#include "config/ActiveSettings.h"
 
 #include "util/helpers/Semaphore.h"
 #include "util/helpers/ConcurrentQueue.h"
@@ -850,35 +851,6 @@ namespace oe349o36 {
 			if (ppcInst)
 				FPSTrace_VideoEvent(10, (uint32)ppcInst->gpr[3], (uint32)ppcInst->gpr[4], (uint32)ppcInst->gpr[5]);
 			FPSTrace_VideoEvent(6, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR());
-		}
-		// OE349o86: [POLL] the gfc loader's poll loop (lr 0x295DCE4): normal ~405/s with
-		// ~2.5ms work, during the CG freeze 1.9/s with ~520ms of unaccounted work between
-		// 10ms sleeps. Dump GPRs + guest caller stack once per second to identify it.
-		else if (lr == 43375844 && cemuLog_spam())
-		{
-			auto ppcInst = PPCInterpreter_getCurrentInstance();
-			static uint32 s_pollDumpLastMs = 0;
-			uint32 nowMs = (uint32)(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-			if (ppcInst && nowMs - s_pollDumpLastMs > 1000)
-			{
-				s_pollDumpLastMs = nowMs;
-				uint32 polThr = MEMPTR<void>(OSGetCurrentThread()).GetMPTR();
-				cemuLog_log(LogType::Force, "OE349o86: poll thr={:08x} ticks={:08x} gpr1={:08x} r3={:08x} r4={:08x} r5={:08x} r6={:08x} r7={:08x} r8={:08x} r9={:08x} r10={:08x} r11={:08x} r12={:08x}",
-					polThr, (uint32)ticks, (uint32)ppcInst->gpr[1], (uint32)ppcInst->gpr[3], (uint32)ppcInst->gpr[4], (uint32)ppcInst->gpr[5],
-					(uint32)ppcInst->gpr[6], (uint32)ppcInst->gpr[7], (uint32)ppcInst->gpr[8], (uint32)ppcInst->gpr[9],
-					(uint32)ppcInst->gpr[10], (uint32)ppcInst->gpr[11], (uint32)ppcInst->gpr[12]);
-				uint32 r1 = (uint32)ppcInst->gpr[1];
-				if (r1 > 0x10000000 && r1 < 0x7F000000)
-				{
-					for (uint32 off = 0; off < 0x100; off += 32)
-					{
-						uint32 base = r1 + off;
-						cemuLog_log(LogType::Force, "OE349o86: plstk {:08x}: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
-							base, memory_readU32(base), memory_readU32(base+4), memory_readU32(base+8), memory_readU32(base+12),
-							memory_readU32(base+16), memory_readU32(base+20), memory_readU32(base+24), memory_readU32(base+28));
-					}
-				}
-			}
 		}
 		else if (ticks >= 200000 && ticks <= 10000000 && lr != 0)
 			FPSTrace_VideoEvent(6, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR());

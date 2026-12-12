@@ -369,6 +369,10 @@ namespace snd_core
 
 	sint32 AXDecodeAdpcmData(uint8* input, AXDSPADPCM* info, sint32 sampleCount, sint16be* output);
 
+	// OE349p7: total compressed ADPCM bytes consumed by the DSP mixer (monotonic).
+	// Used by the FSA movie throttle to measure the actual audio stream bitrate.
+	uint64 AX_GetAdpcmConsumedBytes();
+
 	void AXMultiVoice_Init();
 
 	sint32 AXAcquireMultiVoice(sint32 voicePriority, void* cbFunc, void* cbData, AXMULTIVOICEUKNSTRUCT* uknR6, MEMPTR<AXVPBMULTI>* multiVoiceOut);

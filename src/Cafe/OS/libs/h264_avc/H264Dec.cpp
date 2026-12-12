@@ -1,4 +1,5 @@
 #include "Cafe/OS/common/OSCommon.h"
+#include <chrono> // OE349p6 delivery pacing
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "Cafe/OS/libs/h264_avc/parser/H264Parser.h"
 #include "Cafe/OS/libs/h264_avc/H264DecInternal.h"
@@ -68,6 +69,7 @@ namespace H264
 			uint32 numFramesInFlight{0};
 			bool isFirstBegin{true};
 			bool isTryingToRecover{false};
+			std::chrono::steady_clock::time_point nextDeliveryTime{}; // OE349p6: realtime delivery pacing
 		}decoderState;
 	};
 
@@ -767,6 +769,29 @@ namespace o35 {
 			sint32 waitCount = 0;
 			while(true)
 			{
+				// OE349p6: pace frame delivery to the stream's realtime rate (~30fps).
+				// The game's streamer delivers over a second of content per audio-read
+				// release and presents every delivered frame immediately; without pacing
+				// a burst of frames plays at double speed and then the picture freezes
+				// until the next release (the residual periodic stutter). Delaying the
+				// pop until the next 33ms slot spreads delivery evenly while keeping
+				// the 1:1 callback contract intact.
+				{
+					using clock = std::chrono::steady_clock;
+					auto& nextT = ctx->decoderState.nextDeliveryTime;
+					const auto frameTime = std::chrono::milliseconds(33);
+					auto now = clock::now();
+					if (nextT.time_since_epoch().count() != 0)
+					{
+						if (now >= nextT + frameTime)
+							nextT = now; // fell behind (pause/stall): restart pacing instead of bursting
+						else if (now < nextT)
+						{
+							while (clock::now() < nextT)
+								coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 300); // ~3.3ms
+						}
+					}
+				}
 				if(session->GetFrameOutputIfReady(decodeResult))
 				{
 					// NOTE: the callback must fire for every Execute in non-buffered
@@ -774,6 +799,15 @@ namespace o35 {
 					// skipping it stalls playback. Slices completed without a frame
 					// carry a cleared (black) buffer instead of garbage.
 					H264DoFrameOutputCallback(ctx, decodeResult);
+					{
+						using clock = std::chrono::steady_clock;
+						auto& nextT = ctx->decoderState.nextDeliveryTime;
+						auto now = clock::now();
+						if (nextT.time_since_epoch().count() == 0 || now >= nextT)
+							nextT = now + std::chrono::milliseconds(33);
+						else
+							nextT += std::chrono::milliseconds(33);
+					}
 					break;
 				}
 				// OE349o56: bounded wait. A healthy backend answers within milliseconds; if it

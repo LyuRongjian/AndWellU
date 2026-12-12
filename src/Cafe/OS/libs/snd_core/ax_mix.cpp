@@ -1,4 +1,5 @@
 #include "Cafe/OS/libs/snd_core/ax.h"
+#include <atomic> // OE349p7
 #include "Cafe/OS/libs/snd_core/ax_internal.h"
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Memory.h"
@@ -30,6 +31,16 @@ namespace snd_core
 	void AXMix_DepopVoice(AXVPBInternal_t* internalShadowCopy)
 	{
 		// todo
+	}
+
+	// OE349p7: global compressed-byte consumption counter. The FSA movie
+	// throttle uses the measured AX consumption rate (varies per CG stream,
+	// e.g. 24KB/s vs 64KB/s) instead of a hardcoded estimate.
+	static std::atomic<uint64> s_adpcmConsumedBytes{ 0 };
+
+	uint64 AX_GetAdpcmConsumedBytes()
+	{
+		return s_adpcmConsumedBytes.load(std::memory_order_relaxed);
 	}
 
 	sint32 AXDecodeAdpcmData(uint8* input, AXDSPADPCM* info, sint32 sampleCount, sint16be* output)
@@ -289,6 +300,14 @@ namespace snd_core
 		internalShadowCopy->adpcmData.scale = _swapEndianU16(scale);
 		internalShadowCopy->adpcmData.yn1 = (uint16)_swapEndianS16(hist0);
 		internalShadowCopy->adpcmData.yn2 = (uint16)_swapEndianS16(hist1);
+
+		// OE349p7b: account real ADPCM bytes decoded from guest-provided sample
+		// buffers (nibble offsets -> bytes). This is the single choke point for
+		// all ADPCM mixing paths (NoSrc/Linear/Tap funnel into this function).
+		sint64 consumedNibblesDelta = (sint64)playbackNibbleOffset - (sint64)playbackNibbleOffsetStart;
+		if (consumedNibblesDelta < 0)
+			consumedNibblesDelta = 0; // looping voice wrapped; skip for rate accounting
+		s_adpcmConsumedBytes.fetch_add((uint64)(consumedNibblesDelta / 2), std::memory_order_relaxed);
 
 		uint32 newInternalCurrentOffset = internalCurrentOffset + (playbackNibbleOffset - playbackNibbleOffsetStart);
 		*(uint32*)&internalShadowCopy->internalOffsets.currentOffsetPtrHigh = _swapEndianU32(newInternalCurrentOffset);

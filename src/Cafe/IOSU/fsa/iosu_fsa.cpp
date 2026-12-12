@@ -8,6 +8,7 @@
 
 #include "Cafe/OS/libs/coreinit/coreinit_FS.h"	 // get rid of this dependency, requires reworking some of the IPC stuff. See locations where we use coreinit::FSCmdBlockBody_t
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h" // also remove this dependency
+#include "Cafe/OS/libs/snd_core/ax.h" // OE349p7: AX ADPCM consumption measurement
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -487,9 +488,12 @@ namespace iosu
 			// debug.andwellu.audmargin  = excess cap in KB  (default 640, 0 = off)
 			// debug.andwellu.audratekb  = consumption estimate KB/s (default 24)
 			// Measured on SM8250 (2026-12-12): compressed gfc audio consumption is
-			// ~20-24KB/s (NOT the 48KB/s decoded AX output rate). rate 24 + margin 640
-			// eliminates the 34.3s freeze across 3 verified sessions; residual ~4s
-			// hiccups (~12/CG) remain while the read-ahead saturates the margin.
+			// ~24KB/s (NOT the 48KB/s decoded AX output rate). rate ~24 + margin 640
+			// eliminates the 34.3s freeze across multiple full-CG sessions. Residual
+			// limitation: the guest's movie player paces its whole video pipeline on
+			// audio read completions, so while the throttle is saturated the video
+			// advances in ~1.4-2.8s bursts (buffered lead phase at CG start is smooth).
+			// Fixing that requires decoupling the guest pipeline, not FS parameters.
 #if defined(__ANDROID__)
 			if (bytesToRead == 32768 || bytesToRead == 262144)
 			{
@@ -509,6 +513,14 @@ namespace iosu
 				static std::chrono::steady_clock::time_point s_lastVideoRead{};
 				static std::chrono::steady_clock::time_point s_lastAudioRead{};
 				static uint64 s_audioReadBytes = 0;
+				// OE349p7: AX-measured audio consumption (the compressed bitrate of the
+				// movie stream varies per CG: 24KB/s vs 64KB/s observed). Integrated
+				// incrementally instead of elapsed * fixed-rate.
+				static std::chrono::steady_clock::time_point s_ratePrevTime{};
+				static uint64 s_ratePrevConsumed = 0;
+				static double s_measuredRateBps = 0.0;
+				static double s_consumedEstBytes = 0.0;
+				static std::chrono::steady_clock::time_point s_lastEstClock{};
 				double consumedEst = 0.0;
 				double excessKB = 0.0;
 				std::chrono::duration<double> waitS{0.0};
@@ -525,6 +537,8 @@ namespace iosu
 							s_movieStart = now;
 							s_audioReadBytes = 0;
 							s_audioHandle = 0;
+							s_consumedEstBytes = 0.0; // OE349p7
+							s_lastEstClock = {};
 						}
 						s_lastVideoRead = now;
 					}
@@ -544,6 +558,8 @@ namespace iosu
 							{
 								s_audioHandle = fileHandle;
 								s_audioReadBytes = 0;      // restart accounting for the new stream
+								s_consumedEstBytes = 0.0;  // OE349p7
+								s_lastEstClock = {};
 								if (s_videoHandle == 0 || now - s_lastVideoRead > std::chrono::seconds(120))
 									s_movieStart = now;
 							}
@@ -557,19 +573,50 @@ namespace iosu
 						{
 							uint32 rateKB = s_rateKB.load(std::memory_order_relaxed);
 							uint32 marginKB = s_marginKB.load(std::memory_order_relaxed);
-							if (rateKB > 0 && marginKB > 0)
+							// OE349p7: measure the actual AX ADPCM consumption over a sliding
+							// window and prefer it over the hardcoded prop estimate
+							uint64 consumedNow = snd_core::AX_GetAdpcmConsumedBytes();
+							if (s_ratePrevTime.time_since_epoch().count() == 0)
 							{
-								double elapsed = std::chrono::duration<double>(now - s_movieStart).count();
-								consumedEst = (double)rateKB * 1024.0 * elapsed;
+								s_ratePrevTime = now;
+								s_ratePrevConsumed = consumedNow;
+							}
+							else
+							{
+								double winS = std::chrono::duration<double>(now - s_ratePrevTime).count();
+								if (winS >= 2.0)
+								{
+									double instant = (double)(consumedNow - s_ratePrevConsumed) / winS;
+									if (instant >= 8.0 * 1024.0 && instant <= 256.0 * 1024.0) // sanity bounds
+										s_measuredRateBps = (s_measuredRateBps > 0.0) ? (s_measuredRateBps * 0.5 + instant * 0.5) : instant;
+									// OE349p7b diagnostic: a=AX bytes over window (KB), b=instant rate (KB/s), c=EMA rate (KB/s)
+									FPSTrace_VideoEvent(21, (uint32)((consumedNow - s_ratePrevConsumed) / 1024.0), (uint32)(instant / 1024.0), (uint32)(s_measuredRateBps / 1024.0));
+									s_ratePrevTime = now;
+									s_ratePrevConsumed = consumedNow;
+								}
+							}
+							double rateBps = s_measuredRateBps;
+							if (rateBps <= 0.0)
+								rateBps = (double)rateKB * 1024.0; // fallback until AX measurement is available
+							if (rateBps > 0.0 && marginKB > 0)
+							{
+								// integrate consumption incrementally (rate may vary per stream)
+								if (s_lastEstClock.time_since_epoch().count() == 0)
+									s_lastEstClock = now;
+								consumedEst = s_consumedEstBytes + rateBps * std::chrono::duration<double>(now - s_lastEstClock).count();
 								double excess = (double)s_audioReadBytes - consumedEst;
 								double marginBytes = (double)marginKB * 1024.0;
 								if (excess + (double)bytesToRead > marginBytes)
 								{
-									waitS = std::chrono::duration<double>((excess + (double)bytesToRead - marginBytes) / ((double)rateKB * 1024.0));
+									waitS = std::chrono::duration<double>((excess + (double)bytesToRead - marginBytes) / rateBps);
 									if (waitS.count() > 2.0)
 										waitS = std::chrono::duration<double>(2.0);
 									pacedAudio = true;
+									// consumption continues while we wait
+									consumedEst += rateBps * waitS.count();
 								}
+								s_consumedEstBytes = consumedEst;
+								s_lastEstClock = now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(waitS);
 								// account the read against the post-wait clock
 								s_audioReadBytes += bytesToRead;
 								excessKB = (s_audioReadBytes - consumedEst) / 1024.0;
