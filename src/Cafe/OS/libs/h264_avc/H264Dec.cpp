@@ -836,7 +836,7 @@ namespace o35 {
 						vpacingMode = atoi(pv);
 				}
 #endif
-				if (vpacingMode == 0)
+				if (vpacingMode == 0 || vpacingMode == 3)
 				{
 					// OE349p19: fixed 29.97fps grid anchored at the session's first
 					// delivery (slot = 33367us). The old sliding schedule (nextT =
@@ -846,7 +846,8 @@ namespace o35 {
 					// sync periodically dropped frames). With a fixed grid a late
 					// delivery does not shift the schedule; the game's 30ms player
 					// wait is below the slot, so the grid binds and consumption locks
-					// to 29.97fps.
+					// to 29.97fps. Mode 3 reuses the grid and additionally snaps the
+					// pop to a flip boundary (below).
 					using clock = std::chrono::steady_clock;
 					auto& nextT = ctx->decoderState.nextDeliveryTime;
 					const auto frameTime = std::chrono::microseconds(33367); // 29.97fps
@@ -890,18 +891,22 @@ namespace o35 {
 					}
 					else if (vpacingMode == 3)
 					{
-						// OE349p13: flip-boundary-aligned pop on top of the wall-clock
-						// schedule. No quota/accumulator: if we are behind schedule the
-						// frame pops as soon as a flip passes (catch-up intact); only
-						// pops that would land mid-flip wait for the next boundary.
-						// Bounded by 100ms in case flips stall.
+						// OE349p19c: flip-boundary-aligned pop on top of the wall-clock
+						// schedule. The p19 check (flipsNow == lastFlip) was a no-op:
+						// between two pops ~33ms apart the guest has always already
+						// flipped ~2 times, so the wait never engaged and pops kept
+						// landing mid-flip (measured 1/2/3-flip hold mix identical to
+						// mode 0). Correct semantics: always wait for the NEXT guest
+						// flip boundary, then pop immediately after it so every movie
+						// frame starts its hold right at a fresh boundary. Bounded by
+						// 100ms in case flips stall.
 						using clock = std::chrono::steady_clock;
 						uint32& lastFlip = ctx->decoderState.lastDeliveryFlipCount;
 						uint32 flipsNow = H264::g_movieFlipCount.load(std::memory_order_relaxed);
-						if (lastFlip != 0 && flipsNow == lastFlip)
+						if (lastFlip != 0)
 						{
 							const auto deadline = clock::now() + std::chrono::milliseconds(100);
-							while (H264::g_movieFlipCount.load(std::memory_order_relaxed) == lastFlip && clock::now() < deadline)
+							while (H264::g_movieFlipCount.load(std::memory_order_relaxed) == flipsNow && clock::now() < deadline)
 								coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 300); // ~3.3ms
 						}
 						lastFlip = H264::g_movieFlipCount.load(std::memory_order_relaxed);
@@ -913,7 +918,7 @@ namespace o35 {
 					H264DoFrameOutputCallback(ctx, decodeResult);
 					// OE349p9b: decoded frame output buffer ptr (low16) for compositor correlation (tag25)
 					FPSTrace_VideoEvent(25, (uint32)(((uintptr_t)decodeResult.imageOutput) & 0xFFFF), 0, 0);
-					if (vpacingMode == 0)
+					if (vpacingMode == 0 || vpacingMode == 3)
 					{
 						// OE349p19: fixed-grid bookkeeping. Advance the schedule by
 						// exactly one slot; only resync when more than a full slot
