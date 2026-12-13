@@ -854,8 +854,8 @@ namespace oe349o36 {
 				FPSTrace_VideoEvent(10, (uint32)ppcInst->gpr[3], (uint32)ppcInst->gpr[4], (uint32)ppcInst->gpr[5]);
 			FPSTrace_VideoEvent(6, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR());
 		}
-		else if (ticks >= 200000 && ticks <= 10000000 && lr != 0)
-			FPSTrace_VideoEvent(6, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR());
+		else if (false && ticks >= 200000 && ticks <= 10000000 && lr != 0)
+			FPSTrace_VideoEvent(6, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR()); // disabled: trace spam
 		// OE349p14: movie ctx diff probe. The 10ms poll wrapper sleeps with
 		// return LR 0x295E740 and preserves the main loop's r31 = movie context
 		// pointer. Snapshot-diff ctx[0x000..0x0D40] every 10th sleep (~100ms) so
@@ -900,8 +900,8 @@ namespace oe349o36 {
 		// player module (0x2950000-0x2960000, where the gfc loader/poll loop and
 		// the frame callback 0x295C260 live). Logs every sleep from that code so
 		// the stall windows show exactly which wait the player thread sits in.
-		else if (lr >= 0x2950000 && lr < 0x2960000 && lr != 0)
-			FPSTrace_VideoEvent(28, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR());
+		else if (false && lr >= 0x2950000 && lr < 0x2960000 && lr != 0)
+			FPSTrace_VideoEvent(28, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR()); // disabled: trace spam
 		else if (ticks == 62156 && lr == 43378924)
 		{
 			auto ppcInst = PPCInterpreter_getCurrentInstance();

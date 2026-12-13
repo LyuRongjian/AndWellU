@@ -140,7 +140,7 @@ namespace coreinit
 			// c = current guest thread ptr so waits can be correlated across probes.
 			LR_GET
 			OSThread_t* o86thr = OSGetCurrentThread();
-			FPSTrace_VideoEvent(7, memory_getVirtualOffsetFromPointer(event), o44lr, MEMPTR<void>(o86thr).GetMPTR());
+			// disabled: trace spam FPSTrace_VideoEvent(7, memory_getVirtualOffsetFromPointer(event), o44lr, MEMPTR<void>(o86thr).GetMPTR());
 			// sampled name log (gated by logspam toggle) to identify spinning waiters
 			static std::atomic<uint32> g_o86n{0};
 			uint32 o86n = g_o86n.fetch_add(1);

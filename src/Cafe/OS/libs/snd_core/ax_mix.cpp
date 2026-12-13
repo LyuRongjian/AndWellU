@@ -310,12 +310,7 @@ namespace snd_core
 			consumedNibblesDelta = 0; // looping voice wrapped; skip for rate accounting
 		s_adpcmConsumedBytes.fetch_add((uint64)(consumedNibblesDelta / 2), std::memory_order_relaxed);
 
-		// OE349p10c: audio-clock timeline probe. Every 8th call (~24ms) log the
-		// bytes decoded this mix call (per-voice) so consumption-rate smoothing
-		// can be verified (tag29 a=bytes this call).
-		static uint32 s_p10cDiv = 0;
-		if (((s_p10cDiv++) & 7) == 0 && consumedNibblesDelta > 0)
-			FPSTrace_VideoEvent(29, (uint32)(consumedNibblesDelta / 2), 0, 0);
+		// OE349p10c probe disabled: trace spam (was tag29 bytes per mix call)
 
 		uint32 newInternalCurrentOffset = internalCurrentOffset + (playbackNibbleOffset - playbackNibbleOffsetStart);
 		*(uint32*)&internalShadowCopy->internalOffsets.currentOffsetPtrHigh = _swapEndianU32(newInternalCurrentOffset);
