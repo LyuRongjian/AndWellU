@@ -810,10 +810,6 @@ namespace o35 {
 		{
 			ctx->decoderState.numFramesInFlight--;
 			H264DecoderBackend::DecodeResult decodeResult;
-			// OE349p19: overall frame deadline (was 200 x 10ms polls); the event-driven
-			// handoff below wakes on completion, retries only pump the codec
-			using p19clock = std::chrono::steady_clock;
-			auto p19Deadline = p19clock::now() + std::chrono::seconds(2);
 			sint32 waitCount = 0;
 			while(true)
 			{
@@ -836,26 +832,18 @@ namespace o35 {
 						vpacingMode = atoi(pv);
 				}
 #endif
-				if (vpacingMode == 0 || vpacingMode == 3)
+				if (vpacingMode == 0)
 				{
-					// OE349p19: fixed 29.97fps grid anchored at the session's first
-					// delivery (slot = 33367us). The old sliding schedule (nextT =
-					// now + 33ms) re-anchored on every late delivery, so codec output
-					// droughts permanently pushed the cadence up to a 35ms average
-					// (28.6fps = 3.7% slower than the audio clock -> the game's A/V
-					// sync periodically dropped frames). With a fixed grid a late
-					// delivery does not shift the schedule; the game's 30ms player
-					// wait is below the slot, so the grid binds and consumption locks
-					// to 29.97fps. Mode 3 reuses the grid and additionally snaps the
-					// pop to a flip boundary (below).
+					// OE349p6: wall-clock pacing. The game presents every delivered
+					// frame immediately; 33ms slots spread delivery evenly.
 					using clock = std::chrono::steady_clock;
 					auto& nextT = ctx->decoderState.nextDeliveryTime;
-					const auto frameTime = std::chrono::microseconds(33367); // 29.97fps
+					const auto frameTime = std::chrono::milliseconds(33);
 					auto now = clock::now();
 					if (nextT.time_since_epoch().count() != 0)
 					{
 						if (now >= nextT + frameTime)
-							nextT = now; // fell more than one slot behind (pause/stall): restart pacing
+							nextT = now; // fell behind (pause/stall): restart pacing
 						else if (now < nextT)
 						{
 							while (clock::now() < nextT)
@@ -863,12 +851,7 @@ namespace o35 {
 						}
 					}
 				}
-				// OE349p19: event-driven handoff. The old 10ms polling loop quantized
-				// every frame handoff to the poll grid (+5ms/frame on average = 4.4%
-				// slower than the audio clock, forcing the game's A/V sync into
-				// periodic frame drops = the opening judder). Workers now wake us
-				// through m_frameReadyCv the moment a slice completes.
-				if(session->WaitForFrameOutput(decodeResult, 100))
+				if(session->GetFrameOutputIfReady(decodeResult))
 				{
 					if (vpacingMode == 1)
 					{
@@ -891,22 +874,18 @@ namespace o35 {
 					}
 					else if (vpacingMode == 3)
 					{
-						// OE349p19c: flip-boundary-aligned pop on top of the wall-clock
-						// schedule. The p19 check (flipsNow == lastFlip) was a no-op:
-						// between two pops ~33ms apart the guest has always already
-						// flipped ~2 times, so the wait never engaged and pops kept
-						// landing mid-flip (measured 1/2/3-flip hold mix identical to
-						// mode 0). Correct semantics: always wait for the NEXT guest
-						// flip boundary, then pop immediately after it so every movie
-						// frame starts its hold right at a fresh boundary. Bounded by
-						// 100ms in case flips stall.
+						// OE349p13: flip-boundary-aligned pop on top of the wall-clock
+						// schedule. No quota/accumulator: if we are behind schedule the
+						// frame pops as soon as a flip passes (catch-up intact); only
+						// pops that would land mid-flip wait for the next boundary.
+						// Bounded by 100ms in case flips stall.
 						using clock = std::chrono::steady_clock;
 						uint32& lastFlip = ctx->decoderState.lastDeliveryFlipCount;
 						uint32 flipsNow = H264::g_movieFlipCount.load(std::memory_order_relaxed);
-						if (lastFlip != 0)
+						if (lastFlip != 0 && flipsNow == lastFlip)
 						{
 							const auto deadline = clock::now() + std::chrono::milliseconds(100);
-							while (H264::g_movieFlipCount.load(std::memory_order_relaxed) == flipsNow && clock::now() < deadline)
+							while (H264::g_movieFlipCount.load(std::memory_order_relaxed) == lastFlip && clock::now() < deadline)
 								coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 300); // ~3.3ms
 						}
 						lastFlip = H264::g_movieFlipCount.load(std::memory_order_relaxed);
@@ -918,21 +897,16 @@ namespace o35 {
 					H264DoFrameOutputCallback(ctx, decodeResult);
 					// OE349p9b: decoded frame output buffer ptr (low16) for compositor correlation (tag25)
 					FPSTrace_VideoEvent(25, (uint32)(((uintptr_t)decodeResult.imageOutput) & 0xFFFF), 0, 0);
-					if (vpacingMode == 0 || vpacingMode == 3)
+					if (vpacingMode == 0)
 					{
-						// OE349p19: fixed-grid bookkeeping. Advance the schedule by
-						// exactly one slot; only resync when more than a full slot
-						// behind (stall/pause). A late delivery must not shift the
-						// schedule, otherwise codec droughts accumulate into the
-						// cadence (the old sliding behavior).
+						// mode 0 bookkeeping: advance the schedule by one slot
 						using clock = std::chrono::steady_clock;
 						auto& nextT = ctx->decoderState.nextDeliveryTime;
-						const auto frameTime = std::chrono::microseconds(33367); // 29.97fps
 						auto now = clock::now();
-						if (nextT.time_since_epoch().count() == 0 || now >= nextT + frameTime)
-							nextT = now + frameTime;
+						if (nextT.time_since_epoch().count() == 0 || now >= nextT)
+							nextT = now + std::chrono::milliseconds(33);
 						else
-							nextT += frameTime;
+							nextT += std::chrono::milliseconds(33);
 					}
 					break;
 				}
@@ -940,13 +914,13 @@ namespace o35 {
 				// never does (e.g. the session was replaced by the hardware->software fallback
 				// while we were waiting) return an error instead of hanging forever. The game
 				// already handles the 0x400 error path (recovery via next IDR frame).
-				++waitCount;
-				if (p19clock::now() > p19Deadline)
+				if (++waitCount > 200) // ~2s at 10ms per poll
 				{
 					cemuLog_log(LogType::Force, "H264DECExecute(): frame output timeout, returning error to guest");
 					FPSTrace_VideoEvent(18, waitCount, 0x400, ctx->decoderState.numFramesInFlight);
 					return 0x400;
 				}
+				coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 100); // 10ms
 				// OE349p17: pump codec outputs while waiting. MediaCodec output readiness
 				// fluctuates (0-70ms); draining only in the slice worker left frames
 				// unreleased until the next slice, so the pacing metronome frequently
