@@ -13,6 +13,8 @@ namespace MovieDirect
 	{
 		std::mutex s_surfaceMutex;
 		ANativeWindow* s_surface = nullptr;
+		// OE358: see MovieDirect::GetSurfaceGeneration
+		std::atomic<uint64_t> s_surfaceGeneration{0};
 
 		// Set on every rendered frame; IsActive() decays so the overlay hides itself
 		// on its own when the movie stops, without needing a teardown hook in the
@@ -50,6 +52,20 @@ namespace MovieDirect
 		if (s_surface != nullptr)
 			ANativeWindow_release(s_surface);
 		s_surface = window;
+		// OE358: every replacement invalidates whatever codec session was bound to the
+		// previous window, including the nullptr that arrives from surfaceDestroyed
+		s_surfaceGeneration.fetch_add(1);
+	}
+
+	uint64_t GetSurfaceGeneration()
+	{
+		return s_surfaceGeneration.load();
+	}
+
+	ANativeWindow* PeekSurfaceIdentity()
+	{
+		std::lock_guard _l(s_surfaceMutex);
+		return s_surface;
 	}
 
 	void ClearSurface()

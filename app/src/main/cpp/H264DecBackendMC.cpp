@@ -199,7 +199,7 @@ namespace H264
 		}
 
 	  private:
-		void DestroyCodec()
+		void DestroyCodec(bool keepOverlayArmed = false)
 		{
 			// OE353: swap the handles out under the lock, then tear the codec down
 			// outside it. AMediaCodec_stop/delete take tens of milliseconds, and the
@@ -218,7 +218,10 @@ namespace H264
 				m_surfaceWindow = nullptr;
 				m_surfaceMode = false;
 			}
-			if (m_movieArmed)
+			// OE358: a rebuild has to keep the overlay mounted. Disarming it here made the UI
+			// hide the SurfaceView, which destroyed the Surface, which looked like another
+			// surface change -- the session was then rebuilt once per second forever.
+			if (m_movieArmed && !keepOverlayArmed)
 			{
 				m_movieArmed = false;
 				MovieDirect::NotifySessionDisarmed();
@@ -465,14 +468,19 @@ namespace H264
 			m_format = format;
 			m_surfaceWindow = surfaceWindow;
 			m_surfaceMode = (surfaceWindow != nullptr);
+			// OE358: remember which overlay Surface this session is bound to
+			m_surfaceGen = MovieDirect::GetSurfaceGeneration();
 			m_presentBaseNs = 0;
 			m_presentPts0Us = 0;
 			if (m_surfaceMode)
 			{
 				// reveal the overlay now, while the codec is still warming up, so the
 				// first frames are not drawn into a one-pixel surface and lost
-				MovieDirect::NotifySessionArmed();
-				m_movieArmed = true;
+				if (!m_movieArmed)
+				{
+					MovieDirect::NotifySessionArmed();
+					m_movieArmed = true;
+				}
 			}
 			{
 				// publish: only now does the guest's PumpOutput see a usable codec
@@ -562,6 +570,28 @@ namespace H264
 			return true;
 		}
 
+		// OE358: completes the current slice callback without a picture, with a black guest
+		// buffer and valid metadata. The callback contract (1:1 in non-buffered mode) still
+		// holds and the guest must never see garbage -- that was the green-flash bug.
+		void CompleteWithoutFrame(DecodedSlice& decodedSlice)
+		{
+			FillBlackFrame(decodedSlice.result.imageOutput);
+			std::unique_lock _l(m_decodeQueueMtx);
+			decodedSlice.result.isDecoded = true;
+			decodedSlice.result.hasFrame = false;
+			decodedSlice.result.frameWidth = (sint32)m_guestFrameWidth;
+			decodedSlice.result.frameHeight = (sint32)m_guestFrameHeight;
+			decodedSlice.result.bytesPerRow = m_guestFrameStride;
+			decodedSlice.result.cropEnable = (m_cropTop | m_cropBottom | m_cropLeft | m_cropRight) != 0;
+			decodedSlice.result.cropTop = m_cropTop;
+			decodedSlice.result.cropBottom = m_cropBottom;
+			decodedSlice.result.cropLeft = m_cropLeft;
+			decodedSlice.result.cropRight = m_cropRight;
+			m_displayQueue.push_back((uint32)std::distance(m_decodedSliceArray.data(), &decodedSlice));
+			_l.unlock();
+			coreinit::OSSignalEvent(m_displayQueueEvt);
+		}
+
 		void DecodeMC(DecodedSlice& decodedSlice)
 		{
 			if (m_initFailed)
@@ -569,6 +599,24 @@ namespace H264
 				// hardware path is unusable (codec creation failed early)
 				fallbackToSoftware(decodedSlice);
 				return;
+			}
+			// OE358: the overlay Surface was replaced or destroyed (app backgrounded) since
+			// this session was built. A MediaCodec session is bound to the window it was
+			// configured with: after that window dies the codec renders where nothing is
+			// composited (the compositor shows an untouched buffer -- the green screen) and
+			// stops returning output, which leaves the guest waiting for frames forever.
+			// Drop the session; the block below rebuilds it on the Surface that exists now.
+			if (m_codec && m_surfaceMode && MovieDirect::PeekSurfaceIdentity() != m_surfaceWindow)
+			{
+				cemuLog_log(LogType::Force, "H264MC: overlay Surface changed, rebuilding session");
+				DestroyCodec(true);
+				m_presentBaseNs = 0;
+				m_presentPts0Us = 0;
+				{
+					std::lock_guard _l(m_decodeQueueMtx);
+					m_frameBacklog.clear();
+					m_displayQueue.clear();
+				}
 			}
 			const uint8* data = decodedSlice.dataToDecode.m_data;
 			uint32 len = decodedSlice.dataToDecode.m_length;
@@ -578,6 +626,15 @@ namespace H264
 			UpdateGuestGeometry();
 			if (!m_codec)
 			{
+				// OE358: restarting a surface session mid-GOP means the codec has no reference
+				// frame to predict from, and the picture comes out as garbage (green). Wait for
+				// the next IDR instead, completing callbacks with black frames meanwhile. This
+				// only applies once SPS/PPS are known, i.e. never to the very first access unit.
+				if (!hasIDR && !m_sps.empty() && !m_pps.empty())
+				{
+					CompleteWithoutFrame(decodedSlice);
+					return;
+				}
 				if (!TryCreateCodec())
 				{
 					// drop data until we have SPS/PPS + IDR to start a clean session
@@ -985,6 +1042,8 @@ namespace H264
 		// into it and guest memory is bypassed entirely.
 		ANativeWindow* m_surfaceWindow = nullptr;
 		bool m_surfaceMode = false;
+		// OE358: overlay Surface generation this session was built against
+		uint64_t m_surfaceGen = 0;
 		bool m_movieArmed = false;
 		int64_t m_presentBaseNs = 0;
 		int64_t m_presentPts0Us = 0;

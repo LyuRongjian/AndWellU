@@ -2,6 +2,7 @@
 
 #include <jni.h>
 #include <android/native_window.h>
+#include <cstdint>
 
 // OE352: movie direct-output channel.
 //
@@ -27,6 +28,20 @@ namespace MovieDirect
 	// overlay goes away. Keeps its own ANativeWindow reference.
 	void SetSurface(JNIEnv* env, jobject surface);
 	void ClearSurface();
+
+	// OE358: bumped every time the overlay Surface is replaced or lost. A MediaCodec
+	// session is bound to the window it was configured with, so after the UI destroys
+	// its SurfaceView (app backgrounded) the codec keeps rendering into a dead window:
+	// nothing reaches the screen (green == the compositor got an untouched buffer) and
+	// no output ever comes back, which hangs the guest waiting for frames. The decode
+	// backend compares this against the value it saw when it built the codec and tears
+	// the session down for a clean rebuild on the new Surface.
+	uint64_t GetSurfaceGeneration();
+
+	// OE358: the raw window the overlay currently holds, for identity comparison only.
+	// Never hand this to AMediaCodec -- use AcquireSurface() (which returns a reference)
+	// for anything that wants to keep it.
+	ANativeWindow* PeekSurfaceIdentity();
 
 	// Returns a new reference that the caller must release with
 	// ANativeWindow_release, or nullptr when no overlay Surface is available.
