@@ -80,6 +80,37 @@ namespace H264
 	// the edge of a vsync does not miss it and get shown a refresh late.
 	static const int64_t WY_PRESENT_MIN_LEAD_NS = 12000000LL; // 12ms
 
+	// OE356: how late a frame may be before the presentation clock is re-anchored instead of
+	// the frame simply being shown late. One and a half 30fps content periods: below this the
+	// frame is imperceptibly late and clamping keeps the timeline intact; above it, frames are
+	// really backing up and the base has to move.
+	static const int64_t WY_REANCHOR_THRESHOLD_NS = 50000000LL; // 50ms
+
+	// OE356: extra lead applied only when the first frame of a movie session is scheduled.
+	// The guest's own movie loop polls in ~66ms bursts, so an early cutscene frame can reach
+	// the codec >100ms after the time it should be on screen (measured: PTS 733ms arrived
+	// 127ms late). With a 12ms lead that produced exactly one re-anchor per cutscene, and the
+	// re-anchor holds the previous picture until the late frame is released - which is what
+	// the eye reads as "the CG stutters once at the start". Widening the start lead soaks
+	// that up. Cost: the video runs that much behind the audio.
+	// debug.andwellu.preslead=<ms> (0..400) tunes it; default matches the old 12ms.
+	static int64_t WyPresentStartLeadNs()
+	{
+		static int64_t cached = -1;
+		if (cached < 0)
+		{
+			cached = WY_PRESENT_MIN_LEAD_NS;
+			char propVal[92]{};
+			if (__system_property_get("debug.andwellu.preslead", propVal) > 0)
+			{
+				const int ms = std::atoi(propVal);
+				if (ms >= 0 && ms <= 400)
+					cached = (int64_t)ms * 1000000LL;
+			}
+		}
+		return cached;
+	}
+
 	static bool WyDelivGateEnabled()
 	{
 		static int cached = -1;
@@ -678,23 +709,34 @@ namespace H264
 					if (m_presentBaseNs == 0)
 					{
 						m_presentPts0Us = ptsUs;
-						// small lead so the first scheduled frame is not already late
-						m_presentBaseNs = nowNs + WY_PRESENT_MIN_LEAD_NS;
+						// OE356: start lead, wide enough to absorb the guest's bursty movie
+						// polling at the start of a cutscene (see WyPresentStartLeadNs)
+						m_presentBaseNs = nowNs + WyPresentStartLeadNs();
 					}
 					int64_t targetNs = m_presentBaseNs + (ptsUs - m_presentPts0Us) * 1000LL;
-					// Re-anchor instead of clamping. During decoder warm-up (and after any
-					// other hiccup) frames arrive behind their scheduled time; releasing each
-					// one "now" puts several pictures on screen within a few milliseconds and
-					// the picture visibly jumps once. Recomputing the base from the absolute
-					// PTS keeps one-content-period spacing and, because the base is derived
-					// from the current time rather than accumulated, repeated re-anchors do
-					// not drift against the audio clock.
+					// OE356: a frame that is only slightly late is shown as soon as possible and
+					// the timeline is left alone. Re-anchoring on any lateness at all meant one
+					// 17-50ms hiccup in the guest's movie feeding froze the picture for the whole
+					// delay (measured: PTS 733ms, 127ms late, single visible freeze at CG start).
+					// Only a real miss (more than one and a half content periods) re-anchors the
+					// clock; that is the case where frames are genuinely backing up.
+					// Re-anchoring rather than accumulating is still what keeps the base from
+					// drifting against the audio clock.
 					if (targetNs < nowNs + WY_PRESENT_MIN_LEAD_NS)
 					{
-						if (m_presentBaseNs != 0 && targetNs < nowNs)
-							FPSTrace_VideoEvent(1, (uint32)(ptsUs & 0xFFFFFFFF), (uint32)((nowNs - targetNs) / 1000000), 2);
-						m_presentBaseNs = nowNs + WY_PRESENT_MIN_LEAD_NS - (ptsUs - m_presentPts0Us) * 1000LL;
-						targetNs = nowNs + WY_PRESENT_MIN_LEAD_NS;
+						const int64_t lateNs = nowNs - targetNs;
+						if (lateNs < WY_REANCHOR_THRESHOLD_NS)
+						{
+							FPSTrace_VideoEvent(37, (uint32)(ptsUs & 0xFFFFFFFF), (uint32)(lateNs / 1000000), 0);
+							targetNs = nowNs + WY_PRESENT_MIN_LEAD_NS;
+						}
+						else
+						{
+							if (m_presentBaseNs != 0 && targetNs < nowNs)
+								FPSTrace_VideoEvent(1, (uint32)(ptsUs & 0xFFFFFFFF), (uint32)(lateNs / 1000000), 2);
+							m_presentBaseNs = nowNs + WY_PRESENT_MIN_LEAD_NS - (ptsUs - m_presentPts0Us) * 1000LL;
+							targetNs = nowNs + WY_PRESENT_MIN_LEAD_NS;
+						}
 					}
 					else if (targetNs > nowNs + 250000000LL)
 					{
