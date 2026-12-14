@@ -556,18 +556,19 @@ namespace H264
 	H264DecoderBackend* CreateAVCDecoder()
 	{
 #ifdef __ANDROID__
-		// OE349o56: default to MediaCodec hardware decoding on Android (much lower CPU
-		// load and heat, see CG stutter investigation: 35C vs 61C on the prime cores
-		// during cutscene playback); the MC backend falls back to software on its own
-		// if the device has no usable AVC decoder.
-		// debug.andwellu.h264hw=0 forces the software backend (A/B testing).
+		// OE357: software decoding is the default, same as upstream Cemu. The MediaCodec
+		// backend is faster and runs much cooler (35C vs 61C on the prime cores during a
+		// cutscene), but its surface delivery path could not be made to start a cutscene
+		// without a visible hitch, while the software path has none. It stays available
+		// behind debug.andwellu.h264hw=1 for anyone who prefers the cooler path, and falls
+		// back to software on its own if the device has no usable AVC decoder.
 		char hwProp[92]{};
-		if (!(__system_property_get("debug.andwellu.h264hw", hwProp) > 0 && atoi(hwProp) == 0))
+		if (__system_property_get("debug.andwellu.h264hw", hwProp) > 0 && atoi(hwProp) != 0)
 		{
 			H264DecoderBackend* mcBackend = CreateMCDecoderBackend();
 			if (mcBackend)
 			{
-				cemuLog_log(LogType::Force, "H264: using MediaCodec hardware backend");
+				cemuLog_log(LogType::Force, "H264: using MediaCodec hardware backend (opt-in)");
 				return mcBackend;
 			}
 			cemuLog_log(LogType::Force, "H264: MediaCodec backend unavailable, falling back to software");
