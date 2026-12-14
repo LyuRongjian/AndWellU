@@ -166,17 +166,17 @@ namespace H264
 					m_flipGridStartTs = ts;
 					target = (int64_t)flipNow;
 				}
-				if ((int64_t)flipNow + 1 < target)
+				if ((int64_t)flipNow + 2 < target)
 					return false; // frame not due on the flip grid yet
-				// OE350p24b: release one flip EARLY (flipNow >= target-1). The frame
-				// pops just after flip target-1, the game updates the movie texture
-				// during its next render and the frame becomes visible exactly at
-				// flip target - and the feed+decode pipeline for the NEXT frame gets
-				// one extra flip of margin (~35ms instead of ~18ms), absorbing
-				// MediaCodec output jitter. 2026-12-14 mode-5 A/B showed ~1.5
-				// compensated 1v/3v pairs per second because the serial guest feed
-				// (inFlight=0 at every pop) left decode latency on the critical
-				// path; the early release keeps the same 2,2,2,...,3 grid.
+				// OE350p24c: release two flips EARLY (flipNow >= target-2). The
+				// game's movie feed loop wobbles +/-1 flip around the grid (2026-12-14
+				// mode-5b trace: 331 feeds at 1-flip interval, 314 at 3-flip), so a
+				// one-flip-early release still missed the target when the feed came
+				// in late, leaving ~1.2 compensated 1v/3v pairs per second. With a
+				// two-flip lead, +/-1 flip of feed jitter lands the frame exactly on
+				// its grid target instead of one flip late, and the display cadence
+				// stays a uniform 2,2,2,...,3. Video leads its PTS by ~33ms, which is
+				// within normal A/V sync tolerance.
 			}
 			uint32 sliceIndex = m_displayQueue.front();
 			DecodedSlice& ds = m_decodedSliceArray[sliceIndex];
