@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <atomic>
 #include <thread>
+#include <chrono>
 #include <deque>
 #include <algorithm>
 #include <string>
@@ -56,6 +57,40 @@ namespace H264
 			if (total <= 20 || total % 10 == 1)
 				cemuLog_log(LogType::Force, "H264o56: backlog={} events={} probe={}", depth, underruns, total);
 		}
+	}
+
+	// OE350p27: delivery gate.
+	//
+	// Measured on device (MH3G opening CG, hardware decode): the guest pulls movie
+	// frames in bursts - two deliveries 5-6ms apart, then 50-70ms of nothing - while
+	// the per-second count is exactly 30 and the codec never starves. On a 60Hz panel
+	// that presents the first frame for 3 refreshes and the second for 0-1, which is
+	// the reported "stutters for the first ten seconds, then settles" judder: the
+	// per-second totals look perfect, the per-frame spacing does not.
+	//
+	// When the backlog holds a spare frame, hold the second frame of a burst back so
+	// consecutive deliveries are spaced by one content period instead of being handed
+	// out in pairs. Cost is at most one frame period of extra pipeline latency (invisible
+	// for cutscenes); nothing is dropped. debug.andwellu.delivgate=0 disables it.
+	static const int64_t WY_DELIV_GATE_MIN_US = 30000; // one 30fps content period
+
+	static bool WyDelivGateEnabled()
+	{
+		static int cached = -1;
+		if (cached < 0)
+		{
+			char propVal[92]{};
+			cached = 1;
+			if (__system_property_get("debug.andwellu.delivgate", propVal) > 0)
+				cached = (std::atoi(propVal) != 0) ? 1 : 0;
+		}
+		return cached != 0;
+	}
+
+	static int64_t WySteadyClockUs()
+	{
+		return std::chrono::duration_cast<std::chrono::microseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
 	}
 
 	class H264MCDecoder : public H264DecoderBackend
@@ -585,6 +620,26 @@ namespace H264
 
 		void DeliverResult(DecodedSlice& decodedSlice, uint32 sliceIndex)
 		{
+			// OE350p27: spread burst deliveries (see WyDelivGateEnabled). Only acts when a
+			// spare frame is already buffered, so it can never turn into a starvation path.
+			if (decodedSlice.result.imageOutput != nullptr && WyDelivGateEnabled())
+			{
+				size_t pending = 0;
+				{
+					std::lock_guard _l(m_decodeQueueMtx);
+					pending = m_frameBacklog.size();
+				}
+				if (pending >= 2 && m_lastDeliverUs != 0)
+				{
+					const int64_t sinceUs = WySteadyClockUs() - m_lastDeliverUs;
+					if (sinceUs >= 0 && sinceUs < WY_DELIV_GATE_MIN_US)
+					{
+						const int64_t waitUs = WY_DELIV_GATE_MIN_US - sinceUs;
+						std::this_thread::sleep_for(std::chrono::microseconds(waitUs));
+						FPSTrace_VideoEvent(5, (uint32)(waitUs / 1000), (uint32)pending, 0);
+					}
+				}
+			}
 			std::vector<uint8> frame;
 			uint32 stride = 0, width = 0, height = 0;
 			size_t backlogDepth = 0;
@@ -605,6 +660,7 @@ namespace H264
 				// backlog frames are already in the guest's expected NV12 layout
 				// OE349o86: probe - frame delivered to guest (a=backlog depth before, b=depth after)
 				FPSTrace_VideoEvent(2, (uint32)backlogDepth, (uint32)(backlogDepth > 0 ? backlogDepth - 1 : 0), 0);
+				m_lastDeliverUs = WySteadyClockUs(); // OE350p27: delivery gate reference point
 				std::memcpy(decodedSlice.result.imageOutput, frame.data(), frame.size());
 				std::unique_lock _l(m_decodeQueueMtx);
 				decodedSlice.result.isDecoded = true;
@@ -697,6 +753,7 @@ namespace H264
 
 		AMediaCodec* m_codec = nullptr;
 		std::mutex m_codecMtx; // OE349p17: guards m_codec against decoder thread + guest PumpOutput
+		int64_t m_lastDeliverUs = 0; // OE350p27: last frame handed to the guest (delivery gate)
 		AMediaFormat* m_format = nullptr;
 		// codec output geometry (from the output format; NV12 unless the vendor codec is planar)
 		uint32 m_outStride = 0;
