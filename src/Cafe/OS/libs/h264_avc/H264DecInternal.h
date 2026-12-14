@@ -134,6 +134,41 @@ namespace H264
 					return false; // frame not due yet
 				m_releaseGrid += std::chrono::duration_cast<clock::duration>(std::chrono::duration<double, std::milli>(m_releaseIntervalMs));
 			}
+			// OE350p24: PTS-driven absolute flip-grid release pacing (vpacing mode 5).
+			// This replicates the native video-player presentation algorithm that the
+			// 2026-12-14 cross-comparison identified as the "silky" signature: the
+			// player maps every decoded frame's own presentation timestamp onto the
+			// display's vsync grid (target vsync = round(PTS * displayRate / videoRate))
+			// and latches each buffer exactly at its target vsync. No independent
+			// wall-clock grid (mode 4's beat drift: 33.367ms grid vs 33.366ms flip pair
+			// produced a ~30s-limit-cycle of 1v/3v bursts) and no relative quota
+			// (mode 1's deadline-expiry fast double-pops). The flip counter IS the
+			// display grid, so cadence is drift-free 2,2,2,...,3 Bresenham with the
+			// same rare single-flip corrections the native player makes.
+			// Measurement (native player, SF timestats, 1176 frames): 2v=99.2%,
+			// 1v=0.5%, 3v=0.17%, dropped=0.
+			if (m_flipGridPacing.load(std::memory_order_relaxed))
+			{
+				uint32 flipNow = H264::g_movieFlipCount.load(std::memory_order_relaxed);
+				double ts = m_decodedSliceArray[m_displayQueue.front()].result.timestamp; // guest PTS, milliseconds
+				if (!m_flipGridInit || ts < m_flipGridStartTs - 500.0 /* new session/seek backwards */)
+				{
+					m_flipGridStartFlip = flipNow;
+					m_flipGridStartTs = ts;
+					m_flipGridInit = true;
+				}
+				double framesFromStart = (ts - m_flipGridStartTs) / 33.367; // 29.97fps frame period in ms
+				double targetF = (double)m_flipGridStartFlip + framesFromStart * 2.001; // 2001 flips per 1000 frames
+				int64_t target = (int64_t)(targetF + 0.5);
+				if (target > (int64_t)flipNow + 120) // >2s ahead: decoder fell behind / stale queue, re-anchor
+				{
+					m_flipGridStartFlip = flipNow;
+					m_flipGridStartTs = ts;
+					target = (int64_t)flipNow;
+				}
+				if ((int64_t)flipNow < target)
+					return false; // frame not due on the flip grid yet
+			}
 			uint32 sliceIndex = m_displayQueue.front();
 			DecodedSlice& ds = m_decodedSliceArray[sliceIndex];
 			cemu_assert_debug(ds.result.isDecoded);
@@ -152,6 +187,14 @@ namespace H264
 		void SetReleasePacing(bool enabled)
 		{
 			m_releasePacing.store(enabled, std::memory_order_relaxed);
+		}
+
+		// OE350p24: enable/disable PTS-driven flip-grid release pacing (vpacing mode 5)
+		void SetFlipGridPacing(bool enabled)
+		{
+			if (!enabled)
+				m_flipGridInit = false;
+			m_flipGridPacing.store(enabled, std::memory_order_relaxed);
 		}
 
 		// OE349p17: pump available codec outputs into the backlog from the guest's
@@ -193,5 +236,11 @@ namespace H264
 		std::atomic<bool> m_releasePacing{ false };
 		double m_releaseIntervalMs{ 33.367 }; // 1 / 29.97fps
 		std::chrono::steady_clock::time_point m_releaseGrid{}; // scheduled release time of the front display-queue frame
+
+		// OE350p24: PTS-driven flip-grid release pacing state
+		std::atomic<bool> m_flipGridPacing{ false };
+		bool m_flipGridInit{ false };
+		uint32 m_flipGridStartFlip{ 0 }; // flip counter when the first frame of the session was anchored
+		double m_flipGridStartTs{ 0.0 }; // guest PTS (ms) of the first anchored frame
 	};
 }

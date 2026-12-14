@@ -857,7 +857,16 @@ namespace o35 {
 				// OE349p23: grid release pacing lives in the backend's pop path
 				// (H264DecInternal.h GetFrameOutputIfReady) — the game thread
 				// never blocks; it polls at a finer rate below.
+				// OE350p24: mode 5 = PTS-driven absolute flip-grid release (see
+				// H264DecInternal.h GetFrameOutputIfReady). Every decoded frame's
+				// guest PTS is mapped onto the flip counter grid
+				// (target = start + round(frames * 2001/1000)) and the frame is
+				// released exactly when the flip counter reaches its target. This
+				// replicates the native video player's presentation algorithm, whose
+				// measured signature (SF timestats) is 99.2% 2v / 0.5% 1v vs ~91%
+				// 2v for every previous pacing mode.
 				session->SetReleasePacing(vpacingMode == 4);
+				session->SetFlipGridPacing(vpacingMode == 5);
 				if (vpacingMode == 0)
 				{
 					// OE349p6: wall-clock pacing. The game presents every delivered
@@ -945,7 +954,7 @@ namespace o35 {
 				// OE349p23: mode 4 polls at ~3.3ms so grid-due pops land without
 				// quantization jitter (10ms polls would smear pops by up to 10ms
 				// back onto the screen); scale the timeout limit accordingly.
-				const bool finePoll = (vpacingMode == 4);
+				const bool finePoll = (vpacingMode == 4 || vpacingMode == 5);
 				if (++waitCount > (finePoll ? 600 : 200))
 				{
 					cemuLog_log(LogType::Force, "H264DECExecute(): frame output timeout, returning error to guest");
