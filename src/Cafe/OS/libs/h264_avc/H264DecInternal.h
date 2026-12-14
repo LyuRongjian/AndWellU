@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include "util/helpers/Semaphore.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
@@ -114,6 +115,25 @@ namespace H264
 			std::unique_lock _l(m_decodeQueueMtx);
 			if(m_displayQueue.empty())
 				return false;
+			// OE349p23: optional absolute-grid release pacing. The game's movie
+			// feed loop is serial (it feeds the next slice only after the
+			// previous frame pops), so pacing must never block inside the pop
+			// (mode 0 stretched the loop to ~34.9ms) and must not depend on
+			// codec output timing (mode 2 inherited MediaCodec's random jitter,
+			// which produced per-second 1-vsync skips that users perceived as
+			// whole-movie stutter). Holding decoded frames in the display queue
+			// until an absolute 29.97fps grid makes every pop instant and the
+			// delivery beat perfectly regular, like the PC build.
+			if (m_releasePacing.load(std::memory_order_relaxed))
+			{
+				using clock = std::chrono::steady_clock;
+				auto now = clock::now();
+				if (m_releaseGrid.time_since_epoch().count() == 0 || now > m_releaseGrid + std::chrono::milliseconds(150))
+					m_releaseGrid = now; // fresh session or stall/pause recovery
+				if (now < m_releaseGrid)
+					return false; // frame not due yet
+				m_releaseGrid += std::chrono::duration_cast<clock::duration>(std::chrono::duration<double, std::milli>(m_releaseIntervalMs));
+			}
 			uint32 sliceIndex = m_displayQueue.front();
 			DecodedSlice& ds = m_decodedSliceArray[sliceIndex];
 			cemu_assert_debug(ds.result.isDecoded);
@@ -126,6 +146,12 @@ namespace H264
 		coreinit::OSEvent& GetFrameOutputEvent()
 		{
 			return *m_displayQueueEvt;
+		}
+
+		// OE349p23: enable/disable absolute-grid release pacing (vpacing mode 4)
+		void SetReleasePacing(bool enabled)
+		{
+			m_releasePacing.store(enabled, std::memory_order_relaxed);
 		}
 
 		// OE349p17: pump available codec outputs into the backlog from the guest's
@@ -162,5 +188,10 @@ namespace H264
 		// frame output queue
 		std::mutex m_frameOutputMtx;
 		std::array<DecodedSlice, 32> m_decodedSliceArray;
+
+		// OE349p23: absolute-grid release pacing state
+		std::atomic<bool> m_releasePacing{ false };
+		double m_releaseIntervalMs{ 33.367 }; // 1 / 29.97fps
+		std::chrono::steady_clock::time_point m_releaseGrid{}; // scheduled release time of the front display-queue frame
 	};
 }

@@ -827,17 +827,25 @@ namespace o35 {
 				//   3 = wall-clock 33ms slots + pop aligned to a fresh flip boundary
 				//       (no rigid quota, catch-up preserved; removes mid-flip pops
 				//       that land one flip late = opening judder)
+				//   4 = absolute-grid release pacing (OE349p23): frames are held in
+				//       the backend display queue until an absolute 29.97fps grid;
+				//       pops are instant and perfectly regular (see
+				//       H264DecInternal.h GetFrameOutputIfReady). Pacing lives
+				//       outside the game's serial feed loop entirely.
 				// OE349p22: default changed 0 -> 2. Probe evidence (fps_trace tag=30/31,
 				// 2026-12-13, MH3G boot CG fish segment): the game's movie feed loop is
 				// SERIAL — it feeds the next slice only after the previous frame pops.
 				// Mode 0's 33ms wall-clock hold therefore sits inside that loop and
 				// stretches the delivery period from 33.4ms to ~34.9ms (CALL rate
 				// 28.7/s, pop flip intervals 2,2,2,2,3 with 10% late 3v gaps = judder).
-				// With mode 2 (no hold; the p18b 5-frame decode buffer absorbs codec
-				// latency) the game's own audio-gated pacing runs at 29.97fps: pops
-				// 30.0/s, flip intervals 2v=94%, 1v/3v ~3.5% each — matches the
-				// Windows Cemu baseline (30.0/s, 89% clean 2v). The OE349o86 audio
-				// read gate keeps the FS ring overflow fix, independent of this mode.
+				// OE349p22 VERDICT (user, 2026-12-14): mode 2 was perceptually WORSE
+				// than mode 0 — "was juddering only at the start, now the whole movie
+				// judders". Probe data was clean (30.0/s, 2v=94%) but pop wallclock
+				// inherited MediaCodec output jitter (11-51ms spread; ~1.3 1v skips/s):
+				// random jitter reads as whole-movie stutter, while mode 0's regular
+				// (if slow) beat only juddered while the opening phase settled.
+				// OE349p23: mode 4 releases frames on an absolute grid — 29.97fps
+				// exact rate AND zero jitter, without stretching the game loop.
 				int vpacingMode = 2;
 #if defined(__ANDROID__)
 				{
@@ -846,6 +854,10 @@ namespace o35 {
 						vpacingMode = atoi(pv);
 				}
 #endif
+				// OE349p23: grid release pacing lives in the backend's pop path
+				// (H264DecInternal.h GetFrameOutputIfReady) — the game thread
+				// never blocks; it polls at a finer rate below.
+				session->SetReleasePacing(vpacingMode == 4);
 				if (vpacingMode == 0)
 				{
 					// OE349p6: wall-clock pacing. The game presents every delivered
@@ -930,13 +942,17 @@ namespace o35 {
 				// never does (e.g. the session was replaced by the hardware->software fallback
 				// while we were waiting) return an error instead of hanging forever. The game
 				// already handles the 0x400 error path (recovery via next IDR frame).
-				if (++waitCount > 200) // ~2s at 10ms per poll
+				// OE349p23: mode 4 polls at ~3.3ms so grid-due pops land without
+				// quantization jitter (10ms polls would smear pops by up to 10ms
+				// back onto the screen); scale the timeout limit accordingly.
+				const bool finePoll = (vpacingMode == 4);
+				if (++waitCount > (finePoll ? 600 : 200))
 				{
 					cemuLog_log(LogType::Force, "H264DECExecute(): frame output timeout, returning error to guest");
 					FPSTrace_VideoEvent(18, waitCount, 0x400, ctx->decoderState.numFramesInFlight);
 					return 0x400;
 				}
-				coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / 100); // 10ms
+				coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock() / (finePoll ? 300 : 100)); // ~3.3ms / 10ms
 				// OE349p17: pump codec outputs while waiting. MediaCodec output readiness
 				// fluctuates (0-70ms); draining only in the slice worker left frames
 				// unreleased until the next slice, so the pacing metronome frequently
