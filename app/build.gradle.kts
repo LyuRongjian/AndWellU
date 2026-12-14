@@ -204,6 +204,8 @@ gettext {
 }
 
 dependencies {
+    implementation("com.google.mlkit:text-recognition-japanese:16.0.0")
+    implementation("com.google.mlkit:translate:17.0.3")
     implementation(libs.aboutlibraries.compose.m3)
     implementation(libs.androidx.datastore)
     implementation(libs.kotlinx.gettext)

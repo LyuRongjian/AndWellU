@@ -81,6 +81,9 @@ import dev.andwellu.emulator.emulation.emulatedusbdevices.EmulatedUSBDevicesDial
 import dev.andwellu.emulator.emulation.input.HotkeyManager
 import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurface
 import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurfaceView
+import dev.andwellu.emulator.emulation.translate.EmulationFrameSource
+import dev.andwellu.emulator.emulation.translate.GameTranslateController
+import dev.andwellu.emulator.emulation.translate.GameTranslateOverlay
 import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurfaceView.InputMode.DEFAULT
 import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurfaceView.InputMode.EDIT_POSITION
 import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurfaceView.InputMode.EDIT_SIZE
@@ -195,6 +198,14 @@ fun EmulationScreen(
                             showEmulatedUSBDevices = true
                             closeDrawer()
                         },
+                        onTranslateScreen = {
+                            closeDrawer()
+                            GameTranslateController.requestTranslate?.invoke()
+                        },
+                        onScanGuestMemory = {
+                            closeDrawer()
+                            GameTranslateController.requestScan?.invoke()
+                        },
                     )
                 }
             }
@@ -214,6 +225,8 @@ fun EmulationScreen(
             inputMode = inputOverlayInputMode,
             onEditFinished = { viewModel.saveInputOverlayRectangles(it) },
         )
+
+        GameTranslateOverlay()
 
         if (inputOverlayInputMode != DEFAULT) {
             EditInputsLayout(
@@ -311,6 +324,8 @@ private fun EmulationSideMenuContent(
     updateState: (SideMenuState) -> Unit,
     onSetInputOverlayEnabled: (Boolean) -> Unit,
     onShowEmulatedUSBDevices: () -> Unit,
+    onTranslateScreen: () -> Unit,
+    onScanGuestMemory: () -> Unit,
     onEditInputOverlay: () -> Unit,
     onResetInputOverlay: () -> Unit,
     onQuit: () -> Unit,
@@ -354,6 +369,16 @@ private fun EmulationSideMenuContent(
         label = tr("Reset input overlay"),
         enabled = sideMenuState.isInputOverlayVisible,
         onClick = onResetInputOverlay,
+    )
+
+    TextButtonItem(
+        label = tr("Translate screen"),
+        onClick = onTranslateScreen,
+    )
+
+    TextButtonItem(
+        label = tr("Scan guest memory"),
+        onClick = onScanGuestMemory,
     )
 
     TextButtonItem(
@@ -576,6 +601,7 @@ private fun EmulationSurface(
             modifier = modifier,
             factory = { context ->
                 TextureView(context).apply {
+                    if (isTV) EmulationFrameSource.attach(this)
                     var firstChange = true
                     var curHolder: TextureSurfaceHolder? = null
 
@@ -641,6 +667,7 @@ private fun EmulationSurface(
             modifier = modifier,
             factory = { context ->
                 SurfaceView(context).apply {
+                    if (isTV) EmulationFrameSource.attach(this)
                     var firstChange = true
 
                     setOnTouchListener(CanvasOnTouchListener(isTV))

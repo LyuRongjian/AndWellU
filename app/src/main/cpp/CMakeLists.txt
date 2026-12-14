@@ -19,6 +19,7 @@ add_library(AndWellUAndroid SHARED
         NativeLogging.cpp
         NativeSettings.cpp
         NativeSwkbd.cpp
+        NativeTextProbe.cpp
         WuaConverter.cpp
 )
 
