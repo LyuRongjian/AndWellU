@@ -98,8 +98,17 @@ static bool WyVsyncPacerEnabled()
 	if (cached < 0)
 	{
 		char propVal[92];
-		cached = 0;
-		if (__system_property_get("debug.andwellu.vsyncpacer", propVal) > 0)
+		// OE350p25: default ON. Cross-platform panel comparison (PC Cemu ddagrab vs Android
+		// screenrecord, same 60fps diff pipeline) showed the realtime sections of the MH3G
+		// opening present at irregular cadence on Android (content changes 40+/s, 1v up to
+		// 38-58% in 2s bins) while PC stays at a clean 30fps/2v everywhere - the guest vsync
+		// grid is only serviced from LatteThread idle branches on Android, so heavy frames
+		// starve FLIP/VSYNC events and the game's present phase wanders. The free-running
+		// pacer pins the guest grid to wall-clock 60.12Hz independent of LatteThread load;
+		// A/B on device collapsed every burst window to PC level (1v 2-12%, chg/s <= 30.3).
+		// The prop can still force it off for diagnostics.
+		cached = 1;
+		if (__system_property_get("debug.andwellu.vsyncpacer", propVal) > 0 && propVal[0] != '\0')
 			cached = (std::atoi(propVal) != 0) ? 1 : 0;
 	}
 	return cached != 0;
