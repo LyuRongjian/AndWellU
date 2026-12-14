@@ -9,6 +9,7 @@
 #include <cstddef>
 
 #include "../PPCRecompiler.h"
+#include "../PPCRecompilerProfile.h"
 #include "Common/precompiled.h"
 #include "Common/cpu_features.h"
 #include "HW/Espresso/Interpreter/PPCInterpreterInternal.h"
@@ -894,6 +895,9 @@ void AArch64GenContext_t::conditionalJumpCycleCheck(IMLSegment* imlSegment)
 	});
 }
 
+void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c);
+const char* osLib_getHleName(int index);
+
 void* PPCRecompiler_virtualHLE(PPCInterpreter_t* ppcInterpreter, uint32 hleFuncId)
 {
 	void* prevRSPTemp = ppcInterpreter->rspTemp;
@@ -908,7 +912,30 @@ void* PPCRecompiler_virtualHLE(PPCInterpreter_t* ppcInterpreter, uint32 hleFuncI
 	{
 		auto hleCall = PPCInterpreter_getHLECall(hleFuncId);
 		cemu_assert(hleCall != nullptr);
-		hleCall(ppcInterpreter);
+		// OE354: per-HLE call timing. The CG start hitch leaves ~100ms in which the guest
+		// executes almost no recompiled code (per-block probe never sees it), which means
+		// the thread was inside one emulator call. This names it.
+		if (g_ppcPcSampleEnabled.load(std::memory_order_relaxed))
+		{
+			const int64_t t0 = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count();
+			const uint32 arg0 = ppcInterpreter->gpr[3];
+			const uint32 arg1 = ppcInterpreter->gpr[4];
+			hleCall(ppcInterpreter);
+			const int64_t dtUs = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count() - t0;
+			if (dtUs > 40000)
+			{
+				static std::atomic<uint32> s_hleSlow{ 0 };
+				if (s_hleSlow.fetch_add(1) < 3000)
+				{
+					cemuLog_log(LogType::Force, "[HLE] slow {}ms id={} {} arg0={} arg1={}", dtUs / 1000, hleFuncId, osLib_getHleName(hleFuncId), arg0, arg1);
+					FPSTrace_VideoEvent(35, hleFuncId, (uint32)(dtUs / 1000), 0);
+				}
+			}
+		}
+		else
+			hleCall(ppcInterpreter);
 	}
 	ppcInterpreter->rspTemp = prevRSPTemp;
 	return PPCInterpreter_getCurrentInstance();

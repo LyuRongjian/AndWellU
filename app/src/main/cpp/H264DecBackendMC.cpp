@@ -123,6 +123,7 @@ namespace H264
 			// if we replaced ourselves via the fallback path the thread has already exited
 			if (m_detached)
 				return;
+
 			m_threadShouldExit = true;
 			m_decodeSem.increment();
 			if (m_decoderThread.joinable())
@@ -140,6 +141,7 @@ namespace H264
 		// safe from both the decoder thread and guest threads.
 		void PumpOutput() override
 		{
+
 			// OE352 probe: if the guest ever waits on our codec lock while the decoder
 			// thread is inside a long input-backpressure spin, this shows up as a stall in
 			// the guest's own timeline. tag=28 a=wait ms.
@@ -979,6 +981,7 @@ namespace H264
 		std::atomic<uint32> m_underrunCount{0};
 		std::atomic<uint32> m_dropCount{0};
 		std::thread m_decoderThread;
+
 
 		std::atomic_bool m_threadShouldExit{false};
 	};

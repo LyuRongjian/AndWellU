@@ -77,12 +77,49 @@ void PPCRecompilerProfile_InitInstanceData(void* instRaw)
 	auto* inst = (PPCRecompilerInstanceData_t*)instRaw;
 	inst->profBranchCount = 0;
 	inst->profSampleThunk = (void*)&PPCRecompilerProfile_SampleThunk;
+#if defined(__ANDROID__)
+	{
+		char pv[92]{};
+		if (__system_property_get("debug.andwellu.pcsample", pv) > 0 && atoi(pv) != 0)
+		{
+			g_ppcPcSampleEnabled.store(true);
+			cemuLog_log(LogType::Force, "[PC] per-block time probe enabled");
+		}
+	}
+#endif
 	if (!s_dumpThread.joinable())
 		s_dumpThread = std::thread(ProfileDumpThreadFunc);
 }
 
+std::atomic<bool> g_ppcPcSampleEnabled{ false };
+void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c);
+
 extern "C" void PPCRecompilerProfile_SampleBranchTarget(uint32 targetAddr)
 {
+	// OE354: time-in-block probe. Runs before the statistics map so an enabled run does
+	// not pay for the mutex first. A block that holds the guest for tens of ms is the
+	// stall that shows up as an empty stretch in the GPU command stream; its address is
+	// the answer we have been missing.
+	if (g_ppcPcSampleEnabled.load(std::memory_order_relaxed))
+	{
+		static constexpr int64_t kReportNs = 20000000; // 20ms
+		static thread_local uint32 s_lastBlock = 0;
+		static thread_local int64_t s_lastNs = 0;
+		static thread_local uint32 s_reports = 0;
+		const int64_t nowNs = (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+		if (s_lastNs != 0 && s_reports < 400)
+		{
+			const int64_t dtNs = nowNs - s_lastNs;
+			if (dtNs > kReportNs)
+			{
+				s_reports++;
+				FPSTrace_VideoEvent(34, s_lastBlock, (uint32)(dtNs / 1000000), PPCInterpreter_getCurrentCoreIndex());
+			}
+		}
+		s_lastNs = nowNs;
+		s_lastBlock = targetAddr;
+	}
 	std::lock_guard<std::mutex> lock(s_profMutex);
 	s_branchTargetCounts[targetAddr] += 1;
 	{
