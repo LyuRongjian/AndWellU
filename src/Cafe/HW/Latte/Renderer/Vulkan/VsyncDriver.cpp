@@ -202,9 +202,14 @@ void VsyncDriver_notifyWindowPosChanged()
 
 #else
 
+// OE350p26: on Android there is no D3DKMT vblank API. The driver-side vsync
+// signal comes from Java Choreographer frame callbacks (EmulationActivity ->
+// NativeEmulation.notifyDisplayVsync -> LatteTiming_NotifyHostVSync), so this
+// loader is intentionally a no-op: LatteTiming_EnableHostDrivenVSync only
+// needs to flip s_usingHostDrivenVSync.
 void VsyncDriver_startThread(void(*cbVSync)())
 {
-	cemu_assert_unimplemented();
+	(void)cbVSync;
 }
 
 void VsyncDriver_notifyWindowPosChanged()

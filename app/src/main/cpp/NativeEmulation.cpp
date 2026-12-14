@@ -2,6 +2,7 @@
 #include "AndroidInputHelpers.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
+#include "Cafe/HW/Latte/Core/LatteTiming.h"
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
@@ -270,6 +271,23 @@ extern "C" [[maybe_unused]] JNIEXPORT jboolean JNICALL
 Java_dev_andwellu_emulator_nativeinterface_NativeEmulation_supportsLoadingCustomDriver([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz)
 {
 	return SupportsLoadingCustomDriver();
+}
+
+// OE350p26: display-locked vsync. Enables the host-driven vsync path when
+// prop debug.andwellu.vsyncdriver=1 is set (Choreographer supplies the real
+// display refresh instead of the wall-clock pacer). Returns whether the
+// driver is active so the Java side knows to run the frame-callback loop.
+extern "C" [[maybe_unused]] JNIEXPORT jboolean JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeEmulation_startDisplayVsyncDriver([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz)
+{
+	LatteTiming_EnableDisplayLockedVSync();
+	return LatteTiming_IsUsingHostDrivenVSync() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeEmulation_notifyDisplayVsync([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz)
+{
+	LatteTiming_NotifyHostVSync();
 }
 
 extern "C" [[maybe_unused]] JNIEXPORT void JNICALL

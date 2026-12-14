@@ -91,6 +91,28 @@ static std::thread s_wyVsyncPacerThread;
 
 void LatteTiming_signalVsync();
 
+// OE350p26: display-locked vsync driver. On Android the guest vsync can be
+// serviced by Java Choreographer frame callbacks (EmulationActivity ->
+// NativeEmulation.notifyDisplayVsync -> LatteTiming_NotifyHostVSync), which
+// aligns the guest flip grid exactly to the real display refresh and removes
+// the 0.12Hz beat between the wall-clock pacer (60.12Hz) and a 60.000Hz panel.
+// Gated by prop debug.andwellu.vsyncdriver=1 for A/B testing.
+void LatteTiming_EnableDisplayLockedVSync()
+{
+#if defined(__ANDROID__)
+	static int cached = -1;
+	if (cached < 0)
+	{
+		char propVal[92];
+		cached = 0;
+		if (__system_property_get("debug.andwellu.vsyncdriver", propVal) > 0)
+			cached = (std::atoi(propVal) != 0) ? 1 : 0;
+	}
+	if (cached)
+		LatteTiming_EnableHostDrivenVSync();
+#endif
+}
+
 static bool WyVsyncPacerEnabled()
 {
 #if defined(__ANDROID__)
@@ -135,7 +157,13 @@ static void WyVsyncPacerLoop()
 			continue;
 		}
 		if (LatteGPUState.gx2InitCalled)
-			LatteTiming_signalVsync();
+		{
+			// OE350p26: when the display-locked host vsync driver (Android
+			// Choreographer) is active it already signals at the real refresh
+			// rate; the wall-clock pacer must stay silent to avoid a double grid.
+			if (!LatteTiming_IsUsingHostDrivenVSync())
+				LatteTiming_signalVsync();
+		}
 		next += period;
 		// never build up a backlog after a long stall
 		const uint64 late = HighResolutionTimer::now().getTick();

@@ -25,6 +25,7 @@ import dev.andwellu.emulator.emulation.input.DeviceMotionHandler
 import dev.andwellu.emulator.emulation.input.HotkeyManager
 import dev.andwellu.emulator.emulation.input.InputHandler
 import dev.andwellu.emulator.emulation.input.NativeInputDeviceListener
+import dev.andwellu.emulator.nativeinterface.NativeEmulation
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -145,12 +146,6 @@ class EmulationActivity : AppCompatActivity() {
         inputManager.onPause()
     }
 
-    override fun onResume() {
-        super.onResume()
-
-        inputManager.onResume(display.rotation)
-    }
-
     private fun setupHotkeys() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -187,6 +182,46 @@ class EmulationActivity : AppCompatActivity() {
     private fun onQuit() {
         finish()
         exitProcess(0)
+    }
+
+    // OE350p26: display-locked guest vsync. When the native side reports the
+    // driver active (prop debug.andwellu.vsyncdriver=1), a dedicated looper
+    // thread drives Choreographer frame callbacks (exactly one per real
+    // display refresh) into the guest vsync, removing the 0.12Hz beat between
+    // the wall-clock pacer and a 60.000Hz panel.
+    private var vsyncHandlerThread: android.os.HandlerThread? = null
+
+    private fun startDisplayVsyncDriver() {
+        if (vsyncHandlerThread != null) return
+        if (!NativeEmulation.startDisplayVsyncDriver()) return
+        val thread = android.os.HandlerThread("AndWellUVsync")
+        thread.start()
+        val handler = android.os.Handler(thread.looper)
+        handler.post {
+            val choreographer = android.view.Choreographer.getInstance()
+            val callback = object : android.view.Choreographer.FrameCallback {
+                override fun doFrame(frameTimeNanos: Long) {
+                    NativeEmulation.notifyDisplayVsync()
+                    choreographer.postFrameCallback(this)
+                }
+            }
+            choreographer.postFrameCallback(callback)
+        }
+        vsyncHandlerThread = thread
+    }
+
+    override fun onResume() {
+        super.onResume()
+
+        inputManager.onResume(display.rotation)
+
+        startDisplayVsyncDriver()
+    }
+
+    override fun onDestroy() {
+        vsyncHandlerThread?.quitSafely()
+        vsyncHandlerThread = null
+        super.onDestroy()
     }
 
     companion object {

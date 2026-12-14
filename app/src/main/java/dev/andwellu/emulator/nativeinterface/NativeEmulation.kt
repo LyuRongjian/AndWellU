@@ -59,4 +59,10 @@ object NativeEmulation {
 
     @JvmStatic
     external fun supportsLoadingCustomDriver(): Boolean
+
+    @JvmStatic
+    external fun startDisplayVsyncDriver(): Boolean
+
+    @JvmStatic
+    external fun notifyDisplayVsync()
 }
