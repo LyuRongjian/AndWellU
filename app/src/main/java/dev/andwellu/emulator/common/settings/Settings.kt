@@ -5,7 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.core.MultiProcessDataStoreFactory
 import androidx.datastore.core.Serializer
 import androidx.datastore.dataStoreFile
-import dev.andwellu.emulator.common.ui.localization.DEFAULT_LANGUAGE
+import dev.andwellu.emulator.common.ui.localization.AUTO_LANGUAGE
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.InputStream
@@ -18,7 +18,7 @@ data class EmulationSettings(
 
 @Serializable
 data class GuiSettings(
-    val language: String = DEFAULT_LANGUAGE,
+    val language: String = AUTO_LANGUAGE,
 )
 
 @Serializable

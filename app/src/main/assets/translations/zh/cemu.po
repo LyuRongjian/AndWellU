@@ -1,0 +1,1161 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: AndWellU\n"
+"Language: zh\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "System default"
+msgstr "跟随系统"
+
+msgid "About AndWellU"
+msgstr "关于 AndWellU"
+
+msgid "About title"
+msgstr "关于此游戏"
+
+msgid "Above"
+msgstr "上方"
+
+msgid "Account information"
+msgstr "账号信息"
+
+msgid "Account name may not be empty!"
+msgstr "账号名不能为空！"
+
+msgid "Account settings"
+msgstr "账号设置"
+
+msgid "AccountId missing (The account is not connected to a NNID/PNID)"
+msgstr "缺少 AccountId（该账号未关联 NNID/PNID）"
+
+msgid "AccountPasswordCache is empty (The remember password option on your Wii U must be enabled for this account before dumping it)"
+msgstr "AccountPasswordCache 为空（导出前需在 Wii U 上为该账号开启“记住密码”）"
+
+msgid "Accurate barriers"
+msgstr "精确屏障"
+
+msgid "Active account"
+msgstr "当前账号"
+
+msgid "Active preset"
+msgstr "当前预设"
+
+msgid "Add game path"
+msgstr "添加游戏路径"
+
+msgid "Add the root directory of your game(s). It will scan all directories in it for games"
+msgstr "添加游戏所在的根目录，程序会扫描其中所有目录以查找游戏"
+
+msgid "AndWellU is a Wii U emulator and an independent fork of Cemu.\n\nWii and Wii U are trademarks of Nintendo.\nAndWellU is not affiliated with Nintendo or the Cemu project."
+msgstr "AndWellU 是一款 Wii U 模拟器，也是 Cemu 的独立分支。\n\nWii 与 Wii U 是任天堂的商标。\nAndWellU 与任天堂及 Cemu 项目无关联。"
+
+msgid "AndWellU RAM usage in MB"
+msgstr "AndWellU 内存占用（MB）"
+
+msgid "Are you really sure you want to delete the following entry?"
+msgstr "确定要删除以下条目吗？"
+
+msgid "Are you sure you want to exit?"
+msgstr "确定要退出吗？"
+
+msgid "Async shader compile"
+msgstr "异步着色器编译"
+
+msgid "Audio settings"
+msgstr "音频设置"
+
+msgid "Australia"
+msgstr "澳大利亚"
+
+msgid "Author"
+msgstr "作者"
+
+msgid "Auto"
+msgstr "自动"
+
+msgid "Auto (recommended)"
+msgstr "自动（推荐）"
+
+msgid "Axis"
+msgstr "轴"
+
+msgid "Base"
+msgstr "基础"
+
+msgid "Base game"
+msgstr "基础游戏"
+
+msgid "Below"
+msgstr "下方"
+
+msgid "Bicubic"
+msgstr "双三次"
+
+msgid "Bilinear"
+msgstr "双线性"
+
+msgid "Birthday"
+msgstr "生日"
+
+msgid "blow mic"
+msgstr "吹麦克风"
+
+msgid "Blow mic"
+msgstr "吹麦克风"
+
+msgid "Bottom center"
+msgstr "底部居中"
+
+msgid "Bottom left"
+msgstr "左下"
+
+msgid "Bottom right"
+msgstr "右下"
+
+msgid "Buttons"
+msgstr "按键"
+
+msgid "Cancel"
+msgstr "取消"
+
+msgid "Cancel compressing title"
+msgstr "取消压缩"
+
+msgid "Cancel installing title"
+msgstr "取消安装"
+
+msgid "Checking version..."
+msgstr "正在检查版本…"
+
+msgid "China"
+msgstr "中国"
+
+msgid "Chinese"
+msgstr "中文"
+
+msgid "Clear"
+msgstr "清除"
+
+msgid "click"
+msgstr "点击"
+
+msgid "Close"
+msgstr "关闭"
+
+msgid "Collecting list of files..."
+msgstr "正在收集文件列表…"
+
+msgid "Compressing title"
+msgstr "正在压缩"
+
+msgid "Confirmation"
+msgstr "确认"
+
+msgid "Console language"
+msgstr "主机语言"
+
+msgid "Controller"
+msgstr "控制器"
+
+msgid "Controller {0}"
+msgstr "控制器 {0}"
+
+msgid "Controller has no motion sensors"
+msgstr "控制器没有体感传感器"
+
+msgid "Controller profiles"
+msgstr "控制器配置"
+
+msgid "Controller settings"
+msgstr "控制器设置"
+
+msgid "Controls the accuracy of floating point multiplication in shaders"
+msgstr "控制着色器中浮点乘法的精度"
+
+msgid "Convert to WUA"
+msgstr "转换为 WUA"
+
+msgid "Converting files..."
+msgstr "正在转换文件…"
+
+msgid "Copied to clipboard"
+msgstr "已复制到剪贴板"
+
+msgid "Could not decrypt title because title.tik is missing."
+msgstr "无法解密游戏，缺少 title.tik。"
+
+msgid "Could not decrypt title. Make sure that keys.txt contains the correct disc key for this title."
+msgstr "无法解密游戏，请确认 keys.txt 中包含该游戏对应的光盘密钥。"
+
+msgid "Couldn't create shortcut for game"
+msgstr "无法创建游戏快捷方式"
+
+msgid "Country"
+msgstr "国家/地区"
+
+msgid "CPU mode"
+msgstr "CPU 模式"
+
+msgid "CPU usage"
+msgstr "CPU 占用"
+
+msgid "CPU usage of AndWellU in percent"
+msgstr "AndWellU 的 CPU 占用百分比"
+
+msgid "Create"
+msgstr "创建"
+
+msgid "Create new account"
+msgstr "新建账号"
+
+msgid "Create shortcut"
+msgstr "创建快捷方式"
+
+msgid "Current choice"
+msgstr "当前选择"
+
+msgid "Custom"
+msgstr "自定义"
+
+msgid "Custom driver"
+msgstr "自定义驱动"
+
+msgid "Custom drivers"
+msgstr "自定义驱动"
+
+msgid "D-pad"
+msgstr "十字键"
+
+msgid "Deadzone"
+msgstr "死区"
+
+msgid "Debug"
+msgstr "调试"
+
+msgid "Delete"
+msgstr "删除"
+
+msgid "Deleted title entry"
+msgstr "已删除游戏条目"
+
+msgid "Deleting"
+msgstr "正在删除"
+
+msgid "Deleting: {0}"
+msgstr "正在删除：{0}"
+
+msgid "Description"
+msgstr "描述"
+
+msgid "Device controller"
+msgstr "实体控制器"
+
+msgid "Device settings"
+msgstr "设备设置"
+
+msgid "Dimensions figure"
+msgstr "维度手办"
+
+msgid "Dimensions figure creator"
+msgstr "创建维度手办"
+
+msgid "Dimensions Figure Mover"
+msgstr "维度手办移动台"
+
+msgid "Dimensions figures"
+msgstr "维度手办"
+
+msgid "Dimensions Toypad"
+msgstr "维度玩具板"
+
+msgid "Disabled"
+msgstr "已禁用"
+
+msgid "Disabling the accurate barriers option will lead to flickering graphics but may improve performance. It is highly recommended to leave it turned on"
+msgstr "关闭“精确屏障”会导致画面闪烁，但可能提升性能。强烈建议保持开启"
+
+msgid "Displays internal debug information (Vulkan only)"
+msgstr "显示内部调试信息（仅 Vulkan）"
+
+msgid "Displays the active controller profile when starting a game"
+msgstr "启动游戏时显示当前控制器配置"
+
+msgid "DLC"
+msgstr "DLC"
+
+msgid "Do you really want to cancel compressing the title?"
+msgstr "确定要取消压缩吗？"
+
+msgid "Do you really want to cancel the installation process?\n\nCanceling the process will delete the applied files."
+msgstr "确定要取消安装吗？\n\n取消后将删除已写入的文件。"
+
+msgid "Done"
+msgstr "完成"
+
+msgid "Double buffering"
+msgstr "双缓冲"
+
+msgid "down"
+msgstr "下"
+
+msgid "Downloaded latest graphic packs"
+msgstr "已下载最新图形包"
+
+msgid "Downloading graphic packs..."
+msgstr "正在下载图形包…"
+
+msgid "Downscale filter"
+msgstr "降采样滤镜"
+
+msgid "Draw calls per frame"
+msgstr "每帧绘制调用"
+
+msgid "Driver already installed"
+msgstr "驱动已安装"
+
+msgid "Driver installed successfully"
+msgstr "驱动安装成功"
+
+msgid "Driver version"
+msgstr "驱动版本"
+
+msgid "Dutch"
+msgstr "荷兰语"
+
+msgid "Edit game profile"
+msgstr "编辑游戏配置"
+
+msgid "Edit input positions"
+msgstr "编辑按键位置"
+
+msgid "Edit input size"
+msgstr "编辑按键大小"
+
+msgid "Edit inputs"
+msgstr "编辑按键"
+
+msgid "Email"
+msgstr "邮箱"
+
+msgid "Emulate Dimensions Toypad"
+msgstr "模拟维度玩具板"
+
+msgid "Emulate Infinity Base"
+msgstr "模拟 Infinity 基座"
+
+msgid "Emulate Skylander Portal"
+msgstr "模拟 Skylander 传送门"
+
+msgid "Emulated controller"
+msgstr "模拟控制器"
+
+msgid "Emulated USB Devices"
+msgstr "模拟 USB 设备"
+
+msgid "Enable audio output for the Wii U Gamepad"
+msgstr "启用 Wii U GamePad 音频输出"
+
+msgid "Enable audio output for the Wii U TV"
+msgstr "启用 Wii U TV 音频输出"
+
+msgid "Enable input overlay"
+msgstr "启用虚拟按键"
+
+msgid "Enable motion"
+msgstr "启用体感"
+
+msgid "Enable vibrate on touch"
+msgstr "触摸时振动"
+
+msgid "Enabled"
+msgstr "已启用"
+
+msgid "Enables async shader and pipeline compilation. Reduces stutter at the cost of objects not rendering for a short time.\nVulkan only"
+msgstr "启用着色器与管线异步编译。可减少卡顿，代价是短时间内部分物体不显示。\n仅 Vulkan"
+
+msgid "English"
+msgstr "英语"
+
+msgid "Error"
+msgstr "错误"
+
+msgid "Error installing"
+msgstr "安装出错"
+
+msgid "Error while converting"
+msgstr "转换出错"
+
+msgid "Europe"
+msgstr "欧洲"
+
+msgid "Exit"
+msgstr "退出"
+
+msgid "Exit confirmation"
+msgstr "退出确认"
+
+msgid "Exited input edit mode"
+msgstr "已退出按键编辑模式"
+
+msgid "Extra"
+msgstr "额外"
+
+msgid "Extracting..."
+msgstr "正在解压…"
+
+msgid "Failed creating renderer: {0}"
+msgstr "创建渲染器失败：{0}"
+
+msgid "Failed creating surface: {0}"
+msgstr "创建绘图表面失败：{0}"
+
+msgid "Failed to create figure"
+msgstr "创建手办失败"
+
+msgid "Failed to delete title entry"
+msgstr "删除游戏条目失败"
+
+msgid "Failed to download graphic packs"
+msgstr "下载图形包失败"
+
+msgid "Failed to initialize"
+msgstr "初始化失败"
+
+msgid "Failed to install driver"
+msgstr "安装驱动失败"
+
+msgid "Failed to launch title"
+msgstr "启动游戏失败"
+
+msgid "Failed to load figure"
+msgstr "加载手办失败"
+
+msgid "Failed to open AndWellU folder"
+msgstr "无法打开 AndWellU 文件夹"
+
+msgid "Failed to open log file"
+msgstr "无法打开日志文件"
+
+msgid "Favorite"
+msgstr "收藏"
+
+msgid "Female"
+msgstr "女"
+
+msgid "Figure number"
+msgstr "手办编号"
+
+msgid "Finalizing..."
+msgstr "正在收尾…"
+
+msgid "Finished converting"
+msgstr "转换完成"
+
+msgid "Finished installing"
+msgstr "安装完成"
+
+msgid "Folder"
+msgstr "文件夹"
+
+msgid "Format"
+msgstr "格式"
+
+msgid "Formats"
+msgstr "格式"
+
+msgid "FPS"
+msgstr "FPS"
+
+msgid "French"
+msgstr "法语"
+
+msgid "Friend list"
+msgstr "好友列表"
+
+msgid "Fullscreen scaling"
+msgstr "全屏缩放"
+
+msgid "Game paths"
+msgstr "游戏路径"
+
+msgid "Gamepad"
+msgstr "GamePad"
+
+msgid "Gamepad channels"
+msgstr "GamePad 声道"
+
+msgid "GamePad position"
+msgstr "GamePad 位置"
+
+msgid "Gamepad volume"
+msgstr "GamePad 音量"
+
+msgid "Games path already added"
+msgstr "该游戏路径已添加"
+
+msgid "Gender"
+msgstr "性别"
+
+msgid "General settings"
+msgstr "通用设置"
+
+msgid "German"
+msgstr "德语"
+
+msgid "Global"
+msgstr "全局"
+
+msgid "Graphic packs"
+msgstr "图形包"
+
+msgid "Graphic packs download"
+msgstr "图形包下载"
+
+msgid "Graphics settings"
+msgstr "画面设置"
+
+msgid "Hermite"
+msgstr "埃尔米特"
+
+msgid "Hold to confirm"
+msgstr "长按确认"
+
+msgid "home"
+msgstr "主页"
+
+msgid "Home"
+msgstr "主页"
+
+msgid "Hotkey settings"
+msgstr "快捷键设置"
+
+msgid "ID"
+msgstr "ID"
+
+msgid "Independent Android fork of Cemu."
+msgstr "Cemu 的 Android 独立分支。"
+
+msgid "Infinity Base"
+msgstr "Infinity 基座"
+
+msgid "Infinity figure"
+msgstr "Infinity 手办"
+
+msgid "Infinity figure creator"
+msgstr "创建 Infinity 手办"
+
+msgid "Infinity figures"
+msgstr "Infinity 手办"
+
+msgid "Initializing emulation"
+msgstr "正在初始化模拟"
+
+msgid "Input binding"
+msgstr "按键绑定"
+
+msgid "Input overlay"
+msgstr "虚拟按键"
+
+msgid "Input overlay settings"
+msgstr "虚拟按键设置"
+
+msgid "Input settings"
+msgstr "输入设置"
+
+msgid "Input text"
+msgstr "输入文本"
+
+msgid "Inputs opacity"
+msgstr "按键透明度"
+
+msgid "Installed only"
+msgstr "仅已安装"
+
+msgid "Installing"
+msgstr "正在安装"
+
+msgid "Installing driver in progress"
+msgstr "正在安装驱动"
+
+msgid "Installing title"
+msgstr "正在安装游戏"
+
+msgid "Invalid title"
+msgstr "无效游戏"
+
+msgid "IsPasswordCacheEnabled is set to false (The remember password option on your Wii U must be enabled for this account before dumping it)"
+msgstr "IsPasswordCacheEnabled 为 false（导出前需在 Wii U 上为该账号开启“记住密码”）"
+
+msgid "It seems that a newer version is already installed, do you still want to install the older version?"
+msgstr "似乎已安装更新的版本，仍要安装旧版本吗？"
+
+msgid "It seems that the selected title is already installed, do you want to reinstall it?"
+msgstr "所选游戏似乎已安装，要重新安装吗？"
+
+msgid "Italian"
+msgstr "意大利语"
+
+msgid "Japan"
+msgstr "日本"
+
+msgid "Japanese"
+msgstr "日语"
+
+msgid "Keep aspect ratio"
+msgstr "保持宽高比"
+
+msgid "Korea"
+msgstr "韩国"
+
+msgid "Korean"
+msgstr "韩语"
+
+msgid "Kotlin libraries:"
+msgstr "Kotlin 库："
+
+msgid "Language"
+msgstr "语言"
+
+msgid "Last played"
+msgstr "最近游玩"
+
+msgid "Latency"
+msgstr "延迟"
+
+msgid "left"
+msgstr "左"
+
+msgid "Left"
+msgstr "左"
+
+msgid "Left Axis"
+msgstr "左轴"
+
+msgid "Left joystick"
+msgstr "左摇杆"
+
+msgid "Left stick click"
+msgstr "按下左摇杆"
+
+msgid "License: {0}"
+msgstr "许可证：{0}"
+
+msgid "Load libraries from the cafeLibs directory"
+msgstr "从 cafeLibs 目录加载库"
+
+msgid "Load shared libraries"
+msgstr "加载共享库"
+
+msgid "Location"
+msgstr "位置"
+
+msgid "Locations"
+msgstr "位置"
+
+msgid "Log file doesn't exist"
+msgstr "日志文件不存在"
+
+msgid "Makes the \"show screen\" button toggle between the TV and gamepad screens"
+msgstr "让“切换画面”按钮在 TV 与 GamePad 画面之间切换"
+
+msgid "Male"
+msgstr "男"
+
+msgid "Manage list"
+msgstr "管理列表"
+
+msgid "Many"
+msgstr "多个"
+
+msgid "Mii name"
+msgstr "Mii 名称"
+
+msgid "Min api"
+msgstr "最低 API"
+
+msgid "Minus"
+msgstr "减号"
+
+msgid "Minutes: {0}"
+msgstr "分钟：{0}"
+
+msgid "Missing certificate and key files:"
+msgstr "缺少证书与密钥文件："
+
+msgid "MLC"
+msgstr "MLC"
+
+msgid "Mono"
+msgstr "单声道"
+
+msgid "Move"
+msgstr "移动"
+
+msgid "Move here"
+msgstr "移到这里"
+
+msgid "Multi-core recompiler"
+msgstr "多核重编译器"
+
+msgid "Nearest neighbor"
+msgstr "最近邻"
+
+msgid "Network service"
+msgstr "网络服务"
+
+msgid "Never played"
+msgstr "从未游玩"
+
+msgid "Nintendo"
+msgstr "任天堂"
+
+msgid "No"
+msgstr "否"
+
+msgid "No available figures"
+msgstr "没有可用的手办"
+
+msgid "No controllers available"
+msgstr "没有可用的控制器"
+
+msgid "No emulated USB device is enabled"
+msgstr "未启用任何模拟 USB 设备"
+
+msgid "No persistent id entered!"
+msgstr "未输入 PersistentId！"
+
+msgid "No updates available."
+msgstr "没有可用更新。"
+
+msgid "None"
+msgstr "无"
+
+msgid "Not enough space"
+msgstr "空间不足"
+
+msgid "Not installed"
+msgstr "未安装"
+
+msgid "Not set"
+msgstr "未设置"
+
+msgid "Notifications"
+msgstr "通知"
+
+msgid "Nunchuck"
+msgstr "双节棍手柄"
+
+msgid "NUS"
+msgstr "NUS"
+
+msgid "Off"
+msgstr "关"
+
+msgid "Offline"
+msgstr "离线"
+
+msgid "OK"
+msgstr "确定"
+
+msgid "Online play is not set up. Follow the guide below to get started"
+msgstr "尚未配置在线游玩，请按下方指南开始"
+
+msgid "Online play requirements"
+msgstr "在线游玩要求"
+
+msgid "Online play tutorial"
+msgstr "在线游玩教程"
+
+msgid "Online status"
+msgstr "在线状态"
+
+msgid "Open AndWellU folder"
+msgstr "打开 AndWellU 文件夹"
+
+msgid "Operation failed"
+msgstr "操作失败"
+
+msgid "OTP and SEEPROM present but no certificate files were found"
+msgstr "已找到 OTP 与 SEEPROM，但未找到证书文件"
+
+msgid "otp.bin is invalid"
+msgstr "otp.bin 无效"
+
+msgid "otp.bin missing in AndWellU directory"
+msgstr "AndWellU 目录中缺少 otp.bin"
+
+msgid "OTP.bin or SEEPROM.bin is missing"
+msgstr "缺少 OTP.bin 或 SEEPROM.bin"
+
+msgid "Overlay"
+msgstr "覆盖层"
+
+msgid "Overlay controller"
+msgstr "虚拟控制器"
+
+msgid "Overlay settings"
+msgstr "覆盖层设置"
+
+msgid "Package version"
+msgstr "软件包版本"
+
+msgid "Parsing title content..."
+msgstr "正在解析游戏内容…"
+
+msgid "Path"
+msgstr "路径"
+
+msgid "PersistentId"
+msgstr "PersistentId"
+
+msgid "Pick a date"
+msgstr "选择日期"
+
+msgid "Pick up and place"
+msgstr "拿起并放置"
+
+msgid "Plus"
+msgstr "加号"
+
+msgid "Portuguese"
+msgstr "葡萄牙语"
+
+msgid "Position"
+msgstr "位置"
+
+msgid "Press a button"
+msgstr "请按一个按键"
+
+msgid "Press a key combination"
+msgstr "请按下组合键"
+
+msgid "Pretendo"
+msgstr "Pretendo"
+
+msgid "PrincipalId missing"
+msgstr "缺少 PrincipalId"
+
+msgid "Processing..."
+msgstr "正在处理…"
+
+msgid "Quit"
+msgstr "退出"
+
+msgid "RAM usage"
+msgstr "内存占用"
+
+msgid "Range"
+msgstr "范围"
+
+msgid "Refreshing titles"
+msgstr "正在刷新游戏列表"
+
+msgid "Region"
+msgstr "区域"
+
+msgid "Remove shader caches"
+msgstr "清除着色器缓存"
+
+msgid "Remove the shader caches for {0}?"
+msgstr "要清除 {0} 的着色器缓存吗？"
+
+msgid "Replace TV with PAD"
+msgstr "用 GamePad 画面替换 TV"
+
+msgid "Requires Wii U GamePad"
+msgstr "需要 Wii U GamePad"
+
+msgid "Reset input overlay"
+msgstr "重置虚拟按键"
+
+msgid "Resize"
+msgstr "调整大小"
+
+msgid "Right"
+msgstr "右"
+
+msgid "right"
+msgstr "右"
+
+msgid "Right Axis"
+msgstr "右轴"
+
+msgid "Right joystick"
+msgstr "右摇杆"
+
+msgid "Right stick click"
+msgstr "按下右摇杆"
+
+msgid "Rotation"
+msgstr "旋转"
+
+msgid "Rumble"
+msgstr "振动"
+
+msgid "Russian"
+msgstr "俄语"
+
+msgid "Save"
+msgstr "保存"
+
+msgid "Save folder"
+msgstr "存档文件夹"
+
+msgid "Scale"
+msgstr "缩放"
+
+msgid "Search games"
+msgstr "搜索游戏"
+
+msgid "Search graphic packs"
+msgstr "搜索图形包"
+
+msgid "Search titles"
+msgstr "搜索游戏"
+
+msgid "seeprom.bin is invalid"
+msgstr "seeprom.bin 无效"
+
+msgid "seeprom.bin missing in AndWellU directory"
+msgstr "AndWellU 目录中缺少 seeprom.bin"
+
+msgid "Select"
+msgstr "选择"
+
+msgid "Select a controller"
+msgstr "选择控制器"
+
+msgid "Select a figure"
+msgstr "选择手办"
+
+msgid "Selected account is a valid online account"
+msgstr "所选账号可正常在线"
+
+msgid "Selected account is not linked to a NNID or PNID"
+msgstr "所选账号未关联 NNID 或 PNID"
+
+msgid "Settings"
+msgstr "设置"
+
+msgid "Setup all inputs"
+msgstr "配置全部按键"
+
+msgid "Shader caches removed"
+msgstr "已清除着色器缓存"
+
+msgid "Shader compiler"
+msgstr "着色器编译器"
+
+msgid "Shader multiplication accuracy"
+msgstr "着色器乘法精度"
+
+msgid "Share log file"
+msgstr "分享日志文件"
+
+msgid "Show Emulated USB Devices dialog"
+msgstr "显示模拟 USB 设备对话框"
+
+msgid "Show input overlay"
+msgstr "显示虚拟按键"
+
+msgid "Show online status"
+msgstr "显示在线状态"
+
+msgid "Show PAD"
+msgstr "显示 GamePad 画面"
+
+msgid "show screen"
+msgstr "切换画面"
+
+msgid "Shows a notification after shaders have been compiled"
+msgstr "着色器编译完成后显示通知"
+
+msgid "Shows friend list related data if online"
+msgstr "在线时显示好友列表相关数据"
+
+msgid "Single-core interpreter"
+msgstr "单核解释器"
+
+msgid "Single-core recompiler"
+msgstr "单核重编译器"
+
+msgid "Skylander figure"
+msgstr "Skylander 手办"
+
+msgid "Skylander figure creator"
+msgstr "创建 Skylander 手办"
+
+msgid "Skylander {0}"
+msgstr "Skylander {0}"
+
+msgid "Skylanders figures"
+msgstr "Skylander 手办"
+
+msgid "Skylanders Portal"
+msgstr "Skylander 传送门"
+
+msgid "Spanish"
+msgstr "西班牙语"
+
+msgid "Starting..."
+msgstr "正在启动…"
+
+msgid "Stereo"
+msgstr "立体声"
+
+msgid "Stretch"
+msgstr "拉伸"
+
+msgid "Surround"
+msgstr "环绕声"
+
+msgid "System"
+msgstr "系统"
+
+msgid "System driver"
+msgstr "系统驱动"
+
+msgid "Taiwan"
+msgstr "台湾"
+
+msgid "Taiwanese"
+msgstr "繁体中文"
+
+msgid "The following content will be converted to a compressed Wii U archive file (.wua)"
+msgstr "以下内容将被转换为压缩的 Wii U 归档文件（.wua）"
+
+msgid "The number of draw calls per frame. Average over last 5 seconds"
+msgstr "每帧绘制调用次数，取最近 5 秒平均值"
+
+msgid "The number of frames per second. Average over last 5 seconds"
+msgstr "每秒帧数，取最近 5 秒平均值"
+
+msgid "Thread quantum"
+msgstr "线程时间片"
+
+msgid "Title ID"
+msgstr "游戏 ID"
+
+msgid "Title manager"
+msgstr "游戏管理"
+
+msgid "Title name"
+msgstr "游戏名称"
+
+msgid "To use motion input, the controller type must be set to Wii U GamePad"
+msgstr "使用体感输入需将控制器类型设为 Wii U GamePad"
+
+msgid "Toggle menu"
+msgstr "显示/隐藏菜单"
+
+msgid "Toggle screen"
+msgstr "切换画面"
+
+msgid "Top center"
+msgstr "顶部居中"
+
+msgid "Top left"
+msgstr "左上"
+
+msgid "Top right"
+msgstr "右上"
+
+msgid "Trigger"
+msgstr "扳机"
+
+msgid "Trigger an input to bind it to {0}"
+msgstr "操作一个输入以绑定到 {0}"
+
+msgid "Triple buffering"
+msgstr "三缓冲"
+
+msgid "TV"
+msgstr "TV"
+
+msgid "TV channels"
+msgstr "TV 声道"
+
+msgid "TV volume"
+msgstr "TV 音量"
+
+msgid "Type"
+msgstr "类型"
+
+msgid "Types"
+msgstr "类型"
+
+msgid "Unable to launch game because the base files were not found."
+msgstr "无法启动游戏，未找到基础文件。"
+
+msgid "Unable to launch game\nPath: {0}"
+msgstr "无法启动游戏\n路径：{0}"
+
+msgid "up"
+msgstr "上"
+
+msgid "Update"
+msgstr "更新"
+
+msgid "Upscale filter"
+msgstr "放大滤镜"
+
+msgid "USA"
+msgstr "美国"
+
+msgid "Use motion"
+msgstr "使用体感"
+
+msgid "Used libraries:"
+msgstr "使用的库："
+
+msgid "Variant"
+msgstr "变体"
+
+msgid "Vendor"
+msgstr "厂商"
+
+msgid "Version"
+msgstr "版本"
+
+msgid "Version: {0}"
+msgstr "版本：{0}"
+
+msgid "Vibrate"
+msgstr "振动"
+
+msgid "Visible Inputs"
+msgstr "可见按键"
+
+msgid "VSync"
+msgstr "垂直同步"
+
+msgid "Warning"
+msgstr "警告"
+
+msgid "Wii U Classic Controller"
+msgstr "Wii U 经典手柄"
+
+msgid "Wii U GamePad"
+msgstr "Wii U GamePad"
+
+msgid "Wii U Pro Controller"
+msgstr "Wii U Pro Controller"
+
+msgid "Wiimote"
+msgstr "Wii 遥控器"
+
+msgid "WUA"
+msgstr "WUA"
+
+msgid "WUD"
+msgstr "WUD"
+
+msgid "WUHB"
+msgstr "WUHB"
+
+msgid "Yes"
+msgstr "是"
+
+msgid "You've played"
+msgstr "已游玩"

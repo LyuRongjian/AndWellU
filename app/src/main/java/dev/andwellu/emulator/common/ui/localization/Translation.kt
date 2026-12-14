@@ -45,6 +45,9 @@ private const val TRANSLATIONS_FOLDER = "translations"
 private const val TRANSLATIONS_FILE_NAME = "cemu.po"
 const val DEFAULT_LANGUAGE = "en"
 
+/** Pseudo language code meaning "whatever the device is set to". */
+const val AUTO_LANGUAGE = "system"
+
 private val DefaultTranslation = object : Translation(Locale(DEFAULT_LANGUAGE)) {
     override fun load(context: Context) {
         I18n = Gettext.Fallback
@@ -57,10 +60,40 @@ private var Translations = listOf<Translation>(DefaultTranslation)
 data class Language(val code: String, val displayName: String)
 
 fun getAvailableLanguages() =
-    Translations.map { Language(it.locale.language, it.locale.getDisplayName(it.locale)) }
+    listOf(Language(AUTO_LANGUAGE, AUTO_LANGUAGE)) +
+        Translations.map { Language(it.locale.language, it.locale.getDisplayName(it.locale)) }
+
+/** Localized label for a language code, resolved at call time so it follows the active locale. */
+fun languageDisplayName(code: String, fallback: String): String =
+    if (code == AUTO_LANGUAGE) tr("System default") else fallback
+
+/**
+ * Turns a stored language choice into one we can actually load. [AUTO_LANGUAGE] follows the
+ * device locale list in order, trying the full tag first (zh-Hant) and then the bare language
+ * (zh), and falls back to English when nothing matches.
+ */
+fun resolveLanguage(languageCode: String, context: Context): String {
+    if (languageCode != AUTO_LANGUAGE) {
+        return languageCode
+    }
+
+    val available = Translations.map { it.locale.language }
+    val deviceLocales = context.resources.configuration.locales
+
+    for (i in 0 until deviceLocales.size()) {
+        val deviceLocale = deviceLocales[i]
+        available.firstOrNull { it.equals(deviceLocale.toLanguageTag(), ignoreCase = true) }
+            ?.let { return it }
+        available.firstOrNull { it.equals(deviceLocale.language, ignoreCase = true) }
+            ?.let { return it }
+    }
+
+    return DEFAULT_LANGUAGE
+}
 
 fun setLanguage(languageCode: String, context: Context) {
-    val translation = Translations.firstOrNull { it.locale.language == languageCode } ?: return
+    val resolved = resolveLanguage(languageCode, context)
+    val translation = Translations.firstOrNull { it.locale.language == resolved } ?: return
     translation.load(context)
     CurrentLocale = translation.locale
 }

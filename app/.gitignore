@@ -2,3 +2,5 @@
 /src/main/assets/hash.txt
 *.po
 *.pot
+# translations we ship with the app are checked in
+!src/main/assets/translations/**/*.po

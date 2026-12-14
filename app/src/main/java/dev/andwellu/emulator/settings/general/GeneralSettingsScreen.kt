@@ -10,6 +10,7 @@ import dev.andwellu.emulator.common.settings.GamePadPosition
 import dev.andwellu.emulator.common.ui.components.Button
 import dev.andwellu.emulator.common.ui.components.ScreenContent
 import dev.andwellu.emulator.common.ui.components.SingleSelection
+import dev.andwellu.emulator.common.ui.localization.languageDisplayName
 import dev.andwellu.emulator.common.ui.localization.tr
 import dev.andwellu.emulator.nativeinterface.NativeSettings
 
@@ -37,7 +38,7 @@ fun GeneralSettingsScreen(
             label = tr("Language"),
             choice = guiSettings.language,
             onChoiceChanged = { viewModel.setLanguage(language = it, context) },
-            choiceToString = { viewModel.languageToDisplayNameMap[it] ?: it },
+            choiceToString = { languageDisplayName(it, viewModel.languageToDisplayNameMap[it] ?: it) },
             choices = viewModel.languages,
         )
         SingleSelection(
