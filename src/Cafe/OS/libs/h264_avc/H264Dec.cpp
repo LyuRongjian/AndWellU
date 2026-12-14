@@ -803,6 +803,9 @@ namespace o35 {
 		}
 		session->QueueForDecode((uint8*)ctx->BitStream.ptr.GetPtr(), ctx->BitStream.length, ctx->BitStream.timestamp, imageOutput);
 		ctx->decoderState.numFramesInFlight++;
+		// OE349p21: per-call cadence probe — game-side Execute entry time + guest PTS
+		FPSTrace_VideoEvent(30, H264::g_movieFlipCount.load(std::memory_order_relaxed),
+			(uint32)(ctx->BitStream.timestamp * 1000.0), 0);
 		// H264DECExecute is synchronous and will return a frame after either every call (non-buffered) or after 6 calls (buffered)
 		// normally frame decoding happens only during H264DECExecute, but in order to hide the latency of our CPU decoder we will decode asynchronously in buffered mode
 		uint32 numFramesToBuffer = (ctx->Param.outputPerFrame == 0) ? 5 : 0;
@@ -824,7 +827,18 @@ namespace o35 {
 				//   3 = wall-clock 33ms slots + pop aligned to a fresh flip boundary
 				//       (no rigid quota, catch-up preserved; removes mid-flip pops
 				//       that land one flip late = opening judder)
-				int vpacingMode = 0;
+				// OE349p22: default changed 0 -> 2. Probe evidence (fps_trace tag=30/31,
+				// 2026-12-13, MH3G boot CG fish segment): the game's movie feed loop is
+				// SERIAL — it feeds the next slice only after the previous frame pops.
+				// Mode 0's 33ms wall-clock hold therefore sits inside that loop and
+				// stretches the delivery period from 33.4ms to ~34.9ms (CALL rate
+				// 28.7/s, pop flip intervals 2,2,2,2,3 with 10% late 3v gaps = judder).
+				// With mode 2 (no hold; the p18b 5-frame decode buffer absorbs codec
+				// latency) the game's own audio-gated pacing runs at 29.97fps: pops
+				// 30.0/s, flip intervals 2v=94%, 1v/3v ~3.5% each — matches the
+				// Windows Cemu baseline (30.0/s, 89% clean 2v). The OE349o86 audio
+				// read gate keeps the FS ring overflow fix, independent of this mode.
+				int vpacingMode = 2;
 #if defined(__ANDROID__)
 				{
 					char pv[16]{};
@@ -853,6 +867,8 @@ namespace o35 {
 				}
 				if(session->GetFrameOutputIfReady(decodeResult))
 				{
+					// OE349p21: per-pop cadence probe — pop wallclock vs flip grid
+					FPSTrace_VideoEvent(31, H264::g_movieFlipCount.load(std::memory_order_relaxed), 0, 0);
 					if (vpacingMode == 1)
 					{
 						// OE349p11: flip-locked pulldown, applied at pop time. Hold the
