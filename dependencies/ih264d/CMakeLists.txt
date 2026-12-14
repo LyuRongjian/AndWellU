@@ -117,6 +117,13 @@ add_library (ih264d
 "decoder/ivd.h"
 )
 
+# AndWellU: the decoder core used to be compiled with *no* optimisation flag at all
+# (clang defaults to -O0), which on its own cost roughly 45 ms per 1080p frame.
+# The -O2 that Cemu injects through CEMU_CXX_FLAGS only reaches C++, and this
+# library is almost entirely C. Target options are appended after
+# CMAKE_C_FLAGS_<CONFIG>, so this wins over the -O0 that the Debug config adds.
+target_compile_options (ih264d PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:-O2>)
+
 if (CMAKE_OSX_ARCHITECTURES)
 set(IH264D_ARCHITECTURE ${CMAKE_OSX_ARCHITECTURES})
 else()
