@@ -453,7 +453,7 @@ private fun EmulationSurfaces(
         LaunchedEffect(Unit) {
             while (true) {
                 movieActive = NativeEmulation.isMovieDirectActive()
-                delay(200)
+                delay(50)
             }
         }
         MovieOverlaySurface(active = movieActive)

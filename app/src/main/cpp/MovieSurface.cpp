@@ -18,6 +18,7 @@ namespace MovieDirect
 		// on its own when the movie stops, without needing a teardown hook in the
 		// movie player (which has several exit paths, including title shutdown).
 		std::atomic<int64_t> s_lastFrameMs{0};
+		std::atomic<int> s_armedSessions{0};
 		constexpr int64_t ACTIVE_DECAY_MS = 400;
 
 		int64_t NowMs()
@@ -75,8 +76,24 @@ namespace MovieDirect
 		s_lastFrameMs.store(NowMs());
 	}
 
+	void NotifySessionArmed()
+	{
+		s_armedSessions.fetch_add(1);
+		// treat arming as activity so there is no dead zone between "session started"
+		// and "first frame arrived"
+		s_lastFrameMs.store(NowMs());
+	}
+
+	void NotifySessionDisarmed()
+	{
+		if (s_armedSessions.fetch_sub(1) <= 1)
+			s_armedSessions.store(0);
+	}
+
 	bool IsActive()
 	{
+		if (s_armedSessions.load() > 0)
+			return true;
 		const int64_t last = s_lastFrameMs.load();
 		if (last == 0)
 			return false;

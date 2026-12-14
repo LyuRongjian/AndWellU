@@ -75,6 +75,11 @@ namespace H264
 	// for cutscenes); nothing is dropped. debug.andwellu.delivgate=0 disables it.
 	static const int64_t WY_DELIV_GATE_MIN_US = 30000; // one 30fps content period
 
+	// OE352: minimum distance between "we decide to show this frame" and the time the
+	// compositor is asked to present it. Roughly one refresh, so a frame produced on
+	// the edge of a vsync does not miss it and get shown a refresh late.
+	static const int64_t WY_PRESENT_MIN_LEAD_NS = 12000000LL; // 12ms
+
 	static bool WyDelivGateEnabled()
 	{
 		static int cached = -1;
@@ -134,6 +139,21 @@ namespace H264
 		// safe from both the decoder thread and guest threads.
 		void PumpOutput() override
 		{
+			// OE352 probe: if the guest ever waits on our codec lock while the decoder
+			// thread is inside a long input-backpressure spin, this shows up as a stall in
+			// the guest's own timeline. tag=28 a=wait ms.
+			const auto t0 = std::chrono::steady_clock::now();
+			{
+				std::unique_lock probeLock(m_codecMtx, std::try_to_lock);
+				if (!probeLock.owns_lock())
+				{
+					probeLock.lock();
+					const int64_t waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+						std::chrono::steady_clock::now() - t0).count();
+					if (waitedMs >= 20)
+						FPSTrace_VideoEvent(28, (uint32)waitedMs, 0, 0);
+				}
+			}
 			DrainAvailableOutputs();
 		}
 
@@ -147,23 +167,37 @@ namespace H264
 	  private:
 		void DestroyCodec()
 		{
-			std::lock_guard _codecLock(m_codecMtx); // OE349p17
-			if (m_codec)
+			// OE353: swap the handles out under the lock, then tear the codec down
+			// outside it. AMediaCodec_stop/delete take tens of milliseconds, and the
+			// guest's PumpOutput blocks on this mutex from inside its Execute wait loop,
+			// so holding it across the teardown freezes the whole emulator for that long.
+			AMediaCodec* codec = nullptr;
+			AMediaFormat* format = nullptr;
+			ANativeWindow* surfaceWindow = nullptr;
 			{
-				AMediaCodec_stop(m_codec);
-				AMediaCodec_delete(m_codec);
+				std::lock_guard _codecLock(m_codecMtx);
+				codec = m_codec;
 				m_codec = nullptr;
-			}
-			if (m_surfaceWindow) // OE352: the codec never owned this reference
-			{
-				ANativeWindow_release(m_surfaceWindow);
-				m_surfaceWindow = nullptr;
-			}
-			if (m_format)
-			{
-				AMediaFormat_delete(m_format);
+				format = m_format;
 				m_format = nullptr;
+				surfaceWindow = m_surfaceWindow;
+				m_surfaceWindow = nullptr;
+				m_surfaceMode = false;
 			}
+			if (m_movieArmed)
+			{
+				m_movieArmed = false;
+				MovieDirect::NotifySessionDisarmed();
+			}
+			if (surfaceWindow) // OE352: the codec never owned this reference
+				ANativeWindow_release(surfaceWindow);
+			if (codec)
+			{
+				AMediaCodec_stop(codec);
+				AMediaCodec_delete(codec);
+			}
+			if (format)
+				AMediaFormat_delete(format);
 		}
 
 		void fallbackToSoftware(DecodedSlice& currentSlice)
@@ -300,9 +334,22 @@ namespace H264
 
 		bool TryCreateCodec()
 		{
-			std::lock_guard _codecLock(m_codecMtx); // OE349p18b: guest PumpOutput may drain concurrently; never expose a half-configured codec
-			if (m_codec)
+			// OE353: this used to hold m_codecMtx across create + configure + start.
+			// AMediaCodec_start alone takes 50-80ms, and the guest thread enters
+			// PumpOutput (which takes the same mutex) from inside its Execute wait loop,
+			// so that turned into a full 80ms freeze of the emulated machine at the start
+			// of every cutscene - the last visible hitch once presentation was fixed.
+			// The codec is built entirely on a local handle and published under the lock,
+			// so readers never see a half-configured codec.
+			if (m_codec) // only the decoder thread writes this, so a plain read is enough here
 				return true;
+			if (m_codecCreating.exchange(true))
+				return false; // another pass is already building it
+			struct CreatingGuard
+			{
+				std::atomic_bool& flag;
+				~CreatingGuard() { flag.store(false); }
+			} creatingGuard{m_codecCreating};
 			if (m_sps.empty() || m_pps.empty())
 				return false;
 			if (!UpdateGuestGeometry())
@@ -382,11 +429,22 @@ namespace H264
 				return false;
 			}
 			m_format = format;
-			m_codec = codec;
 			m_surfaceWindow = surfaceWindow;
 			m_surfaceMode = (surfaceWindow != nullptr);
 			m_presentBaseNs = 0;
 			m_presentPts0Us = 0;
+			if (m_surfaceMode)
+			{
+				// reveal the overlay now, while the codec is still warming up, so the
+				// first frames are not drawn into a one-pixel surface and lost
+				MovieDirect::NotifySessionArmed();
+				m_movieArmed = true;
+			}
+			{
+				// publish: only now does the guest's PumpOutput see a usable codec
+				std::lock_guard _codecLock(m_codecMtx);
+				m_codec = codec;
+			}
 			cemuLog_log(LogType::Force, "H264MC: MediaCodec session started ({}x{}, buffered={}, surface={})", spsWidth, spsHeight, m_isBufferedMode, m_surfaceMode);
 			return true;
 		}
@@ -618,20 +676,30 @@ namespace H264
 					{
 						m_presentPts0Us = ptsUs;
 						// small lead so the first scheduled frame is not already late
-						m_presentBaseNs = nowNs + 8000000LL;
+						m_presentBaseNs = nowNs + WY_PRESENT_MIN_LEAD_NS;
 					}
 					int64_t targetNs = m_presentBaseNs + (ptsUs - m_presentPts0Us) * 1000LL;
-					// re-anchor if the stream timestamp jumps (seek, loop, broken PTS). Without
-					// this a single bad PTS would push every following frame into the future
-					// and the overlay would look frozen.
-					if (targetNs < nowNs - 100000000LL || targetNs > nowNs + 250000000LL)
+					// Re-anchor instead of clamping. During decoder warm-up (and after any
+					// other hiccup) frames arrive behind their scheduled time; releasing each
+					// one "now" puts several pictures on screen within a few milliseconds and
+					// the picture visibly jumps once. Recomputing the base from the absolute
+					// PTS keeps one-content-period spacing and, because the base is derived
+					// from the current time rather than accumulated, repeated re-anchors do
+					// not drift against the audio clock.
+					if (targetNs < nowNs + WY_PRESENT_MIN_LEAD_NS)
 					{
-						m_presentPts0Us = ptsUs;
-						m_presentBaseNs = nowNs + 8000000LL;
-						targetNs = m_presentBaseNs;
+						if (m_presentBaseNs != 0 && targetNs < nowNs)
+							FPSTrace_VideoEvent(1, (uint32)(ptsUs & 0xFFFFFFFF), (uint32)((nowNs - targetNs) / 1000000), 2);
+						m_presentBaseNs = nowNs + WY_PRESENT_MIN_LEAD_NS - (ptsUs - m_presentPts0Us) * 1000LL;
+						targetNs = nowNs + WY_PRESENT_MIN_LEAD_NS;
 					}
-					if (targetNs < nowNs)
-						targetNs = nowNs;
+					else if (targetNs > nowNs + 250000000LL)
+					{
+						// stream timestamp jumped forward (loop, seek); do not schedule the
+						// frame a quarter second out or the overlay would look frozen
+						m_presentBaseNs = nowNs + WY_PRESENT_MIN_LEAD_NS - (ptsUs - m_presentPts0Us) * 1000LL;
+						targetNs = nowNs + WY_PRESENT_MIN_LEAD_NS;
+					}
 					AMediaCodec_releaseOutputBufferAtTime(m_codec, (size_t)outIdx, targetNs);
 					// OE349o86 probe, extended: c=1 marks a surface-presented frame
 					FPSTrace_VideoEvent(1, (uint32)(ptsUs & 0xFFFFFFFF), 0, 1);
@@ -686,8 +754,10 @@ namespace H264
 					// OE349p17: input backpressure means output buffers were not recycled;
 					// drain outputs to free the codec pipeline instead of burning the
 					// full 10ms dequeueInput wait per retry
+					if (++retries == 10)
+						FPSTrace_VideoEvent(27, 10, 0, 0); // OE352 probe: backpressure spin
 					DrainOutputsLocked();
-					if (++retries > 100)
+					if (retries > 100)
 						return false;
 					continue;
 				}
@@ -864,11 +934,13 @@ namespace H264
 		}
 
 		AMediaCodec* m_codec = nullptr;
+		std::atomic_bool m_codecCreating{false}; // OE353: codec being built without the lock
 		std::mutex m_codecMtx; // OE349p17: guards m_codec against decoder thread + guest PumpOutput
 		// OE352: overlay Surface output (see MovieSurface.h). When set, the codec renders
 		// into it and guest memory is bypassed entirely.
 		ANativeWindow* m_surfaceWindow = nullptr;
 		bool m_surfaceMode = false;
+		bool m_movieArmed = false;
 		int64_t m_presentBaseNs = 0;
 		int64_t m_presentPts0Us = 0;
 		int64_t m_lastDeliverUs = 0; // OE350p27: last frame handed to the guest (delivery gate)

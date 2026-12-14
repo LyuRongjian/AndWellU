@@ -35,5 +35,12 @@ namespace MovieDirect
 	// Called by the decode backend for every frame it presents through the
 	// surface. Drives IsActive() so the UI knows when to reveal the overlay.
 	void NotifyFrameRendered();
+
+	// Marks the start/end of a movie that is decoding into the surface. The overlay
+	// has to be on screen *before* the first frame is rendered: frames drawn into a
+	// one-pixel surface are simply lost, and the picture then jumps forward when the
+	// overlay finally expands (the single hitch at the start of a cutscene).
+	void NotifySessionArmed();
+	void NotifySessionDisarmed();
 	bool IsActive();
 }
