@@ -45,6 +45,24 @@ static FILE* FPSTrace_Open()
 // intervals between tag-2 lines are the true cadence of the CG movie texture
 // updates; seconds-scale gaps there mean the decode/delivery layer stalled
 // while the renderer kept presenting.
+// OE354: the trace file lives on /sdcard (FUSE), and these probes are called from
+// inside guest execution. A blocking write therefore looks exactly like the guest
+// itself stalling, which is what the CG start hitch has been blamed on for days.
+// Measure the I/O cost so the two can be told apart.
+std::atomic<uint64> g_traceIoNames{0};
+std::atomic<uint32> g_traceIoCalls{0};
+std::atomic<uint32> g_traceIoMaxMs{0};
+
+static inline void FPSTrace_AccountIo(std::chrono::steady_clock::time_point t0)
+{
+	uint64 ns = (uint64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+	g_traceIoNames.fetch_add(ns, std::memory_order_relaxed);
+	g_traceIoCalls.fetch_add(1, std::memory_order_relaxed);
+	uint32 ms = (uint32)(ns / 1000000);
+	uint32 prev = g_traceIoMaxMs.load(std::memory_order_relaxed);
+	while (ms > prev && !g_traceIoMaxMs.compare_exchange_weak(prev, ms, std::memory_order_relaxed)) {}
+}
+
 void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c)
 {
 	FILE* f = FPSTrace_Open();
@@ -52,7 +70,9 @@ void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c)
 		return;
 	char tbuf[32];
 	FPSTrace_GetWallclock(tbuf, sizeof(tbuf));
+	auto t0 = std::chrono::steady_clock::now();
 	fprintf(f, "[V] %s tag=%u a=%u b=%u c=%u\n", tbuf, tag, a, b, c);
+	FPSTrace_AccountIo(t0);
 }
 
 static void FPSTrace_RecordFrame()
@@ -304,6 +324,16 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wyNbSameFbo = 0; performanceMonitor.wyNbForced = 0; performanceMonitor.wyNbSwitch = 0;
 	performanceMonitor.wyFboN = 0;
 	fflush(f);
+	// OE354: report trace-file I/O cost for the last second. If this is large the
+	// probes themselves are blocking on /sdcard and any "guest stall" measured with
+	// them is suspect.
+	{
+		uint64 ioNs = g_traceIoNames.exchange(0, std::memory_order_relaxed);
+		uint32 ioCalls = g_traceIoCalls.exchange(0, std::memory_order_relaxed);
+		uint32 ioMax = g_traceIoMaxMs.exchange(0, std::memory_order_relaxed);
+		fprintf(f, "[T] %s tio=%.2f tioN=%u tioMax=%u\n", tbuf, ioNs / 1e6, ioCalls, ioMax);
+		fflush(f);
+	}
 	performanceMonitor.dcFirstCount = 0;
 	performanceMonitor.dcContinuedCount = 0;
 	for (int i = 0; i < 25; i++)

@@ -904,6 +904,22 @@ namespace oe349o36 {
 			FPSTrace_VideoEvent(28, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR()); // disabled: trace spam
 		else if (ticks == 62156 && lr == 43378924)
 		{
+			// OE354: this is the movie player's 1ms poll. Measure how long the poll
+			// actually took: if the sleep overshoots to tens of ms while the process is
+			// demonstrably running, the player thread is being held up by something we
+			// do not have a probe on yet, and every one of those overshoots is a stall
+			// in what the game presents.
+			{
+				static thread_local int64_t s_lastPollMs = 0;
+				int64_t nowMs = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+				if (s_lastPollMs != 0)
+				{
+					int64_t dtPoll = nowMs - s_lastPollMs;
+					if (dtPoll > 15)
+						FPSTrace_VideoEvent(33, (uint32)dtPoll, (uint32)(dtPoll > 0xFFFFFFFF ? 0xFFFFFFFF : dtPoll), 0);
+				}
+				s_lastPollMs = nowMs;
+			}
 			auto ppcInst = PPCInterpreter_getCurrentInstance();
 			if (ppcInst)
 			{

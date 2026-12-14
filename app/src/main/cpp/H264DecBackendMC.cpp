@@ -130,6 +130,7 @@ namespace H264
 			DestroyCodec();
 		}
 
+
 		void SetSessionHandle(uint32 handle) override { m_sessionHandle = handle; }
 
 		// OE349p17: let the guest's Execute wait loop pump codec outputs between slices.
@@ -978,6 +979,7 @@ namespace H264
 		std::atomic<uint32> m_underrunCount{0};
 		std::atomic<uint32> m_dropCount{0};
 		std::thread m_decoderThread;
+
 		std::atomic_bool m_threadShouldExit{false};
 	};
 
