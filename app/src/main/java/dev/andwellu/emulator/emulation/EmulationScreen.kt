@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -445,12 +447,67 @@ private fun EmulationSurfaces(
             holderCallback = mainHolderCallback,
             afterInit = { onInitializeEmulation() },
         )
+        // OE352: movie direct-output overlay. Sits above the emulator surface and is
+        // expanded only while the decoder is actually presenting frames into it.
+        var movieActive by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) {
+            while (true) {
+                movieActive = NativeEmulation.isMovieDirectActive()
+                delay(200)
+            }
+        }
+        MovieOverlaySurface(active = movieActive)
         if (sideMenuState.isPadVisible && padHasContent) {
             FloatingPadSurface(
                 gamePadPosition = gamePadPosition,
                 padHolderCallback = padHolderCallback,
             )
         }
+    }
+}
+
+// OE352: overlay Surface used by the movie decoder for direct output.
+//
+// The Surface has to exist before the decoder is configured, and a SurfaceView that
+// is GONE or INVISIBLE gives up its Surface, so the view is kept alive permanently
+// and simply shrunk to a single pixel while nothing is playing. At that size the
+// overlay is not visible, and when the decoder starts presenting frames the poll
+// above expands it within ~200ms.
+@Composable
+private fun MovieOverlaySurface(active: Boolean) {
+    // The emulator letterboxes the TV image to 16:9 inside its own surface, and a
+    // SurfaceView stretches whatever the codec renders to its bounds. So the overlay
+    // has to be the same 16:9 box, centred, or the CG would visibly change aspect
+    // ratio the moment playback switches to direct output.
+    val sizeModifier = if (active)
+        Modifier.fillMaxHeight().aspectRatio(16f / 9f)
+    else
+        Modifier.size(1.dp)
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        AndroidView(
+            modifier = sizeModifier,
+            factory = { context ->
+                SurfaceView(context).apply {
+                    // above the emulator's own surface, below nothing else that matters
+                    setZOrderMediaOverlay(true)
+                    holder.addCallback(object : SurfaceHolder.Callback {
+                        override fun surfaceCreated(holder: SurfaceHolder) {
+                            NativeEmulation.setMovieSurface(holder.surface)
+                        }
+
+                        override fun surfaceChanged(
+                            holder: SurfaceHolder, format: Int, width: Int, height: Int
+                        ) {
+                            NativeEmulation.setMovieSurface(holder.surface)
+                        }
+
+                        override fun surfaceDestroyed(holder: SurfaceHolder) {
+                            NativeEmulation.setMovieSurface(null)
+                        }
+                    })
+                }
+            },
+        )
     }
 }
 

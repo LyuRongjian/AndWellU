@@ -6,6 +6,7 @@ add_library(AndWellUAndroid SHARED
         H264DecBackendMC.cpp
         Image.cpp
         JNIUtils.cpp
+        MovieSurface.cpp
         NativeAccount.cpp
         NativeActiveSettings.cpp
         NativeEmulatedUSBDevices.cpp

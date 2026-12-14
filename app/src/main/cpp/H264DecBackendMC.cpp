@@ -1,3 +1,4 @@
+#include "MovieSurface.h"
 #include "Cafe/OS/libs/h264_avc/H264DecInternal.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cemu/Logging/CemuLogging.h"
@@ -93,6 +94,12 @@ namespace H264
 			std::chrono::steady_clock::now().time_since_epoch()).count();
 	}
 
+	static int64_t WySteadyClockNs()
+	{
+		return std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
 	class H264MCDecoder : public H264DecoderBackend
 	{
 		static constexpr int RESULT_TRY_AGAIN = -2;
@@ -146,6 +153,11 @@ namespace H264
 				AMediaCodec_stop(m_codec);
 				AMediaCodec_delete(m_codec);
 				m_codec = nullptr;
+			}
+			if (m_surfaceWindow) // OE352: the codec never owned this reference
+			{
+				ANativeWindow_release(m_surfaceWindow);
+				m_surfaceWindow = nullptr;
 			}
 			if (m_format)
 			{
@@ -318,14 +330,40 @@ namespace H264
 			// codec is started, so concurrent PumpOutput from the guest Execute wait loop
 			// (which runs during the boot self-test before any slice exists) can never
 			// touch a codec that is still configuring (SIGSEGV inside libmediandk).
+			// OE352: only full-screen movie content is routed to the overlay surface.
+			// Small videos are frequently used as in-world textures (a screen in the
+			// level, a HUD panel, a picture-in-picture); those must keep going through
+			// guest memory or they would cover the whole screen with the wrong image.
+			// Every full-screen pre-rendered movie we have seen (MH3G's CGs included)
+			// is 1280x720 or larger, so the size gate is a cheap and safe discriminator.
+			ANativeWindow* surfaceWindow = nullptr;
+			bool wantSurface = MovieDirect::Enabled() && spsWidth >= 1280 && spsHeight >= 720;
+			if (wantSurface)
+			{
+				surfaceWindow = MovieDirect::AcquireSurface();
+				if (surfaceWindow == nullptr)
+					cemuLog_log(LogType::Force, "H264MC: movie surface requested but overlay Surface is not up yet");
+			}
+
 			AMediaCodec* codec = AMediaCodec_createDecoderByType("video/avc");
 			if (!codec)
 			{
 				cemuLog_log(LogType::Force, "H264MC: AMediaCodec_createDecoderByType failed");
+				if (surfaceWindow)
+					ANativeWindow_release(surfaceWindow);
 				AMediaFormat_delete(format);
 				return false;
 			}
-			media_status_t st = AMediaCodec_configure(codec, format, nullptr, nullptr, 0);
+			media_status_t st = AMediaCodec_configure(codec, format, surfaceWindow, nullptr, 0);
+			if (st != AMEDIA_OK && surfaceWindow)
+			{
+				// some vendor codecs refuse a surface for profiles they only decode
+				// into memory; fall back to the ByteBuffer path instead of failing
+				cemuLog_log(LogType::Force, "H264MC: configure with surface failed ({}), using memory output", (int)st);
+				ANativeWindow_release(surfaceWindow);
+				surfaceWindow = nullptr;
+				st = AMediaCodec_configure(codec, format, nullptr, nullptr, 0);
+			}
 			if (st != AMEDIA_OK)
 			{
 				cemuLog_log(LogType::Force, "H264MC: configure failed ({})", (int)st);
@@ -337,13 +375,19 @@ namespace H264
 			if (st != AMEDIA_OK)
 			{
 				cemuLog_log(LogType::Force, "H264MC: start failed ({})", (int)st);
+				if (surfaceWindow)
+					ANativeWindow_release(surfaceWindow);
 				AMediaCodec_delete(codec);
 				AMediaFormat_delete(format);
 				return false;
 			}
 			m_format = format;
 			m_codec = codec;
-			cemuLog_log(LogType::Force, "H264MC: MediaCodec session started ({}x{}, buffered={})", spsWidth, spsHeight, m_isBufferedMode);
+			m_surfaceWindow = surfaceWindow;
+			m_surfaceMode = (surfaceWindow != nullptr);
+			m_presentBaseNs = 0;
+			m_presentPts0Us = 0;
+			cemuLog_log(LogType::Force, "H264MC: MediaCodec session started ({}x{}, buffered={}, surface={})", spsWidth, spsHeight, m_isBufferedMode, m_surfaceMode);
 			return true;
 		}
 
@@ -485,7 +529,11 @@ namespace H264
 				return;
 			}
 			// feed the access unit (fragmented across input buffers if needed)
-			if (!FeedCodec(data, len, (int64_t)sliceIndex))
+			// OE352: pass the guest's own presentation timestamp through the codec instead
+			// of the slice index. In surface mode the release time is scheduled from it, so
+			// presentation ends up locked to the clock the game uses for its audio.
+			const int64_t feedPtsUs = (int64_t)(decodedSlice.result.timestamp * 1000.0);
+			if (!FeedCodec(data, len, feedPtsUs))
 			{
 				cemuLog_log(LogType::Force, "H264MC: feed failed, falling back to software");
 				fallbackToSoftware(decodedSlice);
@@ -549,6 +597,47 @@ namespace H264
 					continue;
 				}
 				m_errorCount.store(0);
+				if (m_surfaceMode)
+				{
+					// OE352: the codec renders straight into the overlay Surface, so there is
+					// no buffer to copy. What matters here is *when* the buffer reaches the
+					// compositor: releasing two frames in the same refresh makes the first one
+					// visible for a single refresh and the second for the rest, which is exactly
+					// the 3v/1v judder measured in the memory path. Scheduling each release at
+					// its own timestamp lets SurfaceFlinger pick them up one content period
+					// apart, so every frame gets the same number of refreshes.
+					const int64_t ptsUs = (int64_t)info.presentationTimeUs;
+					const int64_t nowNs = WySteadyClockNs();
+					if (info.size == 0)
+					{
+						// codec configuration payload, not a picture
+						AMediaCodec_releaseOutputBuffer(m_codec, (size_t)outIdx, false);
+						continue;
+					}
+					if (m_presentBaseNs == 0)
+					{
+						m_presentPts0Us = ptsUs;
+						// small lead so the first scheduled frame is not already late
+						m_presentBaseNs = nowNs + 8000000LL;
+					}
+					int64_t targetNs = m_presentBaseNs + (ptsUs - m_presentPts0Us) * 1000LL;
+					// re-anchor if the stream timestamp jumps (seek, loop, broken PTS). Without
+					// this a single bad PTS would push every following frame into the future
+					// and the overlay would look frozen.
+					if (targetNs < nowNs - 100000000LL || targetNs > nowNs + 250000000LL)
+					{
+						m_presentPts0Us = ptsUs;
+						m_presentBaseNs = nowNs + 8000000LL;
+						targetNs = m_presentBaseNs;
+					}
+					if (targetNs < nowNs)
+						targetNs = nowNs;
+					AMediaCodec_releaseOutputBufferAtTime(m_codec, (size_t)outIdx, targetNs);
+					// OE349o86 probe, extended: c=1 marks a surface-presented frame
+					FPSTrace_VideoEvent(1, (uint32)(ptsUs & 0xFFFFFFFF), 0, 1);
+					MovieDirect::NotifyFrameRendered();
+					continue;
+				}
 				size_t outSize = 0;
 				uint8* outBuf = AMediaCodec_getOutputBuffer(m_codec, (size_t)outIdx, &outSize);
 				uint32 frameWidth = m_guestFrameWidth;
@@ -620,6 +709,29 @@ namespace H264
 
 		void DeliverResult(DecodedSlice& decodedSlice, uint32 sliceIndex)
 		{
+			// OE352: in surface mode the picture never enters guest memory. The player
+			// still needs its callback once per Execute (it advances on the callback and
+			// would otherwise enter its recovery path), so the slice is completed as if a
+			// frame had been delivered, but nothing is copied and the guest buffer keeps
+			// its previous contents -- irrelevant while the overlay covers the screen.
+			if (m_surfaceMode)
+			{
+				std::unique_lock _l(m_decodeQueueMtx);
+				decodedSlice.result.isDecoded = true;
+				decodedSlice.result.hasFrame = true;
+				decodedSlice.result.frameWidth = (sint32)m_guestFrameWidth;
+				decodedSlice.result.frameHeight = (sint32)m_guestFrameHeight;
+				decodedSlice.result.bytesPerRow = m_guestFrameStride;
+				decodedSlice.result.cropEnable = (m_cropTop | m_cropBottom | m_cropLeft | m_cropRight) != 0;
+				decodedSlice.result.cropTop = m_cropTop;
+				decodedSlice.result.cropBottom = m_cropBottom;
+				decodedSlice.result.cropLeft = m_cropLeft;
+				decodedSlice.result.cropRight = m_cropRight;
+				m_displayQueue.push_back(sliceIndex);
+				_l.unlock();
+				coreinit::OSSignalEvent(m_displayQueueEvt);
+				return;
+			}
 			// OE350p27: spread burst deliveries (see WyDelivGateEnabled). Only acts when a
 			// spare frame is already buffered, so it can never turn into a starvation path.
 			if (decodedSlice.result.imageOutput != nullptr && WyDelivGateEnabled())
@@ -753,6 +865,12 @@ namespace H264
 
 		AMediaCodec* m_codec = nullptr;
 		std::mutex m_codecMtx; // OE349p17: guards m_codec against decoder thread + guest PumpOutput
+		// OE352: overlay Surface output (see MovieSurface.h). When set, the codec renders
+		// into it and guest memory is bypassed entirely.
+		ANativeWindow* m_surfaceWindow = nullptr;
+		bool m_surfaceMode = false;
+		int64_t m_presentBaseNs = 0;
+		int64_t m_presentPts0Us = 0;
 		int64_t m_lastDeliverUs = 0; // OE350p27: last frame handed to the guest (delivery gate)
 		AMediaFormat* m_format = nullptr;
 		// codec output geometry (from the output format; NV12 unless the vendor codec is planar)

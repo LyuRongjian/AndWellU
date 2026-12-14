@@ -1,0 +1,39 @@
+#pragma once
+
+#include <jni.h>
+#include <android/native_window.h>
+
+// OE352: movie direct-output channel.
+//
+// The emulator's normal presentation path for video is long: the decoder writes
+// NV12 into guest memory, the game copies that into a GX2 texture, the texture is
+// uploaded, drawn into the scan buffer and finally flipped. Every stage adds a
+// frame of latency and its own phase jitter, and none of it is observable in the
+// per-second counters that kept reading "30 fps" while the picture stuttered.
+//
+// The Android system player plays the very same file smoothly because it goes
+// decoder -> Surface -> compositor and nothing else. This module holds that
+// second path: the UI creates an overlay SurfaceView, hands its Surface here, and
+// the MediaCodec backend is configured to render straight into it. The overlay is
+// composited on top of the emulator's own surface, so the video is presented by
+// SurfaceFlinger at a time we schedule, independently of the flip loop.
+namespace MovieDirect
+{
+	// debug.andwellu.moviedirect (default 1). 0 keeps the frame going through
+	// guest memory exactly as before, for A/B testing.
+	bool Enabled();
+
+	// Called from the UI thread with the overlay Surface, or with nullptr when the
+	// overlay goes away. Keeps its own ANativeWindow reference.
+	void SetSurface(JNIEnv* env, jobject surface);
+	void ClearSurface();
+
+	// Returns a new reference that the caller must release with
+	// ANativeWindow_release, or nullptr when no overlay Surface is available.
+	ANativeWindow* AcquireSurface();
+
+	// Called by the decode backend for every frame it presents through the
+	// surface. Drives IsActive() so the UI knows when to reveal the overlay.
+	void NotifyFrameRendered();
+	bool IsActive();
+}

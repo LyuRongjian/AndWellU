@@ -22,6 +22,15 @@ object NativeEmulation {
     @JvmStatic
     external fun isPadContentActive(): Boolean
 
+    // OE352: overlay Surface for direct movie output. The decoder renders video
+    // straight into it so the compositor presents it, bypassing guest memory.
+    @JvmStatic
+    external fun setMovieSurface(surface: Surface?)
+
+    // true while frames are actually being presented through the movie Surface
+    @JvmStatic
+    external fun isMovieDirectActive(): Boolean
+
     @JvmStatic
     external fun requestPadContentProbe()
 

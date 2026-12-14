@@ -1,0 +1,97 @@
+#include "MovieSurface.h"
+
+#include <android/native_window_jni.h>
+#include <sys/system_properties.h>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <mutex>
+
+namespace MovieDirect
+{
+	namespace
+	{
+		std::mutex s_surfaceMutex;
+		ANativeWindow* s_surface = nullptr;
+
+		// Set on every rendered frame; IsActive() decays so the overlay hides itself
+		// on its own when the movie stops, without needing a teardown hook in the
+		// movie player (which has several exit paths, including title shutdown).
+		std::atomic<int64_t> s_lastFrameMs{0};
+		constexpr int64_t ACTIVE_DECAY_MS = 400;
+
+		int64_t NowMs()
+		{
+			return std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count();
+		}
+	}
+
+	bool Enabled()
+	{
+		static int cached = -1;
+		if (cached < 0)
+		{
+			char propVal[92]{};
+			cached = 1;
+			if (__system_property_get("debug.andwellu.moviedirect", propVal) > 0)
+				cached = (std::atoi(propVal) != 0) ? 1 : 0;
+		}
+		return cached != 0;
+	}
+
+	void SetSurface(JNIEnv* env, jobject surface)
+	{
+		ANativeWindow* window = nullptr;
+		if (surface != nullptr)
+			window = ANativeWindow_fromSurface(env, surface);
+		std::lock_guard _l(s_surfaceMutex);
+		if (s_surface != nullptr)
+			ANativeWindow_release(s_surface);
+		s_surface = window;
+	}
+
+	void ClearSurface()
+	{
+		std::lock_guard _l(s_surfaceMutex);
+		if (s_surface != nullptr)
+		{
+			ANativeWindow_release(s_surface);
+			s_surface = nullptr;
+		}
+	}
+
+	ANativeWindow* AcquireSurface()
+	{
+		std::lock_guard _l(s_surfaceMutex);
+		if (s_surface == nullptr)
+			return nullptr;
+		ANativeWindow_acquire(s_surface);
+		return s_surface;
+	}
+
+	void NotifyFrameRendered()
+	{
+		s_lastFrameMs.store(NowMs());
+	}
+
+	bool IsActive()
+	{
+		const int64_t last = s_lastFrameMs.load();
+		if (last == 0)
+			return false;
+		return (NowMs() - last) < ACTIVE_DECAY_MS;
+	}
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeEmulation_setMovieSurface(JNIEnv* env, [[maybe_unused]] jclass clazz, jobject surface)
+{
+	MovieDirect::SetSurface(env, surface);
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT jboolean JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeEmulation_isMovieDirectActive([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz)
+{
+	return MovieDirect::IsActive() ? JNI_TRUE : JNI_FALSE;
+}
