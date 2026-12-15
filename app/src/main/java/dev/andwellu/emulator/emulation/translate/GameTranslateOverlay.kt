@@ -344,6 +344,114 @@ private fun atlasEncodable(text: String): Boolean {
     return true
 }
 
+/** The characters in this line the atlas cannot draw, for the review list. */
+private fun missingGlyphs(text: String): String {
+    val encoder = atlasCharsetEncoder ?: return ""
+    return text.toSet().filter { !it.isWhitespace() && !encoder.canEncode(it) }.joinToString("")
+}
+
+/**
+ * Translation policy, read from three files in the game data directory so wording can be corrected
+ * on the phone without a rebuild. All three win over the machine translator, in this order:
+ *
+ *  manual.txt    whole line  -> final wording            (verbatim, used for the lines that need
+ *                                                          judgement: names, wordplay, speech tics)
+ *  glossary.txt  Japanese term -> fixed Chinese term     (injected around the translator so a
+ *                                                          monster is never romanised again)
+ *  rewrite.txt   Chinese -> Chinese                     (last resort glyph rescue for words whose
+ *                                                          characters the atlas cannot hold)
+ *
+ * Each line is  source<TAB>target . A '#' line is a comment.
+ */
+private class TranslationPolicy {
+    var manual: Map<String, String> = emptyMap()
+        private set
+    var glossary: List<Pair<String, String>> = emptyList()
+        private set
+    var rewrite: List<Pair<String, String>> = emptyList()
+        private set
+    var loadedFrom = ""
+
+    private fun read(dir: File, name: String): List<Pair<String, String>> = runCatching {
+        val file = File(dir, name)
+        if (!file.exists()) return emptyList()
+        file.readLines().mapNotNull { line ->
+            if (line.startsWith("#")) return@mapNotNull null
+            val bar = line.indexOf('\t')
+            if (bar <= 0) return@mapNotNull null
+            line.substring(0, bar).trim() to line.substring(bar + 1).trim()
+        }
+    }.getOrDefault(emptyList())
+
+    fun refresh(dir: File) {
+        manual = read(dir, "manual.txt").toMap()
+        glossary = read(dir, "glossary.txt").sortedByDescending { it.first.length }
+        rewrite = read(dir, "rewrite.txt").sortedByDescending { it.first.length }
+        loadedFrom = "manual=${manual.size} glossary=${glossary.size} rewrite=${rewrite.size}"
+    }
+
+    /**
+     * ML Kit cannot be prompted, so a fixed term is worked around rather than instructed: the line
+     * is cut at every glossary hit, only the pieces between hits go through the translator, and the
+     * approved Chinese term is pasted back in. Splitting loses a little context, which is the price
+     * of never seeing "rioleus" on screen again.
+     */
+    suspend fun translate(source: String): String? {
+        manual[source.trim()]?.let { return it }
+        if (glossary.isEmpty()) return translateCached(source)
+
+        val pieces = ArrayList<Pair<String, Boolean>>()
+        var rest = source
+        var guard = 0
+        while (guard++ < 24) {
+            var at = -1
+            var hit: Pair<String, String>? = null
+            for (entry in glossary) {
+                val found = rest.indexOf(entry.first)
+                if (found >= 0 && (at < 0 || found < at)) {
+                    at = found
+                    hit = entry
+                }
+            }
+            val matched = hit ?: break
+            if (at > 0) pieces += rest.substring(0, at) to false
+            pieces += matched.second to true
+            rest = rest.substring(at + matched.first.length)
+        }
+        if (pieces.isEmpty()) return translateCached(source)
+        if (rest.isNotEmpty()) pieces += rest to false
+
+        val sb = StringBuilder()
+        for ((piece, fixed) in pieces) {
+            if (fixed) {
+                sb.append(piece)
+                continue
+            }
+            val trimmed = piece.trim()
+            val needsTranslation = trimmed.any {
+                it in '\u3040'..'\u30FF' || it.code in 0x4E00..0x9FFF
+            }
+            if (!needsTranslation) {
+                sb.append(piece)
+                continue
+            }
+            sb.append(translateCached(trimmed) ?: piece)
+        }
+        return sb.toString()
+    }
+
+    /** Fold, then apply the rescue rewrites, so a line has every chance of being drawable. */
+    fun finalise(text: String): String {
+        var out = foldToAtlas(text)
+        for ((from, to) in rewrite) {
+            if (out.contains(from)) out = out.replace(from, to)
+        }
+        return foldToAtlas(out)
+    }
+}
+
+private val policy = TranslationPolicy()
+
 /**
  * Fold table, loaded from assets so it can grow without a rebuild of the source. Every entry in
  * the shipped file has already been checked against Shift_JIS; the inline table above is only the
@@ -673,6 +781,7 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
                     val needleFile = File(dir, "needle.txt")
                     val needle = if (needleFile.exists()) needleFile.readText().trim() else ""
                     AtlasFold.load(context.assets)
+                    dir?.let { policy.refresh(it) }
 
                     when {
                         needle.startsWith("corpus") -> {
@@ -745,9 +854,11 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
                                     trace.append("targets: ${targets.joinToString(",")}\n")
 
                                     val seen = HashSet<String>()
+                                    val review = StringBuilder()
                                     var staged = 0
                                     var scanned = 0
                                     var unrenderable = 0
+                                    trace.append("policy: ").append(policy.loadedFrom).append('\n')
                                     for (table in targets) {
                                         val listing = NativeTextProbe.tableEntryTexts(table, perTable)
                                         val rows = listing.lineSequence().count { it.contains('|') } - 1
@@ -762,13 +873,16 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
                                             if (!seen.add(source)) continue
                                             scanned++
                                             if (scanned > 400) break
-                                            val translated = translateCached(source) ?: continue
+                                            val translated = policy.translate(source) ?: continue
                                             if (translated.isBlank()) continue
-                                            val folded = foldToAtlas(translated)
+                                            val folded = policy.finalise(translated)
                                             // Never write a glyph the atlas cannot draw: the game
                                             // would paint its missing-glyph marker over the line.
                                             if (!atlasEncodable(folded)) {
                                                 unrenderable++
+                                                review.append(source).append('\t')
+                                                    .append(folded).append('\t')
+                                                    .append(missingGlyphs(folded)).append('\n')
                                                 continue
                                             }
                                             val outcome = NativeTextProbe.stageReplacement(
@@ -781,11 +895,18 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
                                     NativeTextProbe.armAllTableWatch(8)
                                     trace.append("scanned=$scanned staged=$staged skippedUnrenderable=$unrenderable\n")
                                     File(dir, "subst.txt").writeText(trace.toString())
-                                    "subst:pre scanned=$scanned staged=$staged skipped=$unrenderable"
+                                    // source<TAB>current wording<TAB>chars the atlas cannot draw
+                                    File(dir, "review.txt").writeText(
+                                        "# 待定稿：译文含图集画不出的字，或需要你给权威译名\n" +
+                                            "# 把最终中文写进 manual.txt（原文<TAB>定稿）即可生效，无需重新编译\n" +
+                                            review.toString()
+                                    )
+                                    "subst:pre staged=$staged skipped=$unrenderable ${policy.loadedFrom}"
                                 }
                                 else -> {
                                     NativeTextProbe.armAllTableWatch(8)
                                     val staged = HashMap<String, String>()
+                                    val reviewLive = StringBuilder()
                                     var rounds = 0
                                     var unrenderable = 0
                                     while (rounds < 40) {
@@ -806,12 +927,15 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
                                             if (staged.containsKey(source)) continue
                                             staged[source] = ""
 
-                                            val translation = translateCached(source)
+                                            val translation = policy.translate(source)
                                             if (translation.isNullOrBlank()) continue
 
-                                            val folded = foldToAtlas(translation)
+                                            val folded = policy.finalise(translation)
                                             if (!atlasEncodable(folded)) {
                                                 unrenderable++
+                                                reviewLive.append(source).append('\t')
+                                                    .append(folded).append('\t')
+                                                    .append(missingGlyphs(folded)).append('\n')
                                                 continue
                                             }
                                             NativeTextProbe.stageReplacement(offset, folded, 0)
@@ -819,7 +943,8 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
                                         }
                                     }
                                     val applied = staged.values.count { it.isNotEmpty() }
-                                    "subst staged=$applied seen=${staged.size} rounds=$rounds"
+                                    if (reviewLive.isNotEmpty()) File(dir, "review.txt").writeText(reviewLive.toString())
+                                    "subst staged=$applied skipped=$unrenderable seen=${staged.size} rounds=$rounds"
                                 }
                             }
                         }
