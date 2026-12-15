@@ -84,6 +84,7 @@ import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurfaceView
 import dev.andwellu.emulator.emulation.translate.EmulationFrameSource
 import dev.andwellu.emulator.emulation.translate.GameTranslateController
 import dev.andwellu.emulator.emulation.translate.GameTranslateOverlay
+import dev.andwellu.emulator.emulation.translate.PageTextOverlay
 import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurfaceView.InputMode.DEFAULT
 import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurfaceView.InputMode.EDIT_POSITION
 import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurfaceView.InputMode.EDIT_SIZE
@@ -482,6 +483,9 @@ private fun EmulationSurfaces(
             }
         }
         MovieOverlaySurface(active = movieActive)
+        // EzLang 外挂渲染：译文用系统字体画在原文位置上，绕开字图集缺字。
+        // 放在电影 overlay 之上、触摸 overlay 之下，且自身不消费触摸事件。
+        PageTextOverlay()
         if (sideMenuState.isPadVisible && padHasContent) {
             FloatingPadSurface(
                 gamePadPosition = gamePadPosition,

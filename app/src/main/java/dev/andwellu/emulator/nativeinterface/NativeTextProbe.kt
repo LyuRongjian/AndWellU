@@ -9,6 +9,14 @@ object NativeTextProbe {
     external fun scanGuestText(maxSamples: Int): String
 
     /**
+     * Every NUL terminated UTF-8 string in MEM2 that contains at least one CJK/kana
+     * character, regardless of kana count or length (up to 2048 bytes).
+     * "strings=N" header then "offset|byteLength|text" rows, \\ \r \n \t escaped.
+     * Used by the launch-time EzLang auto apply pass.
+     */
+    external fun listGuestStrings(): String
+
+    /**
      * Raw byte search across guest MEM2. Returns "hits=N len=N" followed by
      * "offset|beforeStart|beforeHex|matchHex|afterHex" rows, used to find out in which
      * form a string that is on screen actually lives in memory.
@@ -60,6 +68,20 @@ object NativeTextProbe {
     external fun drawProbeLog(): String
 
     external fun setDrawProbeEnabled(enabled: Boolean)
+
+    /**
+     * 让渲染器把物理地址 [physAddr] 上的那张纹理按 GX2 tile 布局解码并写成 TGA，
+     * 落到 user data 的 dump/textures 下。一次性的：dump 完自动关闭，不会塞满存储。
+     *
+     * 用它是为了看清烘焙字图集的真实格子，线性读 MEM2 只会得到斜条纹。
+     */
+    external fun setTexDumpTarget(physAddr: Long): String
+
+    /**
+     * 把这一局里见过的纹理上传记录（地址/尺寸/tileMode/format）写成 dump/texlog.txt，
+     * 用于确认字图集到底走不走纹理上传路径、地址是多少。
+     */
+    external fun writeTexLog(): String
 
     /**
      * Writes UTF-8 [text] into guest MEM2 at [mem2Offset], padding with NUL up to

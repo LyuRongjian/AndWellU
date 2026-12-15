@@ -4,9 +4,13 @@
 #include "Cafe/HW/MMU/MMU.h"
 #include "config/ActiveSettings.h"
 #include "Cafe/CafeSystem.h"
+#include "util/helpers/helpers.h"
 #include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 //#define BENCHMARK_TEXTURE_DECODING		// if defined, time it takes to decode textures will be measured and logged to log.txt
 
@@ -14,6 +18,312 @@
 uint64 textureDecodeBenchmark_perFormatSum[0x40] = { 0 }; // duration sum per texture format (hw format) - in microseconds
 uint64 textureDecodeBenchmark_totalSum = 0;
 #endif
+
+// EzLang: single-shot, address-targeted texture dump used by the text probe.
+// When the target is non-zero only the texture uploaded at that physical address is decoded
+// to RGBA and written out, and the dump switch turns itself off afterwards.
+// EZ_TEXDUMP_LARGE makes it match any large texture instead of one address, because the atlas
+// address reported by the draw probe does not necessarily equal the address the loader sees.
+#define EZ_TEXDUMP_LARGE 0xFFFFFFFFu
+static std::atomic<uint32> s_ezlangTexDumpTarget{ 0 };
+
+// Rolling record of texture uploads, so the probe can tell whether the atlas goes through
+// this path at all and under which address/size/tile mode.
+struct EzLangTexRec
+{
+	uint32 addr;
+	uint32 width;
+	uint32 height;
+	uint32 tileMode;
+	uint32 format;
+};
+static EzLangTexRec s_ezlangTexRec[1024];
+static std::atomic<uint32> s_ezlangTexRecCount{ 0 };
+static std::atomic<uint32> s_ezlangDumpsDone{ 0 };
+
+static bool EzLang_RecordTexUpload(uint32 addr, uint32 width, uint32 height, uint32 tileMode, uint32 format)
+{
+	// 字图集可能不是 macro tiled，也可能很小，所以这里只挡"不可能是字库"的东西：
+	// 尺寸过小（图标/遮罩）和 1080p 级的画面帧由调用方的尺寸门槛处理。
+	if (width < 256 && height < 256)
+		return false;
+	uint32 slot = s_ezlangTexRecCount.load();
+	for (uint32 i = 0; i < slot; i++)
+	{
+		if (s_ezlangTexRec[i].addr == addr)
+			return false;
+	}
+	if (slot >= 1024)
+		return false;
+	if (s_ezlangTexRecCount.compare_exchange_strong(slot, slot + 1))
+	{
+		s_ezlangTexRec[slot].addr = addr;
+		s_ezlangTexRec[slot].width = width;
+		s_ezlangTexRec[slot].height = height;
+		s_ezlangTexRec[slot].tileMode = tileMode;
+		s_ezlangTexRec[slot].format = format;
+		return true;
+	}
+	return false;
+}
+
+bool EzLang_HasTexDumpTarget()
+{
+	return s_ezlangTexDumpTarget.load() != 0;
+}
+
+// ---------------------------------------------------------------------------
+// EzLang glyph patch
+//
+// The game re-decodes and re-uploads its font atlas from guest memory on every
+// frame.  That gives us a clean injection point: after the atlas is decoded but
+// before it is handed to the GPU we overlay our own glyph bitmaps on top of it.
+// Guest memory and the host texture cache stay untouched, and characters the
+// game already has keep their original shapes.
+//
+// File format (<external files>/ezlang_glyph_patch.bin, little endian):
+//   char magic[4] = "EZGP"
+//   u32 version   = 1 or 2
+//   u32 count
+//   v1 entry: { u32 addr, u32 x, u32 y, u32 w, u32 h, u8 alpha[w*h] }  (white RGB + alpha)
+//   v2 entry: { u32 addr, u32 x, u32 y, u32 w, u32 h, u8 mode, data }
+//             mode 0: alpha[w*h]  -> white RGB + alpha
+//             mode 1: rgba[w*h*4] -> full RGBA override
+// ---------------------------------------------------------------------------
+struct EzLangGlyphPatch
+{
+	uint32 addr;
+	uint32 x, y, w, h;
+	bool rgba = false;
+	std::vector<uint8> alpha;
+};
+
+static std::vector<EzLangGlyphPatch> s_ezlangGlyphs;
+static std::atomic<bool> s_ezlangGlyphsLoaded{ false };
+static std::atomic<uint32> s_ezlangGlyphHits{ 0 };
+
+static const char* EzLang_GlyphPatchPaths[] = {
+	"/sdcard/Android/data/dev.andwellu.emulator.debug/files/ezlang_glyph_patch.bin",
+	"/sdcard/Android/data/dev.andwellu.emulator/files/ezlang_glyph_patch.bin",
+};
+
+static void EzLang_LoadGlyphPatches()
+{
+	s_ezlangGlyphsLoaded.store(true);
+	FILE* f = nullptr;
+	for (const char* p : EzLang_GlyphPatchPaths)
+	{
+		f = fopen(p, "rb");
+		if (f)
+			break;
+	}
+	if (!f)
+	{
+		cemuLog_log(LogType::Force, "EzLang: no glyph patch file found, atlas left untouched");
+		return;
+	}
+	char magic[4] = {};
+	uint32 version = 0, count = 0;
+	if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "EZGP", 4) != 0 ||
+		fread(&version, 4, 1, f) != 1 || (version != 1 && version != 2) ||
+		fread(&count, 4, 1, f) != 1 || count == 0 || count > 8192)
+	{
+		fclose(f);
+		cemuLog_log(LogType::Force, "EzLang: glyph patch file has a bad header");
+		return;
+	}
+	s_ezlangGlyphs.reserve(count);
+	for (uint32 i = 0; i < count; i++)
+	{
+		EzLangGlyphPatch g;
+		if (fread(&g.addr, 4, 1, f) != 1 || fread(&g.x, 4, 1, f) != 1 ||
+			fread(&g.y, 4, 1, f) != 1 || fread(&g.w, 4, 1, f) != 1 || fread(&g.h, 4, 1, f) != 1)
+			break;
+		if (g.w == 0 || g.h == 0 || g.w > 4096 || g.h > 4096)
+			break;
+		uint8 mode = 0;
+		if (version == 2 && fread(&mode, 1, 1, f) != 1)
+			break;
+		g.rgba = (mode == 1);
+		size_t need = (size_t)g.w * g.h * (g.rgba ? 4 : 1);
+		g.alpha.resize(need);
+		if (fread(g.alpha.data(), 1, need, f) != need)
+			break;
+		s_ezlangGlyphs.push_back(std::move(g));
+	}
+	fclose(f);
+	cemuLog_log(LogType::Force, "EzLang: loaded {} glyph patches (v{})", (uint32)s_ezlangGlyphs.size(), version);
+}
+
+// Optional decoded-texture dump: list of physical addresses in ezlang_texdump.txt,
+// one hex address per line. Each matching upload writes its decoded RGBA8 pixels
+// (plus an 8 byte w/h header) to ezlang_tex_<addr>.rgba once per process.
+// Lets us look at BC2 UI textures whose Cemu-side dump is broken.
+static void EzLang_MaybeLinearDump(uint32 addr, uint32 width, uint32 height, uint8* pixelData)
+{
+	static std::vector<uint32> s_addrs;
+	static bool s_init = false;
+	static std::unordered_map<uint32, int> s_done;
+	if (!s_init)
+	{
+		s_init = true;
+		FILE* f = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/ezlang_texdump.txt", "r");
+		if (f)
+		{
+			char line[64];
+			while (fgets(line, sizeof(line), f))
+			{
+				uint32 a = 0;
+				if (sscanf(line, "%x", &a) == 1 && a != 0)
+					s_addrs.push_back(a);
+			}
+			fclose(f);
+			cemuLog_log(LogType::Force, "EzLang: {} linear texture dumps requested", (uint32)s_addrs.size());
+		}
+	}
+	if (s_addrs.empty())
+		return;
+	bool want = false;
+	for (uint32 a : s_addrs)
+		if (a == addr)
+			want = true;
+	if (!want || s_done[addr] >= 1)
+		return;
+	s_done[addr]++;
+	char path[256];
+	snprintf(path, sizeof(path), "/sdcard/Android/data/dev.andwellu.emulator.debug/files/ezlang_tex_%08x.rgba", addr);
+	FILE* out = fopen(path, "wb");
+	if (!out)
+		return;
+	uint32 hdr[2] = { width, height };
+	fwrite(hdr, 4, 2, out);
+	fwrite(pixelData, 1, (size_t)width * height * 4, out);
+	fclose(out);
+	cemuLog_log(LogType::Force, "EzLang: linear dump {}x{} -> {}", width, height, path);
+}
+
+// The font atlas is uploaded as HWFMT_8_8_8_8 (RGBA8), four bytes per texel, and the
+// glyph coverage lives in alpha with RGB pinned to white - which is why the dumped
+// atlas only shows up when alpha is used as the greyscale channel.
+static void EzLang_ApplyGlyphPatches(uint32 addr, uint32 width, uint32 height, uint8* pixelData)
+{
+	if (s_ezlangGlyphs.empty())
+		return;
+	if (s_ezlangGlyphsLoaded.load() == false)
+		return;
+	uint32 applied = 0;
+	for (const EzLangGlyphPatch& g : s_ezlangGlyphs)
+	{
+		// addr == 0 means "any atlas": the physical address the loader sees for the
+		// font atlas does not always match the address it was dumped under, so the
+		// entry can opt out of address matching and rely on format+size instead.
+		if (g.addr != 0 && g.addr != addr)
+			continue;
+		applied++;
+		for (uint32 gy = 0; gy < g.h; gy++)
+		{
+			uint32 py = g.y + gy;
+			if (py >= height)
+				break;
+			uint8* row = pixelData + ((size_t)py * width) * 4;
+			const uint8* src = g.alpha.data() + (size_t)gy * g.w * (g.rgba ? 4 : 1);
+			for (uint32 gx = 0; gx < g.w; gx++)
+			{
+				uint32 px = g.x + gx;
+				if (px >= width)
+					break;
+				uint8* p = row + px * 4;
+				if (g.rgba)
+				{
+					p[0] = src[gx * 4 + 0];
+					p[1] = src[gx * 4 + 1];
+					p[2] = src[gx * 4 + 2];
+					p[3] = src[gx * 4 + 3];
+				}
+				else
+				{
+					p[0] = 0xFF;
+					p[1] = 0xFF;
+					p[2] = 0xFF;
+					p[3] = src[gx];
+				}
+			}
+		}
+	}
+	if (applied)
+		s_ezlangGlyphHits.fetch_add(applied);
+}
+
+// 每个纹理地址最多抓 4 版：字图集是"每帧重传同一块内存"，抓太少会只拿到未填充的首帧；
+// 抓太多会让一个地址吃光整个预算，把别的候选挤掉。
+static bool EzLang_DumpBudget(uint32 addr)
+{
+	static uint32 s_addr[160] = { 0 };
+	static uint32 s_hits[160] = { 0 };
+	static uint32 s_n = 0;
+	for (uint32 i = 0; i < s_n; i++)
+	{
+		if (s_addr[i] == addr)
+		{
+			if (s_hits[i] >= 4)
+				return false;
+			s_hits[i]++;
+			return true;
+		}
+	}
+	if (s_n >= 160)
+		return false;
+	s_addr[s_n] = addr;
+	s_hits[s_n] = 1;
+	s_n++;
+	return true;
+}
+
+void EzLang_SetTexDumpTarget(uint32 physAddr)
+{
+	s_ezlangTexDumpTarget.store(physAddr);
+	s_ezlangDumpsDone.store(0);
+	if (physAddr != 0)
+	{
+		std::error_code ec;
+		fs::create_directories(ActiveSettings::GetUserDataPath("dump/textures"), ec);
+	}
+	ActiveSettings::EnableDumpTextures(physAddr != 0);
+}
+
+// Dumps the collected upload record to dump/texlog.txt and returns the path.
+std::string EzLang_WriteTexLog()
+{
+	fs::path dir = ActiveSettings::GetUserDataPath("dump");
+	std::error_code ec;
+	fs::create_directories(dir, ec);
+	fs::path path = dir / "texlog.txt";
+	FILE* f = fopen(_pathToUtf8(path).c_str(), "w");
+	if (f == nullptr)
+		return std::string();
+	uint32 count = s_ezlangTexRecCount.load();
+	fprintf(f, "count %u\n", count);
+	for (uint32 i = 0; i < count; i++)
+		fprintf(f, "%08x %ux%u tm%02x fmt%04x\n", s_ezlangTexRec[i].addr, s_ezlangTexRec[i].width, s_ezlangTexRec[i].height, s_ezlangTexRec[i].tileMode, s_ezlangTexRec[i].format);
+	fclose(f);
+	return _pathToUtf8(path);
+}
+
+extern "C" void EzLang_SetTexDumpTargetAddr(unsigned int physAddr)
+{
+	EzLang_SetTexDumpTarget((uint32)physAddr);
+}
+
+extern "C" unsigned int EzLang_WriteTexLogAddr(char* buf, unsigned int bufLen)
+{
+	std::string path = EzLang_WriteTexLog();
+	if (buf == nullptr || bufLen == 0)
+		return (unsigned int)path.size();
+	unsigned int copy = std::min<unsigned int>(bufLen - 1, (unsigned int)path.size());
+	memcpy(buf, path.data(), copy);
+	buf[copy] = 0;
+	return copy;
+}
 
 void LatteTextureLoader_begin(LatteTextureLoaderCtx* textureLoader, uint32 sliceIndex, uint32 mipIndex, MPTR physImagePtr, MPTR physMipPtr, Latte::E_GX2SURFFMT format, Latte::E_DIM dim, uint32 width, uint32 height, uint32 depth, uint32 mipLevels, uint32 pitch, Latte::E_HWTILEMODE tileMode, uint32 swizzle)
 {
@@ -620,6 +930,23 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 
 	// enable texture dumping
 	textureLoader.dump = ActiveSettings::DumpTexturesEnabled();
+	const uint32 ezlangTarget = s_ezlangTexDumpTarget.load();
+	EzLang_RecordTexUpload(physImagePtr, width, height, (uint32)tileMode, (uint32)format);
+	if (textureLoader.dump && ezlangTarget != 0)
+	{
+		// EzLang targeted dump: either one exact address, or "everything that could be a glyph
+		// atlas". 动态字图集每帧都会重传，所以这里不能只认第一次出现的地址 —— 每个地址
+		// 允许抓几次，同时把 CG 的两个平面尺寸排除掉，剩下的方形/细长条才可能是字库。
+		if (ezlangTarget == EZ_TEXDUMP_LARGE)
+		{
+			const bool plausible = (width >= 256 && height >= 128) &&
+				!(width == 1920 && height == 1080) && !(width == 960 && height == 540) &&
+				!(width == 1280 && height == 720) && !(width == 640 && height == 360);
+			textureLoader.dump = plausible && EzLang_DumpBudget(physImagePtr);
+		}
+		else
+			textureLoader.dump = (physImagePtr == ezlangTarget);
+	}
 	if (textureLoader.dump)
 	{
 		uint32 dumpSize = (((textureLoader.width + 4)&~4) * ((textureLoader.height + 4)&~4)) * 4;
@@ -700,6 +1027,14 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 	{
 		texDecoder->decode(&textureLoader, pixelData);
 	}
+	// EzLang: overlay our glyphs on the game's font atlas right before upload.
+	// Every decoder writes RGBA8 into pixelData no matter the source format, so this
+	// works for the RGBA8 atlases as well as the BC2 (DXT3) UI textures.
+	if (s_ezlangGlyphsLoaded.load() == false)
+		EzLang_LoadGlyphPatches();
+	EzLang_MaybeLinearDump(physImagePtr, textureLoader.width, textureLoader.height, pixelData);
+	if (s_ezlangGlyphsLoaded.load() && !s_ezlangGlyphs.empty())
+		EzLang_ApplyGlyphPatches(physImagePtr, textureLoader.width, textureLoader.height, pixelData);
 #ifdef BENCHMARK_TEXTURE_DECODING
 	QueryPerformanceCounter(&benchmark_end);
 	QueryPerformanceFrequency(&benchmark_freq);
@@ -739,10 +1074,64 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 	// write texture dump
 	if (textureLoader.dump)
 	{
-		fs::path path = ActiveSettings::GetUserDataPath("dump/textures");
-		path /= fmt::format("{:08x}_fmt{:04x}_slice{:d}_mip{:02d}_{:d}x{:d}_tm{:02d}.tga", physImagePtr, (uint32)tex->format, sliceIndex, mipIndex, tex->width, tex->height, tileMode);
-		tga_write_rgba(path, textureLoader.width, textureLoader.height, textureLoader.dumpRGBA);
+		// One-shot diagnostics: is there a CPU decoder at all, and what does the loader think
+		// the surface looks like? Without a decoder decodePixelToRGBA is never called and the
+		// dump stays black, which looks exactly like "the texture is empty".
+		if (ezlangTarget != 0)
+		{
+			static std::atomic<uint32> s_ezlangDiagDone{ 0 };
+			if (s_ezlangDiagDone.fetch_add(1) == 0)
+			{
+				fs::path diagPath = ActiveSettings::GetUserDataPath("dump");
+				std::error_code ec;
+				fs::create_directories(diagPath, ec);
+				FILE* f = fopen(_pathToUtf8(diagPath / "texdiag.txt").c_str(), "a");
+				if (f != nullptr)
+				{
+					fprintf(f, "addr=%08x w=%u h=%u fmt=%04x tm=%02x decoder=%d pitch=%u surfH=%u imgSize=%u slice=%u mip=%u\n",
+						physImagePtr, textureLoader.width, textureLoader.height, (uint32)format, (uint32)tileMode,
+						texDecoder != nullptr ? 1 : 0, textureLoader.pitch, textureLoader.surfaceInfoHeight, imageSize, sliceIndex, mipIndex);
+					fclose(f);
+				}
+			}
+		}
+		// An upload can carry an empty allocation (the atlas is often allocated first and filled
+		// a frame or two later), so only keep versions that actually contain pixels.
+		bool nonEmpty = false;
+		{
+			const size_t n4 = (size_t)textureLoader.width * (size_t)textureLoader.height * 4;
+			const uint8* src = textureLoader.dumpRGBA;
+			for (size_t i = 0; i + 3 < n4; i += 4)
+			{
+				if ((src[i] | src[i + 1] | src[i + 2] | src[i + 3]) != 0)
+				{
+					nonEmpty = true;
+					break;
+				}
+			}
+		}
+		if (nonEmpty)
+		{
+			static std::atomic<uint32> s_ezlangDumpSeq{ 0 };
+			const uint32 seq = s_ezlangDumpSeq.fetch_add(1);
+			fs::path path = ActiveSettings::GetUserDataPath("dump/textures");
+			path /= fmt::format("{:08x}_fmt{:04x}_slice{:d}_mip{:02d}_{:d}x{:d}_tm{:02d}_v{:02d}.tga", physImagePtr, (uint32)tex->format, sliceIndex, mipIndex, tex->width, tex->height, tileMode, seq);
+			tga_write_rgba(path, textureLoader.width, textureLoader.height, textureLoader.dumpRGBA);
+		}
 		free(textureLoader.dumpRGBA);
+		textureLoader.dumpRGBA = nullptr;
+		if (ezlangTarget != 0 && nonEmpty)
+		{
+			// EzLang probe dump: keep collecting for a while so later, fully populated versions
+			// of the same texture are captured too.
+			const uint32 done = s_ezlangDumpsDone.fetch_add(1) + 1;
+			const uint32 limit = (ezlangTarget == EZ_TEXDUMP_LARGE) ? 220 : 16;
+			if (done >= limit)
+			{
+				s_ezlangTexDumpTarget.store(0);
+				ActiveSettings::EnableDumpTextures(false);
+			}
+		}
 	}
 	// clean up
 	g_renderer->texture_releaseTextureUploadBuffer(pixelData);

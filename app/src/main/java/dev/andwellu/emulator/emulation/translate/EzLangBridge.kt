@@ -139,6 +139,7 @@ object EzLangBridge {
         }
         if (client != null) {
             openSession(gid, titleName)
+            AutoTextApply.maybeStart(ctx.getExternalFilesDir(null))
             return
         }
         if (connecting) return
@@ -162,6 +163,8 @@ object EzLangBridge {
             client = c
             connecting = false
             openSession(gid, titleName)
+            // 连上就启动“启动期自动套用”：扫描 MEM2，查 EzLang，写回内存。不需要 adb 探针。
+            AutoTextApply.maybeStart(ctx.getExternalFilesDir(null))
             val caps = runCatching { c.capabilities() }.getOrNull()
             status(
                 "connected title=$gid modelReady=${caps?.getBoolean("modelReady") ?: false} " +
@@ -253,6 +256,28 @@ object EzLangBridge {
         failures.set(0)
         if (!glyphReported) maybeReportGlyphs()
         return hit.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * 批量查表：给启动期自动套用用，一次 binder 拿回几百条译文，避免逐条往返。
+     * 未连接或失败返回空列表，调用方自然当作“没有可套用的”。
+     */
+    fun lookupBatch(texts: List<String>): List<String?> {
+        val c = client ?: return emptyList()
+        if (gameId.isEmpty() || texts.isEmpty() || System.currentTimeMillis() < circuitOpenUntil) return emptyList()
+        val out = ArrayList<String?>(texts.size)
+        var from = 0
+        while (from < texts.size) {
+            val chunk = texts.subList(from, minOf(from + 200, texts.size))
+            val got = runCatching { c.lookupBatch(PLATFORM, gameId, chunk) }.getOrElse {
+                trip("lookupBatch")
+                return out
+            }
+            out.addAll(got)
+            from += chunk.size
+        }
+        failures.set(0)
+        return out
     }
 
     /** 查不到的原文攒起来送翻，让新游戏第一次遇到的句子有机会进服务而不是永远只走本地。 */

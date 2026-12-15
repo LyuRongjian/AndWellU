@@ -24,6 +24,8 @@
 #include <unistd.h>
 
 #include "Common/MemPtr.h"
+#include "Cafe/HW/MMU/MMU.h"
+#include <string_view>
 
 namespace
 {
@@ -231,6 +233,16 @@ Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_searchGuestText(JNIEn
 	std::string text = raw != nullptr ? raw : "";
 	env->ReleaseStringUTFChars(needle, raw);
 
+	// "all:<needle>" also scans every mapped guest MMU window (MEM1, module text area, ...),
+	// not just MEM2. Some UI strings (the Nyanko advice bubble) are not backed by the MEM2
+	// message pool, so a MEM2-only search cannot see where they come from.
+	bool searchAllVa = false;
+	if (text.rfind("all:", 0) == 0)
+	{
+		searchAllVa = true;
+		text = text.substr(4);
+	}
+
 	// "hex:30e130a4..." lets the caller search for bytes in any encoding (UTF-16,
 	// Shift-JIS, ...) without going through UTF-8 conversion.
 	std::string pattern;
@@ -265,6 +277,39 @@ Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_searchGuestText(JNIEn
 	if (pattern.empty())
 	{
 		return env->NewStringUTF("no needle");
+	}
+
+	// "dumpfile:<offset_hex>:<length_hex>:<path>" writes raw MEM2 bytes straight to a file.
+	// 字图集是 2047x2047 的量级（4MB 级），走下面的 hex 回传会把 JNI 字符串撑爆，
+	// 只能落盘再 adb pull。offset 是 MEM2 相对偏移，和 drawProbe 的 texbase 同一套坐标。
+	if (text.rfind("dumpfile:", 0) == 0)
+	{
+		char spec[640] = {0};
+		strncpy(spec, text.c_str() + 9, sizeof(spec) - 1);
+		uint32 dfOffset = 0, dfLength = 0;
+		char dfPath[480] = {0};
+		if (sscanf(spec, "%x:%x:%479s", &dfOffset, &dfLength, dfPath) != 3 ||
+			dfLength == 0 || dfPath[0] == 0)
+		{
+			return env->NewStringUTF("bad dumpfile");
+		}
+		if (dfOffset >= MEM2_SIZE)
+		{
+			return env->NewStringUTF("dumpfile out of range");
+		}
+		dfLength = std::min(dfLength, MEM2_SIZE - dfOffset);
+
+		FILE* dfFile = fopen(dfPath, "wb");
+		if (dfFile == nullptr)
+		{
+			return env->NewStringUTF("dumpfile open failed");
+		}
+		const size_t written = fwrite(memory_base + MEM2_PHYS_BASE + dfOffset, 1, dfLength, dfFile);
+		fclose(dfFile);
+
+		char dfMsg[160];
+		snprintf(dfMsg, sizeof(dfMsg), "dumpfile %zu/%u bytes -> %s", written, dfLength, dfPath);
+		return env->NewStringUTF(dfMsg);
 	}
 
 	// "dump:<offset>:<length>" returns raw bytes of one MEM2 window, so a structure
@@ -324,14 +369,31 @@ Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_searchGuestText(JNIEn
 		}
 	};
 
-	// MEM1 is not safely readable through memory_base (it faults on this build), so the
-	// search stays inside MEM2 like the scanner does.
-	const struct
+	// MEM2 is always searched (and reported as mem2-relative offsets like the scanner).
+	// With "all:" the other mapped MMU windows are appended: MEM1 (0xF4000000 + low aliases),
+	// the 224MB module text area, the FG bucket, ... Only ranges whose pages are actually
+	// mapped (MMURange::isMapped) are touched so the scan cannot fault on a virtual hole.
+	struct SearchRegion
 	{
 		const char* tag;
 		uint32 base;
 		uint32 size;
-	} regions[] = { { "m2", MEM2_PHYS_BASE, MEM2_SIZE } };
+		bool printVa;
+	};
+
+	std::vector<SearchRegion> regions;
+	regions.push_back({ "m2", MEM2_PHYS_BASE, MEM2_SIZE, false });
+	if (searchAllVa)
+	{
+		for (MMURange* range : memory_getMMURanges())
+		{
+			if (range == nullptr || !range->isMapped() || range->getSize() == 0)
+				continue;
+			if (range->getBase() == MEM2_PHYS_BASE && range->getSize() == MEM2_SIZE)
+				continue;
+			regions.push_back({ range->getName().data(), range->getBase(), range->getSize(), true });
+		}
+	}
 
 	for (const auto& region : regions)
 	{
@@ -356,7 +418,8 @@ Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_searchGuestText(JNIEn
 			const uint32 afterStart = offset + patternLength;
 			const uint32 afterEnd = std::min(afterStart + contextBytes, region.size);
 
-			snprintf(header, sizeof(header), "%s:%08x|%u|", region.tag, offset, beforeStart);
+			snprintf(header, sizeof(header), "%s:%08x|%u|", region.tag,
+				region.printVa ? (region.base + offset) : offset, beforeStart);
 			out += header;
 			appendHex(ram + region.base + beforeStart, offset - beforeStart);
 			out += '|';
@@ -498,6 +561,137 @@ Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_scanGuestText(JNIEnv*
 	}
 
 	return env->NewStringUTF(out.c_str());
+}
+
+// EzLang auto apply: list every NUL terminated UTF-8 Japanese string in MEM2.
+//
+// The dialogue scanner above insists on kana and caps its sample count; that is
+// right for "which text is dialogue" but a translation pass needs every string
+// the game can draw, including kanji only labels and 200+ byte help blocks that
+// the table reader truncates at 192 bytes.
+// Rows are "offset|byteLength|text" with \\ \r \n \t escaped so multi-line
+// strings stay on one line. Only well formed 1..3 byte UTF-8 sequences are
+// returned: JNI NewStringUTF is modified UTF-8 and aborts on 4 byte ones.
+// ---------------------------------------------------------------------------
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_listGuestStrings(JNIEnv* env, jclass)
+{
+	if (memory_base == nullptr)
+		return env->NewStringUTF("memory not mapped");
+
+	const uint8* ram = memory_base + MEM2_PHYS_BASE;
+	constexpr uint32 MAX_LIST_RUN_BYTES = 2048;
+	constexpr size_t MAX_LIST_OUTPUT = 4u << 20;
+	std::string out;
+	out.reserve(1 << 20);
+	uint32 count = 0;
+
+	uint32 offset = 0;
+	while (offset + 2 < MEM2_SIZE && out.size() < MAX_LIST_OUTPUT)
+	{
+		if (offset != 0 && ram[offset - 1] != 0x00)
+		{
+			offset++;
+			continue;
+		}
+
+		uint32 cursor = offset;
+		uint32 cps = 0;
+		uint32 jp = 0;
+		uint32 ascii = 0;
+		bool hasUpper = false;
+		bool labelLike = true;
+		bool ok = true;
+		while (cursor < MEM2_SIZE && cursor - offset < MAX_LIST_RUN_BYTES)
+		{
+			const uint8 b = ram[cursor];
+			if (b == 0x00)
+				break;
+			if (b < 0x80)
+			{
+				if ((b >= 0x20 && b <= 0x7E) || b == 0x09 || b == 0x0A || b == 0x0D)
+				{
+					if (b >= 'A' && b <= 'Z') hasUpper = true;
+					if (!((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == ' ')) labelLike = false;
+					ascii++;
+					cps++;
+					cursor++;
+					continue;
+				}
+				ok = false;
+				break;
+			}
+			uint32 need = 0;
+			if ((b & 0xE0) == 0xC0 && b >= 0xC2) need = 1;
+			else if ((b & 0xF0) == 0xE0) need = 2;
+			else { ok = false; break; }   // 4 byte sequences would break NewStringUTF
+			if (cursor + need >= MEM2_SIZE) { ok = false; break; }
+			bool good = true;
+			for (uint32 k = 1; k <= need; k++)
+				if ((ram[cursor + k] & 0xC0) != 0x80) { good = false; break; }
+			if (!good) { ok = false; break; }
+			uint32 cp = 0;
+			if (need == 1)
+				cp = ((uint32)(b & 0x1F) << 6) | (ram[cursor + 1] & 0x3F);
+			else
+				cp = ((uint32)(b & 0x0F) << 12) | ((uint32)(ram[cursor + 1] & 0x3F) << 6) | (ram[cursor + 2] & 0x3F);
+			if ((cp >= 0x3000 && cp <= 0x30FF) || (cp >= 0x3400 && cp <= 0x9FFF) ||
+				(cp >= 0xFF01 && cp <= 0xFF60) || (cp >= 0x2010 && cp <= 0x203B))
+				jp++;
+			cps++;
+			cursor += need + 1;
+		}
+
+		if (!ok || cursor >= MEM2_SIZE || ram[cursor] != 0x00 || cursor == offset || cps < 2)
+		{
+			offset++;
+			continue;
+		}
+		if (jp == 0)
+		{
+			// 纯 ASCII 的界面词同样要能被译文覆盖（TYPE 1 / NO DATA 之类）。
+			// 只收“标签模样”的短串（大写字母/数字/空格），否则 MEM2 里的英文数据会把输出撑爆。
+			if (ascii != cps || cps > 24 || !hasUpper || !labelLike)
+			{
+				offset++;
+				continue;
+			}
+		}
+		else if (ascii > jp * 3 + 8)
+		{
+			offset++;
+			continue;
+		}
+
+		const uint32 length = cursor - offset;
+		char head[32];
+		snprintf(head, sizeof(head), "%08x|%u|", offset, length);
+		out += head;
+		for (uint32 i = 0; i < length; i++)
+		{
+			const uint8 b = ram[offset + i];
+			switch (b)
+			{
+			case '\\': out += "\\\\"; break;
+			case '\n': out += "\\n"; break;
+			case '\r': out += "\\r"; break;
+			case '\t': out += "\\t"; break;
+			default: out.push_back((char)b); break;
+			}
+		}
+		out += '\n';
+		count++;
+		offset = cursor + 1;
+	}
+
+	std::string result;
+	result.reserve(out.size() + 32);
+	char hdr[48];
+	snprintf(hdr, sizeof(hdr), "strings=%u\n", count);
+	result += hdr;
+	result += out;
+	return env->NewStringUTF(result.c_str());
 }
 
 // ---------------------------------------------------------------------------
@@ -1413,8 +1607,15 @@ Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_writeGuestText(JNIEnv
 	uint32 limit = maxBytes > 0 ? (uint32)maxBytes : (uint32)text.size();
 	if (limit > MEM2_SIZE - (uint32)mem2Offset)
 		limit = MEM2_SIZE - (uint32)mem2Offset;
+	// Clamp on a UTF-8 character boundary: cutting mid-sequence would leave a broken byte on
+	// screen (and an invalid string for anything that later re-encodes it).
 	if (text.size() > limit)
-		text.resize(limit);
+	{
+		size_t cut = limit;
+		while (cut > 0 && ((unsigned char)text[cut] & 0xC0) == 0x80)
+			cut--;
+		text.resize(cut);
+	}
 
 	uint8* target = memory_base + MEM2_PHYS_BASE + (uint32)mem2Offset;
 
@@ -1431,8 +1632,45 @@ Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_writeGuestText(JNIEnv
 	if (limit > text.size())
 		memset(target + text.size(), 0, limit - text.size());
 
-	char summary[224];
-	snprintf(summary, sizeof(summary), "wrote %zu/%u at %08x: %.72s",
-		text.size(), limit, (uint32)mem2Offset, text.c_str());
+	// Byte counts only: slicing the (possibly CJK) text at a fixed byte count would cut a
+	// multi-byte character in half and NewStringUTF aborts the whole process on that.
+	char summary[160];
+	snprintf(summary, sizeof(summary), "wrote %zu/%u at %08x",
+		text.size(), limit, (uint32)mem2Offset);
+	return env->NewStringUTF(summary);
+}
+
+// EzLang: ask the renderer to decode and write out one specific texture.
+//
+// The font atlas here is a baked GX2 tiled surface, so reading MEM2 linearly only produces
+// diagonal stripes. The renderer already contains the correct tile decoder and a TGA writer,
+// so instead of re-implementing that in the probe we just point at the physical address and
+// let the normal texture upload path dump it once, then switch itself off.
+extern "C" void EzLang_SetTexDumpTargetAddr(unsigned int physAddr);
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_setTexDumpTarget(JNIEnv* env, jclass, jlong physAddr)
+{
+	// Keep the full 32 bits: 0xFFFFFFFF is the "any large texture" marker, not an address.
+	unsigned int addr = (unsigned int)(physAddr & 0xFFFFFFFFLL);
+	EzLang_SetTexDumpTargetAddr(addr);
+	char buf[160];
+	snprintf(buf, sizeof(buf), "texdump target %08x armed (one shot)", addr);
+	return env->NewStringUTF(buf);
+}
+
+extern "C" unsigned int EzLang_WriteTexLogAddr(char* buf, unsigned int bufLen);
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_writeTexLog(JNIEnv* env, jclass)
+{
+	char buf[512] = { 0 };
+	unsigned int n = EzLang_WriteTexLogAddr(buf, (unsigned int)sizeof(buf));
+	if (n == 0)
+		return env->NewStringUTF("texlog write failed");
+	char summary[600];
+	snprintf(summary, sizeof(summary), "wrote %u bytes -> %s", n, buf);
 	return env->NewStringUTF(summary);
 }

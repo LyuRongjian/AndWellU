@@ -28,9 +28,15 @@ namespace
 {
 	constexpr const char* LOG_TAG = "AndWellUDrawProbe";
 
-	constexpr uint32 MAX_QUADS = 96;      // bigger draws are scene geometry, not glyphs
+	// 文字要能进日志得放开两处老条件：
+	// 1) 原来这个上限名字叫 quad，实际拿去和 indexCount 比，超过 24 个字形的整行批次被当成
+	//    场景几何扔掉；
+	// 2) MT Framework 的字形走"一个四边形 + instanceCount=字数"的实例化画法，原来
+	//    `instanceCount > 1` 直接 return 等于把文字全筛掉（真机实测：一帧 19 次绘制只有
+	//    2 次进得来，kept 恒为 0，字图集规格一次都没采到）。
+	constexpr uint32 MAX_INDEX_COUNT = 8192;
 	constexpr size_t MAX_LOG_LINES = 1500;
-	constexpr uint32 MAX_LARGE_LINES = 60; // full panel quads are worth seeing, but only a few
+	constexpr uint32 MAX_LARGE_LINES = 200; // 静态界面上"大块"里有文字，得放宽
 
 	// Each distinct draw is reported once. Without this the video/background quads that
 	// every frame re-issues would fill the log and hide the UI draws behind them.
@@ -52,6 +58,7 @@ namespace
 		uint32 noPos = 0;   // position attribute not found / unreadable
 		uint32 big = 0;     // covers a large part of the viewport
 		uint32 kept = 0;    // reported
+		uint32 inst = 0;    // 实例化批次（instanceCount>1）——MT Framework 的文字走这条
 		uint32 vp854 = 0;   // draws seen at the 854x480 viewport (DRC / low res pass)
 		uint32 vp1080 = 0;
 	};
@@ -73,8 +80,8 @@ namespace
 			return;
 		s_summaryLines++;
 		char line[256];
-		snprintf(line, sizeof(line), "frame=%u total=%u small=%u noPos=%u big=%u kept=%u vp854=%u vp1080=%u",
-			s_frame, s_cur.total, s_cur.small, s_cur.noPos, s_cur.big, s_cur.kept, s_cur.vp854, s_cur.vp1080);
+		snprintf(line, sizeof(line), "frame=%u total=%u small=%u inst=%u noPos=%u big=%u kept=%u vp854=%u vp1080=%u",
+			s_frame, s_cur.total, s_cur.small, s_cur.inst, s_cur.noPos, s_cur.big, s_cur.kept, s_cur.vp854, s_cur.vp1080);
 		{
 			std::lock_guard<std::mutex> lock(s_mutex);
 			AppendText(line);
@@ -144,13 +151,17 @@ extern "C" void AndWellULatteDrawProbe_OnDraw(uint32 indexCount, uint32 primitiv
 	}
 	s_cur.total++;
 
-	if (!s_enabled || indexCount < 3 || indexCount > MAX_QUADS || instanceCount > 1)
+	if (!s_enabled || indexCount < 3 || indexCount > MAX_INDEX_COUNT)
 		return;
 	s_cur.small++;
+	if (instanceCount > 1)
+		s_cur.inst++;
 
 	// first bound pixel shader texture that has a real size
 	uint32 texW = 0, texH = 0, texFmt = 0;
+	uint32 texTileMode = 0, texPitch = 0, texDim = 0, texMip = 0;
 	MPTR texBase = 0;
+	uint32 texWord[5] = {0, 0, 0, 0, 0};
 	for (uint32 i = 0; i < 4; i++)
 	{
 		const auto& unit = LatteGPUState.contextNew.SQ_TEX_START_PS[i];
@@ -162,6 +173,16 @@ extern "C" void AndWellULatteDrawProbe_OnDraw(uint32 indexCount, uint32 primitiv
 		texH = h;
 		texFmt = static_cast<uint32>(unit.word1.get_DATA_FORMAT());
 		texBase = unit.word2.get_BASE_ADDRESS();
+		// 纹理是 tiled 的，光有 base+尺寸解不出像素：tileMode 和 pitch 决定每个 micro tile
+		// 在内存里怎么铺。两者都在 WORD0（TILE_MODE 占 bit3-6，PITCH 占 bit8-18）。
+		texTileMode = static_cast<uint32>(unit.word0.get_TILE_MODE());
+		texPitch = static_cast<uint32>(unit.word0.get_PITCH());
+		texDim = static_cast<uint32>(unit.word0.get_DIM());
+		texWord[0] = unit.word0.getRawValue();
+		texWord[1] = unit.word1.getRawValue();
+		texWord[2] = unit.word2.getRawValue();
+		texWord[3] = unit.word3.getRawValue();
+		texWord[4] = unit.word4.getRawValue();
 		break;
 	}
 
@@ -181,6 +202,10 @@ extern "C" void AndWellULatteDrawProbe_OnDraw(uint32 indexCount, uint32 primitiv
 	bool haveUv = false;
 	uint32 posStride = 0, posFormat = 0;
 	uint32 v0x = 0, v0y = 0;
+	// 每格字形的 UV 只有逐个顶点看才看得出来（整体包围盒会被整行拉扁），
+	// 这是推断图集格子像素尺寸的唯一现场证据：cell_px = texW * (u 差)。
+	float uvSample[32] = {};
+	uint32 uvN = 0;
 	MPTR posAddr = 0;
 	char attribList[192] = {0};
 
@@ -236,7 +261,8 @@ extern "C" void AndWellULatteDrawProbe_OnDraw(uint32 indexCount, uint32 primitiv
 			const bool indexed = indexDataMptr != 0 && indexType != 0xFFFF;
 			const uint8* ib = indexed ? (memory_base + indexDataMptr) : nullptr;
 
-			uint32 sampleCount = indexCount < 64 ? indexCount : 64;
+			// 一批文字可能有上百个顶点，只采前 64 个会把行尾截掉；放到 256。
+			uint32 sampleCount = indexCount < 256 ? indexCount : 256;
 			uint32 used = 0;
 			for (uint32 s = 0; s < sampleCount; s++)
 			{
@@ -275,10 +301,27 @@ extern "C" void AndWellULatteDrawProbe_OnDraw(uint32 indexCount, uint32 primitiv
 				}
 				if (uvA != nullptr)
 				{
-					float u = ReadGuestF32(vp + uvA->offset);
-					float vv = ReadGuestF32(vp + uvA->offset + 4);
+					// 纹理坐标可能存成 float，也可能存成 16 位定点（UNORM_16_16）——
+					// 这台游戏的文字 draw 走的就是定点，以前一律按 float 读，于是 uv 恒为 0。
+					// UV 一定落在 [0,1] 里，所以先按 float 读，读不出合理值就换成定点。
+					const uint8* up = vp + uvA->offset;
+					float u = ReadGuestF32(up);
+					float vv = ReadGuestF32(up + 4);
+					if (!(u >= -0.02f && u <= 1.02f && vv >= -0.02f && vv <= 1.02f))
+					{
+						uint16_t u16 = 0, v16 = 0;
+						memcpy(&u16, up, 2);
+						memcpy(&v16, up + 2, 2);
+						u = (float)u16 / 65535.0f;
+						vv = (float)v16 / 65535.0f;
+					}
 					if (std::isfinite(u) && std::isfinite(vv))
 					{
+						if (uvN + 1 < 32)
+						{
+							uvSample[uvN++] = u;
+							uvSample[uvN++] = vv;
+						}
 						if (!haveUv)
 						{
 							minU = maxU = u;
@@ -329,9 +372,11 @@ extern "C" void AndWellULatteDrawProbe_OnDraw(uint32 indexCount, uint32 primitiv
 	if (large)
 	{
 		s_cur.big++;
-		// Steady state frames are just the same full screen blits re-issued; only keep
-		// large quads from frames that also did real work, those are UI redraws.
-		if (s_cur.total <= 4 || s_largeLines >= MAX_LARGE_LINES)
+		// 稳态帧全是同一块全屏 blit，逐帧记会把有用的 UI 重绘挤出去，所以仍按行数封顶。
+		// 但不能再按"本帧绘制数≤4 就当稳态丢掉"：标题画面这种静态界面一帧恰好只有
+		// 3 次绘制（背景 + 面板 + 文字），真机实测 3 条全是 large、全被这条条件扔掉，
+		// 字图集的纹理尺寸一个都没记下来。
+		if (s_largeLines >= MAX_LARGE_LINES)
 			return;
 		s_largeLines++;
 	}
@@ -340,17 +385,33 @@ extern "C" void AndWellULatteDrawProbe_OnDraw(uint32 indexCount, uint32 primitiv
 	s_cur.kept++;
 	s_inFrame++;
 
-	char line[640];
+	char line[1024];
 	snprintf(line, sizeof(line),
-		"%s c=%u p=%u it=%u tex=%ux%u f=%u texbase=%08x vp=%.0fx%.0f@%.0f,%.0f pos=%s[%.2f,%.2f]-[%.2f,%.2f] rect=%.0f,%.0f-%.0f,%.0f uv=%s[%.4f,%.4f]-[%.4f,%.4f] st=%u fmt=%u addr=%08x v0=%08x,%08x a=%s",
+		"%s c=%u ic=%u p=%u it=%u tex=%ux%u f=%u tm=%u pit=%u texbase=%08x w0=%08x w1=%08x w2=%08x w3=%08x w4=%08x vp=%.0fx%.0f@%.0f,%.0f pos=%s[%.2f,%.2f]-[%.2f,%.2f] rect=%.0f,%.0f-%.0f,%.0f uv=%s[%.4f,%.4f]-[%.4f,%.4f] st=%u fmt=%u addr=%08x v0=%08x,%08x a=%s",
 		large ? "LARGE" : "small",
-		indexCount, primitiveMode, indexType, texW, texH, texFmt, texBase,
+		indexCount, instanceCount, primitiveMode, indexType, texW, texH, texFmt,
+		texTileMode, texPitch, texBase,
+		texWord[0], texWord[1], texWord[2], texWord[3], texWord[4],
 		vpW, vpH, vpX, vpY,
 		pixelSpace ? "px" : "ndc",
 		minX, minY, maxX, maxY,
 		w0, h0, w1, h1,
 		haveUv ? "yes" : "no", minU, minV, maxU, maxV,
 		posStride, posFormat, posAddr, v0x, v0y, attribList);
+
+	// 逐顶点 UV：算图集格子尺寸只有看单个四边形的 u 差才有用，整体包围盒会被整行文字拉扁。
+	if (uvN >= 2)
+	{
+		char tail[512] = {0};
+		for (uint32 i = 0; i + 1 < uvN; i += 2)
+		{
+			char pair[32];
+			snprintf(pair, sizeof(pair), "%s%.4f,%.4f", (i ? " " : ""), uvSample[i], uvSample[i + 1]);
+			strncat(tail, pair, sizeof(tail) - strlen(tail) - 1);
+		}
+		strncat(line, " uv0=", sizeof(line) - strlen(line) - 1);
+		strncat(line, tail, sizeof(line) - strlen(line) - 1);
+	}
 
 	{
 		std::lock_guard<std::mutex> lock(s_mutex);
