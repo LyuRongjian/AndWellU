@@ -325,11 +325,63 @@ private val simplifiedToSharedGlyph: Map<Char, Char> = mapOf(
     '制' to '製', '“' to '「', '”' to '」', '‘' to '『', '’' to '』',
 )
 
-private fun foldToAtlas(text: String): String {
-    val sb = StringBuilder(text.length)
-    for (ch in text) sb.append(simplifiedToSharedGlyph[ch] ?: ch)
-    return sb.toString()
+/**
+ * The atlas gate. A Japanese game font ships the JIS X 0208 repertoire, and Shift_JIS is its
+ * code page, so "encodable in Shift_JIS" is the practical test for "this glyph can exist in the
+ * atlas". Measured against a dump of resident message tables, every character the Japanese
+ * original uses passes that test, so it is a safe yardstick without probing the atlas itself.
+ */
+private val atlasCharsetEncoder: java.nio.charset.CharsetEncoder? by lazy {
+    runCatching { java.nio.charset.Charset.forName("SHIFT_JIS").newEncoder() }.getOrNull()
 }
+
+private fun atlasEncodable(text: String): Boolean {
+    val encoder = atlasCharsetEncoder ?: return true
+    for (ch in text) {
+        if (ch.isWhitespace()) continue
+        if (!encoder.canEncode(ch)) return false
+    }
+    return true
+}
+
+/**
+ * Fold table, loaded from assets so it can grow without a rebuild of the source. Every entry in
+ * the shipped file has already been checked against Shift_JIS; the inline table above is only the
+ * fallback for the case where the asset cannot be read.
+ */
+private object AtlasFold {
+    @Volatile
+    private var map: Map<Char, Char> = emptyMap()
+
+    @Volatile
+    private var loaded = false
+
+    fun load(assets: android.content.res.AssetManager) {
+        if (loaded) return
+        loaded = true
+        runCatching {
+            val parsed = HashMap<Char, Char>()
+            assets.open("translate/fold_jp.txt").bufferedReader().use { reader ->
+                reader.forEachLine { line ->
+                    val parts = line.split('\t')
+                    if (parts.size == 2 && parts[0].length == 1 && parts[1].length == 1) {
+                        parsed[parts[0][0]] = parts[1][0]
+                    }
+                }
+            }
+            if (parsed.isNotEmpty()) map = parsed
+        }
+    }
+
+    fun apply(text: String): String {
+        val table = map.ifEmpty { simplifiedToSharedGlyph }
+        val sb = StringBuilder(text.length)
+        for (ch in text) sb.append(table[ch] ?: ch)
+        return sb.toString()
+    }
+}
+
+private fun foldToAtlas(text: String): String = AtlasFold.apply(text)
 
 private val translationCache = HashMap<String, String>()
 private suspend fun translateCached(text: String): String? {
@@ -620,8 +672,45 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
                     // guest memory?" without rebuilding the APK.
                     val needleFile = File(dir, "needle.txt")
                     val needle = if (needleFile.exists()) needleFile.readText().trim() else ""
+                    AtlasFold.load(context.assets)
 
                     when {
+                        needle.startsWith("corpus") -> {
+                            // Dump every resident message line plus its translation. The glyph
+                            // question answers itself from this file: any character the Japanese
+                            // original uses is by definition in the atlas, so characters that show
+                            // up only in the Chinese half are the ones that might be missing.
+                            val maxLines = needle.removePrefix("corpus").removePrefix(":").trim()
+                                .toIntOrNull() ?: 4000
+                            NativeTextProbe.discoverTextTables(0)
+
+                            val lines = ArrayList<Pair<String, String>>()
+                            val seen = HashSet<String>()
+                            var table = 0
+                            while (lines.size < maxLines && table < 4096) {
+                                val listing = NativeTextProbe.tableEntryTexts(table, 100000)
+                                if (listing.startsWith("no such") || listing.startsWith("memory")) break
+                                for (row in listing.lineSequence()) {
+                                    val bar = row.indexOf('|')
+                                    if (bar <= 0) continue
+                                    val source = cleanGuestLine(row.substring(bar + 1))
+                                    if (source.length < 2) continue
+                                    if (!source.any { it in '\u3040'..'\u30FF' }) continue
+                                    if (!seen.add(source)) continue
+                                    val translated = translateCached(source)
+                                    lines += source to (translated ?: "")
+                                    if (lines.size >= maxLines) break
+                                }
+                                table++
+                            }
+
+                            val body = buildString {
+                                for ((source, translated) in lines) append(source).append('\t').append(translated).append('\n')
+                            }
+                            File(dir, "corpus.txt").writeText(body)
+                            val blocked = lines.count { !atlasEncodable(foldToAtlas(it.second)) }
+                            "corpus lines=${lines.size} tables=$table blocked=$blocked"
+                        }
                         needle.startsWith("subst:") -> {
                             // subst:auto   collect the lines the game is fetching, translate them
                             //            and stage them so the very same copy yields Chinese.
@@ -658,6 +747,7 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
                                     val seen = HashSet<String>()
                                     var staged = 0
                                     var scanned = 0
+                                    var unrenderable = 0
                                     for (table in targets) {
                                         val listing = NativeTextProbe.tableEntryTexts(table, perTable)
                                         val rows = listing.lineSequence().count { it.contains('|') } - 1
@@ -674,22 +764,30 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
                                             if (scanned > 400) break
                                             val translated = translateCached(source) ?: continue
                                             if (translated.isBlank()) continue
+                                            val folded = foldToAtlas(translated)
+                                            // Never write a glyph the atlas cannot draw: the game
+                                            // would paint its missing-glyph marker over the line.
+                                            if (!atlasEncodable(folded)) {
+                                                unrenderable++
+                                                continue
+                                            }
                                             val outcome = NativeTextProbe.stageReplacement(
-                                                offset, foldToAtlas(translated), 0,
+                                                offset, folded, 0,
                                             )
                                             if (outcome.startsWith("staged") || outcome.startsWith("updated")) staged++
                                         }
                                         if (scanned > 400) break
                                     }
                                     NativeTextProbe.armAllTableWatch(8)
-                                    trace.append("scanned=$scanned staged=$staged\n")
+                                    trace.append("scanned=$scanned staged=$staged skippedUnrenderable=$unrenderable\n")
                                     File(dir, "subst.txt").writeText(trace.toString())
-                                    "subst:pre scanned=$scanned staged=$staged"
+                                    "subst:pre scanned=$scanned staged=$staged skipped=$unrenderable"
                                 }
                                 else -> {
                                     NativeTextProbe.armAllTableWatch(8)
                                     val staged = HashMap<String, String>()
                                     var rounds = 0
+                                    var unrenderable = 0
                                     while (rounds < 40) {
                                         rounds++
                                         Thread.sleep(500)
@@ -711,7 +809,12 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
                                             val translation = translateCached(source)
                                             if (translation.isNullOrBlank()) continue
 
-                                            NativeTextProbe.stageReplacement(offset, foldToAtlas(translation), 0)
+                                            val folded = foldToAtlas(translation)
+                                            if (!atlasEncodable(folded)) {
+                                                unrenderable++
+                                                continue
+                                            }
+                                            NativeTextProbe.stageReplacement(offset, folded, 0)
                                             staged[source] = translation
                                         }
                                     }

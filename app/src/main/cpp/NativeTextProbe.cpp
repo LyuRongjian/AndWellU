@@ -932,7 +932,9 @@ namespace
 
 		const uint8* ram = memory_base + MEM2_PHYS_BASE;
 		constexpr uint32 MIN_TABLE_ENTRIES = 8;
-		constexpr uint32 MAX_TABLES = 128;
+		// A full message corpus is spread over many small per-pack tables, so the cap has to be
+		// generous or the dump only ever sees the first screenful.
+		constexpr uint32 MAX_TABLES = 4096;
 
 		scanLength = std::min(scanLength, MEM2_SIZE);
 
