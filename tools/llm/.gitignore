@@ -1,0 +1,7 @@
+# 推理运行时与模型权重不入库（几十~几百 MB，且可重新下载）
+llama/
+models/
+bin/
+*.zip
+*.gguf
+*.log
