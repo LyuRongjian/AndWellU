@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -30,8 +31,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.android.gms.tasks.Task
@@ -50,6 +56,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -62,6 +69,19 @@ object EmulationFrameSource {
 
     fun attach(view: View) {
         tvView = java.lang.ref.WeakReference(view)
+    }
+
+    /**
+     * The emulator view's rectangle in window coordinates. The picture usually sits between
+     * black bars, so overlay text can only be placed correctly when we know where it starts.
+     */
+    fun viewRectInWindow(): android.graphics.Rect? {
+        val view = tvView?.get() ?: return null
+        if (view.width <= 0 || view.height <= 0) return null
+
+        val location = IntArray(2)
+        view.getLocationInWindow(location)
+        return android.graphics.Rect(location[0], location[1], location[0] + view.width, location[1] + view.height)
     }
 
     suspend fun capture(maxWidth: Int = 1280): Bitmap? {
@@ -132,6 +152,18 @@ private object PixelCopyCompat {
     }
 }
 
+/** One recognised line of on-screen text, in bitmap pixel coordinates. */
+private data class OcrLine(
+    val text: String,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+) {
+    val hasJapanese: Boolean
+        get() = text.any { it in '\u3040'..'\u30FF' || it in '\u4E00'..'\u9FFF' }
+}
+
 /** OCR (Japanese) followed by an offline Japanese to Chinese translation. */
 private object GameTextTranslator {
     private val recognizer by lazy {
@@ -150,6 +182,32 @@ private object GameTextTranslator {
     suspend fun recognize(bitmap: Bitmap): String {
         val image = InputImage.fromBitmap(bitmap, 0)
         return recognizer.process(image).await().text
+    }
+
+    /** Same recognition, but keeps the bounding box of every line so text can be replaced in place. */
+    suspend fun recognizeLines(bitmap: Bitmap): List<OcrLine> {
+        val image = InputImage.fromBitmap(bitmap, 0)
+        val result = recognizer.process(image).await()
+
+        val lines = ArrayList<OcrLine>()
+        for (block in result.textBlocks) {
+            for (line in block.lines) {
+                val box = line.boundingBox ?: continue
+                val text = line.text.trim()
+                if (text.isEmpty() || box.width() <= 0 || box.height() <= 0) continue
+                lines.add(
+                    OcrLine(
+                        text = text,
+                        left = box.left.toFloat(),
+                        top = box.top.toFloat(),
+                        right = box.right.toFloat(),
+                        bottom = box.bottom.toFloat(),
+                    ),
+                )
+            }
+        }
+
+        return lines
     }
 
     suspend fun translate(text: String): String {
@@ -193,6 +251,106 @@ private fun cleanGuestLine(raw: String): String {
     return if (text.any { it in '\u3040'..'\u30FF' || it in '\u4E00'..'\u9FFF' }) text else ""
 }
 
+/**
+ * One translated line painted over the original text. Coordinates are normalised to the
+ * captured picture, so the overlay can place them whatever size the view happens to be.
+ */
+private data class InPlaceBlock(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val text: String,
+)
+
+private fun sharedCharacterCount(a: String, b: String): Int {
+    val remaining = b.toMutableList()
+    var shared = 0
+    for (ch in a) {
+        if (ch.isWhitespace()) continue
+        val index = remaining.indexOf(ch)
+        if (index >= 0) {
+            remaining.removeAt(index)
+            shared++
+        }
+    }
+    return shared
+}
+
+private val brandLineRegex = Regex(
+    "MONSTER\\s*HUNTER|CAPCOM|NINTENDO|Wii\\s*U|tri-?\\s*G|HD\\s*Ver|©|All rights reserved",
+    RegexOption.IGNORE_CASE,
+)
+
+/**
+ * Works out where the translated text belongs: the recognised lines that match the line the
+ * game just read out of memory are blanked together and get one block of Chinese on top.
+ */
+private suspend fun buildOverlayBlocks(
+    bitmap: Bitmap,
+    sourceLine: String,
+    knownTranslation: String?,
+): List<InPlaceBlock> {
+    val lines = GameTextTranslator.recognizeLines(bitmap)
+    if (lines.isEmpty()) return emptyList()
+
+    val width = bitmap.width.toFloat()
+    val height = bitmap.height.toFloat()
+    val blocks = ArrayList<InPlaceBlock>()
+
+    val japanese = lines.filter { it.hasJapanese }
+    if (japanese.isNotEmpty()) {
+        val matched = if (sourceLine.isNotBlank()) {
+            japanese.filter { sharedCharacterCount(it.text, sourceLine) * 2 >= it.text.count { c -> !c.isWhitespace() } }
+        } else {
+            emptyList()
+        }
+        val group = matched.ifEmpty {
+            listOfNotNull(japanese.maxByOrNull { it.bottom })
+        }
+
+        val translation = (knownTranslation ?: "")
+            .ifBlank { runCatching { GameTextTranslator.translate(group.joinToString(" ") { it.text }) }.getOrDefault("") }
+
+        if (translation.isNotBlank()) {
+            blocks.add(
+                InPlaceBlock(
+                    left = group.minOf { it.left } / width,
+                    top = group.minOf { it.top } / height,
+                    right = group.maxOf { it.right } / width,
+                    bottom = group.maxOf { it.bottom } / height,
+                    text = translation,
+                ),
+            )
+        }
+    }
+
+    // Latin lines (button prompts and the like). Brand and logo lines are left alone.
+    val latin = lines
+        .filter { !it.hasJapanese }
+        .filter { it.text.count { c -> c.isLetter() } >= 4 && it.text.trim().contains(' ') }
+        .filter { !brandLineRegex.containsMatchIn(it.text) }
+        .take(3)
+
+    for (line in latin) {
+        val translation = runCatching { GameTextTranslator.translate(line.text) }.getOrNull()
+        if (translation.isNullOrBlank()) continue
+        if (translation.equals(line.text, ignoreCase = true)) continue
+
+        blocks.add(
+            InPlaceBlock(
+                left = line.left / width,
+                top = line.top / height,
+                right = line.right / width,
+                bottom = line.bottom / height,
+                text = translation,
+            ),
+        )
+    }
+
+    return blocks
+}
+
 private sealed interface TranslateUiState {
     data object Idle : TranslateUiState
     data class Busy(val message: String) : TranslateUiState
@@ -205,8 +363,41 @@ private sealed interface TranslateUiState {
 fun GameTranslateOverlay(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
     var state by remember { mutableStateOf<TranslateUiState>(TranslateUiState.Idle) }
     var requestId by remember { mutableStateOf(0) }
+    var blocks by remember { mutableStateOf<List<InPlaceBlock>>(emptyList()) }
+    var pictureRect by remember { mutableStateOf<android.graphics.Rect?>(null) }
+    var overlayOrigin by remember { mutableStateOf(androidx.compose.ui.unit.IntOffset.Zero) }
+    var blocksJob by remember { mutableStateOf<Job?>(null) }
+
+    /**
+     * Paints the translation on top of the original text instead of a separate subtitle bar:
+     * the OCR pass only supplies positions, the wording still comes from guest memory.
+     */
+    fun showInPlace(sourceLine: String, translation: String?) {
+        blocksJob?.cancel()
+        blocksJob = scope.launch {
+            val bitmap = withContext(Dispatchers.IO) { EmulationFrameSource.capture() } ?: return@launch
+            val rect = EmulationFrameSource.viewRectInWindow()
+
+            val built = try {
+                withContext(Dispatchers.Default) { buildOverlayBlocks(bitmap, sourceLine, translation) }
+            } catch (e: Exception) {
+                emptyList()
+            } finally {
+                bitmap.recycle()
+            }
+
+            if (built.isEmpty()) return@launch
+
+            pictureRect = rect
+            blocks = built
+
+            delay(6000)
+            blocks = emptyList()
+        }
+    }
 
     fun translateCurrentScreen() {
         android.util.Log.d("AndWellUTr", "tap translate")
@@ -246,6 +437,7 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
             }
 
             state = TranslateUiState.Result(sourceText, translation)
+            showInPlace(sourceText, translation)
 
             delay(9000)
             if (requestId == id) {
@@ -285,6 +477,9 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
                         TranslateUiState.Result(line, translation)
                     } else {
                         TranslateUiState.Failure(tr("Translation failed"))
+                    }
+                    if (translation != null) {
+                        showInPlace(line, translation)
                     }
                 }
 
@@ -421,7 +616,48 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
         }
     }
 
-    Box(modifier = modifier.fillMaxSize()) {
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .onGloballyPositioned { coordinates ->
+                val position = coordinates.positionInWindow()
+                overlayOrigin = IntOffset(position.x.roundToInt(), position.y.roundToInt())
+            },
+    ) {
+        val picture = pictureRect
+        if (picture != null && blocks.isNotEmpty()) {
+            blocks.forEach { block ->
+                val blockLeftPx = (picture.left - overlayOrigin.x) + block.left * picture.width()
+                val blockTopPx = (picture.top - overlayOrigin.y) + block.top * picture.height()
+                val blockWidthPx = ((block.right - block.left) * picture.width()).coerceAtLeast(1f)
+                val blockHeightPx = ((block.bottom - block.top) * picture.height()).coerceAtLeast(1f)
+                val charCount = block.text.length.coerceAtLeast(1)
+                val fittedPx = minOf(blockHeightPx * 0.58f, blockWidthPx / charCount * 1.05f)
+                    .coerceIn(9f, blockHeightPx)
+
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(blockLeftPx.roundToInt(), blockTopPx.roundToInt()) }
+                        .size(
+                            with(density) { blockWidthPx.toDp() },
+                            with(density) { blockHeightPx.toDp() },
+                        )
+                        .background(Color.Black.copy(alpha = 0.82f), RoundedCornerShape(3.dp)),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        text = block.text,
+                        color = Color.White,
+                        fontSize = with(density) { fittedPx.toSp() },
+                        lineHeight = with(density) { (fittedPx * 1.15f).toSp() },
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 3.dp),
+                    )
+                }
+            }
+        }
+
         Box(
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -452,7 +688,7 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
             TranslateUiState.Idle -> null
         }
 
-        if (panel != null) {
+        if (panel != null && !(state is TranslateUiState.Result && blocks.isNotEmpty())) {
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
