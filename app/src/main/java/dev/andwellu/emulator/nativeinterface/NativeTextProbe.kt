@@ -35,6 +35,18 @@ object NativeTextProbe {
     /** Arms the read watch on one discovered table so hits resolve to index + string. */
     external fun armTableWatch(tableIndex: Int): String
 
+    /**
+     * "offset|text" rows for the entries of one discovered table, used to translate a whole
+     * message table up front instead of reacting to reads one at a time.
+     */
+    external fun tableEntryTexts(tableIndex: Int, maxEntries: Int): String
+
+    /**
+     * "tableIndex|faultCount" rows for the tables the game has actually read since arming, or
+     * "none". Used to limit substitutions to the live dialogue table.
+     */
+    external fun hitTableIndices(): String
+
     /** Arms several discovered tables at once (up to the native range budget). */
     external fun armAllTableWatch(tableLimit: Int): String
 
@@ -48,4 +60,23 @@ object NativeTextProbe {
     external fun drawProbeLog(): String
 
     external fun setDrawProbeEnabled(enabled: Boolean)
+
+    /**
+     * Writes UTF-8 [text] into guest MEM2 at [mem2Offset], padding with NUL up to
+     * [maxBytes]. The game then draws it with its own font, so no position math is needed.
+     */
+    external fun writeGuestText(mem2Offset: Int, text: String, maxBytes: Int): String
+
+    /**
+     * Registers [text] as the substitution for the guest bytes at [mem2Offset]. Nothing is
+     * written yet: it goes in at the moment the read watch faults, so the copy the game is
+     * performing picks up the translation instead of the original. [maxBytes] must not exceed
+     * the room the original string occupies.
+     */
+    external fun stageReplacement(mem2Offset: Int, text: String, maxBytes: Int): String
+
+    /** "staged=N faults=N" followed by per-entry rows showing how often each was written. */
+    external fun replacementReport(): String
+
+    external fun clearReplacements()
 }

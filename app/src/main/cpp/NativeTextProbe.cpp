@@ -512,12 +512,17 @@ Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_scanGuestText(JNIEnv*
 namespace
 {
 	constexpr uint32 WATCH_MAX_HITS = 256;
-	constexpr uint32 WATCH_REARM_LIMIT = 64;
+	// Rearming is what keeps substitutions arriving for text the game fetches later, so the
+	// budget has to outlast a menu session; one rearm per 120ms caps the fault rate anyway.
+	constexpr uint32 WATCH_REARM_LIMIT = 4000;
 	constexpr uint32 WATCH_MAX_RANGES = 8;
 
 	std::atomic<bool> s_watchArmed{ false };
 	std::atomic<uint32> s_watchHits{ 0 };
 	std::atomic<uint32> s_watchRearms{ 0 };
+	// Slots are reused once the buffer fills, so a long armed session keeps reporting the
+	// freshest reads instead of stopping dead at the capacity.
+	std::atomic<uint32> s_watchWriteIdx{ 0 };
 
 	// One guarded page per watched table: a game can keep several message tables
 	// alive at once (menu help, NPC bubble, quest text) and we want all of them.
@@ -527,10 +532,61 @@ namespace
 		size_t len = 0;
 		uint32 tableOffset = 0;
 		uint32 tableCount = 0;
+		volatile uint32 faults = 0;
 	};
 
 	WatchRange s_watchRanges[WATCH_MAX_RANGES];
 	uint32 s_watchRangeCount = 0;
+
+	// Read-time substitution.
+	//
+	// Poking the message table while the game is idle does nothing: the text was already
+	// copied out and baked when the screen came up, and what is left on screen is a glyph
+	// texture, not a string. Substituting at the moment the guard faults means the copy the
+	// game is performing right now already carries the translation, so the atlas lookup, the
+	// layout and the animation are all the game's own.
+	constexpr uint32 REPLACE_MAX = 1024;
+	constexpr uint32 REPLACE_MAX_BYTES = 128;
+
+	struct ReplacementEntry
+	{
+		uint8* target = nullptr;   // host pointer into the guest mapping
+		uint32 len = 0;            // bytes to write (already truncated)
+		uint8 bytes[REPLACE_MAX_BYTES];
+		volatile uint32 applied = 0;
+		volatile uint32 lastFault = 0;
+	};
+
+	ReplacementEntry s_replacements[REPLACE_MAX];
+	uint32 s_replacementCount = 0;
+	volatile uint32 s_replacementFaults = 0;
+
+	// Writes every staged replacement whose bytes fall inside the page that just faulted.
+	// Idempotent: re-running it after the game re-arms the guard costs a memcpy and keeps the
+	// table in the translated state.
+	void ApplyStagedReplacements(const WatchRange& range)
+	{
+		const uintptr_t guardStart = (uintptr_t)range.page;
+		const uintptr_t guardEnd = guardStart + range.len;
+
+		for (uint32 i = 0; i < s_replacementCount; i++)
+		{
+			ReplacementEntry& entry = s_replacements[i];
+			if (entry.len == 0 || entry.target == nullptr)
+				continue;
+
+			const uintptr_t start = (uintptr_t)entry.target;
+			if (start < guardStart || start >= guardEnd)
+				continue;
+
+			if (mprotect((void*)(guardStart & ~(uintptr_t)0xFFF), range.len, PROT_READ | PROT_WRITE) != 0)
+				continue;
+
+			memcpy(entry.target, entry.bytes, entry.len);
+			entry.applied++;
+			entry.lastFault = s_replacementFaults;
+		}
+	}
 
 	uint32 s_watchPageEndOffset = 0;
 
@@ -663,8 +719,7 @@ namespace
 				if (faultAddress < (uintptr_t)range.page || faultAddress >= (uintptr_t)range.page + range.len)
 					continue;
 
-				const uint32 slot = s_watchHits.load();
-				if (slot < WATCH_MAX_HITS)
+				const uint32 slot = s_watchWriteIdx.fetch_add(1) % WATCH_MAX_HITS;
 				{
 					uintptr_t pc = 0;
 #if defined(__aarch64__)
@@ -675,7 +730,18 @@ namespace
 					s_watchPc[slot] = pc;
 					s_watchHitTableOffset[slot] = range.tableOffset;
 					s_watchHitTableCount[slot] = range.tableCount;
-					s_watchHits.store(slot + 1);
+					const uint32 previous = s_watchHits.load();
+					if (previous < WATCH_MAX_HITS)
+						s_watchHits.store(previous + 1);
+				}
+
+				// Substitute before letting the faulting load through, so the bytes this very
+				// copy reads are already the translation.
+				range.faults++;
+				if (s_replacementCount != 0)
+				{
+					s_replacementFaults++;
+					ApplyStagedReplacements(range);
 				}
 
 				// Let the read through, then put the guard back a little later so a burst of
@@ -723,6 +789,7 @@ namespace
 
 		s_watchRangeCount = 0;
 		s_watchHits.store(0);
+		s_watchWriteIdx.store(0);
 		s_watchRearms.store(0);
 	}
 
@@ -939,10 +1006,90 @@ Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_discoverTextTables(JN
 	return env->NewStringUTF(out.c_str());
 }
 
+// Lists "stringOffset|text" for the entries of one discovered table, which is what a
+// pre-translation pass needs: stage every line before the game ever reads it, so the very
+// first display already comes out translated.
 extern "C"
 JNIEXPORT jstring JNICALL
-Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_armTableWatch(JNIEnv* env, jclass, jint tableIndex)
+Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_tableEntryTexts(JNIEnv* env, jclass, jint tableIndex, jint maxEntries)
 {
+	if (memory_base == nullptr)
+		return env->NewStringUTF("memory not mapped");
+
+	if (s_textTables.empty())
+		DiscoverTextTables(MEM2_SIZE);
+
+	if (tableIndex < 0 || (size_t)tableIndex >= s_textTables.size())
+		return env->NewStringUTF("no such table");
+
+	const TextTable& table = s_textTables[(size_t)tableIndex];
+	const uint8* ram = memory_base + MEM2_PHYS_BASE;
+	const uint32 budget = maxEntries > 0 ? (uint32)maxEntries : table.count;
+	const uint32 count = std::min(budget, table.count);
+
+	std::string out;
+	char line[96];
+	snprintf(line, sizeof(line), "table=%d at %08x count=%u\n", tableIndex, table.offset, count);
+	out += line;
+
+	for (uint32 i = 0; i < count; i++)
+	{
+		const uint32 pointer = ReadBeU32(ram + table.offset + i * 4);
+		if (pointer < 0x10000000 || pointer >= 0x10000000 + MEM2_SIZE)
+			continue;
+
+		const uint32 stringOffset = pointer - 0x10000000;
+		std::string text;
+		ReadGuestString(stringOffset, 192, text);
+		if (text.empty())
+			continue;
+
+		snprintf(line, sizeof(line), "%08x|", stringOffset);
+		out += line;
+		AppendSanitizedUtf8(out, text);
+		out += '\n';
+	}
+
+	return env->NewStringUTF(out.c_str());
+}
+
+// Which discovered tables have actually been read since arming. Restricting substitutions to
+// these keeps item, monster and place-name tables out of the way: only the table the screen is
+// really pulling dialogue from gets touched.
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_hitTableIndices(JNIEnv* env, jclass)
+{
+	if (memory_base == nullptr)
+		return env->NewStringUTF("memory not mapped");
+
+	std::string out;
+	char line[48];
+	uint32 listed = 0;
+
+	for (uint32 i = 0; i < s_watchRangeCount; i++)
+	{
+		const WatchRange& range = s_watchRanges[i];
+		if (range.faults == 0 || range.tableOffset == 0)
+			continue;
+
+		for (size_t t = 0; t < s_textTables.size(); t++)
+		{
+			if (s_textTables[t].offset != range.tableOffset)
+				continue;
+			snprintf(line, sizeof(line), "%zu|%u\n", t, (uint32)range.faults);
+			out += line;
+			listed++;
+			break;
+		}
+	}
+
+	return listed == 0 ? env->NewStringUTF("none") : env->NewStringUTF(out.c_str());
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_armTableWatch(JNIEnv* env, jclass, jint tableIndex){
 	if (memory_base == nullptr)
 	{
 		return env->NewStringUTF("memory not mapped");
@@ -1088,7 +1235,7 @@ Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_latestWatchText(JNIEn
 	if (hits == 0)
 		return env->NewStringUTF("");
 
-	const uint32 slot = std::min(hits, (uint32)WATCH_MAX_HITS) - 1;
+	const uint32 slot = (s_watchWriteIdx.load() - 1u) % WATCH_MAX_HITS;
 
 	uint32 index = 0;
 	uint32 pointer = 0;
@@ -1098,4 +1245,192 @@ Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_latestWatchText(JNIEn
 	std::string out;
 	AppendSanitizedUtf8(out, text);
 	return env->NewStringUTF(out.c_str());
+}
+
+// Registers a substitution: when a guarded read later touches these bytes, the replacement
+// is written first so the copy the game is performing carries the translated text.
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_stageReplacement(JNIEnv* env, jclass, jint mem2Offset, jstring utf8Text, jint maxBytes)
+{
+	if (memory_base == nullptr)
+		return env->NewStringUTF("memory not mapped");
+	if (utf8Text == nullptr)
+		return env->NewStringUTF("no text");
+	if (mem2Offset < 0 || (uint32)mem2Offset >= MEM2_SIZE)
+		return env->NewStringUTF("offset out of range");
+
+	const char* raw = env->GetStringUTFChars(utf8Text, nullptr);
+	std::string text = raw != nullptr ? raw : "";
+	env->ReleaseStringUTFChars(utf8Text, raw);
+
+	if (text.empty())
+		return env->NewStringUTF("empty replacement");
+
+	// The bytes after the original string belong to the next entry, so a translation that is
+	// longer than what the game stored there has to be cut down. With no explicit budget, use
+	// the length of the string that is currently sitting there (NUL included).
+	uint32 limit = (uint32)maxBytes;
+	if (limit == 0)
+	{
+		const uint8* existing = memory_base + MEM2_PHYS_BASE + (uint32)mem2Offset;
+		uint32 found = 0;
+		while (found < REPLACE_MAX_BYTES && found < MEM2_SIZE - (uint32)mem2Offset && existing[found] != 0x00)
+			found++;
+		limit = found + 1; // keep room for the terminator
+	}
+	limit = std::min(limit, (uint32)REPLACE_MAX_BYTES);
+	limit = std::min(limit, MEM2_SIZE - (uint32)mem2Offset);
+	if (text.size() > limit)
+	{
+		// Do not split a UTF-8 sequence: trimming mid-codepoint renders a broken glyph.
+		while (text.size() > 1 && ((uint8)text[text.size() - 1] & 0xC0) == 0x80)
+			text.pop_back();
+	}
+
+	uint8* target = memory_base + MEM2_PHYS_BASE + (uint32)mem2Offset;
+
+	// Pad up to the full budget so leftover bytes of the original cannot survive the swap and
+	// render as trailing kana behind the translation.
+	std::string padded = text;
+	if (padded.size() < limit)
+		padded.resize(limit, '\0');
+	else
+		padded.resize(limit);
+
+	// Apply straight away as well as staging: a line the game has not fetched yet is already
+	// Chinese the moment it is displayed, and waiting for the guard to trip would only cover
+	// the few pages that happen to be watched.
+	{
+		const long pageSize = sysconf(_SC_PAGESIZE);
+		const uintptr_t start = (uintptr_t)target;
+		const uintptr_t pageStart = start & ~(uintptr_t)(pageSize - 1);
+		const uintptr_t pageEnd = (start + padded.size() + (uintptr_t)pageSize - 1) & ~(uintptr_t)(pageSize - 1);
+		if (mprotect((void*)pageStart, (size_t)(pageEnd - pageStart), PROT_READ | PROT_WRITE) == 0)
+			memcpy(target, padded.data(), padded.size());
+	}
+
+	for (uint32 i = 0; i < s_replacementCount; i++)
+	{
+		if (s_replacements[i].target != target)
+			continue;
+		s_replacements[i].len = (uint32)padded.size();
+		memcpy(s_replacements[i].bytes, padded.data(), padded.size());
+		s_replacements[i].applied = 0;
+		char summary[160];
+		snprintf(summary, sizeof(summary), "updated stage at %08x: %zu/%u bytes",
+			(uint32)mem2Offset, text.size(), limit);
+		return env->NewStringUTF(summary);
+	}
+
+	if (s_replacementCount >= REPLACE_MAX)
+		return env->NewStringUTF("replacement table full");
+
+	ReplacementEntry& entry = s_replacements[s_replacementCount];
+	entry.target = target;
+	entry.len = (uint32)padded.size();
+	memset(entry.bytes, 0, sizeof(entry.bytes));
+	memcpy(entry.bytes, padded.data(), padded.size());
+	entry.applied = 0;
+	entry.lastFault = 0;
+	s_replacementCount++;
+
+	char summary[160];
+	snprintf(summary, sizeof(summary), "staged %u at %08x: %zu/%u bytes",
+		s_replacementCount, (uint32)mem2Offset, text.size(), limit);
+	return env->NewStringUTF(summary);
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_replacementReport(JNIEnv* env, jclass)
+{
+	std::string out;
+	char line[192];
+
+	snprintf(line, sizeof(line), "staged=%u faults=%u\n", s_replacementCount, (uint32)s_replacementFaults);
+	out += line;
+
+	for (uint32 i = 0; i < s_replacementCount; i++)
+	{
+		const ReplacementEntry& entry = s_replacements[i];
+		const uint32 offset = entry.target != nullptr
+			? (uint32)((uintptr_t)entry.target - (uintptr_t)memory_base - MEM2_PHYS_BASE)
+			: 0;
+		snprintf(line, sizeof(line), "%08x len=%u applied=%u fault=%u ",
+			offset, entry.len, (uint32)entry.applied, (uint32)entry.lastFault);
+		out += line;
+		// Entries are NUL padded to the original slot size; handing that to c_str() would cut
+		// the whole report short at the first pad byte.
+		uint32 used = 0;
+		while (used < entry.len && entry.bytes[used] != 0)
+			used++;
+		AppendSanitizedUtf8(out, std::string((const char*)entry.bytes, used));
+		out += '\n';
+	}
+
+	return env->NewStringUTF(out.c_str());
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_clearReplacements(JNIEnv*, jclass)
+{
+	for (uint32 i = 0; i < s_replacementCount; i++)
+	{
+		s_replacements[i].target = nullptr;
+		s_replacements[i].len = 0;
+		s_replacements[i].applied = 0;
+	}
+	s_replacementCount = 0;
+	s_replacementFaults = 0;
+}
+
+// Writes UTF-8 text straight into guest MEM2.
+//
+// This is the shortest route to an on screen translation: the game paints the string out
+// of its own font atlas, so position, wrapping and per-character animation come for free.
+// The one thing that can fail is the atlas not having the glyphs, which the caller has to
+// check by looking at the screen.
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeTextProbe_writeGuestText(JNIEnv* env, jclass, jint mem2Offset, jstring utf8Text, jint maxBytes)
+{
+	if (memory_base == nullptr)
+		return env->NewStringUTF("memory not mapped");
+	if (utf8Text == nullptr)
+		return env->NewStringUTF("no text");
+	if (mem2Offset < 0 || (uint32)mem2Offset >= MEM2_SIZE)
+		return env->NewStringUTF("offset out of range");
+
+	const char* raw = env->GetStringUTFChars(utf8Text, nullptr);
+	std::string text = raw != nullptr ? raw : "";
+	env->ReleaseStringUTFChars(utf8Text, raw);
+
+	// Never write past the original string: the bytes after it belong to the next entry.
+	uint32 limit = maxBytes > 0 ? (uint32)maxBytes : (uint32)text.size();
+	if (limit > MEM2_SIZE - (uint32)mem2Offset)
+		limit = MEM2_SIZE - (uint32)mem2Offset;
+	if (text.size() > limit)
+		text.resize(limit);
+
+	uint8* target = memory_base + MEM2_PHYS_BASE + (uint32)mem2Offset;
+
+	// Guest pages can be mapped read-only while a read watch is armed; make the range
+	// writable before touching it so the write can't fault the emulation thread.
+	const long pageSize = sysconf(_SC_PAGESIZE);
+	const uintptr_t start = (uintptr_t)target;
+	const uintptr_t pageStart = start & ~(uintptr_t)(pageSize - 1);
+	const uintptr_t pageEnd = (start + limit + (uintptr_t)pageSize - 1) & ~(uintptr_t)(pageSize - 1);
+	if (mprotect((void*)pageStart, (size_t)(pageEnd - pageStart), PROT_READ | PROT_WRITE) != 0)
+		return env->NewStringUTF("mprotect failed");
+
+	memcpy(target, text.data(), text.size());
+	if (limit > text.size())
+		memset(target + text.size(), 0, limit - text.size());
+
+	char summary[224];
+	snprintf(summary, sizeof(summary), "wrote %zu/%u at %08x: %.72s",
+		text.size(), limit, (uint32)mem2Offset, text.c_str());
+	return env->NewStringUTF(summary);
 }

@@ -48,6 +48,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import dev.andwellu.emulator.common.ui.localization.tr
+import dev.andwellu.emulator.nativeinterface.NativeInput
 import dev.andwellu.emulator.nativeinterface.NativeTextProbe
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -286,6 +287,89 @@ private val brandLineRegex = Regex(
  * Works out where the translated text belongs: the recognised lines that match the line the
  * game just read out of memory are blanked together and get one block of Chinese on top.
  */
+/**
+ * A Japanese atlas carries the JIS kanji set, so a Chinese translation that uses a simplified
+ *-only form renders as the atlas's missing-glyph marker. Folding those onto the shared or
+ * Japanese shinjitai form keeps the wording readable and the glyph present, which is the same
+ * trick fan patches apply by hand. It is a character table, not a game table.
+ */
+private val simplifiedToSharedGlyph: Map<Char, Char> = mapOf(
+    '检' to '検', '查' to '査', '术' to '術', '来' to '來', '泪' to '涙', '变' to '變',
+    '让' to '讓', '过' to '過', '还' to '還', '进' to '進', '运' to '運', '远' to '遠',
+    '边' to '邊', '临' to '臨', '举' to '舉', '义' to '義', '习' to '習', '对' to '對',
+    '观' to '觀', '规' to '規', '视' to '視', '览' to '覽', '读' to '讀', '写' to '寫',
+    '传' to '傳', '体' to '體', '余' to '餘', '亿' to '億', '价' to '價', '众' to '眾',
+    '会' to '會', '伞' to '傘', '伟' to '偉', '伪' to '偽', '伤' to '傷', '优' to '優',
+    '个' to '個', '们' to '們', '么' to '麼', '为' to '為', '产' to '產', '从' to '從',
+    '亲' to '親', '员' to '員', '后' to '後', '吗' to '嗎', '启' to '啟', '图' to '圖',
+    '处' to '處', '击' to '擊', '别' to '別', '剧' to '劇', '办' to '辦', '动' to '動',
+    '务' to '務', '勋' to '勳', '单' to '單', '占' to '佔', '历' to '歷', '双' to '雙',
+    '发' to '發', '号' to '號', '问' to '問', '闻' to '聞', '阵' to '陣', '险' to '険',
+    '隐' to '隱', '难' to '難', '静' to '靜', '页' to '頁', '顶' to '頂', '顺' to '順',
+    '须' to '須', '预' to '預', '频' to '頻', '题' to '題', '颜' to '顏', '风' to '風',
+    '飞' to '飛', '饭' to '飯', '馆' to '館', '马' to '馬', '驶' to '駛', '验' to '驗',
+    '鲜' to '鮮', '黄' to '黃', '齐' to '齊', '齿' to '齒', '声' to '聲', '壳' to '殼',
+    '复' to '復', '梦' to '夢', '夺' to '奪', '奖' to '獎', '实' to '實', '审' to '審',
+    '导' to '導', '尽' to '盡', '监' to '監', '盘' to '盤', '确' to '確',
+    '祸' to '禍', '离' to '離', '种' to '種', '积' to '積',
+    '称' to '稱', '窗' to '窓', '竖' to '豎',
+    '类' to '類', '纪' to '紀', '纯' to '純', '纳' to '納',
+    '纸' to '紙', '级' to '級', '纷' to '紛', '线' to '線',
+    '觉' to '覺', '誉' to '譽', '评' to '評', '识' to '識', '论' to '論', '证' to '證',
+    '试' to '試', '话' to '話', '询' to '詢', '该' to '該', '详' to '詳', '语' to '語',
+    '误' to '誤', '课' to '課', '调' to '調', '谈' to '談', '请' to '請', '谢' to '謝',
+    '诸' to '諸', '诺' to '諾', '谋' to '謀', '谓' to '謂', '谕' to '諭', '谚' to '諺',
+    '谎' to '謊', '谜' to '謎', '赚' to '賺', '赞' to '贊', '炼' to '錬',
+    '轻' to '軽', '载' to '載', '较' to '較', '辄' to '輒', '辉' to '輝',
+    '辑' to '輯', '输' to '輸', '辐' to '輻', '转' to '轉', '轮' to '輪', '软' to '軟',
+    '制' to '製', '“' to '「', '”' to '」', '‘' to '『', '’' to '』',
+)
+
+private fun foldToAtlas(text: String): String {
+    val sb = StringBuilder(text.length)
+    for (ch in text) sb.append(simplifiedToSharedGlyph[ch] ?: ch)
+    return sb.toString()
+}
+
+private val translationCache = HashMap<String, String>()
+private suspend fun translateCached(text: String): String? {
+    val key = text.trim()
+    if (key.isEmpty()) return null
+    translationCache[key]?.let { return it }
+    val result = runCatching { GameTextTranslator.translate(key) }.getOrNull()
+    if (!result.isNullOrBlank()) translationCache[key] = result
+    return result
+}
+
+/**
+ * Cheap perceptual signature of a captured frame, used to tell whether the picture changed
+ * enough to be worth another recognition pass.
+ */
+private fun frameSignature(bitmap: Bitmap): Int {
+    val width = bitmap.width
+    val height = bitmap.height
+    if (width <= 0 || height <= 0) return 0
+    val stepX = (width / 32).coerceAtLeast(1)
+    val stepY = (height / 18).coerceAtLeast(1)
+    val row = IntArray(width)
+    var hash = 17
+    var y = 0
+    while (y < height) {
+        bitmap.getPixels(row, 0, width, 0, y, width, 1)
+        var x = 0
+        while (x < width) {
+            hash = hash * 31 + (row[x] and 0x00F0F0F0)
+            x += stepX
+        }
+        y += stepY
+    }
+    return hash
+}
+
+/**
+ * One block per recognised line: the OCR pass supplies the box, the wording comes from the
+ * translator. Japanese and Latin lines are both covered, so the screen reads as Chinese.
+ */
 private suspend fun buildOverlayBlocks(
     bitmap: Bitmap,
     sourceLine: String,
@@ -298,44 +382,17 @@ private suspend fun buildOverlayBlocks(
     val height = bitmap.height.toFloat()
     val blocks = ArrayList<InPlaceBlock>()
 
-    val japanese = lines.filter { it.hasJapanese }
-    if (japanese.isNotEmpty()) {
-        val matched = if (sourceLine.isNotBlank()) {
-            japanese.filter { sharedCharacterCount(it.text, sourceLine) * 2 >= it.text.count { c -> !c.isWhitespace() } }
-        } else {
-            emptyList()
-        }
-        val group = matched.ifEmpty {
-            listOfNotNull(japanese.maxByOrNull { it.bottom })
+    for (line in lines) {
+        val raw = line.text.trim()
+        if (raw.length < 2) continue
+        if (!line.hasJapanese) {
+            if (raw.count { it.isLetter() } < 3) continue
+            if (brandLineRegex.containsMatchIn(raw)) continue
         }
 
-        val translation = (knownTranslation ?: "")
-            .ifBlank { runCatching { GameTextTranslator.translate(group.joinToString(" ") { it.text }) }.getOrDefault("") }
-
-        if (translation.isNotBlank()) {
-            blocks.add(
-                InPlaceBlock(
-                    left = group.minOf { it.left } / width,
-                    top = group.minOf { it.top } / height,
-                    right = group.maxOf { it.right } / width,
-                    bottom = group.maxOf { it.bottom } / height,
-                    text = translation,
-                ),
-            )
-        }
-    }
-
-    // Latin lines (button prompts and the like). Brand and logo lines are left alone.
-    val latin = lines
-        .filter { !it.hasJapanese }
-        .filter { it.text.count { c -> c.isLetter() } >= 4 && it.text.trim().contains(' ') }
-        .filter { !brandLineRegex.containsMatchIn(it.text) }
-        .take(3)
-
-    for (line in latin) {
-        val translation = runCatching { GameTextTranslator.translate(line.text) }.getOrNull()
-        if (translation.isNullOrBlank()) continue
-        if (translation.equals(line.text, ignoreCase = true)) continue
+        val translation = translateCached(raw) ?: continue
+        if (translation.equals(raw, ignoreCase = true)) continue
+        if (!line.hasJapanese && translation.none { it in '\u4E00'..'\u9FFF' }) continue
 
         blocks.add(
             InPlaceBlock(
@@ -375,7 +432,7 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
      * Paints the translation on top of the original text instead of a separate subtitle bar:
      * the OCR pass only supplies positions, the wording still comes from guest memory.
      */
-    fun showInPlace(sourceLine: String, translation: String?) {
+    fun showInPlace(sourceLine: String, translation: String?, keep: Boolean = false) {
         blocksJob?.cancel()
         blocksJob = scope.launch {
             val bitmap = withContext(Dispatchers.IO) { EmulationFrameSource.capture() } ?: return@launch
@@ -394,8 +451,55 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
             pictureRect = rect
             blocks = built
 
-            delay(6000)
-            blocks = emptyList()
+            if (!keep) {
+                delay(6000)
+                blocks = emptyList()
+            }
+        }
+    }
+
+    var liveJob by remember { mutableStateOf<Job?>(null) }
+
+    /**
+     * Live in place mode: re-recognises the screen whenever the picture actually changes and
+     * leaves the last result on screen while the scene is static.
+     */
+    fun startLiveInPlace() {
+        liveJob?.cancel()
+        liveJob = scope.launch {
+            var lastSignature = 0
+            while (true) {
+                val bitmap = withContext(Dispatchers.IO) {
+                    runCatching { EmulationFrameSource.capture() }.getOrNull()
+                }
+                if (bitmap == null) {
+                    delay(800)
+                    continue
+                }
+
+                val signature = runCatching { frameSignature(bitmap) }.getOrDefault(0)
+                if (signature == lastSignature) {
+                    bitmap.recycle()
+                    delay(600)
+                    continue
+                }
+                lastSignature = signature
+
+                val rect = EmulationFrameSource.viewRectInWindow()
+                val built = try {
+                    withContext(Dispatchers.Default) { buildOverlayBlocks(bitmap, "", null) }
+                } catch (e: Exception) {
+                    emptyList()
+                } finally {
+                    bitmap.recycle()
+                }
+
+                if (built.isNotEmpty()) {
+                    pictureRect = rect
+                    blocks = built
+                }
+                delay(700)
+            }
         }
     }
 
@@ -518,6 +622,145 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
                     val needle = if (needleFile.exists()) needleFile.readText().trim() else ""
 
                     when {
+                        needle.startsWith("subst:") -> {
+                            // subst:auto   collect the lines the game is fetching, translate them
+                            //            and stage them so the very same copy yields Chinese.
+                            // subst:report / subst:clear
+                            val arg = needle.removePrefix("subst:").trim()
+                            when {
+                                arg == "report" -> {
+                                    val report = NativeTextProbe.replacementReport()
+                                    File(dir, "subst.txt").writeText(report)
+                                    report.lineSequence().firstOrNull() ?: "empty"
+                                }
+                                arg == "clear" -> {
+                                    NativeTextProbe.clearReplacements()
+                                    "cleared"
+                                }
+                                arg == "pre" || arg.startsWith("pre:") -> {
+                                    // Translate whole message tables before the game reads them.
+                                    val perTable = arg.substringAfter(':', "120").toIntOrNull() ?: 120
+                                    val trace = StringBuilder()
+                                    val discovery = NativeTextProbe.discoverTextTables(0)
+                                    trace.append("discovery: ").append(discovery.lineSequence().firstOrNull()).append('\n')
+
+                                    // Prefer the tables the screen is actually pulling from, so
+                                    // item and place-name tables keep their original wording.
+                                    val hits = NativeTextProbe.hitTableIndices()
+                                    trace.append("hits: ").append(hits.replace('\n', ' ')).append('\n')
+                                    val targets = hits
+                                        .lineSequence()
+                                        .mapNotNull { it.substringBefore('|').toIntOrNull() }
+                                        .toList()
+                                        .ifEmpty { (0 until 24).toList() }
+                                    trace.append("targets: ${targets.joinToString(",")}\n")
+
+                                    val seen = HashSet<String>()
+                                    var staged = 0
+                                    var scanned = 0
+                                    for (table in targets) {
+                                        val listing = NativeTextProbe.tableEntryTexts(table, perTable)
+                                        val rows = listing.lineSequence().count { it.contains('|') } - 1
+                                        trace.append("table $table rows=$rows ${listing.lineSequence().firstOrNull()}\n")
+                                        if (listing.startsWith("no such") || listing.startsWith("memory")) continue
+                                        for (row in listing.lineSequence()) {
+                                            val bar = row.indexOf('|')
+                                            if (bar <= 0) continue
+                                            val offset = row.substring(0, bar).toIntOrNull(16) ?: continue
+                                            val source = row.substring(bar + 1).trim()
+                                            if (source.length < 2) continue
+                                            if (!seen.add(source)) continue
+                                            scanned++
+                                            if (scanned > 400) break
+                                            val translated = translateCached(source) ?: continue
+                                            if (translated.isBlank()) continue
+                                            val outcome = NativeTextProbe.stageReplacement(
+                                                offset, foldToAtlas(translated), 0,
+                                            )
+                                            if (outcome.startsWith("staged") || outcome.startsWith("updated")) staged++
+                                        }
+                                        if (scanned > 400) break
+                                    }
+                                    NativeTextProbe.armAllTableWatch(8)
+                                    trace.append("scanned=$scanned staged=$staged\n")
+                                    File(dir, "subst.txt").writeText(trace.toString())
+                                    "subst:pre scanned=$scanned staged=$staged"
+                                }
+                                else -> {
+                                    NativeTextProbe.armAllTableWatch(8)
+                                    val staged = HashMap<String, String>()
+                                    var rounds = 0
+                                    while (rounds < 40) {
+                                        rounds++
+                                        Thread.sleep(500)
+                                        val log = NativeTextProbe.readWatchLog()
+                                        for (row in log.lineSequence()) {
+                                            val parts = row.split("|")
+                                            if (parts.size < 5) continue
+                                            if (!parts[2].startsWith("idx=")) continue
+                                            val pointer = parts[3].toLongOrNull(16) ?: continue
+                                            if (pointer < 0x10000000L) continue
+                                            val offset = (pointer - 0x10000000L).toInt()
+                                            val source = parts.subList(4, parts.size)
+                                                .joinToString("|")
+                                                .trim()
+                                            if (source.length < 2) continue
+                                            if (staged.containsKey(source)) continue
+                                            staged[source] = ""
+
+                                            val translation = translateCached(source)
+                                            if (translation.isNullOrBlank()) continue
+
+                                            NativeTextProbe.stageReplacement(offset, foldToAtlas(translation), 0)
+                                            staged[source] = translation
+                                        }
+                                    }
+                                    val applied = staged.values.count { it.isNotEmpty() }
+                                    "subst staged=$applied seen=${staged.size} rounds=$rounds"
+                                }
+                            }
+                        }
+                        needle.startsWith("press:") -> {
+                            // press:<vpadButtonId>:<holdMs> - drive the emulated gamepad directly.
+                            // Overlay touches never reach the game's virtual buttons, so scripted
+                            // navigation has to go through the emulated controller instead.
+                            val parts = needle.removePrefix("press:").split(":", limit = 2)
+                            val button = parts.getOrNull(0)?.trim()?.toIntOrNull() ?: 0
+                            val holdMs = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: 90
+                            if (button <= 0) {
+                                "press: bad button"
+                            } else {
+                                NativeInput.onOverlayButton(0, button, true)
+                                Thread.sleep(holdMs.toLong().coerceIn(20, 3000))
+                                NativeInput.onOverlayButton(0, button, false)
+                                "pressed vpad button $button for ${holdMs}ms"
+                            }
+                        }
+                        needle.startsWith("live") -> {
+                            // live / live:off - keep re-recognising the picture and paint the
+                            // translation straight over the original text.
+                            val arg = needle.removePrefix("live").removePrefix(":").trim()
+                            if (arg == "off") {
+                                liveJob?.cancel()
+                                liveJob = null
+                                blocks = emptyList()
+                                "live off"
+                            } else {
+                                startLiveInPlace()
+                                "live on"
+                            }
+                        }
+                        needle.startsWith("writetext:") -> {
+                            // writetext:<hexOffset>:<maxBytes>:<utf8 text>
+                            // Poking the string lets the game draw the translation with its
+                            // own font, which is the only way to get correct placement.
+                            val rest = needle.removePrefix("writetext:")
+                            val parts = rest.split(":", limit = 3)
+                            val offset = parts.getOrNull(0)?.trim()?.toIntOrNull(16) ?: 0
+                            val maxBytes = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: 0
+                            val body = parts.getOrNull(2) ?: ""
+                            NativeTextProbe.writeGuestText(offset, body, maxBytes)
+                        }
                         needle.startsWith("drawprobe") -> {
                             // Renderside records: which small draws look like glyph quads and
                             // where their vertices land on screen.
