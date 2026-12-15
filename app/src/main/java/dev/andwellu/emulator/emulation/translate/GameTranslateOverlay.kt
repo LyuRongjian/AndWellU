@@ -391,13 +391,52 @@ private class TranslationPolicy {
     }
 
     /**
+     * 这个游戏字图集"确定画得出来"的字符证据，上报给 EzLang 当闸门。
+     *
+     * 判据是实证而不是字典：表里的原文都在屏幕上显示过，必然有字模。真机踩过代理判据的坑——
+     * 全角破折号有 JIS 码位、编码得过，图集里却没有字模，端上一律判不成；反过来 Shift_JIS
+     * 编不出的字也未必画不出。所以只认游戏自己证明过的东西。
+     *
+     * 这是下界：中文译文不在证据里，服务应当把缺证据的字标成待复核，而不是直接判不可注入。
+     */
+    fun glyphEvidence(): String {
+        val now = System.currentTimeMillis()
+        if (evidenceCache.isNotEmpty() && now - evidenceStamp < EVIDENCE_TTL_MS) return evidenceCache
+        val seen = LinkedHashSet<Char>()
+        for (key in manual.keys) for (c in key) seen.add(c)
+        for ((key, _) in glossary) for (c in key) seen.add(c)
+        if (seen.isEmpty()) return evidenceCache
+        evidenceCache = seen.filterNot { it.isWhitespace() }.joinToString("")
+        evidenceStamp = now
+        return evidenceCache
+    }
+
+    private companion object {
+        /** 表可能随时被热更（外部文件），缓存一分钟，避免每帧重算上万字符。 */
+        const val EVIDENCE_TTL_MS = 60_000L
+    }
+
+    @Volatile private var evidenceCache = ""
+    @Volatile private var evidenceStamp = 0L
+
+    /**
      * ML Kit cannot be prompted, so a fixed term is worked around rather than instructed: the line
      * is cut at every glossary hit, only the pieces between hits go through the translator, and the
      * approved Chinese term is pasted back in. Splitting loses a little context, which is the price
      * of never seeing "rioleus" on screen again.
      */
     suspend fun translate(source: String): String? {
-        manual[source.trim()]?.let { return it }
+        val key = source.trim()
+        manual[key]?.let { return it }
+        // 本地整句定稿仍然最优先（它是人工判过的），其次问服务：那边有 PC 翻好的成品和校对结果，
+        // 比现场 ML Kit 可信。服务没装/没连上/没这条，lookup 返回 null，一路退回原有行为。
+        EzLangBridge.lookup(key)?.let { return it }
+        if (key.isNotEmpty()) EzLangBridge.miss(key)
+        return translateLocal(source)
+    }
+
+    /** In-app path: glossary-cut + ML Kit, unchanged from before EzLang existed. */
+    private suspend fun translateLocal(source: String): String? {
         if (glossary.isEmpty()) return translateCached(source)
 
         val pieces = ArrayList<Pair<String, Boolean>>()
@@ -451,6 +490,9 @@ private class TranslationPolicy {
 }
 
 private val policy = TranslationPolicy()
+
+/** 跨文件取字形证据：policy 是本文件私有的，桥只能走这个口子。 */
+internal fun atlasGlyphEvidence(): String = policy.glyphEvidence()
 
 /**
  * Fold table, loaded from assets so it can grow without a rebuild of the source. Every entry in

@@ -204,7 +204,9 @@ gettext {
 }
 
 dependencies {
-    implementation("com.google.mlkit:text-recognition-japanese:16.0.0")
+        // 翻译服务契约。源码是 EzLang 仓库的镜像，同步用 EzLang/tools/sync_api.ps1，勿手改。
+    implementation(project(":ezlang-api"))
+implementation("com.google.mlkit:text-recognition-japanese:16.0.0")
     implementation("com.google.mlkit:translate:17.0.3")
     implementation(libs.aboutlibraries.compose.m3)
     implementation(libs.androidx.datastore)

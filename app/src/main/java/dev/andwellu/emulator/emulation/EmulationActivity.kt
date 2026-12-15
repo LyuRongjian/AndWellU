@@ -125,6 +125,9 @@ class EmulationActivity : AppCompatActivity() {
         setFullscreen()
 
         val gamePath = getGamePath()
+        // 桌面快捷方式启动的 Intent 里只有路径，靠列表启动时写下的记录找回 titleId；
+        // 记录对不上就不接，宁可退回应用内翻译也不能拿别的游戏的定稿来显示。
+        dev.andwellu.emulator.emulation.translate.EzLangBridge.attachByPath(this, gamePath)
 
         setContent {
             TranslatableContent {
