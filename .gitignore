@@ -77,3 +77,7 @@ app/build/
 # powershell -File tools\recreate-boost-junctions.ps1
 dependencies/boost/libs/**/include/boost/
 dependencies/boost/boost/include/
+
+sync/
+*.log
+
