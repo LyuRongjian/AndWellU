@@ -6,6 +6,7 @@ import android.util.Log
 import com.ezlang.api.EzLangClient
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -34,12 +35,17 @@ object EzLangBridge {
     private const val FAILURE_THRESHOLD = 3
     private const val COOLDOWN_MS = 120_000L
 
+    /** 补报字形集的重试间隔：够短能尽早报上，够长不会每帧起任务。 */
+    private const val GLYPH_RETRY_MS = 4_000L
+
     @Volatile private var client: EzLangClient? = null
     @Volatile private var sessionId: String? = null
     @Volatile private var gameId: String = ""
     @Volatile private var connecting = false
     @Volatile private var circuitOpenUntil = 0L
     @Volatile private var app: Context? = null
+    @Volatile private var glyphReported = false
+    @Volatile private var lastGlyphTry = 0L
 
     private val failures = AtomicInteger()
     private val lastFlush = AtomicLong(System.currentTimeMillis())
@@ -47,6 +53,14 @@ object EzLangBridge {
 
     private val io = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ezlang-io").apply { isDaemon = true }
+    }
+
+    /**
+     * 字形重试**不能占用 [io]**：那是单线程队列，送翻 flush 也在上面排。
+     * 重试要等表读盘，等于把送翻饿住几十秒，所以给它自己的调度线程。
+     */
+    private val glyphRetry = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "ezlang-glyph").apply { isDaemon = true }
     }
 
     val isConnected: Boolean get() = client != null
@@ -133,7 +147,16 @@ object EzLangBridge {
             val c = EzLangClient(ctx)
             if (!c.connect()) {
                 connecting = false
-                status("bind failed — EzLang 未安装？title=$gid")
+                // 装了却拉不起来，和压根没装，得分开说。
+                // MIUI 的自启动管理会直接拒掉跨应用 bindService（真机 logcat：
+                // WakePathChecker AutoStart Reject caller=dev.andwellu.emulator.debug），
+                // 这时报"未安装"会让人去翻安装包，白找——该去权限设置里放行。
+                val why = if (serviceInstalled(ctx)) {
+                    "bind failed — 已安装但拉不起来：ROM 的自启动/后台限制拦了，去权限里放行 EzLang，或先手动开一次它"
+                } else {
+                    "bind failed — EzLang 未安装"
+                }
+                status("$why title=$gid")
                 return@execute
             }
             client = c
@@ -142,7 +165,9 @@ object EzLangBridge {
             val caps = runCatching { c.capabilities() }.getOrNull()
             status(
                 "connected title=$gid modelReady=${caps?.getBoolean("modelReady") ?: false} " +
-                    "backends=${caps?.getStringArrayList("backends")?.joinToString() ?: "-"}"
+                    // 服务侧用 putStringArray（String[]），必须 getStringArray 读；读错类型不崩，
+                    // 只静默返回 null 并在 logcat 打一条 Bundle 警告——真机第一轮就是这么丢信息的。
+                    "backends=${caps?.getStringArray("backends")?.joinToString() ?: "-"}"
             )
         }
     }
@@ -156,16 +181,63 @@ object EzLangBridge {
             putString("titleName", titleName ?: gid)
         }
         sessionId = runCatching { c.beginSession(cfg) }.getOrNull()
+        glyphReported = false
+        retryGlyphsUntilReported()
+    }
 
-        val evidence = runCatching { atlasGlyphEvidence() }.getOrDefault("")
-        if (evidence.isNotEmpty()) {
-            // 上报的是"实证字集"：表里的原文都在屏幕上显示过，必然有字模。
-            // 不报的话服务只能退回 Shift_JIS 代理猜，真机上已经证明代理会判错。
-            if (runCatching { c.setGlyphSet(PLATFORM, gid, evidence) }.isSuccess) {
-                status("glyphset reported: ${evidence.length} chars title=$gid")
+    /**
+     * 字形证据要**惰性补报**：启动时热更表往往还没读完（读盘在 overlay 侧，比绑定晚），
+     * 真机实测第一次 attach 拿到的证据是空串——只在 openSession 报一次的话，
+     * 恰恰是"第一次进这个游戏"这条最需要的链永远不发。
+     *
+     * 补报走 io 线程：lookup 在帧路径上，binder 调用一次都不能留在那里。
+     */
+    private fun maybeReportGlyphs() {
+        if (glyphReported || client == null || gameId.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (now - lastGlyphTry < GLYPH_RETRY_MS) return
+        lastGlyphTry = now
+        val c = client ?: return
+        io.execute {
+            if (glyphReported) return@execute
+            val evidence = runCatching { atlasGlyphEvidence(app?.getExternalFilesDir(null)) }.getOrDefault("")
+            if (evidence.isEmpty()) return@execute
+            if (runCatching { c.setGlyphSet(PLATFORM, gameId, evidence) }.isSuccess) {
+                glyphReported = true
+                status("glyphset reported: ${evidence.length} chars title=$gameId")
             }
         }
     }
+
+    /**
+     * attach 之后自己重试，**不能只挂在 lookup/miss 上**：本地定稿表命中的句子不会走查表，
+     * 真机验证时 3993 条全在 manual 里命中，热路径一次都没触发，字形集因此永远没报出去。
+     * 表读盘在 overlay 侧、比绑定晚，所以要给它时间。
+     */
+    private fun retryGlyphsUntilReported() {
+        var tries = 0
+        glyphRetry.schedule(object : Runnable {
+            override fun run() {
+                val c = client
+                if (glyphReported || c == null || gameId.isEmpty()) return
+                val evidence = runCatching { atlasGlyphEvidence(app?.getExternalFilesDir(null)) }.getOrDefault("")
+                if (evidence.isNotEmpty() &&
+                    runCatching { c.setGlyphSet(PLATFORM, gameId, evidence) }.isSuccess
+                ) {
+                    glyphReported = true
+                    status("glyphset reported: ${evidence.length} chars title=$gameId")
+                    return
+                }
+                // 表还没读到就多等几轮；一直读不到就算了，热路径上的 maybeReportGlyphs 还会补。
+                if (++tries < 30) glyphRetry.schedule(this, GLYPH_RETRY_MS, TimeUnit.MILLISECONDS)
+            }
+        }, GLYPH_RETRY_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun serviceInstalled(ctx: Context): Boolean = runCatching {
+        ctx.packageManager.getPackageInfo("com.ezlang", 0)
+        true
+    }.getOrDefault(false)
 
     /**
      * 热路径查表。没连上、熔断中、服务没这条，统统返回 null 让调用方走原有路径。
@@ -179,12 +251,14 @@ object EzLangBridge {
             return null
         }
         failures.set(0)
+        if (!glyphReported) maybeReportGlyphs()
         return hit.getOrNull()?.takeIf { it.isNotBlank() }
     }
 
     /** 查不到的原文攒起来送翻，让新游戏第一次遇到的句子有机会进服务而不是永远只走本地。 */
     fun miss(text: String) {
         if (client == null || gameId.isEmpty()) return
+        if (!glyphReported) maybeReportGlyphs()
         val t = text.trim()
         if (t.isEmpty() || t.length > MAX_SUBMIT_LEN) return
         var due = false

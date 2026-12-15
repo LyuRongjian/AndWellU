@@ -491,8 +491,17 @@ private class TranslationPolicy {
 
 private val policy = TranslationPolicy()
 
-/** 跨文件取字形证据：policy 是本文件私有的，桥只能走这个口子。 */
-internal fun atlasGlyphEvidence(): String = policy.glyphEvidence()
+/**
+ * 跨文件取字形证据：policy 是本文件私有的，桥只能走这个口子。
+ *
+ * 这里必须**自己按需读表**：`policy.refresh()` 原先只在调试探针那条路径上调用，正常启动一次都不读，
+ * 于是桥拿到的证据恒为空串——真机第一轮"字形集从未上报"就是断在这。
+ */
+internal fun atlasGlyphEvidence(dir: java.io.File?): String {
+    if (dir == null) return ""
+    if (policy.manual.isEmpty()) policy.refresh(dir)
+    return policy.glyphEvidence()
+}
 
 /**
  * Fold table, loaded from assets so it can grow without a rebuild of the source. Every entry in
