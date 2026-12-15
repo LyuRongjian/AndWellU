@@ -518,6 +518,26 @@ fun GameTranslateOverlay(modifier: Modifier = Modifier) {
                     val needle = if (needleFile.exists()) needleFile.readText().trim() else ""
 
                     when {
+                        needle.startsWith("drawprobe") -> {
+                            // Renderside records: which small draws look like glyph quads and
+                            // where their vertices land on screen.
+                            val arg = needle.removePrefix("drawprobe").removePrefix(":").trim()
+                            when (arg) {
+                                "on" -> {
+                                    NativeTextProbe.setDrawProbeEnabled(true)
+                                    "draw probe on"
+                                }
+                                "off" -> {
+                                    NativeTextProbe.setDrawProbeEnabled(false)
+                                    "draw probe off"
+                                }
+                                else -> {
+                                    val log = NativeTextProbe.drawProbeLog()
+                                    File(dir, "drawprobe.txt").writeText(log)
+                                    log.lineSequence().firstOrNull() ?: "draw probe empty"
+                                }
+                            }
+                        }
                         needle.startsWith("watchlog") -> {
                             val log = NativeTextProbe.readWatchLog()
                             File(dir, "textwatch.txt").writeText(log)

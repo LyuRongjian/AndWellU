@@ -40,4 +40,12 @@ object NativeTextProbe {
 
     /** Newest line resolved by the armed watch, or "" when nothing new was read. */
     external fun latestWatchText(): String
+
+    /**
+     * Renderside probe: newest small-drawcall records (texture size/format, viewport, screen
+     * rect of the position attribute). Draining clears the buffer. Diagnostic only.
+     */
+    external fun drawProbeLog(): String
+
+    external fun setDrawProbeEnabled(enabled: Boolean)
 }
