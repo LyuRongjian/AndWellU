@@ -11,7 +11,6 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.util.DisplayMetrics
 import android.view.MotionEvent
-import android.view.SurfaceView
 import android.view.View
 import android.view.View.OnTouchListener
 import androidx.compose.foundation.layout.fillMaxSize
@@ -40,7 +39,10 @@ import dev.andwellu.emulator.nativeinterface.NativeInput.onOverlayAxis
 import dev.andwellu.emulator.nativeinterface.NativeInput.onOverlayButton
 import kotlin.math.roundToInt
 
-class InputOverlaySurfaceView(context: Context) : SurfaceView(context), OnTouchListener {
+// Plain View instead of SurfaceView: on AYN Odin (Android 10) a SurfaceView
+// over the emulator's TextureView punches through the window and blanks the
+// game image. PPSSPP likewise draws its touch controls in the normal view tree.
+class InputOverlaySurfaceView(context: Context) : View(context), OnTouchListener {
     enum class InputMode {
         DEFAULT, EDIT_POSITION, EDIT_SIZE,
     }
@@ -476,8 +478,8 @@ class InputOverlaySurfaceView(context: Context) : SurfaceView(context), OnTouchL
         requestFocus()
     }
 
-    override fun draw(canvas: Canvas) {
-        super.draw(canvas)
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
 
         for ((_, input) in inputs) {
             input.draw(canvas)
