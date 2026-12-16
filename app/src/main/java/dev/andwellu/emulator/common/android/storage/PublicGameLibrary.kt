@@ -17,8 +17,6 @@ data class PublicGameImportResult(
  * a rules.txt targeting the sibling title IDs is generated automatically.
  */
 object PublicGameLibrary {
-    private val titleIdRegex = Regex("^[0-9A-Fa-f]{16}$")
-
     fun prepare(context: Context): PublicGameImportResult {
         val root = DefaultGamesDirectory.get(context)
         if (!root.isDirectory) {
@@ -114,7 +112,7 @@ object PublicGameLibrary {
         }
 
         if (isTitleDirectory(dir)) {
-            titleIds.add(dir.name.uppercase())
+            TitleDirectoryUtils.extractTitleId(dir)?.let { titleIds.add(it) }
             return
         }
 
@@ -132,15 +130,7 @@ object PublicGameLibrary {
     }
 
     private fun isTitleDirectory(dir: File): Boolean {
-        if (!titleIdRegex.matches(dir.name)) {
-            return false
-        }
-        if (File(dir, "title.tmd").isFile) {
-            return true
-        }
-        return File(dir, "code").isDirectory &&
-            File(dir, "content").isDirectory &&
-            File(dir, "meta").isDirectory
+        return TitleDirectoryUtils.isTitleDirectory(dir)
     }
 
     private fun isGraphicPackDir(dir: File): Boolean {

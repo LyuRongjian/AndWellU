@@ -6,10 +6,10 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import dev.andwellu.emulator.nativeinterface.NativeGameTitles.Game
-import java.io.BufferedInputStream
 import java.io.File
+import java.nio.charset.Charset
 import java.util.UUID
-import java.util.zip.ZipInputStream
+import java.util.zip.ZipFile
 
 enum class PackageKind {
     UPDATE,
@@ -146,7 +146,8 @@ object GamePackageImporter {
 
         val targetId = "%016X".format(game.titleId)
 
-        // Fast path: game.path normally points to Download/AndWellU/<Game>/<TitleId>.
+        // Fast path: game.path normally points into Download/AndWellU/<Game>/<TitleDir>.
+        // The title directory may have a descriptive name like "PIKMIN 3 JPN [000500001012BC00]".
         val gamePath = try {
             File(game.path).canonicalFile
         } catch (_: Exception) {
@@ -154,11 +155,11 @@ object GamePackageImporter {
         }
         var cursor: File? = if (gamePath.isDirectory) gamePath else gamePath.parentFile
         while (cursor != null) {
-            if (cursor.name.equals(targetId, ignoreCase = true) && isTitleDirectory(cursor)) {
-                val parent = cursor.parentFile
-                if (parent != null && parent.parentFile?.canonicalFile == root) {
-                    return parent
+            if (cursor.parentFile?.canonicalFile == root && cursor.isDirectory) {
+                if (containsTitleId(cursor, targetId)) {
+                    return cursor
                 }
+                break
             }
             if (cursor.canonicalFile == root) {
                 break
@@ -171,30 +172,28 @@ object GamePackageImporter {
             ?.filter { it.isDirectory && !it.name.startsWith(".") }
             ?: return null
         for (gameDir in gameDirs) {
-            val stack = ArrayDeque<Pair<File, Int>>()
-            stack.add(gameDir to 0)
-            while (stack.isNotEmpty()) {
-                val (dir, depth) = stack.removeLast()
-                if (depth > 4) {
-                    continue
-                }
-                if (dir.name.equals(targetId, ignoreCase = true) && isTitleDirectory(dir)) {
-                    return gameDir
-                }
-                dir.listFiles()
-                    ?.filter { it.isDirectory && !it.name.startsWith(".") }
-                    ?.forEach { child ->
-                        if (!child.name.equals("content", true) &&
-                            !child.name.equals("code", true) &&
-                            !child.name.equals("meta", true) &&
-                            !child.name.equals("aoc", true)
-                        ) {
-                            stack.add(child to depth + 1)
-                        }
-                    }
+            if (containsTitleId(gameDir, targetId)) {
+                return gameDir
             }
         }
         return null
+    }
+
+    private fun containsTitleId(rootDir: File, targetId: String): Boolean {
+        fun visit(dir: File, depth: Int): Boolean {
+            if (depth > 4 || !dir.isDirectory || dir.name.startsWith(".")) {
+                return false
+            }
+            if (isTitleDirectory(dir)) {
+                return TitleDirectoryUtils.extractTitleId(dir)
+                    ?.equals(targetId, ignoreCase = true) == true
+            }
+            val children = dir.listFiles()
+                ?.filter { it.isDirectory && !it.name.startsWith(".") }
+                ?: return false
+            return children.any { visit(it, depth + 1) }
+        }
+        return visit(rootDir, 0)
     }
 
     private fun finishStaging(
@@ -232,14 +231,18 @@ object GamePackageImporter {
         return try {
             if (!moveDirectory(payload.dir, newDir)) {
                 PackageImportResult(PackageImportStatus.FAILED)
-            } else if (!replaceDirectory(newDir, File(gameDir, expectedUpdateId))) {
-                newDir.deleteRecursively()
-                PackageImportResult(PackageImportStatus.FAILED)
             } else {
-                PackageImportResult(
-                    PackageImportStatus.SUCCESS,
-                    listOf(expectedUpdateId),
-                )
+                val targetDir = findExistingTitleDirectory(gameDir, expectedUpdateId)
+                    ?: File(gameDir, expectedUpdateId)
+                if (!replaceDirectory(newDir, targetDir)) {
+                    newDir.deleteRecursively()
+                    PackageImportResult(PackageImportStatus.FAILED)
+                } else {
+                    PackageImportResult(
+                        PackageImportStatus.SUCCESS,
+                        listOf(expectedUpdateId),
+                    )
+                }
             }
         } catch (_: Exception) {
             newDir.deleteRecursively()
@@ -247,68 +250,58 @@ object GamePackageImporter {
         }
     }
 
+    private fun findExistingTitleDirectory(gameDir: File, titleId: String): File? {
+        val children = gameDir.listFiles()
+            ?.filter { it.isDirectory && !it.name.startsWith(".") }
+            ?: return null
+        return children.firstOrNull {
+            isTitleDirectory(it) &&
+                TitleDirectoryUtils.extractTitleId(it)?.equals(titleId, ignoreCase = true) == true
+        }
+    }
+
     private fun findUpdatePayload(
         stageRoot: File,
         expectedUpdateId: String,
     ): UpdatePayload? {
-        val namedTitleDirs = mutableListOf<File>()
-        val unnamedTitleDirs = mutableListOf<File>()
+        val titleDirs = mutableListOf<File>()
 
         fun visit(dir: File, depth: Int) {
             if (depth > 4 || !dir.isDirectory || dir.name.startsWith(".")) {
                 return
             }
-            if (titleIdRegex.matches(dir.name) && isTitleContent(dir)) {
-                namedTitleDirs.add(dir)
-                return
-            }
             if (isTitleContent(dir) && !isPackDirectory(dir)) {
-                unnamedTitleDirs.add(dir)
+                titleDirs.add(dir)
                 return
             }
-            dir.listFiles()
-                ?.filter { it.isDirectory && !it.name.startsWith(".") }
-                ?.forEach { child ->
-                    if (depth < 4) {
-                        visit(child, depth + 1)
-                    }
-                }
+            if (depth < 4) {
+                dir.listFiles()
+                    ?.filter { it.isDirectory && !it.name.startsWith(".") }
+                    ?.forEach { child -> visit(child, depth + 1) }
+            }
         }
 
         if (isTitleContent(stageRoot) && !isPackDirectory(stageRoot)) {
-            if (titleIdRegex.matches(stageRoot.name)) {
-                val id = stageRoot.name.uppercase()
-                return if (id.equals(expectedUpdateId, ignoreCase = true)) {
-                    UpdatePayload(stageRoot, id)
-                } else {
-                    null
-                }
-            }
-            unnamedTitleDirs.add(stageRoot)
+            titleDirs.add(stageRoot)
         } else {
             stageRoot.listFiles()
                 ?.filter { it.isDirectory && !it.name.startsWith(".") }
                 ?.forEach { visit(it, 1) }
         }
 
-        if (namedTitleDirs.isNotEmpty()) {
-            val candidate = namedTitleDirs.firstOrNull {
-                it.name.equals(expectedUpdateId, ignoreCase = true)
-            } ?: namedTitleDirs.firstOrNull {
-                it.name.startsWith("0005000E", ignoreCase = true)
-            }
-            val id = candidate?.name?.uppercase()
-            if (candidate != null && id != null &&
-                id.startsWith("0005000E", ignoreCase = true) &&
-                id.equals(expectedUpdateId, ignoreCase = true)
-            ) {
-                return UpdatePayload(candidate, id)
-            }
-            return null
+        val exact = titleDirs.firstOrNull {
+            TitleDirectoryUtils.extractTitleId(it)?.equals(expectedUpdateId, ignoreCase = true) == true
+        }
+        if (exact != null) {
+            return UpdatePayload(exact, expectedUpdateId)
         }
 
-        val unnamed = unnamedTitleDirs.firstOrNull() ?: return null
-        return UpdatePayload(unnamed, expectedUpdateId)
+        // Legacy NUS updates may only carry title.tmd without metadata.
+        val unknown = titleDirs.filter { TitleDirectoryUtils.extractTitleId(it) == null }
+        if (titleDirs.size == 1 && unknown.size == 1) {
+            return UpdatePayload(unknown.first(), expectedUpdateId)
+        }
+        return null
     }
 
     private fun importResource(
@@ -386,19 +379,11 @@ object GamePackageImporter {
     }
 
     private fun isTitleDirectory(dir: File): Boolean {
-        if (!titleIdRegex.matches(dir.name)) {
-            return false
-        }
-        return isTitleContent(dir)
+        return TitleDirectoryUtils.isTitleDirectory(dir)
     }
 
     private fun isTitleContent(dir: File): Boolean {
-        if (File(dir, "title.tmd").isFile) {
-            return true
-        }
-        return File(dir, "code").isDirectory &&
-            File(dir, "content").isDirectory &&
-            File(dir, "meta").isDirectory
+        return TitleDirectoryUtils.isTitleContent(dir)
     }
 
     private fun isPackDirectory(dir: File): Boolean {
@@ -418,7 +403,7 @@ object GamePackageImporter {
             return false
         }
         val childDirs = dir.listFiles()?.filter { it.isDirectory } ?: emptyList()
-        if (childDirs.any { titleIdRegex.matches(it.name) && isTitleContent(it) }) {
+        if (childDirs.any { isTitleDirectory(it) }) {
             return false
         }
         return true
@@ -476,52 +461,73 @@ object GamePackageImporter {
         zipUri: Uri,
         destRoot: File,
     ): Boolean {
-        val rawInput = try {
-            context.contentResolver.openInputStream(zipUri)
+        val tempFile = try {
+            File.createTempFile("andwellu_import_", ".zip", context.cacheDir)
         } catch (_: Exception) {
-            null
-        } ?: return false
-
+            return false
+        }
         return try {
+            val input = context.contentResolver.openInputStream(zipUri) ?: return false
+            input.use { inp ->
+                tempFile.outputStream().use { out ->
+                    inp.copyTo(out)
+                }
+            }
+
+            // Many Chinese repack zips use legacy GBK names without the UTF-8 flag.
+            // ZipFile with GB18030 decodes those correctly and leaves ASCII/UTF-8-flagged
+            // entries usable as well.
+            val legacyCharset = try {
+                Charset.forName("GB18030")
+            } catch (_: Exception) {
+                Charsets.UTF_8
+            }
             val canonicalRoot = destRoot.canonicalFile
-            rawInput.use { stream ->
-                ZipInputStream(BufferedInputStream(stream)).use { zip ->
-                    var entry = zip.nextEntry
-                    var entryCount = 0
-                    while (entry != null) {
-                        entryCount++
-                        val normalized = entry.name.replace('\\', '/').trimStart('/')
-                        if (normalized.isNotEmpty() &&
-                            !normalized.startsWith("__MACOSX/") &&
-                            !normalized.endsWith(".DS_Store")
-                        ) {
-                            val outFile = File(destRoot, normalized)
-                            val canonicalOut = outFile.canonicalFile
-                            if (canonicalOut != canonicalRoot &&
-                                !canonicalOut.path.startsWith(canonicalRoot.path + File.separator)
-                            ) {
-                                return false
-                            }
-                            if (entry.isDirectory) {
-                                outFile.mkdirs()
-                            } else {
-                                outFile.parentFile?.mkdirs()
-                                outFile.outputStream().use { output ->
-                                    zip.copyTo(output)
-                                }
-                            }
-                        }
-                        zip.closeEntry()
-                        entry = zip.nextEntry
+            val zip = try {
+                ZipFile(tempFile, legacyCharset)
+            } catch (_: Exception) {
+                ZipFile(tempFile)
+            }
+            zip.use { zf ->
+                val entries = zf.entries()
+                var entryCount = 0
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    entryCount++
+                    val normalized = entry.name.replace('\\', '/').trimStart('/')
+                    if (normalized.isEmpty() ||
+                        normalized.startsWith("__MACOSX/") ||
+                        normalized.endsWith(".DS_Store")
+                    ) {
+                        continue
                     }
-                    if (entryCount == 0) {
+                    val outFile = File(destRoot, normalized)
+                    val canonicalOut = outFile.canonicalFile
+                    if (canonicalOut != canonicalRoot &&
+                        !canonicalOut.path.startsWith(canonicalRoot.path + File.separator)
+                    ) {
                         return false
                     }
+                    if (entry.isDirectory) {
+                        outFile.mkdirs()
+                    } else {
+                        outFile.parentFile?.mkdirs()
+                        zf.getInputStream(entry).use { inp ->
+                            outFile.outputStream().use { out ->
+                                inp.copyTo(out)
+                            }
+                        }
+                    }
+                }
+                if (entryCount == 0) {
+                    return false
                 }
             }
             true
         } catch (_: Exception) {
             false
+        } finally {
+            tempFile.delete()
         }
     }
 
