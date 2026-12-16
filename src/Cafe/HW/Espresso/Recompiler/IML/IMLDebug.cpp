@@ -458,6 +458,11 @@ void IMLDebug_DisassembleInstruction(const IMLInstruction& inst, std::string& di
 		strOutput.addFmt("{:<6} ", IMLDebug_GetOpcodeName(&inst));
 		strOutput.addFmt("{}, {}, {}", IMLDebug_GetRegName(inst.op_fpr_r_r_r.regR), IMLDebug_GetRegName(inst.op_fpr_r_r_r.regA), IMLDebug_GetRegName(inst.op_fpr_r_r_r.regB));
 	}
+	else if (inst.type == IMLType::FPR_R_S32)
+	{
+		strOutput.addFmt("{:<6} ", IMLDebug_GetOpcodeName(&inst));
+		strOutput.addFmt("{}, 0x{:08x}", IMLDebug_GetRegName(inst.op_fpr_r_s32.regR), (uint32)inst.op_fpr_r_s32.immS32);
+	}
 	else if (inst.type == IMLType::CJUMP_CYCLE_CHECK)
 	{
 		strOutput.addFmt("CYCLE_CHECK");

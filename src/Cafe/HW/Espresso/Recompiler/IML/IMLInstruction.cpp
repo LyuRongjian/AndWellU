@@ -505,6 +505,12 @@ void IMLInstruction::RewriteGPR(const std::unordered_map<IMLRegID, IMLRegID>& tr
 	{
 		op_fpr_r.regR = replaceRegisterIdMultiple(op_fpr_r.regR, translationTable);
 	}
+	else if (type == IMLType::FPR_R_S32)
+	{
+		// OE349h: 之前漏掉这个分支，导致 OP_FPR_LOAD_BITS 的目标虚拟FPR没被重写成物理寄存器，
+		// 后端按 regId-25 算出负索引，AArch64编码出 0xFFFFFFFA 非法指令(SIGILL)
+		op_fpr_r_s32.regR = replaceRegisterIdMultiple(op_fpr_r_s32.regR, translationTable);
+	}
 	else if (type == IMLType::FPR_R_R)
 	{
 		op_fpr_r_r.regR = replaceRegisterIdMultiple(op_fpr_r_r.regR, translationTable);
