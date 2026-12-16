@@ -13,7 +13,7 @@
 <p align="center">
   <a href="LICENSE.txt"><img alt="License" src="https://img.shields.io/badge/license-MPL--2.0-green?style=flat-square"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Android%209%2B-3DDC84?style=flat-square">
-  <img alt="ABI" src="https://img.shields.io/badge/ABI-arm64--v8a%20%7C%20x86__64-informational?style=flat-square">
+  <img alt="ABI" src="https://img.shields.io/badge/ABI-arm64--v8a-informational?style=flat-square">
   <img alt="Status" src="https://img.shields.io/badge/status-early%20development-orange?style=flat-square">
 </p>
 
@@ -25,7 +25,7 @@ AndWellU is an experimental Android port of the [Cemu](https://github.com/cemu-p
 
 ## Highlights
 
-- Runs on-device (arm64-v8a) and on x86_64 hosts/emulators
+- Runs on-device on arm64-v8a Android devices
 - PPC (Espresso) recompiler for AArch64 hosts, using the IML optimizer and register allocator from Cemu's JIT
 - High-level emulation (HLE) — no decrypted console content or keys are required or included
 - Fully vendored third-party sources under `dependencies/` — no vcpkg, no Conan, one Gradle/CMake invocation builds everything
@@ -50,9 +50,7 @@ powershell -ExecutionPolicy Bypass -File tools\recreate-boost-junctions.ps1
 gradlew assembleDebug
 ```
 
-The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk` and covers both configured ABIs (`arm64-v8a`, `x86_64`).
-
-To build a single ABI only, add `-PabiFilters=arm64-v8a` or edit `app/build.gradle.kts`.
+The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk` and targets `arm64-v8a` only.
 
 ## Project layout
 
