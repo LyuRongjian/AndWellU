@@ -1,10 +1,16 @@
 package dev.andwellu.emulator.games.list
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.andwellu.emulator.common.android.storage.DefaultGamesDirectory
+import dev.andwellu.emulator.common.android.storage.PublicGameImportResult
+import dev.andwellu.emulator.common.android.storage.PublicGameLibrary
 import dev.andwellu.emulator.nativeinterface.NativeGameTitles
 import dev.andwellu.emulator.nativeinterface.NativeGameTitles.Game
+import dev.andwellu.emulator.nativeinterface.NativeGraphicPacks
 import dev.andwellu.emulator.nativeinterface.NativeSettings
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -12,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.withContext
 
 class GamesListViewModel : ViewModel() {
     private var gamePaths = NativeSettings.getGamesPaths().toSet()
@@ -78,5 +85,21 @@ class GamesListViewModel : ViewModel() {
     fun refreshGames() {
         _games.value = emptySet()
         NativeGameTitles.reloadGameTitles()
+    }
+
+    suspend fun importGames(context: Context): PublicGameImportResult? {
+        val result = withContext(Dispatchers.IO) {
+            if (!DefaultGamesDirectory.ensure(context)) {
+                null
+            } else {
+                PublicGameLibrary.prepare(context).also {
+                    NativeGraphicPacks.refreshGraphicPacks()
+                }
+            }
+        }
+        if (result != null) {
+            refreshGames()
+        }
+        return result
     }
 }

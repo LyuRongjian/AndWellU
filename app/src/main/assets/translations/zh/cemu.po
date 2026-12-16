@@ -1159,3 +1159,72 @@ msgstr "是"
 
 msgid "You've played"
 msgstr "已游玩"
+
+msgid "One-click import"
+msgstr "一键导入"
+
+msgid "Import games and patches"
+msgstr "一键导入游戏与补丁"
+
+msgid "Grant file access permission first"
+msgstr "请先授予所有文件访问权限"
+
+msgid "No games found in Download/AndWellU"
+msgstr "Download/AndWellU 中未发现游戏"
+
+msgid "Import complete: {0} game folder(s), {1} patch(es)"
+msgstr "导入完成：{0} 个游戏目录，{1} 个汉化补丁"
+
+msgid "More options"
+msgstr "更多选项"
+
+msgid "Import update"
+msgstr "导入更新包"
+
+msgid "Import resource pack"
+msgstr "导入资源包（语言包、图形包）"
+
+msgid "Import update - {0}"
+msgstr "导入更新包 - {0}"
+
+msgid "Import resource pack - {0}"
+msgstr "导入资源包 - {0}"
+
+msgid "Choose an extracted update package folder or a ZIP archive. It will be installed into the current game folder and the list will refresh."
+msgstr "选择已解压的更新包文件夹，或直接选择 ZIP 压缩包。更新会安装到当前游戏目录，并自动刷新游戏列表。更新包会自动识别为 0005000E 开头的更新 Title ID 目录。"
+
+msgid "Choose an extracted resource pack folder (containing content/ or rules.txt) or a ZIP archive. Rules will be generated and the pack will be enabled automatically."
+msgstr "选择已解压的资源包文件夹（内含 content/ 或 rules.txt），或直接选择 ZIP 压缩包。导入后会自动生成 rules.txt 并启用资源包。"
+
+msgid "Choose folder"
+msgstr "选择文件夹"
+
+msgid "Choose ZIP archive"
+msgstr "选择 ZIP 压缩包"
+
+msgid "Importing..."
+msgstr "正在导入..."
+
+msgid "Please wait"
+msgstr "请稍候"
+
+msgid "Update imported: {0}"
+msgstr "更新包导入完成：{0}"
+
+msgid "Resource pack imported: {0}"
+msgstr "资源包导入完成：{0}"
+
+msgid "Game folder not found"
+msgstr "找不到该游戏的公共文件夹"
+
+msgid "Update package is not valid for this game"
+msgstr "更新包与当前游戏不匹配，或不是有效的 Wii U 更新包"
+
+msgid "No importable resource pack found"
+msgstr "没有找到可导入的资源包（需包含 content/、code/、aoc/ 或 rules.txt）"
+
+msgid "Please choose the package folder, not the game folder"
+msgstr "请选择更新包或资源包文件夹，不要选择游戏本体文件夹"
+
+msgid "Import failed"
+msgstr "导入失败"

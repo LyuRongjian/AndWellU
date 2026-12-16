@@ -2,6 +2,8 @@ package dev.andwellu.emulator
 
 import android.app.Application
 import dev.andwellu.emulator.common.android.context.internalFolder
+import dev.andwellu.emulator.common.android.storage.DefaultGamesDirectory
+import dev.andwellu.emulator.common.android.storage.PublicGameLibrary
 import dev.andwellu.emulator.common.settings.AppSettingsStore
 import dev.andwellu.emulator.common.ui.localization.setLanguage
 import dev.andwellu.emulator.common.ui.localization.setTranslations
@@ -139,6 +141,8 @@ class AndWellUApplication : Application() {
         )
         setNativeLibDir(applicationInfo.nativeLibraryDir)
         setInternalDir(dataDir.absolutePath)
+        DefaultGamesDirectory.ensure(this)
+        PublicGameLibrary.prepare(this)
         initializeEmulation()
         initializeSwkbd()
         refreshGraphicPacks()

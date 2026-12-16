@@ -92,21 +92,74 @@ void GraphicPack2::LoadGraphicPack(fs::path graphicPackPath)
 	cemuLog_log(LogType::Force, "{}: Outdated graphic pack", _pathToUtf8(rulesPath));
 }
 
-void GraphicPack2::LoadAll()
+static bool IsTitleIdFolderName(const std::string& name)
+{
+	if (name.size() != 16)
+		return false;
+	for (char c : name)
+	{
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+			return false;
+	}
+	return true;
+}
+
+static void LoadGraphicPacksFromDirectory(const fs::path& basePath, int maxDepth)
 {
 	std::error_code ec;
-	fs::path basePath = ActiveSettings::GetUserDataPath("graphicPacks");
-	for (fs::recursive_directory_iterator it(basePath, ec); it != end(it); ++it)
+	if (basePath.empty() || !fs::is_directory(basePath, ec))
+		return;
+
+	ec.clear();
+	for (fs::recursive_directory_iterator it(basePath, fs::directory_options::skip_permission_denied, ec), end; it != end; it.increment(ec))
 	{
-		if (!it->is_directory(ec))
-			continue;
-		fs::path gfxPackPath = it->path();
-		if (fs::exists(gfxPackPath / "rules.txt", ec))
+		if (ec)
 		{
-			LoadGraphicPack(gfxPackPath);
-			it.disable_recursion_pending(); // dont recurse deeper in a gfx pack directory
+			ec.clear();
 			continue;
 		}
+		if (!it->is_directory(ec))
+		{
+			ec.clear();
+			continue;
+		}
+		if (it.depth() > maxDepth)
+		{
+			it.disable_recursion_pending();
+			continue;
+		}
+
+		fs::path gfxPackPath = it->path();
+		std::string dirName = _pathToUtf8(gfxPackPath.filename());
+		if (IsTitleIdFolderName(dirName) ||
+			str::iequals(dirName, "content") ||
+			str::iequals(dirName, "code") ||
+			str::iequals(dirName, "meta") ||
+			str::iequals(dirName, "aoc"))
+		{
+			it.disable_recursion_pending();
+			continue;
+		}
+
+		if (fs::exists(gfxPackPath / "rules.txt", ec))
+		{
+			GraphicPack2::LoadGraphicPack(gfxPackPath);
+			it.disable_recursion_pending();
+		}
+		ec.clear();
+	}
+}
+
+void GraphicPack2::LoadAll()
+{
+	LoadGraphicPacksFromDirectory(ActiveSettings::GetUserDataPath("graphicPacks"), 12);
+	// Android: also load graphic packs shipped inside public game folders
+	// e.g. Download/AndWellU/<GameName>/<PatchFolder>/rules.txt
+	for (const auto& gamePathStr : GetConfig().game_paths)
+	{
+		if (gamePathStr.empty() || gamePathStr.find("://") != std::string::npos)
+			continue;
+		LoadGraphicPacksFromDirectory(_utf8ToPath(gamePathStr), 5);
 	}
 }
 
