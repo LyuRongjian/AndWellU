@@ -456,7 +456,9 @@ private fun EmulationSurfaces(
                 delay(50)
             }
         }
-        MovieOverlaySurface(active = movieActive)
+        if (android.os.Build.VERSION.SDK_INT > 30) {
+            MovieOverlaySurface(active = movieActive)
+        }
         if (sideMenuState.isPadVisible && padHasContent) {
             FloatingPadSurface(
                 gamePadPosition = gamePadPosition,
@@ -466,17 +468,18 @@ private fun EmulationSurfaces(
     }
 }
 
-// OE352: overlay used by the movie decoder for direct output.
+// OE352: overlay Surface used by the movie decoder for direct output.
 //
-// The surface has to exist before the decoder is configured, and a surface that
-// is GONE or INVISIBLE gives it up, so the view is kept alive permanently and
-// simply shrunk to a single pixel while nothing is playing. At that size the
+// The Surface has to exist before the decoder is configured, and a SurfaceView that
+// is GONE or INVISIBLE gives up its Surface, so the view is kept alive permanently
+// and simply shrunk to a single pixel while nothing is playing. At that size the
 // overlay is not visible, and when the decoder starts presenting frames the poll
 // above expands it within ~200ms.
 //
-// On Odin (Android 10, SDK <= 30) SurfaceView cannot be used here: any
-// SurfaceView in the window blanks the main TextureView. Use a TextureView
-// fed by a SurfaceTexture-backed Surface on that path instead.
+// Odin (Android 10, SDK <= 30): any SurfaceView in this window breaks the main
+// TextureView (white screen / flicker), so direct movie output is disabled in
+// native MovieDirect and this overlay is not created on that path. Movies fall
+// back to decoding through guest memory rendered into the main TextureView.
 @Composable
 private fun MovieOverlaySurface(active: Boolean) {
     // The emulator letterboxes the TV image to 16:9 inside its own surface, and a
@@ -488,67 +491,30 @@ private fun MovieOverlaySurface(active: Boolean) {
     else
         Modifier.size(1.dp)
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        if (android.os.Build.VERSION.SDK_INT <= 30) {
-            // On Odin Android 10 any SurfaceView in the window breaks the main
-            // TextureView composition (the game renders white). Use another
-            // TextureView fed by a SurfaceTexture-backed Surface instead.
-            AndroidView(
-                modifier = sizeModifier,
-                factory = { context ->
-                    TextureView(context).apply {
-                        var movieSurface: Surface? = null
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            override fun onSurfaceTextureAvailable(
-                                st: SurfaceTexture, width: Int, height: Int
-                            ) {
-                                val surface = Surface(st)
-                                movieSurface?.release()
-                                movieSurface = surface
-                                NativeEmulation.setMovieSurface(surface)
-                            }
-
-                            override fun onSurfaceTextureSizeChanged(
-                                st: SurfaceTexture, width: Int, height: Int
-                            ) {}
-
-                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                NativeEmulation.setMovieSurface(null)
-                                movieSurface?.release()
-                                movieSurface = null
-                                return true
-                            }
-
-                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        AndroidView(
+            modifier = sizeModifier,
+            factory = { context ->
+                SurfaceView(context).apply {
+                    // above the emulator's own surface, below nothing else that matters
+                    setZOrderMediaOverlay(true)
+                    holder.addCallback(object : SurfaceHolder.Callback {
+                        override fun surfaceCreated(holder: SurfaceHolder) {
+                            NativeEmulation.setMovieSurface(holder.surface)
                         }
-                    }
-                },
-            )
-        } else {
-            AndroidView(
-                modifier = sizeModifier,
-                factory = { context ->
-                    SurfaceView(context).apply {
-                        // above the emulator's own surface, below nothing else that matters
-                        setZOrderMediaOverlay(true)
-                        holder.addCallback(object : SurfaceHolder.Callback {
-                            override fun surfaceCreated(holder: SurfaceHolder) {
-                                NativeEmulation.setMovieSurface(holder.surface)
-                            }
 
-                            override fun surfaceChanged(
-                                holder: SurfaceHolder, format: Int, width: Int, height: Int
-                            ) {
-                                NativeEmulation.setMovieSurface(holder.surface)
-                            }
+                        override fun surfaceChanged(
+                            holder: SurfaceHolder, format: Int, width: Int, height: Int
+                        ) {
+                            NativeEmulation.setMovieSurface(holder.surface)
+                        }
 
-                            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                NativeEmulation.setMovieSurface(null)
-                            }
-                        })
-                    }
-                },
-            )
-        }
+                        override fun surfaceDestroyed(holder: SurfaceHolder) {
+                            NativeEmulation.setMovieSurface(null)
+                        }
+                    })
+                }
+            },
+        )
     }
 }
 

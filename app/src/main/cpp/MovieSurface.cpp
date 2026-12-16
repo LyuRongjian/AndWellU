@@ -38,7 +38,20 @@ namespace MovieDirect
 			char propVal[92]{};
 			cached = 1;
 			if (__system_property_get("debug.andwellu.moviedirect", propVal) > 0)
+			{
 				cached = (std::atoi(propVal) != 0) ? 1 : 0;
+			}
+			else
+			{
+				// Android 10/11 (Odin) renders the main canvas through a TextureView and
+				// has no movie overlay surface (a second SurfaceView/TextureView breaks
+				// composition). Let the MediaCodec backend write decoded frames to guest
+				// memory instead of direct Surface output.
+				char sdkVal[8]{};
+				if (__system_property_get("ro.build.version.sdk", sdkVal) > 0 &&
+					std::atoi(sdkVal) <= 30)
+					cached = 0;
+			}
 		}
 		return cached != 0;
 	}

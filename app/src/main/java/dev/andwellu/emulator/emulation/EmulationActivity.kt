@@ -124,6 +124,18 @@ class EmulationActivity : AppCompatActivity() {
 
         setFullscreen()
 
+        if (android.os.Build.VERSION.SDK_INT <= 30) {
+            // Some firmware (AYN Odin) clears HIDE_NAVIGATION/FULLSCREEN when a system bar
+            // is swiped in. Re-apply immersive mode once the transient bar hides again.
+            window.decorView.setOnSystemUiVisibilityChangeListener { visibility ->
+                if ((visibility and android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) == 0) {
+                    window.decorView.postDelayed({
+                        if (hasWindowFocus()) setFullscreen()
+                    }, 800L)
+                }
+            }
+        }
+
         val gamePath = getGamePath()
 
         setContent {
@@ -216,6 +228,15 @@ class EmulationActivity : AppCompatActivity() {
         inputManager.onResume(display.rotation)
 
         startDisplayVsyncDriver()
+
+        if (android.os.Build.VERSION.SDK_INT <= 30) {
+            window.decorView.post { setFullscreen() }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) setFullscreen()
     }
 
     override fun onDestroy() {
