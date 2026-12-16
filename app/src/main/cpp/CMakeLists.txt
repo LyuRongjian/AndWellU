@@ -14,13 +14,11 @@ add_library(AndWellUAndroid SHARED
         NativeGameTitles.cpp
         NativeGraphicPacks.cpp
         NativeInput.cpp
-        NativeLatteDrawProbe.cpp
         NativeLib.cpp
         NativeLocalization.cpp
         NativeLogging.cpp
         NativeSettings.cpp
         NativeSwkbd.cpp
-        NativeTextProbe.cpp
         WuaConverter.cpp
 )
 

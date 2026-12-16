@@ -2,18 +2,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- 翻译服务 EzLang（独立 APK，可选依赖）。
-         不声明 <queries> 时 Android 11+ 根本看不见对方包，bindService 静默失败；
-         权限由服务侧自定义，服务没装时这些声明都是无害的。 -->
-    <queries>
-        <package android:name="com.ezlang" />
-        <intent>
-            <action android:name="com.ezlang.api.IEzLang" />
-        </intent>
-    </queries>
-
-    <uses-permission android:name="com.ezlang.permission.TRANSLATE" />
-
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.VIBRATE" />
 

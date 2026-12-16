@@ -1159,39 +1159,3 @@ msgstr "是"
 
 msgid "You've played"
 msgstr "已游玩"
-msgid "Capturing…"
-msgstr "截取画面…"
-
-msgid "Could not capture the screen"
-msgstr "无法截取画面"
-
-msgid "Recognizing text…"
-msgstr "识别文字…"
-
-msgid "Text recognition failed"
-msgstr "文字识别失败"
-
-msgid "No text on screen"
-msgstr "画面上没有可识别的文字"
-
-msgid "Translating…"
-msgstr "翻译中…"
-
-msgid "Translation failed"
-msgstr "翻译失败"
-
-msgid "Scanning memory…"
-msgstr "扫描内存…"
-
-msgid "Memory scan failed"
-msgstr "内存扫描失败"
-
-msgid "Memory scan: {0} text runs"
-msgstr "内存扫描：{0} 段文本"
-
-msgid "Translate screen"
-msgstr "翻译当前画面"
-
-msgid "Scan guest memory"
-msgstr "扫描游戏内存"
-

@@ -29,9 +29,6 @@ typedef uint32be* LatteCMDPtr;
 
 void LatteThread_HandleOSScreen();
 
-// Renderside text quad probe, implemented in app/src/main/cpp/NativeLatteDrawProbe.cpp.
-extern "C" void AndWellULatteDrawProbe_OnDraw(uint32 indexCount, uint32 primitiveMode, uint32 instanceCount, uint32 indexType, uint32 indexDataMptr);
-
 void LatteThread_Exit();
 
 class DrawPassContext
@@ -68,11 +65,6 @@ public:
 		uint32 baseVertex = LatteGPUState.contextRegister[mmSQ_VTX_BASE_VTX_LOC];
 		uint32 baseInstance = LatteGPUState.contextRegister[mmSQ_VTX_START_INST_LOC];
 		uint32 numInstances = LatteGPUState.contextNew.VGT_DMA_NUM_INSTANCES.get_NUM_INSTANCES();
-
-		// Renderside text probe (app/src/main/cpp/NativeLatteDrawProbe.cpp). Hooked here
-		// rather than in a backend so it sees draws on Vulkan, OpenGL and Metal alike.
-		AndWellULatteDrawProbe_OnDraw(count, (uint32)LatteGPUState.contextNew.VGT_PRIMITIVE_TYPE.get_PRIMITIVE_MODE(),
-			numInstances, isAutoIndex ? 0xFFFF : (uint32)LatteGPUState.contextNew.VGT_DMA_INDEX_TYPE.get_INDEX_TYPE(), (uint32)physIndices);
 
 		if (!isAutoIndex)
 		{

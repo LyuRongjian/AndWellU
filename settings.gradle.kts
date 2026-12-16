@@ -23,5 +23,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "AndWellU"
 include(":app")
-include(":ezlang-api")
  

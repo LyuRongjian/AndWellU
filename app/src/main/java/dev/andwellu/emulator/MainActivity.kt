@@ -118,9 +118,6 @@ private fun startGame(context: Context, game: Game) {
     NativeSettings.saveSettings()
 
     android.util.Log.d("AndWellULaunch", "title=${game.titleId} path=${game.path}")
-    // 翻译服务的语料按 (platform, titleId) 隔离，而这里是 Kotlin 侧唯一同时知道
-    // titleId 和游戏名的地方——游戏的 titleId 要到 native 才发现，回调又被游戏列表占着。
-    dev.andwellu.emulator.emulation.translate.EzLangBridge.rememberAndAttach(context, game.titleId, game.name, game.path)
 
     val intent = createIntentForGame(context, game)
     context.startActivity(intent)
