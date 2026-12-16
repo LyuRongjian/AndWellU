@@ -21,11 +21,13 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -323,7 +325,7 @@ fun GamesListScreen(
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         containerColor = MaterialTheme.colorScheme.background,
     ) { scaffoldPadding ->
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .padding(scaffoldPadding)
                 .fillMaxSize()
@@ -333,6 +335,9 @@ fun GamesListScreen(
                     onRefresh = { runImport(showResult = true) },
                 ),
         ) {
+            val isLandscape = maxWidth > maxHeight && maxWidth >= 600.dp
+            val detailsPaneWidth = (maxWidth * 0.36f).coerceIn(280.dp, 380.dp)
+
             Column(modifier = Modifier.fillMaxSize()) {
                 LibraryTopBar(
                     query = gameSearchQuery,
@@ -364,6 +369,7 @@ fun GamesListScreen(
                             )
                         }
                     },
+                    compact = isLandscape,
                 )
 
                 when {
@@ -389,6 +395,61 @@ fun GamesListScreen(
                         )
                     }
 
+                    isLandscape -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .padding(start = 20.dp, end = 20.dp, top = 2.dp, bottom = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            if (heroGame != null) {
+                                GameHeroCard(
+                                    game = heroGame,
+                                    actions = actions,
+                                    vertical = true,
+                                    modifier = Modifier
+                                        .width(detailsPaneWidth)
+                                        .fillMaxHeight(),
+                                )
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                            ) {
+                                LibraryFilterRow(
+                                    filter = libraryFilter,
+                                    onFilterChange = { libraryFilter = it },
+                                    count = visibleGames.size,
+                                    horizontalPadding = 0.dp,
+                                )
+                                if (visibleGames.isEmpty()) {
+                                    MessageState(
+                                        iconRes = emptyFilterIconRes(libraryFilter),
+                                        title = emptyFilterTitle(libraryFilter),
+                                        actionLabel = tr("Clear filter"),
+                                        onAction = { libraryFilter = LibraryFilter.ALL },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                    )
+                                } else {
+                                    GameLibraryGrid(
+                                        games = visibleGames,
+                                        selectedTitleId = heroGame?.titleId,
+                                        actions = actions,
+                                        onSelect = { selectedTitleId = it },
+                                        contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     else -> {
                         if (heroGame != null) {
                             GameHeroCard(
@@ -405,19 +466,9 @@ fun GamesListScreen(
                         )
 
                         if (visibleGames.isEmpty()) {
-                            val title = when (libraryFilter) {
-                                LibraryFilter.FAVORITES -> tr("No favorites yet")
-                                LibraryFilter.RECENT -> tr("No play history")
-                                LibraryFilter.ALL -> tr("No games yet")
-                            }
-                            val iconRes = when (libraryFilter) {
-                                LibraryFilter.FAVORITES -> R.drawable.ic_favorite
-                                LibraryFilter.RECENT -> R.drawable.ic_date_range
-                                LibraryFilter.ALL -> R.drawable.ic_controller
-                            }
                             MessageState(
-                                iconRes = iconRes,
-                                title = title,
+                                iconRes = emptyFilterIconRes(libraryFilter),
+                                title = emptyFilterTitle(libraryFilter),
                                 actionLabel = tr("Clear filter"),
                                 onAction = { libraryFilter = LibraryFilter.ALL },
                                 modifier = Modifier
@@ -425,30 +476,21 @@ fun GamesListScreen(
                                     .fillMaxWidth(),
                             )
                         } else {
-                            LazyVerticalGrid(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .weight(1f),
-                                columns = GridCells.Adaptive(144.dp),
+                            GameLibraryGrid(
+                                games = visibleGames,
+                                selectedTitleId = heroGame?.titleId,
+                                actions = actions,
+                                onSelect = { selectedTitleId = it },
                                 contentPadding = PaddingValues(
                                     start = 20.dp,
                                     end = 20.dp,
                                     top = 12.dp,
                                     bottom = 28.dp,
                                 ),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(16.dp),
-                            ) {
-                                items(items = visibleGames, key = { it.titleId }) { game ->
-                                    GameCard(
-                                        modifier = Modifier.animateItem(),
-                                        game = game,
-                                        selected = game.titleId == heroGame?.titleId,
-                                        actions = actions,
-                                        onSelect = { selectedTitleId = game.titleId },
-                                    )
-                                }
-                            }
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                            )
                         }
                     }
                 }
@@ -463,6 +505,46 @@ fun GamesListScreen(
             )
         }
     }
+}
+
+@Composable
+private fun GameLibraryGrid(
+    games: List<Game>,
+    selectedTitleId: Long?,
+    actions: GameActions,
+    onSelect: (Long) -> Unit,
+    contentPadding: PaddingValues,
+    modifier: Modifier = Modifier,
+) {
+    LazyVerticalGrid(
+        modifier = modifier,
+        columns = GridCells.Adaptive(144.dp),
+        contentPadding = contentPadding,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        items(items = games, key = { it.titleId }) { game ->
+            GameCard(
+                modifier = Modifier.animateItem(),
+                game = game,
+                selected = game.titleId == selectedTitleId,
+                actions = actions,
+                onSelect = { onSelect(game.titleId) },
+            )
+        }
+    }
+}
+
+private fun emptyFilterTitle(filter: LibraryFilter): String = when (filter) {
+    LibraryFilter.FAVORITES -> tr("No favorites yet")
+    LibraryFilter.RECENT -> tr("No play history")
+    LibraryFilter.ALL -> tr("No games yet")
+}
+
+private fun emptyFilterIconRes(filter: LibraryFilter): Int = when (filter) {
+    LibraryFilter.FAVORITES -> R.drawable.ic_favorite
+    LibraryFilter.RECENT -> R.drawable.ic_date_range
+    LibraryFilter.ALL -> R.drawable.ic_controller
 }
 
 private enum class LibraryFilter {
@@ -494,6 +576,7 @@ private fun LibraryTopBar(
     goToAboutAndWellU: () -> Unit,
     openAndWellUFolder: () -> Unit,
     shareLogFile: () -> Unit,
+    compact: Boolean = false,
 ) {
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
     val searchVisible = searchExpanded || query.isNotEmpty()
@@ -512,21 +595,26 @@ private fun LibraryTopBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 20.dp, end = 12.dp, top = 10.dp, bottom = 6.dp),
+            .padding(
+                start = 20.dp,
+                end = 12.dp,
+                top = if (compact) 4.dp else 10.dp,
+                bottom = if (compact) 2.dp else 6.dp,
+            ),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "ANDWELLU",
-                    fontSize = 10.sp,
+                    fontSize = if (compact) 9.sp else 10.sp,
                     letterSpacing = 2.2.sp,
                     fontWeight = FontWeight.ExtraBold,
                     color = MaterialTheme.colorScheme.primary,
                 )
                 Text(
                     text = tr("Game library"),
-                    fontSize = 27.sp,
-                    lineHeight = 31.sp,
+                    fontSize = if (compact) 23.sp else 27.sp,
+                    lineHeight = if (compact) 27.sp else 31.sp,
                     fontWeight = FontWeight.ExtraBold,
                     color = MaterialTheme.colorScheme.onBackground,
                 )
@@ -709,6 +797,7 @@ private fun GameHeroCard(
     game: Game,
     actions: GameActions,
     modifier: Modifier = Modifier,
+    vertical: Boolean = false,
 ) {
     val darkTheme = isSystemInDarkTheme()
     val accent = heroAccentColor(game)
@@ -720,8 +809,12 @@ private fun GameHeroCard(
 
     Box(
         modifier = modifier
-            .fillMaxWidth()
-            .height(200.dp)
+            .then(
+                if (vertical) Modifier
+                else Modifier
+                    .fillMaxWidth()
+                    .height(200.dp)
+            )
             .clip(shape)
             .background(baseColor),
     ) {
@@ -732,8 +825,11 @@ private fun GameHeroCard(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .offset(x = 34.dp, y = (-24).dp)
-                    .size(176.dp)
+                    .offset(
+                        x = if (vertical) 22.dp else 34.dp,
+                        y = if (vertical) (-18).dp else (-24).dp,
+                    )
+                    .size(if (vertical) 148.dp else 176.dp)
                     .graphicsLayer {
                         alpha = if (darkTheme) 0.30f else 0.22f
                         rotationZ = 7f
@@ -778,92 +874,191 @@ private fun GameHeroCard(
                 ),
         )
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (game.isFavorite) {
-                    FavoriteBadge()
-                }
-                Spacer(Modifier.weight(1f))
-                playedText?.let { text ->
-                    Text(
-                        text = text,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        if (vertical) {
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val compact = maxHeight < 300.dp
+                val contentPadding = if (compact) 12.dp else 16.dp
+                val actionHeight = if (compact) 36.dp else 40.dp
+                val actionFontSize = if (compact) 13.sp else 14.sp
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(contentPadding),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (game.isFavorite) {
+                            FavoriteBadge()
+                        }
+                        Spacer(Modifier.weight(1f))
+                        playedText?.let { text ->
+                            Text(
+                                text = text,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
+                    GameCoverArt(
+                        game = game,
+                        modifier = Modifier.size(if (compact) 64.dp else 88.dp),
+                        cornerRadius = if (compact) 18.dp else 22.dp,
+                        borderColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.18f),
                     )
-                }
-            }
-            Spacer(Modifier.weight(1f))
-            Row(verticalAlignment = Alignment.Bottom) {
-                GameCoverArt(
-                    game = game,
-                    modifier = Modifier.size(78.dp),
-                    cornerRadius = 20.dp,
-                    borderColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.18f),
-                )
-                Spacer(Modifier.width(14.dp))
-                Column(modifier = Modifier.weight(1f)) {
+                    Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
                     Text(
                         text = gameDisplayName(game),
-                        fontSize = 20.sp,
-                        lineHeight = 24.sp,
+                        fontSize = if (compact) 18.sp else 22.sp,
+                        lineHeight = if (compact) 22.sp else 26.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(Modifier.height(7.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        MetaChip(regionToString(game.region))
-                        if (game.version.toInt() > 0) {
-                            MetaChip("v${game.version}")
+                    Spacer(Modifier.height(if (compact) 6.dp else 8.dp))
+                    GameMetaChips(game)
+                    Spacer(Modifier.weight(1f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Button(
+                            onClick = { actions.startGame(game) },
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(actionHeight),
+                        ) {
+                            Text(
+                                text = tr("Play"),
+                                fontSize = actionFontSize,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
                         }
-                        if (game.dlc.toInt() > 0) {
-                            MetaChip("DLC ${game.dlc}")
+                        Box(modifier = Modifier.weight(1f)) {
+                            FilledTonalButton(
+                                onClick = { menuExpanded = true },
+                                shape = RoundedCornerShape(50),
+                                contentPadding = PaddingValues(horizontal = 8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(actionHeight),
+                            ) {
+                                Text(
+                                    text = tr("Manage"),
+                                    fontSize = actionFontSize,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                            GameContextMenu(
+                                expanded = menuExpanded,
+                                onDismissRequest = { menuExpanded = false },
+                                game = game,
+                                actions = actions,
+                            )
                         }
                     }
                 }
             }
-            Spacer(Modifier.height(12.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Button(
-                    onClick = { actions.startGame(game) },
-                    shape = RoundedCornerShape(50),
-                    contentPadding = PaddingValues(horizontal = 20.dp),
-                    modifier = Modifier.height(40.dp),
-                ) {
-                    Text(
-                        text = tr("Play"),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (game.isFavorite) {
+                        FavoriteBadge()
+                    }
+                    Spacer(Modifier.weight(1f))
+                    playedText?.let { text ->
+                        Text(
+                            text = text,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
-                Spacer(Modifier.width(10.dp))
-                Box {
-                    FilledTonalButton(
-                        onClick = { menuExpanded = true },
+                Spacer(Modifier.weight(1f))
+                Row(verticalAlignment = Alignment.Bottom) {
+                    GameCoverArt(
+                        game = game,
+                        modifier = Modifier.size(78.dp),
+                        cornerRadius = 20.dp,
+                        borderColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.18f),
+                    )
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = gameDisplayName(game),
+                            fontSize = 20.sp,
+                            lineHeight = 24.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(7.dp))
+                        GameMetaChips(game)
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Button(
+                        onClick = { actions.startGame(game) },
                         shape = RoundedCornerShape(50),
-                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        contentPadding = PaddingValues(horizontal = 20.dp),
                         modifier = Modifier.height(40.dp),
                     ) {
                         Text(
-                            text = tr("Manage"),
+                            text = tr("Play"),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
-                    GameContextMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false },
-                        game = game,
-                        actions = actions,
-                    )
+                    Spacer(Modifier.width(10.dp))
+                    Box {
+                        FilledTonalButton(
+                            onClick = { menuExpanded = true },
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            modifier = Modifier.height(40.dp),
+                        ) {
+                            Text(
+                                text = tr("Manage"),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        GameContextMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false },
+                            game = game,
+                            actions = actions,
+                        )
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun GameMetaChips(game: Game) {
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        MetaChip(regionToString(game.region))
+        if (game.version.toInt() > 0) {
+            MetaChip("v${game.version}")
+        }
+        if (game.dlc.toInt() > 0) {
+            MetaChip("DLC ${game.dlc}")
         }
     }
 }
@@ -918,11 +1113,12 @@ private fun LibraryFilterRow(
     onFilterChange: (LibraryFilter) -> Unit,
     count: Int,
     modifier: Modifier = Modifier,
+    horizontalPadding: Dp = 20.dp,
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 4.dp),
+            .padding(horizontal = horizontalPadding, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
