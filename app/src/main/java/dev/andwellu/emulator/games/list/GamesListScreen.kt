@@ -990,7 +990,10 @@ private fun GameCard(
         modifier = modifier
             .clip(RoundedCornerShape(22.dp))
             .combinedClickable(
-                onClick = onSelect,
+                onClick = {
+                    onSelect()
+                    actions.startGame(game)
+                },
                 onLongClick = { contextMenuExpanded = true },
             )
             .padding(bottom = 6.dp),
