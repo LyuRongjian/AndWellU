@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/icon.png" width="128" height="128" alt="AndWellU logo">
+  <img src="https://cdn.jsdelivr.net/gh/LyuRongjian/AndWellU@main/docs/images/icon.png" width="128" height="128" alt="AndWellU logo">
 </p>
 
 <h1 align="center">AndWellU</h1>
