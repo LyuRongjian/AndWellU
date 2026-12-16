@@ -1,4 +1,23 @@
-# AndWellU
+<p align="center">
+  <img src="docs/images/icon.png" width="128" height="128" alt="AndWellU logo">
+</p>
+
+<h1 align="center">AndWellU</h1>
+
+---
+
+<p align="center"><strong>在 Android 上玩 Wii U 游戏，像掌机一样顺手。</strong></p>
+
+<p align="center">一个基于 Cemu 的独立 Android Wii U 模拟器：AArch64 动态重编译、Vulkan 渲染、触屏虚拟手柄，开箱即用。</p>
+
+<p align="center">
+  <a href="LICENSE.txt"><img alt="License" src="https://img.shields.io/badge/license-MPL--2.0-green?style=flat-square"></a>
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Android%209%2B-3DDC84?style=flat-square">
+  <img alt="ABI" src="https://img.shields.io/badge/ABI-arm64--v8a%20%7C%20x86__64-informational?style=flat-square">
+  <img alt="Status" src="https://img.shields.io/badge/status-early%20development-orange?style=flat-square">
+</p>
+
+## About
 
 AndWellU is an experimental Android port of the [Cemu](https://github.com/cemu-project/Cemu) Wii U emulator, rebuilt as a standalone Android Studio project with no external package-manager dependencies.
 
