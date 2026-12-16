@@ -1228,3 +1228,51 @@ msgstr "请选择更新包或资源包文件夹，不要选择游戏本体文件
 
 msgid "Import failed"
 msgstr "导入失败"
+
+msgid "Game library"
+msgstr "游戏库"
+
+msgid "Import"
+msgstr "导入"
+
+msgid "All"
+msgstr "全部"
+
+msgid "Favorites"
+msgstr "收藏"
+
+msgid "Recent"
+msgstr "最近游玩"
+
+msgid "Play"
+msgstr "开始游戏"
+
+msgid "Manage"
+msgstr "管理"
+
+msgid "Games: {0}"
+msgstr "共 {0} 款"
+
+msgid "No games yet"
+msgstr "还没有游戏"
+
+msgid "No games yet description"
+msgstr "把游戏、更新包和资源包放进 Download/AndWellU 后，点一下“一键导入”即可。"
+
+msgid "No matching games"
+msgstr "没有匹配的游戏"
+
+msgid "Clear search"
+msgstr "清除搜索"
+
+msgid "Clear filter"
+msgstr "清除筛选"
+
+msgid "No favorites yet"
+msgstr "还没有收藏的游戏"
+
+msgid "No play history"
+msgstr "还没有游玩记录"
+
+msgid "Hours: {0} Minutes: {1}"
+msgstr "{0} 小时 {1} 分钟"

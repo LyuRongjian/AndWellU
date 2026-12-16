@@ -8,30 +8,47 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -44,7 +61,6 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,9 +70,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PlatformImeOptions
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.documentfile.provider.DocumentFile
@@ -70,10 +100,9 @@ import dev.andwellu.emulator.common.android.storage.GamePackageImporter
 import dev.andwellu.emulator.common.android.storage.PackageImportResult
 import dev.andwellu.emulator.common.android.storage.PackageImportStatus
 import dev.andwellu.emulator.common.android.storage.PackageKind
-import dev.andwellu.emulator.common.ui.components.FilledSearchToolbar
 import dev.andwellu.emulator.common.ui.extensions.showMessage
+import dev.andwellu.emulator.common.ui.localization.regionToString
 import dev.andwellu.emulator.common.ui.localization.tr
-import dev.andwellu.emulator.games.GameIcon
 import dev.andwellu.emulator.nativeinterface.NativeActiveSettings
 import dev.andwellu.emulator.nativeinterface.NativeGameTitles
 import dev.andwellu.emulator.nativeinterface.NativeGameTitles.Game
@@ -98,7 +127,7 @@ fun GamesListScreen(
     tryCreateShortcut: (Game) -> Boolean,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
-    val lifecycleState by lifecycleOwner.lifecycle.currentStateFlow.collectAsState()
+    val lifecycleState by lifecycleOwner.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     val coroutineScope = rememberCoroutineScope()
     var refreshing by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -108,6 +137,9 @@ fun GamesListScreen(
 
     var importDialogRequest by remember { mutableStateOf<PackageImportRequest?>(null) }
     var importingPackage by remember { mutableStateOf(false) }
+    var gamePendingShaderRemoval by remember { mutableStateOf<Game?>(null) }
+    var selectedTitleId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var libraryFilter by rememberSaveable { mutableStateOf(LibraryFilter.ALL) }
 
     val runPackageImport: (PackageImportRequest, PackageImportSource, Uri) -> Unit =
         { request, source, uri ->
@@ -163,11 +195,23 @@ fun GamesListScreen(
 
     importDialogRequest?.let { request ->
         ImportPackageDialog(
-            gameName = request.game.name ?: "%016X".format(request.game.titleId),
+            gameName = gameDisplayName(request.game),
             kind = request.kind,
             onDismiss = { importDialogRequest = null },
             onPickFolder = { folderPickerLauncher.launch(null) },
             onPickZip = { zipPickerLauncher.launch(arrayOf("*/*")) },
+        )
+    }
+
+    gamePendingShaderRemoval?.let { game ->
+        ShaderCachesConfirmationDialog(
+            gameName = gameDisplayName(game),
+            onDismissRequest = { gamePendingShaderRemoval = null },
+            onConfirm = {
+                gamesListViewModel.removeShadersForGame(game)
+                gamePendingShaderRemoval = null
+                snackbarHostState.showMessage(coroutineScope, tr("Shader caches removed"))
+            },
         )
     }
 
@@ -210,10 +254,12 @@ fun GamesListScreen(
                     coroutineScope,
                     tr("Grant file access permission first")
                 )
+
                 result.gameFolders == 0 -> snackbarHostState.showMessage(
                     coroutineScope,
                     tr("No games found in Download/AndWellU")
                 )
+
                 else -> snackbarHostState.showMessage(
                     coroutineScope,
                     tr(
@@ -243,57 +289,39 @@ fun GamesListScreen(
         }
     }
 
+    val actions = GameActions(
+        startGame = startGame,
+        setFavorite = gamesListViewModel::setGameTitleFavorite,
+        editGameProfile = goToGameEditProfile,
+        removeShaderCaches = { gamePendingShaderRemoval = it },
+        aboutTitle = goToGameDetails,
+        createShortcut = { game ->
+            if (!tryCreateShortcut(game)) {
+                snackbarHostState.showMessage(
+                    coroutineScope,
+                    tr("Couldn't create shortcut for game")
+                )
+            }
+        },
+        importUpdate = { importDialogRequest = PackageImportRequest(it, PackageKind.UPDATE) },
+        importResourcePack = { importDialogRequest = PackageImportRequest(it, PackageKind.RESOURCE) },
+    )
+
+    val visibleGames = remember(games, libraryFilter) {
+        when (libraryFilter) {
+            LibraryFilter.ALL -> games
+            LibraryFilter.FAVORITES -> games.filter { it.isFavorite }
+            LibraryFilter.RECENT -> games
+                .filter { lastPlayedKey(it) > 0 }
+                .sortedByDescending { lastPlayedKey(it) }
+        }
+    }
+
+    val heroGame = games.firstOrNull { it.titleId == selectedTitleId } ?: games.firstOrNull()
+
     Scaffold(
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        topBar = {
-            FilledSearchToolbar(
-                actions = {
-                    TextButton(
-                        enabled = !refreshing,
-                        onClick = { runImport(showResult = true) },
-                    ) {
-                        Text(
-                            text = tr("One-click import"),
-                            fontSize = 14.sp,
-                        )
-                    }
-                    GameListToolBarActionsMenu(
-                        goToSettings = goToSettings,
-                        importGames = { runImport(showResult = true) },
-                        goToTitleManager = goToTitleManager,
-                        goToGraphicPacks = goToGraphicPacks,
-                        goToAboutAndWellU = goToAboutAndWellU,
-                        openAndWellUFolder = {
-                            if (!tryOpenAndWellUFolder(context)) {
-                                snackbarHostState.showMessage(
-                                    coroutineScope,
-                                    tr("Failed to open AndWellU folder")
-                                )
-                            }
-                        },
-                        shareLogFile = {
-                            if (!logFileExists()) {
-                                snackbarHostState.showMessage(
-                                    coroutineScope,
-                                    tr("Log file doesn't exist")
-                                )
-                                return@GameListToolBarActionsMenu
-                            }
-
-                            if (!tryShareLogFile(context)) {
-                                snackbarHostState.showMessage(
-                                    coroutineScope,
-                                    tr("Failed to open log file")
-                                )
-                            }
-                        },
-                    )
-                },
-                hint = tr("Search games"),
-                query = gameSearchQuery,
-                onValueChange = gamesListViewModel::setFilterText
-            )
-        },
+        containerColor = MaterialTheme.colorScheme.background,
     ) { scaffoldPadding ->
         Box(
             modifier = Modifier
@@ -305,93 +333,984 @@ fun GamesListScreen(
                     onRefresh = { runImport(showResult = true) },
                 ),
         ) {
-            GameList(
-                games = games,
-                setFavorite = gamesListViewModel::setGameTitleFavorite,
-                deleteShaderCaches = {
-                    gamesListViewModel.removeShadersForGame(it)
-                    snackbarHostState.showMessage(coroutineScope, tr("Shader caches removed"))
-                },
-                startGame = startGame,
-                goToGameDetails = goToGameDetails,
-                goToGameEditProfile = goToGameEditProfile,
-                createShortcut = {
-                    if (!tryCreateShortcut(it)) {
-                        snackbarHostState.showMessage(
-                            coroutineScope,
-                            tr("Couldn't create shortcut for game")
+            Column(modifier = Modifier.fillMaxSize()) {
+                LibraryTopBar(
+                    query = gameSearchQuery,
+                    onQueryChange = gamesListViewModel::setFilterText,
+                    busy = refreshing || importingPackage,
+                    onImport = { runImport(showResult = true) },
+                    goToSettings = goToSettings,
+                    goToTitleManager = goToTitleManager,
+                    goToGraphicPacks = goToGraphicPacks,
+                    goToAboutAndWellU = goToAboutAndWellU,
+                    openAndWellUFolder = {
+                        if (!tryOpenAndWellUFolder(context)) {
+                            snackbarHostState.showMessage(
+                                coroutineScope,
+                                tr("Failed to open AndWellU folder")
+                            )
+                        }
+                    },
+                    shareLogFile = {
+                        when {
+                            !logFileExists() -> snackbarHostState.showMessage(
+                                coroutineScope,
+                                tr("Log file doesn't exist")
+                            )
+
+                            !tryShareLogFile(context) -> snackbarHostState.showMessage(
+                                coroutineScope,
+                                tr("Failed to open log file")
+                            )
+                        }
+                    },
+                )
+
+                when {
+                    games.isEmpty() && gameSearchQuery.isBlank() -> {
+                        EmptyLibraryState(
+                            busy = refreshing || importingPackage,
+                            onImport = { runImport(showResult = true) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
                         )
                     }
-                },
-                onImportUpdate = {
-                    importDialogRequest = PackageImportRequest(it, PackageKind.UPDATE)
-                },
-                onImportResourcePack = {
-                    importDialogRequest = PackageImportRequest(it, PackageKind.RESOURCE)
-                },
-            )
+
+                    games.isEmpty() -> {
+                        MessageState(
+                            iconRes = R.drawable.ic_search,
+                            title = tr("No matching games"),
+                            actionLabel = tr("Clear search"),
+                            onAction = { gamesListViewModel.setFilterText("") },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        )
+                    }
+
+                    else -> {
+                        if (heroGame != null) {
+                            GameHeroCard(
+                                game = heroGame,
+                                actions = actions,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        LibraryFilterRow(
+                            filter = libraryFilter,
+                            onFilterChange = { libraryFilter = it },
+                            count = visibleGames.size,
+                        )
+
+                        if (visibleGames.isEmpty()) {
+                            val title = when (libraryFilter) {
+                                LibraryFilter.FAVORITES -> tr("No favorites yet")
+                                LibraryFilter.RECENT -> tr("No play history")
+                                LibraryFilter.ALL -> tr("No games yet")
+                            }
+                            val iconRes = when (libraryFilter) {
+                                LibraryFilter.FAVORITES -> R.drawable.ic_favorite
+                                LibraryFilter.RECENT -> R.drawable.ic_date_range
+                                LibraryFilter.ALL -> R.drawable.ic_controller
+                            }
+                            MessageState(
+                                iconRes = iconRes,
+                                title = title,
+                                actionLabel = tr("Clear filter"),
+                                onAction = { libraryFilter = LibraryFilter.ALL },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                            )
+                        } else {
+                            LazyVerticalGrid(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                                columns = GridCells.Adaptive(144.dp),
+                                contentPadding = PaddingValues(
+                                    start = 20.dp,
+                                    end = 20.dp,
+                                    top = 12.dp,
+                                    bottom = 28.dp,
+                                ),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
+                                items(items = visibleGames, key = { it.titleId }) { game ->
+                                    GameCard(
+                                        modifier = Modifier.animateItem(),
+                                        game = game,
+                                        selected = game.titleId == heroGame?.titleId,
+                                        actions = actions,
+                                        onSelect = { selectedTitleId = game.titleId },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             PullToRefreshDefaults.Indicator(
                 modifier = Modifier.align(Alignment.TopCenter),
                 isRefreshing = refreshing,
                 state = state,
-                containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+    }
+}
+
+private enum class LibraryFilter {
+    ALL,
+    FAVORITES,
+    RECENT,
+}
+
+private data class GameActions(
+    val startGame: (Game) -> Unit,
+    val setFavorite: (Game, Boolean) -> Unit,
+    val editGameProfile: (Game) -> Unit,
+    val removeShaderCaches: (Game) -> Unit,
+    val aboutTitle: (Game) -> Unit,
+    val createShortcut: (Game) -> Unit,
+    val importUpdate: (Game) -> Unit,
+    val importResourcePack: (Game) -> Unit,
+)
+
+@Composable
+private fun LibraryTopBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    busy: Boolean,
+    onImport: () -> Unit,
+    goToSettings: () -> Unit,
+    goToTitleManager: () -> Unit,
+    goToGraphicPacks: () -> Unit,
+    goToAboutAndWellU: () -> Unit,
+    openAndWellUFolder: () -> Unit,
+    shareLogFile: () -> Unit,
+) {
+    var searchExpanded by rememberSaveable { mutableStateOf(false) }
+    val searchVisible = searchExpanded || query.isNotEmpty()
+    val focusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+
+    BackHandler(enabled = searchVisible) {
+        if (query.isNotEmpty()) {
+            onQueryChange("")
+        } else {
+            searchExpanded = false
+            focusManager.clearFocus()
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 20.dp, end = 12.dp, top = 10.dp, bottom = 6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "ANDWELLU",
+                    fontSize = 10.sp,
+                    letterSpacing = 2.2.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = tr("Game library"),
+                    fontSize = 27.sp,
+                    lineHeight = 31.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+            }
+            RoundIconButton(
+                onClick = {
+                    if (searchVisible) {
+                        onQueryChange("")
+                        searchExpanded = false
+                        focusManager.clearFocus()
+                    } else {
+                        searchExpanded = true
+                    }
+                },
+                iconRes = R.drawable.ic_search,
+                contentDescription = tr("Search games"),
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = onImport,
+                enabled = !busy,
+                shape = RoundedCornerShape(50),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                modifier = Modifier.height(40.dp),
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                } else {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_download),
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = tr("Import"),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Spacer(Modifier.width(2.dp))
+            GameListToolBarActionsMenu(
+                goToSettings = goToSettings,
+                importGames = onImport,
+                goToTitleManager = goToTitleManager,
+                goToGraphicPacks = goToGraphicPacks,
+                goToAboutAndWellU = goToAboutAndWellU,
+                openAndWellUFolder = openAndWellUFolder,
+                shareLogFile = shareLogFile,
+            )
+        }
+
+        AnimatedVisibility(visible = searchVisible) {
+            Column {
+                Spacer(Modifier.height(10.dp))
+                FrontendSearchField(
+                    query = query,
+                    hint = tr("Search games"),
+                    onValueChange = onQueryChange,
+                    focusRequester = focusRequester,
+                    modifier = Modifier.padding(end = 8.dp),
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(searchVisible) {
+        if (searchVisible) {
+            delay(100)
+            focusRequester.requestFocus()
+        }
+    }
+}
+
+@Composable
+private fun RoundIconButton(
+    onClick: () -> Unit,
+    iconRes: Int,
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .size(42.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = contentDescription,
+            modifier = Modifier.size(20.dp),
+            tint = MaterialTheme.colorScheme.onSurface,
+        )
+    }
+}
+
+@Composable
+private fun FrontendSearchField(
+    query: String,
+    hint: String,
+    onValueChange: (String) -> Unit,
+    focusRequester: FocusRequester,
+    modifier: Modifier = Modifier,
+) {
+    BasicTextField(
+        value = query,
+        onValueChange = onValueChange,
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(
+            platformImeOptions = PlatformImeOptions("flagNoFullscreen|flagNoExtractUi")
+        ),
+        textStyle = TextStyle(
+            color = MaterialTheme.colorScheme.onSurface,
+            fontSize = 15.sp,
+        ),
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        modifier = modifier
+            .fillMaxWidth()
+            .focusRequester(focusRequester),
+        decorationBox = { innerTextField ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .padding(start = 14.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_search),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(19.dp),
+                )
+                Spacer(Modifier.width(10.dp))
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (query.isEmpty()) {
+                        Text(
+                            text = hint,
+                            fontSize = 15.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    innerTextField()
+                }
+                if (query.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .clickable { onValueChange("") },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_close_small),
+                            contentDescription = tr("Clear search"),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun GameHeroCard(
+    game: Game,
+    actions: GameActions,
+    modifier: Modifier = Modifier,
+) {
+    val darkTheme = isSystemInDarkTheme()
+    val accent = heroAccentColor(game)
+    val baseColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    val shape = RoundedCornerShape(26.dp)
+    var menuExpanded by rememberSaveable(game.titleId) { mutableStateOf(false) }
+    val icon = game.icon
+    val playedText = playedTimeLabel(game)
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(200.dp)
+            .clip(shape)
+            .background(baseColor),
+    ) {
+        if (icon != null) {
+            Image(
+                bitmap = icon,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(x = 34.dp, y = (-24).dp)
+                    .size(176.dp)
+                    .graphicsLayer {
+                        alpha = if (darkTheme) 0.30f else 0.22f
+                        rotationZ = 7f
+                    }
+                    .clip(RoundedCornerShape(34.dp)),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(
+                    Brush.horizontalGradient(
+                        colorStops = arrayOf(
+                            0f to baseColor,
+                            0.58f to baseColor.copy(alpha = 0.92f),
+                            1f to baseColor.copy(alpha = 0.48f),
+                        )
+                    )
+                ),
+        )
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(
+                            accent.copy(alpha = if (darkTheme) 0.42f else 0.24f),
+                            Color.Transparent,
+                        ),
+                        center = Offset(30f, 20f),
+                        radius = 620f,
+                    )
+                ),
+        )
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .border(
+                    width = 1.dp,
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.26f),
+                    shape = shape,
+                ),
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(16.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (game.isFavorite) {
+                    FavoriteBadge()
+                }
+                Spacer(Modifier.weight(1f))
+                playedText?.let { text ->
+                    Text(
+                        text = text,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            Row(verticalAlignment = Alignment.Bottom) {
+                GameCoverArt(
+                    game = game,
+                    modifier = Modifier.size(78.dp),
+                    cornerRadius = 20.dp,
+                    borderColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.18f),
+                )
+                Spacer(Modifier.width(14.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = gameDisplayName(game),
+                        fontSize = 20.sp,
+                        lineHeight = 24.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(7.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        MetaChip(regionToString(game.region))
+                        if (game.version.toInt() > 0) {
+                            MetaChip("v${game.version}")
+                        }
+                        if (game.dlc.toInt() > 0) {
+                            MetaChip("DLC ${game.dlc}")
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                    onClick = { actions.startGame(game) },
+                    shape = RoundedCornerShape(50),
+                    contentPadding = PaddingValues(horizontal = 20.dp),
+                    modifier = Modifier.height(40.dp),
+                ) {
+                    Text(
+                        text = tr("Play"),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Box {
+                    FilledTonalButton(
+                        onClick = { menuExpanded = true },
+                        shape = RoundedCornerShape(50),
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        modifier = Modifier.height(40.dp),
+                    ) {
+                        Text(
+                            text = tr("Manage"),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    GameContextMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                        game = game,
+                        actions = actions,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FavoriteBadge() {
+    val tint = if (isSystemInDarkTheme()) Color(0xFFFFD166) else Color(0xFF9A6500)
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.72f))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_favorite),
+            contentDescription = null,
+            modifier = Modifier.size(13.dp),
+            tint = tint,
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = tr("Favorite"),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = tint,
+        )
+    }
+}
+
+@Composable
+private fun MetaChip(text: String) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.72f))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+    ) {
+        Text(
+            text = text,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun LibraryFilterRow(
+    filter: LibraryFilter,
+    onFilterChange: (LibraryFilter) -> Unit,
+    count: Int,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilterPill(tr("All"), filter == LibraryFilter.ALL) {
+                onFilterChange(LibraryFilter.ALL)
+            }
+            FilterPill(tr("Favorites"), filter == LibraryFilter.FAVORITES) {
+                onFilterChange(LibraryFilter.FAVORITES)
+            }
+            FilterPill(tr("Recent"), filter == LibraryFilter.RECENT) {
+                onFilterChange(LibraryFilter.RECENT)
+            }
+        }
+        Text(
+            text = tr("Games: {0}", count),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun FilterPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(
+                if (selected) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.surfaceContainerHigh
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 7.dp),
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) MaterialTheme.colorScheme.onPrimary
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun GameCard(
+    game: Game,
+    selected: Boolean,
+    actions: GameActions,
+    onSelect: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var contextMenuExpanded by rememberSaveable { mutableStateOf(false) }
+    val shape = RoundedCornerShape(20.dp)
+
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(22.dp))
+            .combinedClickable(
+                onClick = onSelect,
+                onLongClick = { contextMenuExpanded = true },
+            )
+            .padding(bottom = 6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(shape),
+        ) {
+            GameCoverArt(
+                game = game,
+                modifier = Modifier.fillMaxSize(),
+                cornerRadius = 20.dp,
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(72.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.64f))
+                        )
+                    ),
+            )
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(
+                        width = if (selected) 2.5.dp else 1.dp,
+                        color = if (selected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.outline.copy(alpha = 0.22f),
+                        shape = shape,
+                    ),
+            )
+            if (game.isFavorite) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.56f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_favorite),
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = Color(0xFFFFD166),
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.48f))
+                    .clickable { contextMenuExpanded = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_more_vert),
+                    contentDescription = tr("More options"),
+                    modifier = Modifier.size(18.dp),
+                    tint = Color.White,
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(9.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (game.version.toInt() > 0) {
+                    CoverBadge("v${game.version}")
+                }
+                if (game.dlc.toInt() > 0) {
+                    CoverBadge("DLC ${game.dlc}")
+                }
+            }
+            if (selected) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(8.dp)
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_check),
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                    )
+                }
+            }
+            GameContextMenu(
+                expanded = contextMenuExpanded,
+                onDismissRequest = { contextMenuExpanded = false },
+                game = game,
+                actions = actions,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = gameDisplayName(game),
+            modifier = Modifier.padding(horizontal = 2.dp),
+            fontSize = 14.sp,
+            lineHeight = 18.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) MaterialTheme.colorScheme.primary
+            else MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = regionToString(game.region),
+            modifier = Modifier.padding(horizontal = 2.dp),
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun CoverBadge(text: String) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color.Black.copy(alpha = 0.62f))
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+    ) {
+        Text(
+            text = text,
+            color = Color.White,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun GameCoverArt(
+    game: Game,
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 20.dp,
+    borderColor: Color? = null,
+) {
+    val shape = RoundedCornerShape(cornerRadius)
+    val icon = game.icon
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (icon != null) {
+            Image(
+                bitmap = icon,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Icon(
+                painter = painterResource(R.drawable.ic_question_mark),
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(0.42f),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+            )
+        }
+        if (borderColor != null) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(1.dp, borderColor, shape),
             )
         }
     }
 }
 
 @Composable
-private fun GameList(
-    games: List<Game>,
-    startGame: (Game) -> Unit,
-    goToGameDetails: (Game) -> Unit,
-    goToGameEditProfile: (Game) -> Unit,
-    setFavorite: (Game, Boolean) -> Unit,
-    createShortcut: (Game) -> Unit,
-    deleteShaderCaches: (Game) -> Unit,
-    onImportUpdate: (Game) -> Unit,
-    onImportResourcePack: (Game) -> Unit,
+private fun EmptyLibraryState(
+    busy: Boolean,
+    onImport: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    LazyVerticalGrid(
-        modifier = Modifier
-            .padding(8.dp)
-            .fillMaxSize(),
-        columns = GridCells.Adaptive(620.dp),
+    Box(
+        modifier = modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        items(items = games, key = { it.path }) { game ->
-            var showDeleteShaderConfirmationDialog by remember { mutableStateOf(false) }
-            GameListItem(
-                modifier = Modifier.animateItem(),
-                game = game,
-                onStartGame = startGame,
-                onIsFavoriteChanged = { isFavorite ->
-                    setFavorite(game, isFavorite)
-                },
-                onEditGameProfile = {
-                    goToGameEditProfile(game)
-                },
-                onRemoveShaderCaches = { showDeleteShaderConfirmationDialog = true },
-                onAboutTitle = {
-                    goToGameDetails(game)
-                },
-                onCreateShortcut = {
-                    createShortcut(game)
-                },
-                onImportUpdate = { onImportUpdate(game) },
-                onImportResourcePack = { onImportResourcePack(game) },
-            )
-
-            if (showDeleteShaderConfirmationDialog) {
-                ShaderCachesConfirmationDialog(
-                    gameName = game.name ?: "",
-                    onDismissRequest = { showDeleteShaderConfirmationDialog = false },
-                    onConfirm = {
-                        deleteShaderCaches(game)
-                        showDeleteShaderConfirmationDialog = false
-                    },
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(28.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_controller),
+                    contentDescription = null,
+                    modifier = Modifier.size(36.dp),
+                    tint = MaterialTheme.colorScheme.primary,
                 )
+            }
+            Spacer(Modifier.height(18.dp))
+            Text(
+                text = tr("No games yet"),
+                fontSize = 21.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = tr("No games yet description"),
+                fontSize = 13.sp,
+                lineHeight = 20.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(20.dp))
+            Button(
+                onClick = onImport,
+                enabled = !busy,
+                shape = RoundedCornerShape(50),
+                contentPadding = PaddingValues(horizontal = 20.dp),
+                modifier = Modifier.height(44.dp),
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(17.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                } else {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_download),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    text = tr("One-click import"),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MessageState(
+    iconRes: Int,
+    title: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(iconRes),
+                    contentDescription = null,
+                    modifier = Modifier.size(28.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = title,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (actionLabel != null && onAction != null) {
+                Spacer(Modifier.height(16.dp))
+                FilledTonalButton(
+                    onClick = onAction,
+                    shape = RoundedCornerShape(50),
+                ) {
+                    Text(actionLabel)
+                }
             }
         }
     }
@@ -413,94 +1332,11 @@ private fun ShaderCachesConfirmationDialog(
 }
 
 @Composable
-private fun GameListItem(
-    onStartGame: (Game) -> Unit,
-    onIsFavoriteChanged: (Boolean) -> Unit,
-    onEditGameProfile: () -> Unit,
-    onRemoveShaderCaches: () -> Unit,
-    onAboutTitle: () -> Unit,
-    onCreateShortcut: () -> Unit,
-    onImportUpdate: () -> Unit,
-    onImportResourcePack: () -> Unit,
-    game: Game,
-    modifier: Modifier = Modifier,
-) {
-    var contextMenuExpanded by rememberSaveable { mutableStateOf(false) }
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier
-            .combinedClickable(
-                onClick = { onStartGame(game) },
-                onLongClick = {
-                    contextMenuExpanded = true
-                },
-            )
-            .padding(8.dp)
-            .fillMaxWidth(),
-    ) {
-        Box {
-            GameIcon(
-                game = game,
-                modifier = Modifier.size(60.dp),
-            )
-            if (game.isFavorite) {
-                Icon(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(2.dp)
-                        .size(24.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceVariant),
-                    painter = painterResource(R.drawable.ic_favorite),
-                    tint = MaterialTheme.colorScheme.primary,
-                    contentDescription = null
-                )
-            }
-        }
-        Text(
-            modifier = Modifier
-                .weight(1f)
-                .padding(horizontal = 8.dp),
-            text = game.name ?: "",
-            fontSize = 24.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Box {
-            IconButton(onClick = { contextMenuExpanded = true }) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_more_vert),
-                    contentDescription = tr("More options"),
-                )
-            }
-            GameContextMenu(
-                expanded = contextMenuExpanded,
-                onDismissRequest = { contextMenuExpanded = false },
-                game = game,
-                onIsFavoriteChanged = onIsFavoriteChanged,
-                onEditGameProfile = onEditGameProfile,
-                onRemoveShaderCaches = onRemoveShaderCaches,
-                onAboutTitle = onAboutTitle,
-                onCreateShortcut = onCreateShortcut,
-                onImportUpdate = onImportUpdate,
-                onImportResourcePack = onImportResourcePack,
-            )
-        }
-    }
-}
-
-@Composable
 private fun GameContextMenu(
     expanded: Boolean,
     onDismissRequest: () -> Unit,
-    onIsFavoriteChanged: (Boolean) -> Unit,
-    onEditGameProfile: () -> Unit,
-    onRemoveShaderCaches: () -> Unit,
-    onAboutTitle: () -> Unit,
-    onCreateShortcut: () -> Unit,
-    onImportUpdate: () -> Unit,
-    onImportResourcePack: () -> Unit,
     game: Game,
+    actions: GameActions,
 ) {
     @Composable
     fun GameContextMenuItem(
@@ -522,37 +1358,37 @@ private fun GameContextMenu(
         )
     }
     DropdownMenu(expanded = expanded, onDismissRequest = onDismissRequest) {
-        val gameTitleHasCaches = rememberSaveable {
-            NativeGameTitles.titleHasShaderCacheFiles(game.titleId)
+        val gameTitleHasCaches = remember(game.titleId, expanded) {
+            expanded && NativeGameTitles.titleHasShaderCacheFiles(game.titleId)
         }
         GameContextMenuItem(
-            onClick = onImportUpdate,
+            onClick = { actions.importUpdate(game) },
             text = tr("Import update"),
         )
         GameContextMenuItem(
-            onClick = onImportResourcePack,
+            onClick = { actions.importResourcePack(game) },
             text = tr("Import resource pack"),
         )
         GameContextMenuItem(
-            onClick = { onIsFavoriteChanged(!game.isFavorite) },
+            onClick = { actions.setFavorite(game, !game.isFavorite) },
             text = tr("Favorite"),
             trailingIcon = { Checkbox(checked = game.isFavorite, onCheckedChange = null) },
         )
         GameContextMenuItem(
-            onClick = onEditGameProfile,
+            onClick = { actions.editGameProfile(game) },
             text = tr("Edit game profile"),
         )
         GameContextMenuItem(
             enabled = gameTitleHasCaches,
-            onClick = onRemoveShaderCaches,
+            onClick = { actions.removeShaderCaches(game) },
             text = tr("Remove shader caches")
         )
         GameContextMenuItem(
-            onClick = onAboutTitle,
+            onClick = { actions.aboutTitle(game) },
             text = tr("About title"),
         )
         GameContextMenuItem(
-            onClick = onCreateShortcut,
+            onClick = { actions.createShortcut(game) },
             text = tr("Create shortcut"),
         )
     }
@@ -580,48 +1416,45 @@ private fun GameListToolBarActionsMenu(
             text = { Text(text) },
         )
     }
-    IconButton(
-        modifier = Modifier.padding(end = 8.dp),
-        onClick = { expandMenu = true },
-    ) {
-        Icon(
-            painter = painterResource(R.drawable.ic_more_vert),
-            contentDescription = null
+    Box {
+        RoundIconButton(
+            onClick = { expandMenu = true },
+            iconRes = R.drawable.ic_more_vert,
+            contentDescription = tr("More options"),
         )
-    }
-
-    DropdownMenu(
-        expanded = expandMenu,
-        onDismissRequest = { expandMenu = false }
-    ) {
-        DropdownMenuItem(
-            onClick = importGames,
-            text = tr("Import games and patches")
-        )
-        DropdownMenuItem(
-            onClick = goToSettings,
-            text = tr("Settings")
-        )
-        DropdownMenuItem(
-            onClick = goToGraphicPacks,
-            text = tr("Graphic packs")
-        )
-        DropdownMenuItem(
-            onClick = goToTitleManager,
-            text = tr("Title manager")
-        )
-        DropdownMenuItem(
-            onClick = openAndWellUFolder,
-            text = tr("Open AndWellU folder")
-        )
-        DropdownMenuItem(
-            onClick = shareLogFile,
-            text = tr("Share log file"),
-        )
-        DropdownMenuItem(
-            onClick = goToAboutAndWellU,
-            text = tr("About AndWellU"),
-        )
+        DropdownMenu(
+            expanded = expandMenu,
+            onDismissRequest = { expandMenu = false }
+        ) {
+            DropdownMenuItem(
+                onClick = importGames,
+                text = tr("Import games and patches")
+            )
+            DropdownMenuItem(
+                onClick = goToSettings,
+                text = tr("Settings")
+            )
+            DropdownMenuItem(
+                onClick = goToGraphicPacks,
+                text = tr("Graphic packs")
+            )
+            DropdownMenuItem(
+                onClick = goToTitleManager,
+                text = tr("Title manager")
+            )
+            DropdownMenuItem(
+                onClick = openAndWellUFolder,
+                text = tr("Open AndWellU folder")
+            )
+            DropdownMenuItem(
+                onClick = shareLogFile,
+                text = tr("Share log file"),
+            )
+            DropdownMenuItem(
+                onClick = goToAboutAndWellU,
+                text = tr("About AndWellU"),
+            )
+        }
     }
 }
 
@@ -674,6 +1507,42 @@ private fun ImportPackageDialog(
             }
         },
     )
+}
+
+private fun gameDisplayName(game: Game): String {
+    return game.name?.takeIf { it.isNotBlank() } ?: "%016X".format(game.titleId)
+}
+
+private fun heroAccentColor(game: Game): Color {
+    val accents = listOf(
+        Color(0xFF4F8DFF),
+        Color(0xFFFF8A4C),
+        Color(0xFF37C4A3),
+        Color(0xFFB67CFF),
+        Color(0xFFFFC247),
+        Color(0xFFFF6B8B),
+    )
+    return accents[(game.titleId % accents.size).toInt()]
+}
+
+private fun lastPlayedKey(game: Game): Int {
+    val year = game.lastPlayedYear.toInt()
+    val month = game.lastPlayedMonth.toInt()
+    val day = game.lastPlayedDay.toInt()
+    if (year <= 0 || month <= 0 || day <= 0) {
+        return 0
+    }
+    return year * 10000 + month * 100 + day
+}
+
+@Composable
+private fun playedTimeLabel(game: Game): String? {
+    val minutes = game.minutesPlayed
+    return when {
+        minutes <= 0 -> null
+        minutes < 60 -> tr("Minutes: {0}", minutes)
+        else -> tr("Hours: {0} Minutes: {1}", minutes / 60, minutes % 60)
+    }
 }
 
 private fun packageImportResultMessage(
