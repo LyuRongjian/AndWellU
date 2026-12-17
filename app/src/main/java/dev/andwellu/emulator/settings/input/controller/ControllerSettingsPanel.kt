@@ -7,6 +7,7 @@ import android.view.InputDevice
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -99,28 +100,38 @@ fun ControllerSettingsOverlay(
         modifier = Modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.surface,
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_close),
-                        contentDescription = null,
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            if (maxWidth >= 720.dp && maxWidth > maxHeight) {
+                ControllerSettingsTabletScreen(
+                    navigateBack = onDismiss,
+                    viewModel = viewModel,
+                    navigationIconRes = R.drawable.ic_close,
+                )
+            } else {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        IconButton(onClick = onDismiss) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_close),
+                                contentDescription = null,
+                            )
+                        }
+                        Text(
+                            text = tr("Controller settings"),
+                            fontSize = 18.sp,
+                        )
+                    }
+                    ControllerSettingsPanel(
+                        viewModel = viewModel,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
                     )
                 }
-                Text(
-                    text = tr("Controller settings"),
-                    fontSize = 18.sp,
-                )
             }
-            ControllerSettingsPanel(
-                viewModel = viewModel,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-            )
         }
     }
 }
@@ -128,6 +139,51 @@ fun ControllerSettingsOverlay(
 @Composable
 fun ControllerSettingsPanel(
     viewModel: ControllersViewModel,
+    modifier: Modifier = Modifier,
+) {
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val tabTitles = listOf(
+        tr("Connected controllers"),
+        tr("Controller mapping"),
+        tr("Calibration"),
+    )
+    val tabIcons = listOf(
+        R.drawable.ic_controller,
+        R.drawable.ic_tune,
+        R.drawable.ic_track_changes,
+    )
+
+    Column(modifier = modifier.fillMaxSize()) {
+        PrimaryTabRow(selectedTabIndex = selectedTab) {
+            tabTitles.forEachIndexed { index, title ->
+                Tab(
+                    selected = selectedTab == index,
+                    onClick = { selectedTab = index },
+                    icon = {
+                        Icon(
+                            painter = painterResource(tabIcons[index]),
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
+                    text = { Text(text = title) },
+                )
+            }
+        }
+        ControllerSettingsTabContent(
+            viewModel = viewModel,
+            selectedTab = selectedTab,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+fun ControllerSettingsTabContent(
+    viewModel: ControllersViewModel,
+    selectedTab: Int,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -140,7 +196,6 @@ fun ControllerSettingsPanel(
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
 
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showMapAllInputsDialog by rememberSaveable { mutableStateOf(false) }
     var configuringController by remember { mutableStateOf<InputController?>(null) }
 
@@ -175,36 +230,8 @@ fun ControllerSettingsPanel(
         viewModel.clearButtonMapping(buttonId)
     }
 
-    val tabTitles = listOf(
-        tr("Connected controllers"),
-        tr("Controller mapping"),
-        tr("Calibration"),
-    )
-    val tabIcons = listOf(
-        R.drawable.ic_controller,
-        R.drawable.ic_tune,
-        R.drawable.ic_track_changes,
-    )
-
     Box(modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            PrimaryTabRow(selectedTabIndex = selectedTab) {
-                tabTitles.forEachIndexed { index, title ->
-                    Tab(
-                        selected = selectedTab == index,
-                        onClick = { selectedTab = index },
-                        icon = {
-                            Icon(
-                                painter = painterResource(tabIcons[index]),
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        },
-                        text = { Text(text = title) },
-                    )
-                }
-            }
-
             when (selectedTab) {
                 0 -> ConnectedControllersTab(
                     controllers = controllers,
