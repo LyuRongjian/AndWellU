@@ -27,6 +27,55 @@ typedef uint32be* LatteCMDPtr;
 #define LatteReadCMD() ((uint32)*(cmd++))
 #define LatteSkipCMD(_nWords) cmd += (_nWords)
 
+static uint32 LatteCP_WySetAttribSnapshot(LatteCMDPtr data, uint32 nWords, LatteCMDPtr bufferStart)
+{
+	if (nWords != 3)
+	{
+		cemuLog_log(LogType::Force, "WySnap: invalid snapshot packet size {}", nWords);
+		return UINT32_MAX;
+	}
+	const uint32 index = data[0];
+	const uint64 token = (uint32)data[1] | ((uint64)(uint32)data[2] << 32);
+	LatteCMDPtr command = nullptr;
+	MPTR address = MPTR_NULL;
+	uint32 size = 0, stride = 0;
+	if (bufferStart && data - bufferStart >= 10)
+	{
+		auto candidate = data - 10;
+		const uint32 strideWord = candidate[4];
+		const uint32 candidateStride = (strideWord >> 11) & 0xFFFF;
+		if ((uint32)candidate[0] == pm4HeaderType3(IT_SET_RESOURCE, 8) &&
+			(uint32)candidate[1] == 0x8c0 + index * 7 &&
+			strideWord == candidateStride << 11 && (uint32)candidate[5] == 0 &&
+			(uint32)candidate[6] == 0 && (uint32)candidate[7] == 0 &&
+			(uint32)candidate[8] == 0xC0000000)
+		{
+			command = candidate;
+			address = candidate[2];
+			size = (uint32)candidate[3] + 1;
+			stride = candidateStride;
+		}
+	}
+	LatteBufferCache_WySetAttribSnapshot(index, token, command, address, size, stride);
+	return index;
+}
+
+static void LatteCP_WyTryRecordedAttribSnapshot(LatteCMDPtr data, uint32 nWords)
+{
+	if (nWords != 8)
+		return;
+	const uint32 reg = data[0];
+	if (reg < 0x8c0 || reg >= 0x8c0 + 16 * 7 || (reg - 0x8c0) % 7 != 0)
+		return;
+	const uint32 strideWord = data[3];
+	const uint32 stride = (strideWord >> 11) & 0xFFFF;
+	if (strideWord != stride << 11 || (uint32)data[4] != 0 || (uint32)data[5] != 0 ||
+		(uint32)data[6] != 0 || (uint32)data[7] != 0xC0000000)
+		return;
+	LatteBufferCache_WyTryRecordedSnapshot((reg - 0x8c0) / 7, data - 1,
+		(uint32)data[1], (uint32)data[2] + 1, stride);
+}
+
 void LatteThread_HandleOSScreen();
 
 void LatteThread_Exit();
@@ -1079,6 +1128,7 @@ void LatteCP_processCommandBuffer_continuousDrawPass_impl(DrawPassContext& drawP
 				case IT_SET_RESOURCE: // attribute buffers, uniform buffers or texture units
 				{
 					wyCaseTimer wyCT(wyTSet); // OE349a
+					LatteBufferCache_WyInvalidateAttribSnapshots((uint32)cmdData[0], nWords - 1);
 					LatteCP_itSetRegistersGeneric2<LATTE_REG_BASE_RESOURCE>(cmdData, nWords, [&drawPassCtx](uint32 registerStart, uint32 registerEnd, bool regValuesChanged)
 						{
 							// AndWellU: vertex buffer slots are always re-marked dirty, even when the
@@ -1086,11 +1136,14 @@ void LatteCP_processCommandBuffer_continuousDrawPass_impl(DrawPassContext& drawP
 							// every frame and our snapshot-based binding must re-run to pick up the
 							// fresh data instead of keeping a stale binding that points at overwritten
 							// memory content.
-							if (registerStart >= mmSQ_VTX_ATTRIBUTE_BLOCK_START && registerEnd <= mmSQ_VTX_ATTRIBUTE_BLOCK_END)
+							if (registerStart < mmSQ_VTX_ATTRIBUTE_BLOCK_END && registerEnd >= mmSQ_VTX_ATTRIBUTE_BLOCK_START)
 							{
-								uint32 bufferIndex = (registerStart - mmSQ_VTX_ATTRIBUTE_BLOCK_START) / 7;
-								drawPassCtx.MarkVertexBufferDirty(bufferIndex);
-								return;
+								const uint32 first = (std::max(registerStart, (uint32)mmSQ_VTX_ATTRIBUTE_BLOCK_START) - mmSQ_VTX_ATTRIBUTE_BLOCK_START) / 7;
+								const uint32 last = (std::min(registerEnd, (uint32)mmSQ_VTX_ATTRIBUTE_BLOCK_END - 1) - mmSQ_VTX_ATTRIBUTE_BLOCK_START) / 7;
+								for (uint32 bufferIndex = first; bufferIndex <= last; ++bufferIndex)
+									drawPassCtx.MarkVertexBufferDirty(bufferIndex);
+								if (registerStart >= mmSQ_VTX_ATTRIBUTE_BLOCK_START && registerEnd < mmSQ_VTX_ATTRIBUTE_BLOCK_END)
+									return;
 							}
 							if (!regValuesChanged)
 								return;
@@ -1121,11 +1174,20 @@ void LatteCP_processCommandBuffer_continuousDrawPass_impl(DrawPassContext& drawP
 								drawPassCtx.MarkGSUniformBufferDirty(bufferIndex);
 							}
 						});
+					if (cmd >= cmdEnd || (uint32)*cmd != pm4HeaderType3(IT_HLE_SET_ATTRIB_SNAPSHOT, 3))
+						LatteCP_WyTryRecordedAttribSnapshot(cmdData, nWords);
 					if (!drawPassCtx.isWithinDrawPass())
 					{
 						drawPassCtx.PushCurrentCommandQueuePos(cmd, cmdStart, cmdEnd);
 						return;
 					}
+					break;
+				}
+				case IT_HLE_SET_ATTRIB_SNAPSHOT:
+				{
+					uint32 index = LatteCP_WySetAttribSnapshot(cmdData, nWords, cmdStart);
+					if (index < 16)
+						drawPassCtx.MarkVertexBufferDirty(index);
 					break;
 				}
 				case IT_SET_ALU_CONST: // uniform register
@@ -1271,9 +1333,17 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 				break;
 				case IT_SET_RESOURCE:
 				{
+					LatteBufferCache_WyInvalidateAttribSnapshots((uint32)cmdData[0], nWords - 1);
 					LatteCP_itSetRegistersGeneric<LATTE_REG_BASE_RESOURCE>(cmdData, nWords);
+					if (cmd >= cmdEnd || (uint32)*cmd != pm4HeaderType3(IT_HLE_SET_ATTRIB_SNAPSHOT, 3))
+						LatteCP_WyTryRecordedAttribSnapshot(cmdData, nWords);
 				}
 				break;
+				case IT_HLE_SET_ATTRIB_SNAPSHOT:
+				{
+					LatteCP_WySetAttribSnapshot(cmdData, nWords, cmdStart);
+					break;
+				}
 				case IT_SET_ALU_CONST:
 				{
 					LatteCP_itSetRegistersGeneric<LATTE_REG_BASE_ALU_CONST>(cmdData, nWords);
@@ -1405,6 +1475,7 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 				}
 				case IT_LOAD_RESOURCE:
 				{
+					LatteBufferCache_WyInvalidateAttribSnapshots(0x8c0, 16 * 7);
 					LatteCP_itLoadReg(cmdData, nWords, LATTE_REG_BASE_RESOURCE);
 					break;
 				}
@@ -1577,10 +1648,16 @@ void LatteCP_ProcessRingbuffer()
 			break;
 			case IT_SET_RESOURCE:
 			{
+				LatteBufferCache_WyInvalidateAttribSnapshots((uint32)cmd[0], nWords - 1);
 				LatteCP_itSetRegistersGeneric<LATTE_REG_BASE_RESOURCE>(cmd, nWords);
 				timerRecheck += CP_TIMER_RECHECK / 512;
 			}
 			break;
+			case IT_HLE_SET_ATTRIB_SNAPSHOT:
+			{
+				LatteCP_WySetAttribSnapshot(cmd, nWords, nullptr);
+				break;
+			}
 			case IT_SET_ALU_CONST:
 			{
 				LatteCP_itSetRegistersGeneric<LATTE_REG_BASE_ALU_CONST>(cmd, nWords);
@@ -1709,6 +1786,7 @@ void LatteCP_ProcessRingbuffer()
 			}
 			case IT_LOAD_RESOURCE:
 			{
+				LatteBufferCache_WyInvalidateAttribSnapshots(0x8c0, 16 * 7);
 				LatteCP_itLoadReg(cmd, nWords, LATTE_REG_BASE_RESOURCE);
 				timerRecheck += CP_TIMER_RECHECK / 64;
 				break;

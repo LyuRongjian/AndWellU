@@ -933,6 +933,11 @@ VulkanRenderer::~VulkanRenderer()
 		vkFreeDescriptorSets(m_logicalDevice, m_descriptorPool, freeVector.size(), freeVector.data());
 	}
 
+	// AndWellU: drain deferred descriptor-set frees and destructible objects while the pool is
+	// still alive (the tail loop after pool destruction would free sets into a dead pool).
+	while (!m_destructionQueue.empty() || !m_wyDeferredDescriptorSetFree.empty())
+		ProcessDestructionQueue();
+
 	vkDestroyDescriptorPool(m_logicalDevice, m_descriptorPool, nullptr);
 
 	for(auto& i : m_backbufferBlitPipelineCache)
@@ -3837,6 +3842,17 @@ void VulkanRenderer::ReleaseDestructibleObject(VKRDestructibleObject* destructib
 void VulkanRenderer::ProcessDestructionQueue()
 {
 	m_spinlockDestructionQueue.lock();
+	for (auto it = m_wyDeferredDescriptorSetFree.begin(); it != m_wyDeferredDescriptorSetFree.end();)
+	{
+		if (HasCommandBufferFinished(it->commandBufferId))
+		{
+			VkDescriptorSet ds = it->descriptorSet;
+			vkFreeDescriptorSets(m_logicalDevice, m_descriptorPool, 1, &ds);
+			it = m_wyDeferredDescriptorSetFree.erase(it);
+			continue;
+		}
+		++it;
+	}
 	for (auto it = m_destructionQueue.begin(); it != m_destructionQueue.end();)
 	{
 		if ((*it)->canDestroy())
@@ -3847,6 +3863,19 @@ void VulkanRenderer::ProcessDestructionQueue()
 		}
 		++it;
 	}
+	m_spinlockDestructionQueue.unlock();
+}
+
+// AndWellU: descriptor sets (e.g. the self-feedback shadow descriptor set) can still be referenced
+// by command buffers that are in flight when the CPU-side owner rebuilds or drops them. Freeing
+// them immediately is a use-after-free on the GPU; defer until the recording command buffer finished.
+void VulkanRenderer::wyReleaseDescriptorSetLater(VkDescriptorSet descriptorSet)
+{
+	if (descriptorSet == VK_NULL_HANDLE)
+		return;
+	uint64 cmdId = GetCurrentCommandBufferId();
+	m_spinlockDestructionQueue.lock();
+	m_wyDeferredDescriptorSetFree.push_back({ descriptorSet, cmdId });
 	m_spinlockDestructionQueue.unlock();
 }
 
@@ -3863,6 +3892,11 @@ VkDescriptorSetInfo::~VkDescriptorSetInfo()
 	performanceMonitor.vk.numDescriptorStorageBuffers.decrement(statsNumStorageBuffers);
 
 	auto renderer = VulkanRenderer::GetInstance();
+	if (wyShadowDS != VK_NULL_HANDLE)
+	{
+		renderer->wyReleaseDescriptorSetLater(wyShadowDS);
+		wyShadowDS = VK_NULL_HANDLE;
+	}
 	renderer->ReleaseDestructibleObject(m_vkObjDescriptorSet);
 	m_vkObjDescriptorSet = nullptr;
 }
@@ -4334,8 +4368,10 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 	}
 	// AndWellU: shadow-record the live bindings so a mid-draw submit (which begins a new command
 	// buffer and resets the dedup state without re-running this function) can be detected and
-	// repaired by buffer_wyRebindIfOrphaned() right before the draw
-	m_state.wyVertexBindGen = m_state.wyBindGeneration;
+	// repaired by buffer_wyRebindIfOrphaned() right before the draw.
+	// NOTE: a call may only cover a subset of the bindings (continued draws pass a dirty mask).
+	// Do NOT mark the shared generation here; wyVertexBindGen must stay behind whenever any call
+	// happens so the draw path re-emits every valid binding once per command buffer.
 	for (auto& binding : bindings)
 	{
 		m_state.wyVertexBoundValid[binding.index] = true;
@@ -4360,7 +4396,7 @@ void VulkanRenderer::buffer_wyRebindIfOrphaned()
 {
 	if (m_useHostMemoryForCache)
 		return; // host-memory path reads vertex data via descriptors, not bound buffers
-	if (m_state.wyVertexBindGen != 0 && m_state.wyVertexBindGen != m_state.wyBindGeneration)
+	if (m_state.wyVertexBindGen != m_state.wyBindGeneration)
 	{
 		for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS; i++)
 		{
@@ -4370,6 +4406,7 @@ void VulkanRenderer::buffer_wyRebindIfOrphaned()
 			VkDeviceSize offset = m_state.wyVertexBoundOffset[i];
 			vkCmdBindVertexBuffers(m_state.currentCommandBuffer, i, 1, &buffer, &offset);
 			m_state.currentVertexBinding[i].offset = m_state.wyVertexBoundOffset[i];
+			m_state.currentVertexBinding[i].buffer = buffer;
 		}
 		m_state.wyVertexBindGen = m_state.wyBindGeneration;
 	}
@@ -4919,8 +4956,47 @@ void VulkanRenderer::wyRingSpillIfNeeded(uint32 cacheOff, uint32 size)
 	}
 }
 
-void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 bufferOffset)
+void VulkanRenderer::bufferCache_upload(const uint8* buffer, sint32 size, uint32 bufferOffset)
 {
+	if (size <= 0)
+	{
+		cemuLog_log(LogType::Force, "Invalid buffer cache upload size {}", size);
+		return;
+	}
+	const BufferCacheUploadPart part{buffer, (uint32)size};
+	bufferCache_uploadParts(std::span<const BufferCacheUploadPart>(&part, 1), bufferOffset);
+}
+
+void VulkanRenderer::bufferCache_uploadParts(std::span<const BufferCacheUploadPart> parts, uint32 bufferOffset)
+{
+	uint64 total = 0;
+	for (const auto& part : parts)
+		total += part.size;
+	if (total == 0 || total > INT32_MAX)
+	{
+		cemuLog_log(LogType::Force, "Invalid buffer cache upload size {}", total);
+		return;
+	}
+	const sint32 size = (sint32)total;
+	auto copyParts = [&](void* destination, uint32 sourceOffset, uint32 length)
+	{
+		auto* dst = static_cast<uint8*>(destination);
+		for (const auto& part : parts)
+		{
+			if (sourceOffset >= part.size)
+			{
+				sourceOffset -= part.size;
+				continue;
+			}
+			uint32 copySize = std::min(length, part.size - sourceOffset);
+			std::memcpy(dst, part.data + sourceOffset, copySize);
+			dst += copySize;
+			length -= copySize;
+			sourceOffset = 0;
+			if (length == 0)
+				break;
+		}
+	};
 	// OE349o64: how much cache traffic a host-visible upload ring would have to carry
 	performanceMonitor.wyBcBytes += (uint64)(size > 0 ? size : 0);
 	performanceMonitor.wyBcCnt++;
@@ -4935,7 +5011,7 @@ void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 buffe
 	if (m_bchost && m_bchPtr != nullptr && size > 0 && (uint64)bufferOffset + (uint64)size <= m_bchSize) // OE349o68b
 	{
 		bchTrackWrite(bufferOffset, (uint32)size); // OE349fix2-diag
-		memcpy(m_bchPtr + bufferOffset, buffer, (size_t)size);
+		copyParts(m_bchPtr + bufferOffset, 0, (uint32)size);
 		performanceMonitor.wyRingUp++;
 		return; // CPU write only -> no copy command, no barrier, no pass break
 	}
@@ -4948,7 +5024,7 @@ void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 buffe
 		{
 			if (size > 0 && (uint64)bufferOffset + (uint64)size <= m_wyRingCacheSize)
 			{
-				memcpy(m_wyRingPtr + bufferOffset, buffer, (size_t)size);
+				copyParts(m_wyRingPtr + bufferOffset, 0, (uint32)size);
 				const uint32 a_first = bufferOffset / kWyRingPageSize;
 				const uint32 a_last = (bufferOffset + (uint32)size + kWyRingPageSize - 1) / kWyRingPageSize;
 				for (uint32 i = a_first; i < a_last && i < m_wyRingPageCount; ++i)
@@ -4967,7 +5043,7 @@ void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 buffe
 		if (l_aligned64 <= kWyRingSize && wyRingReserve(l_aligned64, l_ringOffFix))
 		{
 			const uint32 l_ringOff = l_ringOffFix;
-			memcpy(m_wyRingPtr + l_ringOff, buffer, (size_t)size);
+			copyParts(m_wyRingPtr + l_ringOff, 0, (uint32)size);
 			l_ringWrote = true; // OE349o67
 			performanceMonitor.wyRingUp++;
 			const uint32 l_first = bufferOffset / kWyRingPageSize;
@@ -5003,7 +5079,7 @@ void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 buffe
 
 	auto uploadResv = vkMemAllocator.AllocateBufferMemory(size, 256);
 	uint64 wyU2 = PPCTimer_getRawTsc();
-	memcpy(uploadResv.memPtr, buffer, size);
+	copyParts(uploadResv.memPtr, 0, (uint32)size);
 	uint64 wyU3 = PPCTimer_getRawTsc();
 
 	vkMemAllocator.FlushReservation(uploadResv);

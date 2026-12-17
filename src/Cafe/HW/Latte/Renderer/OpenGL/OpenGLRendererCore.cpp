@@ -1186,7 +1186,7 @@ void OpenGLRenderer::draw_init()
 	indexState.indexBufferVirtualHeap = virtualBufferHeap_create(GPU7_INDEX_BUFFER_CACHE_SIZE_DEPR);
 }
 
-void OpenGLRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 bufferOffset)
+void OpenGLRenderer::bufferCache_upload(const uint8* buffer, sint32 size, uint32 bufferOffset)
 {
 	attributeStream_bindVertexCacheBuffer();
 	glBufferSubData(GL_ARRAY_BUFFER, bufferOffset, size, buffer);

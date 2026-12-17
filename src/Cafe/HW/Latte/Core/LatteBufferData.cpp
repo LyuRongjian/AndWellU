@@ -325,7 +325,7 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 			// OE345: uploads deduped per frame inside the snapshot bind path
 			uint32 bindOffset;
 			uint64 wyR0 = PPCTimer_getRawTsc(); // OE347
-			if (!LatteBufferCache_WyBindFromSnapshot(bufferAddress, lookupRangeSize, &bindOffset))
+			if (!LatteBufferCache_WyBindFromSnapshot(bufferIndex, bufferAddress, lookupRangeSize, &bindOffset))
 			{
 				uint64 wyR1 = PPCTimer_getRawTsc(); // OE347
 				bindOffset = LatteBufferCache_retrieveDataInCache(bufferAddress, lookupRangeSize);

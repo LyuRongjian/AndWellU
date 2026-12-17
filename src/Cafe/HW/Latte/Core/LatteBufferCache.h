@@ -20,12 +20,16 @@ void LatteBufferCache_getStats(uint32& heapSize, uint32& allocationSize, uint32&
 
 void LatteBufferCache_notifySwapTVScanBuffer();
 
-// AndWellU: the game reuses its command-arena vertex buffers while the deferred GPU consumer
-// is still behind, so the RAM content of an attrib buffer at draw-consume time can be garbage.
-// Snapshots are captured in GX2SetAttribBuffer (game thread, data freshly written) and used
-// at consume time instead of re-syncing from overwritten RAM.
-void LatteBufferCache_WyCaptureAttribSnapshot(MPTR physAddress, const void* data, uint32 size);
-bool LatteBufferCache_WyTryGetSnapshot(MPTR physAddress, uint32 size, std::vector<uint8>& dataOut);
-bool LatteBufferCache_WyBindFromSnapshot(MPTR physAddress, uint32 lookupRangeSize, uint32* bindOffsetOut); // OE345
+// Direct GX2 attribute commands carry a token for the immutable capture made by the game thread.
+// Untagged or expired commands fall back to the normal RAM cache path.
+uint64 LatteBufferCache_WyCaptureAttribSnapshot(MPTR physAddress, const void* data, uint32 size, uint32 index, uint32 stride, const void* command);
+void LatteBufferCache_WyInvalidateAttribSnapshots(uint32 registerOffset, uint32 registerCount);
+void LatteBufferCache_WySetAttribSnapshot(uint32 index, uint64 token, const void* command, MPTR address, uint32 size, uint32 stride);
+void LatteBufferCache_WyRecordAttribSnapshot(MPTR address, const void* data, uint32 size, uint32 index, uint32 stride, const void* command);
+void LatteBufferCache_WyForgetRecordedSnapshots(const void* start, uint32 size);
+void LatteBufferCache_WyCopyRecordedSnapshots(const void* source, const void* destination, uint32 size);
+void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, MPTR address, uint32 size, uint32 stride);
+void LatteBufferCache_WyInvalidateGpuSnapshotWrites(uint32 offset, uint32 size, MPTR exceptAddress = MPTR_NULL);
+bool LatteBufferCache_WyBindFromSnapshot(uint32 index, MPTR physAddress, uint32 lookupRangeSize, uint32* bindOffsetOut);
 uint32 LatteBufferCache_WyUploadSnapshot(MPTR physAddress, uint32 size, const void* snapshotData);
 

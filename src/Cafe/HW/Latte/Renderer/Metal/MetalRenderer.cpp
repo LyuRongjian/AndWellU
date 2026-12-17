@@ -1001,7 +1001,7 @@ void MetalRenderer::bufferCache_init(const sint32 bufferSize)
     m_memoryManager->InitBufferCache(bufferSize);
 }
 
-void MetalRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 bufferOffset)
+void MetalRenderer::bufferCache_upload(const uint8* buffer, sint32 size, uint32 bufferOffset)
 {
     m_memoryManager->UploadToBufferCache(buffer, bufferOffset, size);
 }

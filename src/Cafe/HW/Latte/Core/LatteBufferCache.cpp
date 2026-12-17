@@ -4,6 +4,9 @@
 #include <unordered_map>
 #include <cstring>
 #include <atomic>
+#include <deque>
+#include <map>
+#include "Cafe/HW/Latte/Core/WyAttribSnapshot.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "util/ChunkedHeap/ChunkedHeap.h"
@@ -14,6 +17,7 @@
 #define CACHE_PAGE_SIZE_M1	(CACHE_PAGE_SIZE-1)
 
 uint32 g_currentCacheChronon = 0;
+void LatteBufferCache_WyInvalidateGpuSnapshotWrites(uint32 offset, uint32 size, MPTR exceptAddress);
 
 template<typename TRangeType, typename TNodeObject>
 class IntervalTree
@@ -1240,6 +1244,7 @@ private:
 		checkAndSyncModifications(rangeBegin, rangeEnd, false);
 
 performanceMonitor.wyUpSite[0]++; performanceMonitor.wyCurSite = 0; // OE349o65
+		LatteBufferCache_WyInvalidateGpuSnapshotWrites(getBufferOffset(rangeBegin), rangeEnd - rangeBegin, MPTR_NULL);
 		g_renderer->bufferCache_upload(memory_getPointerFromPhysicalOffset(rangeBegin), rangeEnd - rangeBegin, getBufferOffset(rangeBegin));
 	}
 
@@ -1249,6 +1254,7 @@ performanceMonitor.wyUpSite[0]++; performanceMonitor.wyCurSite = 0; // OE349o65
 		MPTR rangeBegin = std::max(m_rangeBegin, srcNode->m_rangeBegin);
 		MPTR rangeEnd = std::min(m_rangeEnd, srcNode->m_rangeEnd);
 		cemu_assert_debug(rangeBegin < rangeEnd);
+		LatteBufferCache_WyInvalidateGpuSnapshotWrites(this->getBufferOffset(rangeBegin), rangeEnd - rangeBegin, MPTR_NULL);
 		g_renderer->bufferCache_copy(srcNode->getBufferOffset(rangeBegin), this->getBufferOffset(rangeBegin), rangeEnd - rangeBegin);
 		// copy page checksums and information
 		sint32 numPages = getPageCountFromRangeAligned(rangeBegin, rangeEnd);
@@ -1280,6 +1286,7 @@ performanceMonitor.wyUpSite[0]++; performanceMonitor.wyCurSite = 0; // OE349o65
 			m_pageInfo[firstPage + i].hash = hashPage(s_pageUploadBuffer.data() + i * CACHE_PAGE_SIZE);
 		}
 performanceMonitor.wyUpSite[1]++; performanceMonitor.wyCurSite = 1; // OE349o65
+		LatteBufferCache_WyInvalidateGpuSnapshotWrites(getBufferOffset(uploadRangeBegin), uploadRangeEnd - uploadRangeBegin, MPTR_NULL);
 		g_renderer->bufferCache_upload(s_pageUploadBuffer.data(), uploadRangeEnd - uploadRangeBegin, getBufferOffset(uploadRangeBegin));
 		performanceMonitor.dcSubStageNs[7] += PPCTimer_getRawTsc() - wyU0; // OE345 uploadPages total
 	}
@@ -1309,6 +1316,7 @@ performanceMonitor.wyUpSite[1]++; performanceMonitor.wyCurSite = 1; // OE349o65
 					uint32 uploadRelRangeEnd = i * 16;
 					cemu_assert_debug(uploadRelRangeEnd > uploadRelRangeBegin);
 performanceMonitor.wyUpSite[2]++; performanceMonitor.wyCurSite = 2; // OE349o65
+					LatteBufferCache_WyInvalidateGpuSnapshotWrites(getBufferOffset(pageBase + uploadRelRangeBegin), uploadRelRangeEnd - uploadRelRangeBegin, MPTR_NULL);
 					g_renderer->bufferCache_upload(pageCopy + uploadRelRangeBegin, uploadRelRangeEnd - uploadRelRangeBegin, getBufferOffset(pageBase + uploadRelRangeBegin));
 					blockBegin = -1;
 				}
@@ -1325,6 +1333,7 @@ performanceMonitor.wyUpSite[2]++; performanceMonitor.wyCurSite = 2; // OE349o65
 			uint32 uploadRelRangeEnd = CACHE_PAGE_SIZE;
 			cemu_assert_debug(uploadRelRangeEnd > uploadRelRangeBegin);
 performanceMonitor.wyUpSite[3]++; performanceMonitor.wyCurSite = 3; // OE349o65
+			LatteBufferCache_WyInvalidateGpuSnapshotWrites(getBufferOffset(pageBase + uploadRelRangeBegin), uploadRelRangeEnd - uploadRelRangeBegin, MPTR_NULL);
 			g_renderer->bufferCache_upload(pageCopy + uploadRelRangeBegin, uploadRelRangeEnd - uploadRelRangeBegin, getBufferOffset(pageBase + uploadRelRangeBegin));
 			blockBegin = -1;
 		}
@@ -1616,6 +1625,7 @@ void LatteBufferCache_copyStreamoutDataToCache(MPTR physAddress, uint32 size, ui
 	auto range = LatteBufferCache_reserveRange(physAddress, size);
 	range->flagInUse();
 
+	LatteBufferCache_WyInvalidateGpuSnapshotWrites(range->getBufferOffset(physAddress), size, MPTR_NULL);
 	g_renderer->bufferCache_copyStreamoutToMainBuffer(streamoutBufferOffset, range->getBufferOffset(physAddress), size);
 
 	// write streamout signatures, flag affected pages
@@ -1662,9 +1672,12 @@ void LatteBufferCache_init(size_t bufferSize)
 	g_renderer->bufferCache_init((uint32)bufferSize);
 }
 
+static void WyResetAttribSnapshots();
+
 void LatteBufferCache_UnloadAll()
 {
     BufferCacheNode::UnloadAll();
+	WyResetAttribSnapshots();
 }
 
 void LatteBufferCache_getStats(uint32& heapSize, uint32& allocationSize, uint32& allocNum)
@@ -1863,236 +1876,7 @@ static uint64 wyHashPage(uint8* mem)
 }
 #endif
 
-struct WyAttribSnapshotEntry
-{
-	std::vector<uint8> data;
-	// OE345: per-frame upload dedup. data only changes when a new capture happens (captureGen++),
-	// so re-uploading the same bytes on every drawcall is pure waste.
-	uint32 captureGen{0};
-	uint32 uploadedGen{0};
-	uint32 uploadedFrame{0};
-	uint32 uploadedOffset{0};
-	bool uploadedValid{false};
-	// OE345b: page-diff upload. data is page-aligned; pageHashes tracks the page hashes of the
-	// last captured content, changedPages accumulates pages the GPU copy is missing (union of
-	// diffs across captures until the next successful upload).
-	std::vector<uint64> pageHashes;
-	std::vector<uint32> changedPages;
-	bool needFullUpload{true};
-};
-
-static std::unordered_map<MPTR, WyAttribSnapshotEntry> s_wyAttribSnapshots;
-static FSpinlock s_wyAttribSnapshotLock;
-
-void LatteBufferCache_WyCaptureAttribSnapshot(MPTR physAddress, const void* data, uint32 size)
-{
-	if (physAddress == MPTR_NULL || data == nullptr || size == 0 || size > 0x100000)
-		return;
-	s_wyAttribSnapshotLock.lock();
-	// guard against unbounded growth when a game's arena allocator drifts across many addresses
-	if (s_wyAttribSnapshots.size() > 512)
-	{
-		// OE320 probe: log wholesale resets - they wipe the compose snapshot until the next setup
-		static std::atomic<uint32> s_wySnapClearLog{0};
-		if (s_wySnapClearLog.fetch_add(1) < 200)
-			cemuLog_log(LogType::Force, "WySnapClear: map reset (size>512)");
-		s_wyAttribSnapshots.clear();
-	}
-	auto& entry = s_wyAttribSnapshots[physAddress];
-	const uint32 alignedSize = (size + CACHE_PAGE_SIZE - 1) & ~(CACHE_PAGE_SIZE - 1);
-	if (entry.data.size() != alignedSize)
-	{
-		// size changed: previous GPU copy geometry is invalid, full upload required
-		entry.captureGen++;
-		entry.data.resize(alignedSize);
-		memcpy(entry.data.data(), data, size);
-		entry.pageHashes.clear(); // OE349o55d-capture: hashing retired, drop the stale table
-		entry.changedPages.clear();
-		entry.needFullUpload = true;
-		s_wyAttribSnapshotLock.unlock();
-		return;
-	}
-	// OE349o55d-capture: entry.data already holds the previous capture, so comparing the new
-	// bytes against it is an *exact* diff and is cheaper than the OE345b page hash (a multiply
-	// chain over every 1KB page) while also removing hash collisions as a source of missed
-	// uploads. On top of that we only copy the pages that actually changed instead of memcpy'ing
-	// the whole arena, and we reuse two thread_local scratch vectors instead of allocating a
-	// diff + merged vector per call. MH3G village: the old body was 53.72% of the
-	// OSSched[core=2] host thread plus 12.97% __memcpy, all under one global spinlock.
-	const uint8* src = (const uint8*)data;
-	uint8* dst = entry.data.data();
-	if (std::memcmp(dst, src, size) == 0)
-	{
-		// identical re-capture: record nothing and leave captureGen alone, so the bind-time
-		// reuse check (and the OE346 "GPU copy is already current, skip upload" path) hits.
-		// Safe even with pending pages: pending pages always imply a real diff bumped gen, so
-		// uploadedGen != captureGen and the reuse check cannot fire.
-		s_wyAttribSnapshotLock.unlock();
-		return;
-	}
-	entry.captureGen++;
-	const uint32 numPages = alignedSize / CACHE_PAGE_SIZE;
-	static thread_local std::vector<uint32> tl_diffPages;
-	static thread_local std::vector<uint32> tl_mergePages;
-	tl_diffPages.clear();
-	for (uint32 p = 0; p < numPages; ++p)
-	{
-		const uint32 off = p * CACHE_PAGE_SIZE;
-		if (off >= size)
-			break; // tail of the last page is padding - never read from the source, never copied
-		const uint32 len = (size - off) < CACHE_PAGE_SIZE ? (size - off) : CACHE_PAGE_SIZE;
-		if (std::memcmp(dst + off, src + off, len) != 0)
-		{
-			memcpy(dst + off, src + off, len);
-			tl_diffPages.push_back(p);
-		}
-	}
-	// merge pending pages (GPU still misses them) with the new diff; both sorted+unique
-	tl_mergePages.clear();
-	tl_mergePages.reserve(entry.changedPages.size() + tl_diffPages.size());
-	std::set_union(entry.changedPages.begin(), entry.changedPages.end(),
-		tl_diffPages.begin(), tl_diffPages.end(), std::back_inserter(tl_mergePages));
-	entry.changedPages.swap(tl_mergePages);
-	s_wyAttribSnapshotLock.unlock();
-}
-
-// OE345: bind vertex attributes straight from the GX2SetAttribBuffer snapshot, uploading the
-// snapshot bytes at most once per frame per buffer (previous path re-uploaded on every drawcall).
-// Note: capture and draw processing run on the same GPU command thread, so the data pointer
-// obtained under the lock stays valid while we upload outside of it.
-bool LatteBufferCache_WyBindFromSnapshot(MPTR physAddress, uint32 lookupRangeSize, uint32* bindOffsetOut)
-{
-	uint64 wyB0 = PPCTimer_getRawTsc(); // OE347
-	s_wyAttribSnapshotLock.lock();
-	auto it = s_wyAttribSnapshots.find(physAddress);
-	if (it == s_wyAttribSnapshots.end() || it->second.data.empty())
-	{
-		s_wyAttribSnapshotLock.unlock();
-		performanceMonitor.wySnapMissCnt++; // OE347
-		performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - wyB0; // OE347
-		return false;
-	}
-	auto& entry = it->second;
-	const uint32 snapSize = (uint32)entry.data.size();
-	const uint32 captureGen = entry.captureGen;
-	const uint32 uploadedOffset = entry.uploadedOffset;
-	const bool canReuse = entry.uploadedValid && entry.uploadedGen == captureGen
-		&& entry.uploadedFrame == LatteGPUState.frameCounter;
-	const uint8* snapDataPtr = entry.data.data();
-	s_wyAttribSnapshotLock.unlock();
-
-	auto range = LatteBufferCache_reserveRange(physAddress, snapSize);
-	range->flagInUse();
-
-	// reuse this frame's upload if the cache range still maps to the same GPU offset
-	if (canReuse && range->getBufferOffset(physAddress) == uploadedOffset)
-	{
-		performanceMonitor.wySnapReuseCnt++; // OE346
-		performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - wyB0; // OE347
-		*bindOffsetOut = uploadedOffset;
-		return true;
-	}
-
-	// ranges holding GPU-written streamout data cannot be restored from the snapshot,
-	// sync them from RAM like the old WyUploadSnapshot path (no dedup: RAM may change)
-	if (!range->isRAMOnly())
-	{
-		performanceMonitor.wySnapRamCnt++; // OE346
-		range->checkAndSyncModificationsIfChrononChanged(physAddress, snapSize);
-		*bindOffsetOut = range->getBufferOffset(physAddress);
-		performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - wyB0; // OE347
-		return true;
-	}
-
-	// OE345b: if the GPU copy already holds the previous capture content at this offset
-	// (validated below) and only some pages changed, upload just the missing page runs.
-	const uint32 baseOffset = range->getBufferOffset(physAddress);
-	bool canPartial = false;
-	std::vector<uint32> changedCopy;
-	std::vector<uint32>* changedPtr = nullptr;
-	s_wyAttribSnapshotLock.lock();
-	auto it3 = s_wyAttribSnapshots.find(physAddress);
-	if (it3 != s_wyAttribSnapshots.end() && it3->second.captureGen == captureGen)
-	{
-		canPartial = it3->second.uploadedValid && !it3->second.needFullUpload
-			&& it3->second.uploadedOffset == baseOffset;
-		if (canPartial && !it3->second.changedPages.empty())
-		{
-			changedCopy = it3->second.changedPages;
-			changedPtr = &changedCopy;
-		}
-	}
-	s_wyAttribSnapshotLock.unlock();
-
-	if (changedPtr != nullptr)
-	{
-		// upload runs of consecutive changed pages
-		size_t i = 0;
-		while (i < changedPtr->size())
-		{
-			uint32 pStart = (*changedPtr)[i];
-			uint32 pEnd = pStart + 1;
-			while (i + 1 < changedPtr->size() && (*changedPtr)[i + 1] == pEnd)
-			{
-				++i;
-				++pEnd;
-			}
-			uint32 byteBegin = pStart * CACHE_PAGE_SIZE;
-			uint32 byteEnd = std::min<uint32>(pEnd * CACHE_PAGE_SIZE, snapSize);
-			performanceMonitor.wySnapUploadCnt++; // OE346
-			performanceMonitor.wySnapUploadBytes += byteEnd - byteBegin; // OE346
-performanceMonitor.wyUpSite[4]++; performanceMonitor.wyCurSite = 4; // OE349o65
-			g_renderer->bufferCache_upload((uint8*)snapDataPtr + byteBegin, byteEnd - byteBegin, baseOffset + byteBegin);
-			++i;
-		}
-	}
-	else if (canPartial)
-	{
-		// OE346: partial upload is allowed but no page is missing - the GPU copy already
-		// holds exactly this content at this offset, skip the upload entirely. The code
-		// below marks this capture generation as uploaded.
-	}
-	else
-	{
-		performanceMonitor.wySnapUploadCnt++; // OE346
-		performanceMonitor.wySnapUploadFullCnt++; // OE346
-		performanceMonitor.wySnapUploadBytes += snapSize; // OE346
-performanceMonitor.wyUpSite[5]++; performanceMonitor.wyCurSite = 5; // OE349o65
-		g_renderer->bufferCache_upload((uint8*)snapDataPtr, (sint32)snapSize, baseOffset);
-	}
-
-	s_wyAttribSnapshotLock.lock();
-	auto it2 = s_wyAttribSnapshots.find(physAddress);
-	if (it2 != s_wyAttribSnapshots.end() && it2->second.captureGen == captureGen)
-	{
-		it2->second.uploadedGen = captureGen;
-		it2->second.uploadedFrame = LatteGPUState.frameCounter;
-		it2->second.uploadedOffset = baseOffset;
-		it2->second.uploadedValid = true;
-		it2->second.changedPages.clear();
-		it2->second.needFullUpload = false;
-	}
-	s_wyAttribSnapshotLock.unlock();
-	*bindOffsetOut = baseOffset;
-	performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - wyB0; // OE347
-	return true;
-}
-
-bool LatteBufferCache_WyTryGetSnapshot(MPTR physAddress, uint32 size, std::vector<uint8>& dataOut)
-{
-	s_wyAttribSnapshotLock.lock();
-	auto it = s_wyAttribSnapshots.find(physAddress);
-	// accept a snapshot even if it is smaller than the lookup range: the game sets the buffer size
-	// to the actual vertex data extent, while lookupRangeSize is padded up (alignment + extra range)
-	if (it == s_wyAttribSnapshots.end() || it->second.data.empty())
-	{
-		s_wyAttribSnapshotLock.unlock();
-		return false;
-	}
-	dataOut = it->second.data;
-	s_wyAttribSnapshotLock.unlock();
-	return true;
-}
+#include "Cafe/HW/Latte/Core/WyAttribSnapshotCache.inl"
 
 // upload snapshot data into the cache buffer without consulting RAM (which may hold overwritten arena data)
 uint32 LatteBufferCache_WyUploadSnapshot(MPTR physAddress, uint32 size, const void* snapshotData)
@@ -2116,6 +1900,7 @@ uint32 LatteBufferCache_WyUploadSnapshot(MPTR physAddress, uint32 size, const vo
 	{
 		// intentionally skip checkAndSyncModificationsIfChrononChanged: RAM content is stale for this draw
 performanceMonitor.wyUpSite[6]++; performanceMonitor.wyCurSite = 6; // OE349o65
+		LatteBufferCache_WyInvalidateGpuSnapshotWrites(range->getBufferOffset(physAddress), size, MPTR_NULL);
 		g_renderer->bufferCache_upload((uint8*)snapshotData, (sint32)size, range->getBufferOffset(physAddress));
 		static std::atomic<uint32> s_wySnapUpLog{0};
 		if (wyIsArenaProbe(physAddress) && s_wySnapUpLog.fetch_add(1) < 300000)

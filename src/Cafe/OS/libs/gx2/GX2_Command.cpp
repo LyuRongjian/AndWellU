@@ -6,6 +6,7 @@
 void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c); // OE349p9
 
 #include "Cafe/HW/Latte/Core/LattePM4.h"
+#include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/OS/libs/coreinit/coreinit.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/OS/libs/TCL/TCL.h"
@@ -360,6 +361,7 @@ namespace GX2
 
 	void GX2WriteGather_beginDisplayList(PPCInterpreter_t* hCPU, MPTR buffer, uint32 maxSize)
 	{
+		LatteBufferCache_WyForgetRecordedSnapshots(MEMPTR<uint32be>(buffer).GetPtr(), maxSize);
 		uint32 coreIndex = PPCInterpreter_getCoreIndex(hCPU);
 		if (coreIndex == sGX2MainCoreIndex)
 		{
@@ -474,6 +476,9 @@ namespace GX2
 		if (dwordCount > 0)
 		{
 			GX2ReserveCmdSpace(dwordCount);
+			uint32 coreIndex = PPCInterpreter_getCurrentCoreIndex();
+			if (s_perCoreCBState[coreIndex].currentWritePtr)
+				LatteBufferCache_WyCopyRecordedSnapshots(displayListDWords, s_perCoreCBState[coreIndex].currentWritePtr, dwordCount * 4);
 			gx2WriteGather_submitU32AsLEArray(displayListDWords, dwordCount);
 		}
 	}

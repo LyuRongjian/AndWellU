@@ -129,7 +129,28 @@ public:
 
 	// buffer cache
 	virtual void bufferCache_init(const sint32 bufferSize) = 0;
-	virtual void bufferCache_upload(uint8* buffer, sint32 size, uint32 bufferOffset) = 0;
+	virtual void bufferCache_upload(const uint8* buffer, sint32 size, uint32 bufferOffset) = 0;
+	struct BufferCacheUploadPart
+	{
+		const uint8* data;
+		uint32 size;
+	};
+	virtual void bufferCache_uploadParts(std::span<const BufferCacheUploadPart> parts, uint32 bufferOffset)
+	{
+		for (size_t i = 0; i < parts.size();)
+		{
+			const auto* data = parts[i].data;
+			uint32 size = parts[i].size;
+			++i;
+			while (i < parts.size() && parts[i - 1].data + parts[i - 1].size == parts[i].data)
+			{
+				size += parts[i].size;
+				++i;
+			}
+			bufferCache_upload(data, size, bufferOffset);
+			bufferOffset += size;
+		}
+	}
 	virtual void bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size) = 0;
 	virtual void bufferCache_copyStreamoutToMainBuffer(uint32 srcOffset, uint32 dstOffset, uint32 size) = 0;
 

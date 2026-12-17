@@ -43,6 +43,20 @@ struct VkDescriptorSetInfo
 	uint8 statsNumSamplerTextures{ 0 };
 	uint8 statsNumDynUniformBuffers{ 0 };
 	uint8 statsNumStorageBuffers{ 0 };
+
+	// AndWellU: fallback for pixel-shader self-sampled render targets on drivers without
+	// VK_EXT_attachment_feedback_loop_layout. The self-sampled texture is snapshotted via a
+	// GPU copy and a shadow descriptor set binds that snapshot instead of the live attachment.
+	struct WyTexBinding
+	{
+		uint32 binding;
+		VkDescriptorImageInfo imageInfo;
+		LatteTextureVk* baseTexture;
+	};
+	std::vector<WyTexBinding> wyTexBindings;
+	std::vector<uint32> wyBindings;
+	VkDescriptorSet wyShadowDS{ VK_NULL_HANDLE };
+	LatteTextureVk* wyShadowTarget{};
 };
 
 class VkException : public std::runtime_error
@@ -272,6 +286,15 @@ public:
 	// resource destruction queue
 	void ReleaseDestructibleObject(VKRDestructibleObject* destructibleObject);
 	void ProcessDestructionQueue();
+	// AndWellU: defer freeing a descriptor set that may still be referenced by in-flight command buffers
+	void wyReleaseDescriptorSetLater(VkDescriptorSet descriptorSet);
+
+	struct WyDeferredDescriptorSetFree
+	{
+		VkDescriptorSet descriptorSet;
+		uint64 commandBufferId;
+	};
+	std::vector<WyDeferredDescriptorSetFree> m_wyDeferredDescriptorSetFree;
 
 	FSpinlock m_spinlockDestructionQueue;
 	std::vector<VKRDestructibleObject*> m_destructionQueue;
@@ -345,7 +368,8 @@ private:
 public:
 	// renderer interface
 	void bufferCache_init(const sint32 bufferSize) override;
-	void bufferCache_upload(uint8* buffer, sint32 size, uint32 bufferOffset) override;
+	void bufferCache_upload(const uint8* buffer, sint32 size, uint32 bufferOffset) override;
+	void bufferCache_uploadParts(std::span<const BufferCacheUploadPart> parts, uint32 bufferOffset) override;
 	void bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size) override;
 
 	void buffer_bindVertexBuffers(std::span<BindBufferParam> bindings) override;
@@ -588,6 +612,7 @@ private:
 
 	void draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderStageIndex, uint32* dynamicOffsets, sint32& numDynOffsets, const PipelineInfo* pipeline_info);
 	VkDescriptorSetInfo* draw_getOrCreateDescriptorSet(PipelineInfo* pipeline_info, LatteDecompilerShader* shader);
+	VkDescriptorSet wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex);
 	void draw_prepareDescriptorSets(PipelineInfo* pipeline_info, VkDescriptorSetInfo*& vertexDS, VkDescriptorSetInfo*& pixelDS, VkDescriptorSetInfo*& geometryDS);
 	void draw_handleSpecialState5();
 

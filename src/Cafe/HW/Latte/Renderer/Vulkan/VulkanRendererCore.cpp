@@ -20,6 +20,9 @@
 
 #include <atomic>
 #include <chrono>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 extern bool hasValidFramebufferAttached;
 
@@ -812,6 +815,7 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 
 	std::vector<VkWriteDescriptorSet> descriptorWrites;
 	std::vector<VkDescriptorImageInfo> textureArray;
+	std::vector<LatteTextureVk*> wyTexBases(textureCount, nullptr);
 	for (int i = 0; i < textureCount; ++i)
 	{
 		VkDescriptorImageInfo info{};
@@ -886,6 +890,7 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 		samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
 
 		LatteTextureVk* baseTexture = static_cast<LatteTextureVk*>(textureView->baseTexture);
+		wyTexBases[i] = baseTexture;
 		info.imageLayout = baseTexture->GetDefaultLayout();
 		// get texture register word 0
 		uint32 word4 = LatteGPUState.contextRegister[texUnitRegIndex + 4];
@@ -1102,6 +1107,8 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 			descriptorWrites.emplace_back(write_descriptor);
 			performanceMonitor.vk.numDescriptorSamplerTextures.increment();
 			dsInfo->statsNumSamplerTextures++;
+			if (wyTexBases[i])
+				dsInfo->wyTexBindings.push_back({ write_descriptor.dstBinding, textureArray[i], wyTexBases[i] });
 		}
 	}
 
@@ -1189,12 +1196,239 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 		dsInfo->statsNumStorageBuffers++;
 	}
 
+	for (auto& w : descriptorWrites)
+		dsInfo->wyBindings.push_back(w.dstBinding);
 	if (!descriptorWrites.empty())
 		vkUpdateDescriptorSets(m_logicalDevice, (uint32)descriptorWrites.size(), descriptorWrites.data(), 0, nullptr);
 
 	ds_cache[stateHash] = dsInfo;
 
 	return dsInfo;
+}
+
+// AndWellU: snapshot-based fallback for draws whose pixel shader samples the render target it writes to,
+// on drivers without VK_EXT_attachment_feedback_loop_layout (Adreno). There sampling the live attachment
+// in-place is undefined (content reads back unstable / stale). Instead the current attachment content is
+// copied to a scratch image via vkCmdCopyImage before the draw, and a shadow descriptor set binds that
+// snapshot for the self-sampled units.
+namespace AndWellUSelfFeedback
+{
+	struct SnapshotImage
+	{
+		VkImage image{ VK_NULL_HANDLE };
+		VkDeviceMemory memory{ VK_NULL_HANDLE };
+		VkImageView view{ VK_NULL_HANDLE };
+		uint32 width{};
+		uint32 height{};
+		VkFormat format{ VK_FORMAT_UNDEFINED };
+		VkImageLayout layout{ VK_IMAGE_LAYOUT_UNDEFINED };
+	};
+
+	static std::map<uint64, SnapshotImage*> s_snapshots;
+
+	static bool IsEnabled()
+	{
+#ifdef __ANDROID__
+		static const bool s_enabled = []() {
+			char p[16] = { 0 };
+			if (__system_property_get("debug.andwellu.selfsnap", p) > 0 && p[0] == '0')
+				return false;
+			return true;
+		}();
+		return s_enabled;
+#else
+		return true;
+#endif
+	}
+}
+
+VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex)
+{
+	using namespace AndWellUSelfFeedback;
+	if (!pixelDS || !targetTex || !AndWellUSelfFeedback::IsEnabled())
+		return VK_NULL_HANDLE;
+	if (pixelDS->wyBindings.empty() || pixelDS->wyTexBindings.empty())
+		return VK_NULL_HANDLE;
+	const uint32 targetW = targetTex->width;
+	const uint32 targetH = targetTex->height;
+	const VkFormat targetFormat = targetTex->GetFormat();
+	if (targetW == 0 || targetH == 0 || targetFormat == VK_FORMAT_UNDEFINED)
+		return VK_NULL_HANDLE;
+
+	// find snapshot image for (format, width, height)
+	const uint64 snapKey = ((uint64)targetFormat << 48) ^ ((uint64)targetW << 24) ^ (uint64)targetH;
+	SnapshotImage* snap = nullptr;
+	auto snapIt = s_snapshots.find(snapKey);
+	if (snapIt != s_snapshots.end())
+	{
+		snap = snapIt->second;
+	}
+	else
+	{
+		snap = new SnapshotImage();
+		VkImageCreateInfo imageInfo{};
+		imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+		imageInfo.imageType = VK_IMAGE_TYPE_2D;
+		imageInfo.format = targetFormat;
+		imageInfo.extent = { targetW, targetH, 1 };
+		imageInfo.mipLevels = 1;
+		imageInfo.arrayLayers = 1;
+		imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+		imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+		imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+		imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		if (vkCreateImage(m_logicalDevice, &imageInfo, nullptr, &snap->image) != VK_SUCCESS)
+		{
+			cemuLog_log(LogType::Force, "AndWellU: self-feedback snapshot image creation failed ({}x{} fmt={})", targetW, targetH, (int)targetFormat);
+			delete snap;
+			return VK_NULL_HANDLE;
+		}
+		VkMemoryRequirements memRequirements{};
+		vkGetImageMemoryRequirements(m_logicalDevice, snap->image, &memRequirements);
+		uint32 memIndex = 0;
+		if (!memoryManager->FindMemoryType(memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memIndex))
+		{
+			vkDestroyImage(m_logicalDevice, snap->image, nullptr);
+			delete snap;
+			return VK_NULL_HANDLE;
+		}
+		VkMemoryAllocateInfo allocInfo{};
+		allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		allocInfo.allocationSize = memRequirements.size;
+		allocInfo.memoryTypeIndex = memIndex;
+		if (vkAllocateMemory(m_logicalDevice, &allocInfo, nullptr, &snap->memory) != VK_SUCCESS)
+		{
+			vkDestroyImage(m_logicalDevice, snap->image, nullptr);
+			delete snap;
+			return VK_NULL_HANDLE;
+		}
+		vkBindImageMemory(m_logicalDevice, snap->image, snap->memory, 0);
+		VkImageViewCreateInfo viewInfo{};
+		viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+		viewInfo.image = snap->image;
+		viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		viewInfo.format = targetFormat;
+		viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		viewInfo.subresourceRange.baseMipLevel = 0;
+		viewInfo.subresourceRange.levelCount = 1;
+		viewInfo.subresourceRange.baseArrayLayer = 0;
+		viewInfo.subresourceRange.layerCount = 1;
+		if (vkCreateImageView(m_logicalDevice, &viewInfo, nullptr, &snap->view) != VK_SUCCESS)
+		{
+			vkFreeMemory(m_logicalDevice, snap->memory, nullptr);
+			vkDestroyImage(m_logicalDevice, snap->image, nullptr);
+			delete snap;
+			return VK_NULL_HANDLE;
+		}
+		snap->width = targetW;
+		snap->height = targetH;
+		snap->format = targetFormat;
+		snap->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+		s_snapshots[snapKey] = snap;
+	}
+
+	// build (or rebuild) the shadow descriptor set that binds the snapshot for the self-sampled units
+	if (pixelDS->wyShadowDS == VK_NULL_HANDLE || pixelDS->wyShadowTarget != targetTex)
+	{
+		if (pixelDS->wyShadowDS != VK_NULL_HANDLE)
+		{
+			wyReleaseDescriptorSetLater(pixelDS->wyShadowDS);
+			pixelDS->wyShadowDS = VK_NULL_HANDLE;
+		}
+		VkDescriptorSetLayout dsl = pixelDS->pipeline_info->m_vkrObjPipeline->m_pixelDSL;
+		VkDescriptorSetAllocateInfo allocInfo{};
+		allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+		allocInfo.descriptorPool = m_descriptorPool;
+		allocInfo.descriptorSetCount = 1;
+		allocInfo.pSetLayouts = &dsl;
+		VkDescriptorSet shadow = VK_NULL_HANDLE;
+		if (vkAllocateDescriptorSets(m_logicalDevice, &allocInfo, &shadow) != VK_SUCCESS)
+			return VK_NULL_HANDLE;
+		VkDescriptorSet orig = pixelDS->m_vkObjDescriptorSet->descriptorSet;
+		std::vector<VkCopyDescriptorSet> copies;
+		for (uint32 b : pixelDS->wyBindings)
+		{
+			VkCopyDescriptorSet c{};
+			c.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+			c.srcSet = orig;
+			c.srcBinding = b;
+			c.srcArrayElement = 0;
+			c.dstSet = shadow;
+			c.dstBinding = b;
+			c.dstArrayElement = 0;
+			c.descriptorCount = 1;
+			copies.push_back(c);
+		}
+		vkUpdateDescriptorSets(m_logicalDevice, 0, nullptr, (uint32)copies.size(), copies.data());
+		// override the sampled bindings that point at the self-sampled target
+		std::vector<VkDescriptorImageInfo> overriddenInfos;
+		std::vector<uint32> overriddenBindings;
+		for (auto& tb : pixelDS->wyTexBindings)
+		{
+			if (tb.baseTexture != targetTex)
+				continue;
+			VkDescriptorImageInfo ii = tb.imageInfo;
+			ii.imageView = snap->view;
+			ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			overriddenInfos.push_back(ii);
+			overriddenBindings.push_back(tb.binding);
+		}
+		if (!overriddenBindings.empty())
+		{
+			std::vector<VkWriteDescriptorSet> writes(overriddenBindings.size());
+			for (size_t i = 0; i < overriddenBindings.size(); i++)
+			{
+				writes[i] = {};
+				writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+				writes[i].dstSet = shadow;
+				writes[i].dstBinding = overriddenBindings[i];
+				writes[i].dstArrayElement = 0;
+				writes[i].descriptorCount = 1;
+				writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+				writes[i].pImageInfo = &overriddenInfos[i];
+			}
+			vkUpdateDescriptorSets(m_logicalDevice, (uint32)writes.size(), writes.data(), 0, nullptr);
+		}
+		pixelDS->wyShadowDS = shadow;
+		pixelDS->wyShadowTarget = targetTex;
+	}
+
+	// GPU copy of the current attachment content into the snapshot image (must be outside a renderpass)
+	draw_endRenderPass();
+	VKRObjectTexture* srcImageObj = targetTex->GetImageObj();
+	srcImageObj->flagForCurrentCommandBuffer();
+	VkCommandBuffer cmdBuf = m_state.currentCommandBuffer;
+	VkImageSubresourceLayers layer{};
+	layer.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	layer.mipLevel = 0;
+	layer.baseArrayLayer = 0;
+	layer.layerCount = 1;
+	VkImageSubresourceRange snapRange{};
+	snapRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	snapRange.baseMipLevel = 0;
+	snapRange.levelCount = 1;
+	snapRange.baseArrayLayer = 0;
+	snapRange.layerCount = 1;
+	barrier_image<SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER | SYNC_OP::IMAGE_READ, SYNC_OP::ANY_TRANSFER>(targetTex, layer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	barrier_image<SYNC_OP::ANY_TRANSFER | SYNC_OP::IMAGE_READ, SYNC_OP::ANY_TRANSFER>(snap->image, snapRange, snap->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	VkImageCopy region{};
+	region.srcSubresource = layer;
+	region.dstSubresource = layer;
+	region.extent = { targetW, targetH, 1 };
+	vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::TRANSFER_READ>(snap->image, snapRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+	snap->layout = VK_IMAGE_LAYOUT_GENERAL;
+	barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(targetTex, layer, targetTex->GetDefaultLayout());
+	// make the snapshot copy visible to all later shader reads in this command buffer
+	{
+		VkMemoryBarrier mb{};
+		mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+		mb.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+		vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+	}
+	return pixelDS->wyShadowDS;
 }
 
 void VulkanRenderer::SurfaceSync(Latte::E_COHER_CNTL coher, MPTR address, uint32 size)
@@ -1539,20 +1773,16 @@ void VulkanRenderer::draw_setRenderPass()
 					clearAttachment.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
 				clearAttachment.clearValue.depthStencil.depth = pendingDepthValue;
 				clearAttachment.clearValue.depthStencil.stencil = pendingStencilValue;
-				if (l_inPassClearMode == 2)
+				// rectCount=0 with pRects=nullptr violates VUID-vkCmdClearAttachments-rectCount-arraylength
+				// (invalid usage; Adreno silently ignores it). Always pass an explicit full-target rect.
+				// debug.andwellu.inpassclear still selects whether the in-pass re-issue runs at all.
 				{
-					// rectCount=0 with pRects=nullptr violates VUID-vkCmdClearAttachments-rectCount-arraylength
-					// and is driver-dependent. The strict mode states the region explicitly.
 					VkClearRect l_rect{};
 					l_rect.baseArrayLayer = 0;
 					l_rect.layerCount = 1;
 					l_rect.rect.offset = { 0, 0 };
 					l_rect.rect.extent = fboVk->GetExtend();
 					vkCmdClearAttachments(m_state.currentCommandBuffer, 1, &clearAttachment, 1, &l_rect);
-				}
-				else
-				{
-					vkCmdClearAttachments(m_state.currentCommandBuffer, 1, &clearAttachment, 0, nullptr);
 				}
 				performanceMonitor.wyClearDepthCnt++; performanceMonitor.wyClrDRe++; // OE349o56 / OE349fix3
 				static std::atomic<uint32> s_inPassDepthClearCount{0};
@@ -2106,6 +2336,35 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	m_state.activeGeometryDS = geometryDS;
 	m_state.descriptorSetsChanged = true;
 
+	// AndWellU: pixel shader samples the color attachment it writes to, on a driver without
+	// VK_EXT_attachment_feedback_loop_layout -> render against a GPU snapshot of the attachment
+	VkDescriptorSet pixelSetOverride = VK_NULL_HANDLE;
+	if (pixelDS && m_state.activeFBO && !UseAttachmentFeedbackLoop())
+	{
+		auto selfDep = m_state.activeFBO->CheckForSelfDependency(nullptr, nullptr, pixelDS);
+		if ((selfDep.aspectMaskFlags & VK_IMAGE_ASPECT_COLOR_BIT) != 0)
+		{
+			LatteTextureVk* selfTex = nullptr;
+			for (auto& tb : pixelDS->wyTexBindings)
+			{
+				if (!tb.baseTexture)
+					continue;
+				for (auto& cb : m_state.activeFBO->colorBuffer)
+				{
+					if (cb.texture && static_cast<LatteTextureVk*>(cb.texture->baseTexture) == tb.baseTexture)
+					{
+						selfTex = tb.baseTexture;
+						break;
+					}
+				}
+				if (selfTex)
+					break;
+			}
+			if (selfTex)
+				pixelSetOverride = wy_getSelfFeedbackSnapshotDS(pixelDS, selfTex);
+		}
+	}
+
 	// OE349o67c: resolve dynamic offsets BEFORE draw_setRenderPass(). With the ring active a
 	// failing uniform resolve runs wyRingFillUniform() which ends the currently open render
 	// pass; doing that after setRenderPass would end the pass opened FOR THIS DRAW and leave
@@ -2153,9 +2412,10 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	// update descriptor sets (offsets prepared above, before draw_setRenderPass)
 	if (vertexDS && pixelDS)
 	{
+		VkDescriptorSet pixelSet = pixelSetOverride != VK_NULL_HANDLE ? pixelSetOverride : pixelDS->m_vkObjDescriptorSet->descriptorSet;
 		VkDescriptorSet dsArray[2];
 		dsArray[0] = vertexDS->m_vkObjDescriptorSet->descriptorSet;
-		dsArray[1] = pixelDS->m_vkObjDescriptorSet->descriptorSet;
+		dsArray[1] = pixelSet;
 
 		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 0, 2, dsArray, numDynOffsetsVS + numDynOffsetsPS, dynamicOffsets);
 	}
@@ -2165,7 +2425,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	}
 	else if (pixelDS)
 	{
-		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 1, 1, &pixelDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsetsPS, dynamicOffsets);
+		VkDescriptorSet pixelSet = pixelSetOverride != VK_NULL_HANDLE ? pixelSetOverride : pixelDS->m_vkObjDescriptorSet->descriptorSet;
+		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 1, 1, &pixelSet, numDynOffsetsPS, dynamicOffsets);
 	}
 	if (geometryDS)
 	{
@@ -2173,11 +2434,11 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	}
 	// draw
 	buffer_wyRebindIfOrphaned(); // AndWellU: repair vertex/index binds orphaned by a mid-draw submit
-
 	if (hostIndexType != INDEX_TYPE::NONE)
 		vkCmdDrawIndexed(m_state.currentCommandBuffer, hostIndexCount, instanceCount, 0, baseVertex, baseInstance);
 	else
 		vkCmdDraw(m_state.currentCommandBuffer, count, instanceCount, baseVertex, baseInstance);
+
 	LatteStreamout_FinishDrawcall(m_useHostMemoryForCache);
 	performanceMonitor.dcSubStageNs[4] += PPCTimer_getRawTsc() - wyT4; // OE345 descriptor+encode+draw
 }

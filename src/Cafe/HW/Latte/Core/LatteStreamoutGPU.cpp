@@ -155,7 +155,10 @@ void LatteStreamout_FinishDrawcall(bool useDirectMemoryMode)
 			if (activeStreamoutOperation.streamoutBufferWrite[i].rangeSize > 0)
 			{
 				if(useDirectMemoryMode)
+				{
+					LatteBufferCache_WyInvalidateGpuSnapshotWrites(activeStreamoutOperation.streamoutBufferWrite[i].rangeAddr, activeStreamoutOperation.streamoutBufferWrite[i].rangeSize);
 					g_renderer->bufferCache_copyStreamoutToMainBuffer(activeStreamoutOperation.streamoutBufferWrite[i].ringBufferOffset, activeStreamoutOperation.streamoutBufferWrite[i].rangeAddr, activeStreamoutOperation.streamoutBufferWrite[i].rangeSize);
+				}
 				else
 					LatteBufferCache_copyStreamoutDataToCache(activeStreamoutOperation.streamoutBufferWrite[i].rangeAddr, activeStreamoutOperation.streamoutBufferWrite[i].rangeSize, activeStreamoutOperation.streamoutBufferWrite[i].ringBufferOffset);
 			}
