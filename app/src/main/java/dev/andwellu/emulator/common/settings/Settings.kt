@@ -17,8 +17,16 @@ data class EmulationSettings(
 )
 
 @Serializable
+enum class GameListStyle {
+    LARGE,
+    SMALL,
+    LIST,
+}
+
+@Serializable
 data class GuiSettings(
     val language: String = AUTO_LANGUAGE,
+    val gameListStyle: GameListStyle = GameListStyle.LARGE,
 )
 
 @Serializable

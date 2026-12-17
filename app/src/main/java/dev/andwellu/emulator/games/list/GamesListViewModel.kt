@@ -1,11 +1,15 @@
 package dev.andwellu.emulator.games.list
 
 import android.content.Context
+import androidx.datastore.core.DataStore
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.andwellu.emulator.common.android.storage.DefaultGamesDirectory
 import dev.andwellu.emulator.common.android.storage.PublicGameImportResult
 import dev.andwellu.emulator.common.android.storage.PublicGameLibrary
+import dev.andwellu.emulator.common.settings.AppSettings
+import dev.andwellu.emulator.common.settings.AppSettingsStore
+import dev.andwellu.emulator.common.settings.GameListStyle
 import dev.andwellu.emulator.nativeinterface.NativeGameTitles
 import dev.andwellu.emulator.nativeinterface.NativeGameTitles.Game
 import dev.andwellu.emulator.nativeinterface.NativeGraphicPacks
@@ -18,10 +22,28 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class GamesListViewModel : ViewModel() {
+    private val dataStore: DataStore<AppSettings> = AppSettingsStore.dataStore
     private var gamePaths = NativeSettings.getGamesPaths().toSet()
+
+    val gameListStyle: StateFlow<GameListStyle> = dataStore.data
+        .map { it.guiSettings.gameListStyle }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            GameListStyle.LARGE,
+        )
+
+    fun setGameListStyle(style: GameListStyle) {
+        viewModelScope.launch {
+            dataStore.updateData {
+                it.copy(guiSettings = it.guiSettings.copy(gameListStyle = style))
+            }
+        }
+    }
 
     private val _filterText = MutableStateFlow("")
     val filterText = _filterText.asStateFlow()

@@ -35,9 +35,13 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items as lazyColumnItems
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -102,6 +106,7 @@ import dev.andwellu.emulator.common.android.storage.GamePackageImporter
 import dev.andwellu.emulator.common.android.storage.PackageImportResult
 import dev.andwellu.emulator.common.android.storage.PackageImportStatus
 import dev.andwellu.emulator.common.android.storage.PackageKind
+import dev.andwellu.emulator.common.settings.GameListStyle
 import dev.andwellu.emulator.common.ui.extensions.showMessage
 import dev.andwellu.emulator.common.ui.localization.regionToString
 import dev.andwellu.emulator.common.ui.localization.tr
@@ -135,6 +140,7 @@ fun GamesListScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val gameSearchQuery by gamesListViewModel.filterText.collectAsStateWithLifecycle()
     val games by gamesListViewModel.games.collectAsStateWithLifecycle()
+    val gameListStyle by gamesListViewModel.gameListStyle.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     var importDialogRequest by remember { mutableStateOf<PackageImportRequest?>(null) }
@@ -422,6 +428,8 @@ fun GamesListScreen(
                                     filter = libraryFilter,
                                     onFilterChange = { libraryFilter = it },
                                     count = visibleGames.size,
+                                    style = gameListStyle,
+                                    onStyleChange = gamesListViewModel::setGameListStyle,
                                     horizontalPadding = 0.dp,
                                 )
                                 if (visibleGames.isEmpty()) {
@@ -435,8 +443,9 @@ fun GamesListScreen(
                                             .fillMaxWidth(),
                                     )
                                 } else {
-                                    GameLibraryGrid(
+                                    GameLibraryView(
                                         games = visibleGames,
+                                        style = gameListStyle,
                                         selectedTitleId = heroGame?.titleId,
                                         actions = actions,
                                         onSelect = { selectedTitleId = it },
@@ -463,6 +472,8 @@ fun GamesListScreen(
                             filter = libraryFilter,
                             onFilterChange = { libraryFilter = it },
                             count = visibleGames.size,
+                            style = gameListStyle,
+                            onStyleChange = gamesListViewModel::setGameListStyle,
                         )
 
                         if (visibleGames.isEmpty()) {
@@ -476,8 +487,9 @@ fun GamesListScreen(
                                     .fillMaxWidth(),
                             )
                         } else {
-                            GameLibraryGrid(
+                            GameLibraryView(
                                 games = visibleGames,
+                                style = gameListStyle,
                                 selectedTitleId = heroGame?.titleId,
                                 actions = actions,
                                 onSelect = { selectedTitleId = it },
@@ -508,29 +520,67 @@ fun GamesListScreen(
 }
 
 @Composable
-private fun GameLibraryGrid(
+private fun GameLibraryView(
     games: List<Game>,
+    style: GameListStyle,
     selectedTitleId: Long?,
     actions: GameActions,
     onSelect: (Long) -> Unit,
     contentPadding: PaddingValues,
     modifier: Modifier = Modifier,
 ) {
-    LazyVerticalGrid(
-        modifier = modifier,
-        columns = GridCells.Adaptive(144.dp),
-        contentPadding = contentPadding,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        items(items = games, key = { it.titleId }) { game ->
-            GameCard(
-                modifier = Modifier.animateItem(),
-                game = game,
-                selected = game.titleId == selectedTitleId,
-                actions = actions,
-                onSelect = { onSelect(game.titleId) },
-            )
+    when (style) {
+        GameListStyle.LARGE -> LazyVerticalGrid(
+            modifier = modifier,
+            columns = GridCells.Adaptive(144.dp),
+            contentPadding = contentPadding,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            items(items = games, key = { it.titleId }) { game ->
+                GameCard(
+                    modifier = Modifier.animateItem(),
+                    game = game,
+                    selected = game.titleId == selectedTitleId,
+                    actions = actions,
+                    onSelect = { onSelect(game.titleId) },
+                )
+            }
+        }
+
+        GameListStyle.SMALL -> LazyVerticalGrid(
+            modifier = modifier,
+            columns = GridCells.Adaptive(92.dp),
+            contentPadding = contentPadding,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            items(items = games, key = { it.titleId }) { game ->
+                GameCard(
+                    modifier = Modifier.animateItem(),
+                    game = game,
+                    selected = game.titleId == selectedTitleId,
+                    actions = actions,
+                    onSelect = { onSelect(game.titleId) },
+                    compact = true,
+                )
+            }
+        }
+
+        GameListStyle.LIST -> LazyColumn(
+            modifier = modifier,
+            contentPadding = contentPadding,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            lazyColumnItems(items = games, key = { it.titleId }) { game ->
+                GameListRow(
+                    modifier = Modifier.animateItem(),
+                    game = game,
+                    selected = game.titleId == selectedTitleId,
+                    actions = actions,
+                    onSelect = { onSelect(game.titleId) },
+                )
+            }
         }
     }
 }
@@ -1112,6 +1162,8 @@ private fun LibraryFilterRow(
     filter: LibraryFilter,
     onFilterChange: (LibraryFilter) -> Unit,
     count: Int,
+    style: GameListStyle,
+    onStyleChange: (GameListStyle) -> Unit,
     modifier: Modifier = Modifier,
     horizontalPadding: Dp = 20.dp,
 ) {
@@ -1122,7 +1174,9 @@ private fun LibraryFilterRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             FilterPill(tr("All"), filter == LibraryFilter.ALL) {
@@ -1135,12 +1189,70 @@ private fun LibraryFilterRow(
                 onFilterChange(LibraryFilter.RECENT)
             }
         }
+        Spacer(Modifier.width(8.dp))
         Text(
             text = tr("Games: {0}", count),
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
         )
+        Spacer(Modifier.width(8.dp))
+        GameListStyleToggle(
+            style = style,
+            onStyleChange = onStyleChange,
+        )
+    }
+}
+
+private val GameListStyle.iconRes: Int
+    get() = when (this) {
+        GameListStyle.LARGE -> R.drawable.ic_grid_large
+        GameListStyle.SMALL -> R.drawable.ic_grid_small
+        GameListStyle.LIST -> R.drawable.ic_lists
+    }
+
+private fun GameListStyle.label(): String = when (this) {
+    GameListStyle.LARGE -> tr("Large icons")
+    GameListStyle.SMALL -> tr("Small icons")
+    GameListStyle.LIST -> tr("List")
+}
+
+@Composable
+private fun GameListStyleToggle(
+    style: GameListStyle,
+    onStyleChange: (GameListStyle) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .padding(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        GameListStyle.entries.forEach { entry ->
+            val selected = entry == style
+            Box(
+                modifier = Modifier
+                    .size(width = 30.dp, height = 28.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(
+                        if (selected) MaterialTheme.colorScheme.primary
+                        else Color.Transparent
+                    )
+                    .clickable { onStyleChange(entry) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(entry.iconRes),
+                    contentDescription = entry.label(),
+                    modifier = Modifier.size(16.dp),
+                    tint = if (selected) MaterialTheme.colorScheme.onPrimary
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
@@ -1178,13 +1290,14 @@ private fun GameCard(
     actions: GameActions,
     onSelect: () -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
 ) {
     var contextMenuExpanded by rememberSaveable { mutableStateOf(false) }
-    val shape = RoundedCornerShape(20.dp)
+    val shape = RoundedCornerShape(if (compact) 14.dp else 20.dp)
 
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(if (compact) 16.dp else 22.dp))
             .combinedClickable(
                 onClick = {
                     onSelect()
@@ -1192,7 +1305,7 @@ private fun GameCard(
                 },
                 onLongClick = { contextMenuExpanded = true },
             )
-            .padding(bottom = 6.dp),
+            .padding(bottom = if (compact) 4.dp else 6.dp),
     ) {
         Box(
             modifier = Modifier
@@ -1203,13 +1316,13 @@ private fun GameCard(
             GameCoverArt(
                 game = game,
                 modifier = Modifier.fillMaxSize(),
-                cornerRadius = 20.dp,
+                cornerRadius = if (compact) 14.dp else 20.dp,
             )
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(72.dp)
+                    .height(if (compact) 36.dp else 72.dp)
                     .background(
                         Brush.verticalGradient(
                             listOf(Color.Transparent, Color.Black.copy(alpha = 0.64f))
@@ -1220,7 +1333,7 @@ private fun GameCard(
                 modifier = Modifier
                     .matchParentSize()
                     .border(
-                        width = if (selected) 2.5.dp else 1.dp,
+                        width = if (selected) (if (compact) 2.dp else 2.5.dp) else 1.dp,
                         color = if (selected) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.outline.copy(alpha = 0.22f),
                         shape = shape,
@@ -1230,8 +1343,8 @@ private fun GameCard(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(8.dp)
-                        .size(28.dp)
+                        .padding(if (compact) 5.dp else 8.dp)
+                        .size(if (compact) 20.dp else 28.dp)
                         .clip(CircleShape)
                         .background(Color.Black.copy(alpha = 0.56f)),
                     contentAlignment = Alignment.Center,
@@ -1239,7 +1352,7 @@ private fun GameCard(
                     Icon(
                         painter = painterResource(R.drawable.ic_favorite),
                         contentDescription = null,
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(if (compact) 11.dp else 15.dp),
                         tint = Color(0xFFFFD166),
                     )
                 }
@@ -1247,8 +1360,8 @@ private fun GameCard(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(6.dp)
-                    .size(36.dp)
+                    .padding(if (compact) 4.dp else 6.dp)
+                    .size(if (compact) 26.dp else 36.dp)
                     .clip(CircleShape)
                     .background(Color.Black.copy(alpha = 0.48f))
                     .clickable { contextMenuExpanded = true },
@@ -1257,30 +1370,32 @@ private fun GameCard(
                 Icon(
                     painter = painterResource(R.drawable.ic_more_vert),
                     contentDescription = tr("More options"),
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.size(if (compact) 13.dp else 18.dp),
                     tint = Color.White,
                 )
             }
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(9.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (game.version.toInt() > 0) {
-                    CoverBadge("v${game.version}")
-                }
-                if (game.dlc.toInt() > 0) {
-                    CoverBadge("DLC ${game.dlc}")
+            if (!compact) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(9.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (game.version.toInt() > 0) {
+                        CoverBadge("v${game.version}")
+                    }
+                    if (game.dlc.toInt() > 0) {
+                        CoverBadge("DLC ${game.dlc}")
+                    }
                 }
             }
             if (selected) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(8.dp)
-                        .size(24.dp)
+                        .padding(if (compact) 5.dp else 8.dp)
+                        .size(if (compact) 18.dp else 24.dp)
                         .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.primary),
                     contentAlignment = Alignment.Center,
@@ -1288,7 +1403,7 @@ private fun GameCard(
                     Icon(
                         painter = painterResource(R.drawable.ic_check),
                         contentDescription = null,
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(if (compact) 11.dp else 15.dp),
                         tint = MaterialTheme.colorScheme.onPrimary,
                     )
                 }
@@ -1300,26 +1415,130 @@ private fun GameCard(
                 actions = actions,
             )
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(if (compact) 5.dp else 8.dp))
         Text(
             text = gameDisplayName(game),
             modifier = Modifier.padding(horizontal = 2.dp),
-            fontSize = 14.sp,
-            lineHeight = 18.sp,
+            fontSize = if (compact) 12.sp else 14.sp,
+            lineHeight = if (compact) 15.sp else 18.sp,
             fontWeight = FontWeight.SemiBold,
             color = if (selected) MaterialTheme.colorScheme.primary
             else MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = regionToString(game.region),
-            modifier = Modifier.padding(horizontal = 2.dp),
-            fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+        if (!compact) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = regionToString(game.region),
+                modifier = Modifier.padding(horizontal = 2.dp),
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun GameListRow(
+    game: Game,
+    selected: Boolean,
+    actions: GameActions,
+    onSelect: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var contextMenuExpanded by rememberSaveable { mutableStateOf(false) }
+    val shape = RoundedCornerShape(16.dp)
+    val meta = buildList {
+        add(regionToString(game.region))
+        if (game.version.toInt() > 0) add("v${game.version}")
+        if (game.dlc.toInt() > 0) add("DLC ${game.dlc}")
+    }.joinToString(" · ")
+
+    Box(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(
+                    if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                    else MaterialTheme.colorScheme.surfaceContainerHigh
+                )
+                .border(
+                    width = if (selected) 1.5.dp else 1.dp,
+                    color = if (selected) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.18f),
+                    shape = shape,
+                )
+                .combinedClickable(
+                    onClick = {
+                        onSelect()
+                        actions.startGame(game)
+                    },
+                    onLongClick = { contextMenuExpanded = true },
+                )
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            GameCoverArt(
+                game = game,
+                modifier = Modifier.size(58.dp),
+                cornerRadius = 12.dp,
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = gameDisplayName(game),
+                    fontSize = 15.sp,
+                    lineHeight = 19.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (selected) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = meta,
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (game.isFavorite) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_favorite),
+                    contentDescription = null,
+                    modifier = Modifier
+                        .padding(start = 6.dp)
+                        .size(16.dp),
+                    tint = Color(0xFFF0B429),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .padding(start = 4.dp)
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .clickable { contextMenuExpanded = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_more_vert),
+                    contentDescription = tr("More options"),
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        GameContextMenu(
+            expanded = contextMenuExpanded,
+            onDismissRequest = { contextMenuExpanded = false },
+            game = game,
+            actions = actions,
         )
     }
 }

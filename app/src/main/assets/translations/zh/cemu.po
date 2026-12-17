@@ -1244,6 +1244,15 @@ msgstr "收藏"
 msgid "Recent"
 msgstr "最近游玩"
 
+msgid "Large icons"
+msgstr "大图标"
+
+msgid "Small icons"
+msgstr "小图标"
+
+msgid "List"
+msgstr "列表"
+
 msgid "Play"
 msgstr "开始游戏"
 
