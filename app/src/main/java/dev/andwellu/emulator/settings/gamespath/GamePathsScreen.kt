@@ -24,9 +24,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import dev.andwellu.emulator.R
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.viewmodel.compose.viewModel
-import dev.andwellu.emulator.R
 import dev.andwellu.emulator.common.ui.components.ScreenContentLazy
 import dev.andwellu.emulator.common.ui.localization.tr
 import kotlinx.coroutines.launch
@@ -94,6 +94,12 @@ fun GamePathsListItem(
             modifier = Modifier
                 .fillMaxWidth(),
         ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_folder),
+                contentDescription = null,
+                tint = androidx.compose.material3.MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(start = 12.dp),
+            )
             Text(
                 modifier = Modifier
                     .weight(1.0f)

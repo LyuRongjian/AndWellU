@@ -4,15 +4,19 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
@@ -26,10 +30,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import dev.andwellu.emulator.R
 import dev.andwellu.emulator.common.ui.localization.tr
 
 @Composable
@@ -40,6 +46,7 @@ fun SingleSelection(
     modifier: Modifier = Modifier,
     isChoiceEnabled: (String) -> Boolean = { true },
     enabled: Boolean = true,
+    iconRes: Int? = null,
     onChoiceChanged: (String) -> Unit,
 ) {
     SingleSelection(
@@ -50,6 +57,7 @@ fun SingleSelection(
         choiceToString = { it },
         enabled = enabled,
         isChoiceEnabled = isChoiceEnabled,
+        iconRes = iconRes,
         onChoiceChanged = onChoiceChanged,
     )
 }
@@ -64,6 +72,7 @@ fun <T> SingleSelection(
     choiceToString: (T) -> String,
     isChoiceEnabled: (T) -> Boolean = { true },
     enabled: Boolean = true,
+    iconRes: Int? = null,
     onChoiceChanged: (T) -> Unit,
 ) {
     var choice by rememberSaveable { mutableStateOf(initialChoice()) }
@@ -74,6 +83,7 @@ fun <T> SingleSelection(
         modifier = modifier,
         isChoiceEnabled = isChoiceEnabled,
         enabled = enabled,
+        iconRes = iconRes,
         choiceToString = choiceToString,
         onChoiceChanged = { newChoice ->
             choice = newChoice
@@ -91,6 +101,7 @@ fun <T> SingleSelection(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     isChoiceEnabled: (T) -> Boolean = { true },
+    iconRes: Int? = null,
     onChoiceChanged: (T) -> Unit,
 ) {
     var showSelectDialog by rememberSaveable { mutableStateOf(false) }
@@ -112,15 +123,32 @@ fun <T> SingleSelection(
                 .padding(8.dp),
             verticalArrangement = Arrangement.Center,
         ) {
-            Text(
-                text = label,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(vertical = 8.dp),
-                fontWeight = FontWeight.Medium,
-                fontSize = 20.sp,
-            )
+            ) {
+                if (iconRes != null) {
+                    Icon(
+                        painter = painterResource(iconRes),
+                        contentDescription = null,
+                        tint = if (enabled) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+                Text(
+                    text = label,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 20.sp,
+                )
+            }
             Text(
                 text = choiceToString(choice),
-                modifier = Modifier.padding(vertical = 8.dp),
+                modifier = Modifier.padding(
+                    start = if (iconRes != null) 30.dp else 0.dp,
+                    top = 8.dp,
+                    bottom = 8.dp,
+                ),
                 fontSize = 16.sp,
             )
         }
@@ -197,6 +225,12 @@ private fun <T> SelectDialog(
                     .padding(8.dp)
                     .align(Alignment.End),
             ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_close),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
                 Text(tr("Cancel"))
             }
         }

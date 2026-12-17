@@ -107,6 +107,7 @@ import dev.andwellu.emulator.common.android.storage.PackageImportResult
 import dev.andwellu.emulator.common.android.storage.PackageImportStatus
 import dev.andwellu.emulator.common.android.storage.PackageKind
 import dev.andwellu.emulator.common.settings.GameListStyle
+import dev.andwellu.emulator.common.ui.components.MaterialButtonIconText
 import dev.andwellu.emulator.common.ui.extensions.showMessage
 import dev.andwellu.emulator.common.ui.localization.regionToString
 import dev.andwellu.emulator.common.ui.localization.tr
@@ -987,6 +988,12 @@ private fun GameHeroCard(
                                 .weight(1f)
                                 .height(actionHeight),
                         ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_play_arrow),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
                             Text(
                                 text = tr("Play"),
                                 fontSize = actionFontSize,
@@ -1003,6 +1010,12 @@ private fun GameHeroCard(
                                     .fillMaxWidth()
                                     .height(actionHeight),
                             ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_tune),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
                                 Text(
                                     text = tr("Manage"),
                                     fontSize = actionFontSize,
@@ -1071,6 +1084,12 @@ private fun GameHeroCard(
                         contentPadding = PaddingValues(horizontal = 20.dp),
                         modifier = Modifier.height(40.dp),
                     ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_play_arrow),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
                         Text(
                             text = tr("Play"),
                             fontSize = 14.sp,
@@ -1085,6 +1104,12 @@ private fun GameHeroCard(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             modifier = Modifier.height(40.dp),
                         ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_tune),
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
                             Text(
                                 text = tr("Manage"),
                                 fontSize = 14.sp,
@@ -1731,7 +1756,7 @@ private fun MessageState(
                     onClick = onAction,
                     shape = RoundedCornerShape(50),
                 ) {
-                    Text(actionLabel)
+                    MaterialButtonIconText(iconRes, actionLabel)
                 }
             }
         }
@@ -1747,9 +1772,29 @@ private fun ShaderCachesConfirmationDialog(
     AlertDialog(
         title = { Text(tr("Remove shader caches")) },
         text = { Text(tr("Remove the shader caches for {0}?", gameName)) },
-        dismissButton = { TextButton(onClick = onDismissRequest) { Text(tr("No")) } },
+        dismissButton = {
+            TextButton(onClick = onDismissRequest) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_close),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(tr("No"))
+            }
+        },
         onDismissRequest = onDismissRequest,
-        confirmButton = { TextButton(onClick = onConfirm) { Text(tr("Yes")) } },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_check),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(tr("Yes"))
+            }
+        },
     )
 }
 
@@ -1764,6 +1809,7 @@ private fun GameContextMenu(
     fun GameContextMenuItem(
         onClick: () -> Unit,
         text: String,
+        iconRes: Int,
         enabled: Boolean = true,
         trailingIcon: @Composable (() -> Unit)? = null,
     ) {
@@ -1772,6 +1818,12 @@ private fun GameContextMenu(
             onClick = {
                 onDismissRequest()
                 onClick()
+            },
+            leadingIcon = {
+                Icon(
+                    painter = painterResource(iconRes),
+                    contentDescription = null,
+                )
             },
             text = {
                 Text(text = text)
@@ -1786,32 +1838,39 @@ private fun GameContextMenu(
         GameContextMenuItem(
             onClick = { actions.importUpdate(game) },
             text = tr("Import update"),
+            iconRes = R.drawable.ic_upgrade,
         )
         GameContextMenuItem(
             onClick = { actions.importResourcePack(game) },
             text = tr("Import resource pack"),
+            iconRes = R.drawable.ic_package_2,
         )
         GameContextMenuItem(
             onClick = { actions.setFavorite(game, !game.isFavorite) },
             text = tr("Favorite"),
+            iconRes = R.drawable.ic_favorite,
             trailingIcon = { Checkbox(checked = game.isFavorite, onCheckedChange = null) },
         )
         GameContextMenuItem(
             onClick = { actions.editGameProfile(game) },
             text = tr("Edit game profile"),
+            iconRes = R.drawable.ic_tune,
         )
         GameContextMenuItem(
             enabled = gameTitleHasCaches,
             onClick = { actions.removeShaderCaches(game) },
-            text = tr("Remove shader caches")
+            text = tr("Remove shader caches"),
+            iconRes = R.drawable.ic_delete,
         )
         GameContextMenuItem(
             onClick = { actions.aboutTitle(game) },
             text = tr("About title"),
+            iconRes = R.drawable.ic_info,
         )
         GameContextMenuItem(
             onClick = { actions.createShortcut(game) },
             text = tr("Create shortcut"),
+            iconRes = R.drawable.ic_add,
         )
     }
 }
@@ -1830,11 +1889,17 @@ private fun GameListToolBarActionsMenu(
     var expandMenu by remember { mutableStateOf(false) }
 
     @Composable
-    fun DropdownMenuItem(onClick: () -> Unit, text: String) {
+    fun DropdownMenuItem(onClick: () -> Unit, text: String, iconRes: Int) {
         MaterialDropdownMenuItem(
             onClick = {
                 onClick()
                 expandMenu = false
+            },
+            leadingIcon = {
+                Icon(
+                    painter = painterResource(iconRes),
+                    contentDescription = null,
+                )
             },
             text = { Text(text) },
         )
@@ -1851,35 +1916,43 @@ private fun GameListToolBarActionsMenu(
         ) {
             DropdownMenuItem(
                 onClick = importGames,
-                text = tr("Import games and patches")
+                text = tr("Import games and patches"),
+                iconRes = R.drawable.ic_download,
             )
             DropdownMenuItem(
                 onClick = goToSettings,
-                text = tr("Settings")
+                text = tr("Settings"),
+                iconRes = R.drawable.ic_settings,
             )
             DropdownMenuItem(
                 onClick = goToControllerSettings,
-                text = tr("Controller settings")
+                text = tr("Controller settings"),
+                iconRes = R.drawable.ic_controller,
             )
             DropdownMenuItem(
                 onClick = goToGraphicPacks,
-                text = tr("Graphic packs")
+                text = tr("Graphic packs"),
+                iconRes = R.drawable.ic_palette,
             )
             DropdownMenuItem(
                 onClick = goToTitleManager,
-                text = tr("Title manager")
+                text = tr("Title manager"),
+                iconRes = R.drawable.ic_box,
             )
             DropdownMenuItem(
                 onClick = openAndWellUFolder,
-                text = tr("Open AndWellU folder")
+                text = tr("Open AndWellU folder"),
+                iconRes = R.drawable.ic_folder_open,
             )
             DropdownMenuItem(
                 onClick = shareLogFile,
                 text = tr("Share log file"),
+                iconRes = R.drawable.ic_share,
             )
             DropdownMenuItem(
                 onClick = goToAboutAndWellU,
                 text = tr("About AndWellU"),
+                iconRes = R.drawable.ic_info,
             )
         }
     }
@@ -1918,18 +1991,36 @@ private fun ImportPackageDialog(
                     modifier = Modifier.fillMaxWidth(),
                     onClick = onPickFolder,
                 ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_folder_open),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
                     Text(tr("Choose folder"))
                 }
                 TextButton(
                     modifier = Modifier.fillMaxWidth(),
                     onClick = onPickZip,
                 ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_folder_zip),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
                     Text(tr("Choose ZIP archive"))
                 }
             }
         },
         confirmButton = {
             TextButton(onClick = onDismiss) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_close),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(4.dp))
                 Text(tr("Cancel"))
             }
         },

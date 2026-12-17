@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.dropUnlessResumed
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.andwellu.emulator.R
 import dev.andwellu.emulator.common.settings.GamePadPosition
 import dev.andwellu.emulator.common.ui.components.Button
 import dev.andwellu.emulator.common.ui.components.ScreenContent
@@ -31,11 +32,13 @@ fun GeneralSettingsScreen(
     ) {
         Button(
             label = tr("Add game path"),
+            iconRes = R.drawable.ic_create_new_folder,
             description = tr("Add the root directory of your game(s). It will scan all directories in it for games"),
             onClick = dropUnlessResumed { goToGamePathsSettings() },
         )
         SingleSelection(
             label = tr("Language"),
+            iconRes = R.drawable.ic_language,
             choice = guiSettings.language,
             onChoiceChanged = { viewModel.setLanguage(language = it, context) },
             choiceToString = { languageDisplayName(it, viewModel.languageToDisplayNameMap[it] ?: it) },
@@ -43,6 +46,7 @@ fun GeneralSettingsScreen(
         )
         SingleSelection(
             label = tr("Console language"),
+            iconRes = R.drawable.ic_translate,
             initialChoice = NativeSettings::getConsoleLanguage,
             onChoiceChanged = NativeSettings::setConsoleLanguage,
             choiceToString = { consoleLanguageToString(it) },
@@ -64,6 +68,7 @@ fun GeneralSettingsScreen(
 
         SingleSelection(
             label = tr("GamePad position"),
+            iconRes = R.drawable.ic_picture_in_picture_alt,
             choice = emulationSettings.gamePadPosition,
             onChoiceChanged = { viewModel.setGamePadPosition(it) },
             choiceToString = { gamePadPositionToString(it) },

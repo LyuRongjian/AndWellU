@@ -1,6 +1,7 @@
 package dev.andwellu.emulator.settings.input.controller.emulatedcontroller
 
 import androidx.compose.runtime.Composable
+import dev.andwellu.emulator.R
 import dev.andwellu.emulator.common.ui.components.Toggle
 import dev.andwellu.emulator.common.ui.localization.tr
 import dev.andwellu.emulator.nativeinterface.NativeInput
@@ -81,6 +82,7 @@ fun VPADInputs(
     )
     Toggle(
         label = tr("Toggle screen"),
+        iconRes = R.drawable.ic_screen_rotation,
         description = tr("Makes the \"show screen\" button toggle between the TV and gamepad screens"),
         initialCheckedState = { NativeInput.getVPADScreenToggle(controllerIndex) },
         onCheckedChanged = { NativeInput.setVPADScreenToggle(controllerIndex, it) }

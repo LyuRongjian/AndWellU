@@ -2,8 +2,13 @@
 
 package dev.andwellu.emulator.common.ui.components
 
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -31,6 +36,7 @@ import java.util.Date
 fun DateField(
     label: String,
     dateMillis: Long,
+    iconRes: Int? = null,
     onDateChange: (Long) -> Unit
 ) {
     var showDatePicker by remember { mutableStateOf(false) }
@@ -40,6 +46,14 @@ fun DateField(
         onValueChange = {},
         readOnly = true,
         label = { Text(label) },
+        leadingIcon = iconRes?.let {
+            {
+                Icon(
+                    painter = painterResource(it),
+                    contentDescription = null
+                )
+            }
+        },
         trailingIcon = {
             IconButton(onClick = { showDatePicker = !showDatePicker }) {
                 Icon(painterResource(R.drawable.ic_date_range), tr("Pick a date"))
@@ -74,10 +88,26 @@ private fun DatePickerModal(
                 onDateChanged(datePickerState.selectedDateMillis ?: 0)
                 onDismiss()
             }) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_check),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
                 Text(tr("OK"))
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Cancel")) } }
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_close),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(tr("Cancel"))
+            }
+        }
     ) {
         DatePicker(state = datePickerState)
     }

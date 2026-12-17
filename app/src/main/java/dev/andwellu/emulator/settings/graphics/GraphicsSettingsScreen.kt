@@ -1,5 +1,6 @@
 package dev.andwellu.emulator.settings.graphics
 
+import dev.andwellu.emulator.R
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import dev.andwellu.emulator.common.ui.components.Button
@@ -28,17 +29,20 @@ fun GraphicsSettingsScreen(navigateBack: () -> Unit, goToCustomDriversSettings: 
         if (supportsLoadingCustomDrivers) {
             Button(
                 label = tr("Custom drivers"),
+                iconRes = R.drawable.ic_memory,
                 onClick = goToCustomDriversSettings
             )
         }
         Toggle(
             label = tr("Async shader compile"),
+            iconRes = R.drawable.ic_bolt,
             description = tr("Enables async shader and pipeline compilation. Reduces stutter at the cost of objects not rendering for a short time.\nVulkan only"),
             initialCheckedState = NativeSettings::getAsyncShaderCompile,
             onCheckedChanged = NativeSettings::setAsyncShaderCompile,
         )
         SingleSelection(
             label = tr("VSync"),
+            iconRes = R.drawable.ic_sync,
             initialChoice = NativeSettings::getVsyncMode,
             onChoiceChanged = NativeSettings::setVsyncMode,
             choiceToString = { vsyncModeToString(it) },
@@ -50,12 +54,14 @@ fun GraphicsSettingsScreen(navigateBack: () -> Unit, goToCustomDriversSettings: 
         )
         Toggle(
             label = tr("Accurate barriers"),
+            iconRes = R.drawable.ic_shield,
             description = tr("Disabling the accurate barriers option will lead to flickering graphics but may improve performance. It is highly recommended to leave it turned on"),
             initialCheckedState = NativeSettings::getAccurateBarriers,
             onCheckedChanged = NativeSettings::setAccurateBarriers,
         )
         SingleSelection(
             label = tr("Fullscreen scaling"),
+            iconRes = R.drawable.ic_fullscreen,
             initialChoice = NativeSettings::getFullscreenScaling,
             onChoiceChanged = NativeSettings::setFullscreenScaling,
             choiceToString = { fullscreenScalingModeToString(it) },
@@ -66,6 +72,7 @@ fun GraphicsSettingsScreen(navigateBack: () -> Unit, goToCustomDriversSettings: 
         )
         SingleSelection(
             label = tr("Upscale filter"),
+            iconRes = R.drawable.ic_zoom_in,
             initialChoice = NativeSettings::getUpscalingFilter,
             onChoiceChanged = NativeSettings::setUpscalingFilter,
             choiceToString = { scalingFilterToString(it) },
@@ -73,6 +80,7 @@ fun GraphicsSettingsScreen(navigateBack: () -> Unit, goToCustomDriversSettings: 
         )
         SingleSelection(
             label = tr("Downscale filter"),
+            iconRes = R.drawable.ic_zoom_out,
             initialChoice = NativeSettings::getDownscalingFilter,
             onChoiceChanged = NativeSettings::setDownscalingFilter,
             choiceToString = { scalingFilterToString(it) },

@@ -17,8 +17,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.andwellu.emulator.common.ui.components.MaterialButtonIconText
 import dev.andwellu.emulator.common.ui.components.NumericUShortField
 import dev.andwellu.emulator.common.ui.components.SearchableDropdown
+import dev.andwellu.emulator.R
 import dev.andwellu.emulator.common.ui.localization.tr
 import dev.andwellu.emulator.nativeinterface.NativeEmulatedUSBDevices
 
@@ -38,8 +40,8 @@ fun SkylandersPortalTab(
 
     EmulatedUSBDeviceTabContent {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { showCreateDialog = true }) { Text(tr("Create")) }
-            Button(onClick = { showInstalledFigures = true }) { Text(tr("Manage list")) }
+            Button(onClick = { showCreateDialog = true }) { MaterialButtonIconText(R.drawable.ic_add, tr("Create")) }
+            Button(onClick = { showInstalledFigures = true }) { MaterialButtonIconText(R.drawable.ic_lists, tr("Manage list")) }
         }
 
         for (i in 0..<NativeEmulatedUSBDevices.MAX_SKYLANDERS) {
@@ -58,8 +60,8 @@ fun SkylandersPortalTab(
                     Text(text = slot ?: tr("None"), fontSize = 16.sp)
                 }
                 Spacer(modifier = Modifier.weight(1f))
-                Button(onClick = { selectForSlot = i }) { Text(tr("Select")) }
-                Button(enabled = slot != null, onClick = { onClear(i) }) { Text(tr("Clear")) }
+                Button(onClick = { selectForSlot = i }) { MaterialButtonIconText(R.drawable.ic_check, tr("Select")) }
+                Button(enabled = slot != null, onClick = { onClear(i) }) { MaterialButtonIconText(R.drawable.ic_delete, tr("Clear")) }
             }
             HorizontalDivider()
         }

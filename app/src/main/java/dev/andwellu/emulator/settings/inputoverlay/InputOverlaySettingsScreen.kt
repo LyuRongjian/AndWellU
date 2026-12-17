@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.andwellu.emulator.R
 import dev.andwellu.emulator.common.settings.OverlayInputConfig
 import dev.andwellu.emulator.common.ui.components.Header
 import dev.andwellu.emulator.common.ui.components.ScreenContent
@@ -23,11 +24,12 @@ fun InputOverlaySettingsScreen(
     val overlaySettings by viewModel.overlaySettings.collectAsState()
 
     @Composable
-    fun VisibleInputToggle(inputName: String, input: OverlayInputConfig) {
+    fun VisibleInputToggle(inputName: String, input: OverlayInputConfig, iconRes: Int = R.drawable.ic_controller) {
         Toggle(
             label = inputName,
             checked = overlaySettings.inputVisibilityMap[input] ?: true,
-            onCheckedChanged = { viewModel.setInputVisibility(input, it) }
+            onCheckedChanged = { viewModel.setInputVisibility(input, it) },
+            iconRes = iconRes,
         )
     }
 
@@ -37,6 +39,7 @@ fun InputOverlaySettingsScreen(
     ) {
         Toggle(
             label = tr("Input overlay"),
+            iconRes = R.drawable.ic_touch_app,
             description = tr("Enable input overlay"),
             checked = overlaySettings.isOverlayEnabled,
             onCheckedChanged = { viewModel.setOverlayEnabled(it) }
@@ -44,6 +47,7 @@ fun InputOverlaySettingsScreen(
 
         Toggle(
             label = tr("Vibrate"),
+            iconRes = R.drawable.ic_vibration,
             description = tr("Enable vibrate on touch"),
             checked = overlaySettings.isVibrateOnTouchEnabled,
             onCheckedChanged = { viewModel.setVibrateOnTouch(it) }
@@ -51,6 +55,7 @@ fun InputOverlaySettingsScreen(
 
         Slider(
             label = tr("Inputs opacity"),
+            iconRes = R.drawable.ic_opacity,
             value = overlaySettings.alpha,
             valueFrom = 0,
             steps = 16,
@@ -61,6 +66,7 @@ fun InputOverlaySettingsScreen(
 
         SingleSelection(
             label = tr("Overlay controller"),
+            iconRes = R.drawable.ic_controller,
             choice = overlaySettings.controllerIndex,
             choices = ControllerIndexChoices,
             choiceToString = { tr("Controller {0}", it + 1) },
@@ -88,9 +94,11 @@ fun InputOverlaySettingsScreen(
         VisibleInputToggle("ZR", OverlayInputConfig.BUTTON_ZR)
         VisibleInputToggle(tr("Blow mic"), OverlayInputConfig.BUTTON_BLOW_MIC)
 
-        VisibleInputToggle(tr("Left joystick"), OverlayInputConfig.JOYSTICK_LEFT)
-        VisibleInputToggle(tr("Right joystick"), OverlayInputConfig.JOYSTICK_RIGHT)
+        VisibleInputToggle(tr("Left joystick"), OverlayInputConfig.JOYSTICK_LEFT, R.drawable.ic_joystick)
+        VisibleInputToggle(tr("Right joystick"), OverlayInputConfig.JOYSTICK_RIGHT, R.drawable.ic_joystick)
 
-        VisibleInputToggle(tr("D-pad"), OverlayInputConfig.DPAD)
+        VisibleInputToggle(tr("D-pad"), OverlayInputConfig.DPAD, R.drawable.ic_open_with)
     }
 }
+
+

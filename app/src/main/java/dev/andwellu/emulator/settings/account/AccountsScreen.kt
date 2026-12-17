@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -89,6 +91,7 @@ fun AccountSettingsScreen(
     ) {
         SingleSelection(
             label = tr("Active account"),
+            iconRes = R.drawable.ic_account_circle,
             choice = activeAccount,
             choices = accounts,
             choiceToString = { String.format("%s (%x)", it.miiName, it.persistentId) },
@@ -100,13 +103,13 @@ fun AccountSettingsScreen(
             Button(
                 enabled = accounts.size < MAX_ACCOUNT_COUNT,
                 onClick = { showCreateAccountDialog = true }) {
-                Text(tr("Create"))
+                ButtonIconText(R.drawable.ic_person_add, tr("Create"))
             }
 
             OutlinedButton(
                 enabled = accounts.size > MIN_ACCOUNT_COUNT,
                 onClick = { showDeleteAccountDialog = true }) {
-                Text(tr("Delete"))
+                ButtonIconText(R.drawable.ic_person_remove, tr("Delete"))
             }
         }
 
@@ -114,6 +117,7 @@ fun AccountSettingsScreen(
 
         SingleSelection(
             label = tr("Network service") + " (${activeAccount.miiName})",
+            iconRes = R.drawable.ic_public,
             enabled = onlineFullyValid,
             choice = if (onlineFullyValid) activeAccountData.networkService else NetworkService.OFFLINE,
             choiceToString = { networkServiceToString(it) },
@@ -161,6 +165,17 @@ fun AccountSettingsScreen(
             account = activeAccount,
         )
     }
+}
+
+@Composable
+private fun ButtonIconText(iconRes: Int, text: String) {
+    Icon(
+        painter = painterResource(iconRes),
+        contentDescription = null,
+        modifier = Modifier.size(18.dp),
+    )
+    Spacer(modifier = Modifier.width(6.dp))
+    Text(text)
 }
 
 @Composable
@@ -212,7 +227,7 @@ private fun OnlinePlayRequirements(
                 onlineValidationErrors = onGetOnlineValidationErrors()
             }, modifier = Modifier.padding(top = 2.dp, bottom = 8.dp, start = 8.dp, end = 8.dp)
         ) {
-            Text(tr("Show online status"))
+            ButtonIconText(R.drawable.ic_fact_check, tr("Show online status"))
         }
     }
 
@@ -246,7 +261,9 @@ private fun OnlineErrorsDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismissRequest) { Text(tr("OK")) } },
+        confirmButton = {
+            TextButton(onClick = onDismissRequest) { ButtonIconText(R.drawable.ic_check, tr("OK")) }
+        },
     )
 }
 
@@ -287,21 +304,30 @@ private fun getAccountStatus(
 
 @Composable
 private fun OnlineTutorial() {
-    Text(
-        modifier = Modifier.padding(8.dp), text = buildAnnotatedString {
-            withLink(
-                LinkAnnotation.Url(
-                    stringResource(R.string.cemu_online_guide), TextLinkStyles(
-                        style = SpanStyle(
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textDecoration = TextDecoration.Underline,
-                        ),
+    Row(modifier = Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            painter = painterResource(R.drawable.ic_help),
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = buildAnnotatedString {
+                withLink(
+                    LinkAnnotation.Url(
+                        stringResource(R.string.cemu_online_guide), TextLinkStyles(
+                            style = SpanStyle(
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textDecoration = TextDecoration.Underline,
+                            ),
+                        )
                     )
-                )
-            ) {
-                append(tr("Online play tutorial"))
-            }
-        })
+                ) {
+                    append(tr("Online play tutorial"))
+                }
+            })
+    }
 }
 
 @Composable
@@ -320,6 +346,7 @@ private fun AccountInformation(
         onValueChange = {},
         readOnly = true,
         label = { Text(tr("PersistentId")) },
+        leadingIcon = { Icon(painterResource(R.drawable.ic_tag), contentDescription = null) },
     )
 
     TextField(
@@ -330,10 +357,12 @@ private fun AccountInformation(
         singleLine = true,
         onValueChange = { onDataChange(account.copy(miiName = it)) },
         label = { Text(tr("Mii name")) },
+        leadingIcon = { Icon(painterResource(R.drawable.ic_account_circle), contentDescription = null) },
     )
 
     DateField(
         label = tr("Birthday"),
+        iconRes = R.drawable.ic_cake,
         dateMillis = account.birthday,
         onDateChange = { onDataChange(account.copy(birthday = it)) },
     )
@@ -347,6 +376,7 @@ private fun AccountInformation(
         ),
         onChoiceChanged = { onDataChange(account.copy(gender = it)) },
         label = tr("Gender"),
+        iconRes = R.drawable.ic_wc,
     )
 
     TextField(
@@ -358,10 +388,12 @@ private fun AccountInformation(
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
         onValueChange = { onDataChange(account.copy(email = it)) },
         label = { Text(tr("Email")) },
+        leadingIcon = { Icon(painterResource(R.drawable.ic_mail), contentDescription = null) },
     )
 
     SelectField(
         label = tr("Country"),
+        iconRes = R.drawable.ic_public,
         choice = account.country,
         choiceToString = { CountriesMap[it] ?: it.toString() },
         choices = CountriesIndices,
@@ -387,8 +419,12 @@ private fun DeleteActiveAccountConfirmationDialog(
                 )
             )
         },
-        confirmButton = { TextButton(onClick = onConfirmation) { Text(tr("Yes")) } },
-        dismissButton = { TextButton(onClick = onDismissRequest) { Text(tr("No")) } },
+        confirmButton = {
+            TextButton(onClick = onConfirmation) { ButtonIconText(R.drawable.ic_check, tr("Yes")) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismissRequest) { ButtonIconText(R.drawable.ic_close, tr("No")) }
+        },
     )
 }
 
@@ -425,6 +461,7 @@ private fun CreateAccountDialog(
                     },
                     onValueChange = { createAccount = createAccount.copy(miiName = it) },
                     label = { Text(tr("Mii name")) },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_account_circle), contentDescription = null) },
                 )
                 TextField(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
@@ -459,6 +496,7 @@ private fun CreateAccountDialog(
                         createAccount = createAccount.copy(persistentId = hexValue.toInt())
                     },
                     label = { Text(tr("PersistentId")) },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_tag), contentDescription = null) },
                 )
             }
         },
@@ -467,10 +505,12 @@ private fun CreateAccountDialog(
                 enabled = createError == null,
                 onClick = { onCreateAccount(createAccount) },
             ) {
-                Text(tr("OK"))
+                ButtonIconText(R.drawable.ic_check, tr("OK"))
             }
         },
-        dismissButton = { TextButton(onClick = onDismissRequest) { Text(tr("Cancel")) } })
+        dismissButton = {
+            TextButton(onClick = onDismissRequest) { ButtonIconText(R.drawable.ic_close, tr("Cancel")) }
+        })
 }
 
 private fun accountGenderToString(gender: Byte) = when (gender) {
@@ -486,3 +526,4 @@ private fun networkServiceToString(networkService: Int) = when (networkService) 
     NetworkService.CUSTOM -> tr("Custom")
     else -> throw IllegalArgumentException("Invalid network service: $networkService")
 }
+

@@ -76,6 +76,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.viewmodel.MutableCreationExtras
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.andwellu.emulator.R
+import dev.andwellu.emulator.common.ui.components.MaterialButtonIconText
 import dev.andwellu.emulator.common.settings.GamePadPosition
 import dev.andwellu.emulator.common.settings.HotkeyAction
 import dev.andwellu.emulator.common.settings.PadAppearance
@@ -302,7 +303,7 @@ private fun EditInputsLayout(
         modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Button(onClick = onFinishClick) { Text(tr("Done")) }
+            Button(onClick = onFinishClick) { MaterialButtonIconText(R.drawable.ic_check, tr("Done")) }
 
             Row(
                 modifier = Modifier
@@ -345,18 +346,21 @@ private fun EmulationSideMenuContent(
 ) {
     CheckboxItem(
         label = tr("Enable motion"),
+        iconRes = R.drawable.ic_screen_rotation,
         checked = sideMenuState.isMotionEnabled,
         onCheckedChange = { updateState(sideMenuState.copy(isMotionEnabled = it)) },
     )
 
     CheckboxItem(
         label = tr("Replace TV with PAD"),
+        iconRes = R.drawable.ic_tv,
         checked = sideMenuState.isTVReplacedWithPad,
         onCheckedChange = { updateState(sideMenuState.copy(isTVReplacedWithPad = it)) },
     )
 
     CheckboxItem(
         label = tr("Show PAD"),
+        iconRes = R.drawable.ic_controller,
         checked = sideMenuState.isPadVisible,
         onCheckedChange = { updateState(sideMenuState.copy(isPadVisible = it)) },
     )
@@ -371,34 +375,40 @@ private fun EmulationSideMenuContent(
 
     TextButtonItem(
         label = tr("Controller settings"),
+        iconRes = R.drawable.ic_controller,
         onClick = onShowControllerSettings,
     )
 
     TextButtonItem(
         label = tr("Emulated USB Devices"),
+        iconRes = R.drawable.ic_usb,
         onClick = onShowEmulatedUSBDevices,
     )
 
     CheckboxItem(
         label = tr("Show input overlay"),
+        iconRes = R.drawable.ic_touch_app,
         checked = sideMenuState.isInputOverlayVisible,
         onCheckedChange = { onSetInputOverlayEnabled(it) },
     )
 
     TextButtonItem(
         label = tr("Edit inputs"),
+        iconRes = R.drawable.ic_tune,
         enabled = sideMenuState.isInputOverlayVisible,
         onClick = onEditInputOverlay,
     )
 
     TextButtonItem(
         label = tr("Reset input overlay"),
+        iconRes = R.drawable.ic_restart_alt,
         enabled = sideMenuState.isInputOverlayVisible,
         onClick = onResetInputOverlay,
     )
 
     TextButtonItem(
         label = tr("Exit"),
+        iconRes = R.drawable.ic_logout,
         onClick = onQuit,
     )
 }
@@ -418,10 +428,19 @@ private fun PadAppearanceControls(
             .fillMaxWidth()
             .padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
     ) {
-        Text(
-            text = "${tr("GamePad size")}  ${(appearance.widthFraction * 100f).roundToInt()}%",
-            fontSize = 14.sp,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                painter = painterResource(R.drawable.ic_resize),
+                contentDescription = null,
+                modifier = Modifier
+                    .padding(end = 4.dp)
+                    .size(16.dp),
+            )
+            Text(
+                text = "${tr("GamePad size")}  ${(appearance.widthFraction * 100f).roundToInt()}%",
+                fontSize = 14.sp,
+            )
+        }
         Slider(
             value = appearance.widthFraction.coerceIn(minWidthFraction, maxWidthFraction),
             valueRange = minWidthFraction..maxWidthFraction,
@@ -429,10 +448,19 @@ private fun PadAppearanceControls(
             onValueChange = { onAppearanceChange(appearance.copy(widthFraction = it)) },
         )
 
-        Text(
-            text = "${tr("GamePad opacity")}  ${(appearance.opacity * 100f).roundToInt()}%",
-            fontSize = 14.sp,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                painter = painterResource(R.drawable.ic_opacity),
+                contentDescription = null,
+                modifier = Modifier
+                    .padding(end = 4.dp)
+                    .size(16.dp),
+            )
+            Text(
+                text = "${tr("GamePad opacity")}  ${(appearance.opacity * 100f).roundToInt()}%",
+                fontSize = 14.sp,
+            )
+        }
         Slider(
             value = appearance.opacity.coerceIn(minOpacity, 1f),
             valueRange = minOpacity..1f,
@@ -440,10 +468,19 @@ private fun PadAppearanceControls(
             onValueChange = { onAppearanceChange(appearance.copy(opacity = it)) },
         )
 
-        Text(
-            text = tr("GamePad position"),
-            fontSize = 14.sp,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                painter = painterResource(R.drawable.ic_open_with),
+                contentDescription = null,
+                modifier = Modifier
+                    .padding(end = 4.dp)
+                    .size(16.dp),
+            )
+            Text(
+                text = tr("GamePad position"),
+                fontSize = 14.sp,
+            )
+        }
         PadPositionPicker(
             gamePadPosition = gamePadPosition,
             appearance = appearance,
@@ -563,6 +600,7 @@ private fun CheckboxItem(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     enabled: Boolean = true,
+    iconRes: Int? = null,
 ) {
     Row(
         modifier = Modifier
@@ -573,6 +611,15 @@ private fun CheckboxItem(
             .minimumInteractiveComponentSize(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (iconRes != null) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                modifier = Modifier
+                    .padding(end = 10.dp)
+                    .size(20.dp),
+            )
+        }
         Text(
             text = label,
             modifier = Modifier
@@ -593,18 +640,31 @@ private fun TextButtonItem(
     label: String,
     onClick: () -> Unit,
     enabled: Boolean = true,
+    iconRes: Int? = null,
 ) {
-    Text(
-        text = label,
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .alpha(if (enabled) 1f else 0.6f)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(8.dp)
-            .heightIn(min = 48.dp)
-            .wrapContentHeight(align = Alignment.CenterVertically),
-        fontSize = 16.sp,
-    )
+            .heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (iconRes != null) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                modifier = Modifier
+                    .padding(end = 10.dp)
+                    .size(20.dp),
+            )
+        }
+        Text(
+            text = label,
+            fontSize = 16.sp,
+        )
+    }
 }
 
 @Composable
@@ -895,8 +955,8 @@ private fun EmulationQuitConfirmationDialog(onQuit: () -> Unit, onDismiss: () ->
     AlertDialog(
         title = { Text(tr("Exit confirmation")) },
         text = { Text(tr("Are you sure you want to exit?")) },
-        confirmButton = { TextButton(onClick = onQuit) { Text(tr("Yes")) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("No")) } },
+        confirmButton = { TextButton(onClick = onQuit) { MaterialButtonIconText(R.drawable.ic_check, tr("Yes")) } },
+        dismissButton = { TextButton(onClick = onDismiss) { MaterialButtonIconText(R.drawable.ic_close, tr("No")) } },
         onDismissRequest = onDismiss,
     )
 }
@@ -934,7 +994,7 @@ private fun EmulationErrorDialog(error: NativeError, onQuit: () -> Unit) {
     AlertDialog(
         title = { Text(tr("Error")) },
         text = { Text(errorMessage) },
-        confirmButton = { TextButton(onClick = onQuit) { Text(tr("Quit")) } },
+        confirmButton = { TextButton(onClick = onQuit) { MaterialButtonIconText(R.drawable.ic_logout, tr("Quit")) } },
         onDismissRequest = {},
     )
 }
@@ -975,3 +1035,4 @@ private class TextureSurfaceHolder(private val st: SurfaceTexture, private val w
 
     override fun unlockCanvasAndPost(canvas: android.graphics.Canvas) {}
 }
+

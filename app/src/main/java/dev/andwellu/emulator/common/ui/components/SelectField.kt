@@ -29,6 +29,7 @@ fun <T> SelectField(
     choice: T,
     choices: Collection<T>,
     choiceToString: @Composable (T) -> String,
+    iconRes: Int? = null,
     onChoiceChanged: (T) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -45,6 +46,14 @@ fun <T> SelectField(
             onValueChange = {},
             readOnly = true,
             label = { Text(label) },
+            leadingIcon = iconRes?.let {
+                {
+                    Icon(
+                        painter = painterResource(it),
+                        contentDescription = null
+                    )
+                }
+            },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
             modifier = Modifier
                 .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryEditable)

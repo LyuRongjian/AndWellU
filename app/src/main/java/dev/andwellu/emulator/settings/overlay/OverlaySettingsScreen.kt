@@ -1,5 +1,6 @@
 package dev.andwellu.emulator.settings.overlay
 
+import dev.andwellu.emulator.R
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -36,6 +37,7 @@ fun OverlaySettingsScreen(navigateBack: () -> Unit) {
         Header(tr("Overlay"))
         SingleSelection(
             label = tr("Position"),
+            iconRes = R.drawable.ic_open_with,
             choice = overlayPosition,
             choices = OverlayPositionChoices,
             choiceToString = { overlayScreenPositionToString(it) },
@@ -49,6 +51,7 @@ fun OverlaySettingsScreen(navigateBack: () -> Unit) {
         Header(tr("Notifications"))
         SingleSelection(
             label = tr("Position"),
+            iconRes = R.drawable.ic_open_with,
             choice = notificationsPosition,
             choices = OverlayPositionChoices,
             choiceToString = { overlayScreenPositionToString(it) },
@@ -66,6 +69,7 @@ fun OverlaySettingsScreen(navigateBack: () -> Unit) {
 private fun OverlaySettings() {
     Slider(
         label = tr("Scale"),
+        iconRes = R.drawable.ic_aspect_ratio,
         initialValue = NativeSettings::getOverlayTextScalePercentage,
         steps = OVERLAY_TEXT_SCALE_STEPS,
         valueFrom = NativeSettings.OVERLAY_TEXT_SCALE_MIN,
@@ -75,30 +79,35 @@ private fun OverlaySettings() {
     )
     Toggle(
         label = tr("FPS"),
+        iconRes = R.drawable.ic_speed,
         description = tr("The number of frames per second. Average over last 5 seconds"),
         initialCheckedState = NativeSettings::isOverlayFPSEnabled,
         onCheckedChanged = NativeSettings::setOverlayFPSEnabled,
     )
     Toggle(
         label = tr("Draw calls per frame"),
+        iconRes = R.drawable.ic_bar_chart,
         description = tr("The number of draw calls per frame. Average over last 5 seconds"),
         initialCheckedState = NativeSettings::isOverlayDrawCallsPerFrameEnabled,
         onCheckedChanged = NativeSettings::setOverlayDrawCallsPerFrameEnabled,
     )
     Toggle(
         label = tr("CPU usage"),
+        iconRes = R.drawable.ic_memory,
         description = tr("CPU usage of AndWellU in percent"),
         initialCheckedState = NativeSettings::isOverlayCPUUsageEnabled,
         onCheckedChanged = NativeSettings::setOverlayCPUUsageEnabled,
     )
     Toggle(
         label = tr("RAM usage"),
+        iconRes = R.drawable.ic_storage,
         description = tr("AndWellU RAM usage in MB"),
         initialCheckedState = NativeSettings::isOverlayRAMUsageEnabled,
         onCheckedChanged = NativeSettings::setOverlayRAMUsageEnabled,
     )
     Toggle(
         label = tr("Debug"),
+        iconRes = R.drawable.ic_bug_report,
         description = tr("Displays internal debug information (Vulkan only)"),
         initialCheckedState = NativeSettings::isOverlayDebugEnabled,
         onCheckedChanged = NativeSettings::setOverlayDebugEnabled,
@@ -109,6 +118,7 @@ private fun OverlaySettings() {
 private fun NotificationSettings() {
     Slider(
         label = tr("Scale"),
+        iconRes = R.drawable.ic_aspect_ratio,
         initialValue = NativeSettings::getNotificationsTextScalePercentage,
         steps = OVERLAY_TEXT_SCALE_STEPS,
         valueFrom = NativeSettings.OVERLAY_TEXT_SCALE_MIN,
@@ -118,18 +128,21 @@ private fun NotificationSettings() {
     )
     Toggle(
         label = tr("Controller profiles"),
+        iconRes = R.drawable.ic_controller,
         description = tr("Displays the active controller profile when starting a game"),
         initialCheckedState = NativeSettings::isNotificationControllerProfilesEnabled,
         onCheckedChanged = NativeSettings::setNotificationControllerProfilesEnabled,
     )
     Toggle(
         label = tr("Shader compiler"),
+        iconRes = R.drawable.ic_bolt,
         description = tr("Shows a notification after shaders have been compiled"),
         initialCheckedState = NativeSettings::isNotificationShaderCompilerEnabled,
         onCheckedChanged = NativeSettings::setNotificationShaderCompilerEnabled,
     )
     Toggle(
         label = tr("Friend list"),
+        iconRes = R.drawable.ic_account_circle,
         description = tr("Shows friend list related data if online"),
         initialCheckedState = NativeSettings::isNotificationFriendListEnabled,
         onCheckedChanged = NativeSettings::setNotificationFriendListEnabled,
@@ -146,3 +159,4 @@ private fun overlayScreenPositionToString(overlayScreenPosition: Int) = when (ov
     NativeSettings.OverlayScreenPosition.BOTTOM_RIGHT -> tr("Bottom right")
     else -> throw IllegalArgumentException("Invalid overlay position: $overlayScreenPosition")
 }
+

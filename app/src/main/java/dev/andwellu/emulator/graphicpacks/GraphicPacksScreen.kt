@@ -214,6 +214,13 @@ private fun GraphicPacksDownloadDialog(
                     onCancelRequest()
                 }
             ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_close),
+                    contentDescription = null,
+                    modifier = Modifier
+                        .padding(end = 6.dp)
+                        .size(18.dp),
+                )
                 Text(tr("Cancel"))
             }
         }
@@ -262,6 +269,12 @@ private fun GraphicPacksRootSectionActions(
         DropdownMenuItem(
             onClick = {
                 installedOnlyValueChange(!installedOnlyChecked)
+            },
+            leadingIcon = {
+                Icon(
+                    painter = painterResource(R.drawable.ic_check_circle),
+                    contentDescription = null,
+                )
             },
             text = {
                 Text(tr("Installed only"))

@@ -30,6 +30,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.andwellu.emulator.R
+import dev.andwellu.emulator.common.ui.components.MaterialButtonIconText
 import dev.andwellu.emulator.common.ui.localization.tr
 import dev.andwellu.emulator.nativeinterface.NativeSettings
 
@@ -160,7 +161,7 @@ fun EmulatedUSBDevicesDialog(
         AlertDialog(
             onDismissRequest = { lastFailedEvent = null },
             confirmButton = {
-                TextButton(onClick = { lastFailedEvent = null }) { Text(tr("Close")) }
+                TextButton(onClick = { lastFailedEvent = null }) { MaterialButtonIconText(R.drawable.ic_close, tr("Close")) }
             },
             title = { Text(tr("Operation failed")) },
             text = {

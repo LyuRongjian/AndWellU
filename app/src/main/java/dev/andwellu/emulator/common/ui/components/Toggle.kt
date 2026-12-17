@@ -6,6 +6,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -16,6 +19,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -27,6 +31,7 @@ fun Toggle(
     onCheckedChanged: (Boolean) -> Unit,
     description: String? = null,
     enabled: Boolean = true,
+    iconRes: Int? = null,
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -35,6 +40,17 @@ fun Toggle(
             .clickable(enabled = enabled) { onCheckedChanged(!checked) }
             .alpha(if (enabled) 1f else 0.6f),
     ) {
+        if (iconRes != null) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .align(Alignment.Top)
+                    .padding(start = 8.dp, top = 10.dp)
+                    .size(22.dp),
+            )
+        }
         Column(
             modifier = Modifier
                 .weight(1.0f)
@@ -70,6 +86,7 @@ fun Toggle(
     onCheckedChanged: (Boolean) -> Unit,
     description: String? = null,
     enabled: Boolean = true,
+    iconRes: Int? = null,
 ) {
     var checked by rememberSaveable { mutableStateOf(initialCheckedState()) }
 
@@ -82,5 +99,6 @@ fun Toggle(
         },
         description = description,
         enabled = enabled,
+        iconRes = iconRes,
     )
 }

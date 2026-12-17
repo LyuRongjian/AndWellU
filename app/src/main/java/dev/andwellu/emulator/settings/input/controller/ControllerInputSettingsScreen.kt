@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -123,6 +124,7 @@ fun ControllerInputSettingsScreen(
         SingleSelection(
             isChoiceEnabled = viewModel::isControllerTypeAllowed,
             label = tr("Emulated controller"),
+            iconRes = R.drawable.ic_videogame_asset,
             initialChoice = { controllerType },
             choices = listOf(
                 EmulatedControllerType.DISABLED,
@@ -145,12 +147,24 @@ fun ControllerInputSettingsScreen(
             Button(onClick = {
                 refreshControllers { showMapAllInputsDialog = true }
             }) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_auto_fix_high),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
                 Text(tr("Setup all inputs"))
             }
 
             Button(onClick = {
                 refreshControllers { showControllerSettingsDialog = true }
             }) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_tune),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
                 Text(tr("Controller settings"))
             }
         }
@@ -271,6 +285,7 @@ private fun ControllerSettingsDialog(
             ) {
                 SingleSelection(
                     label = tr("Controller"),
+                    iconRes = R.drawable.ic_controller,
                     choice = activeController?.controller,
                     choices = controllers,
                     choiceToString = { it?.name ?: "" },
@@ -284,6 +299,7 @@ private fun ControllerSettingsDialog(
 
                 Toggle(
                     label = tr("Use motion"),
+                    iconRes = R.drawable.ic_screen_rotation,
                     checked = settings.motion && canUseMotion,
                     onCheckedChanged = { updateSettings(settings.copy(motion = it)) },
                     enabled = canUseMotion,
@@ -296,6 +312,7 @@ private fun ControllerSettingsDialog(
 
                 Slider(
                     label = tr("Rumble"),
+                    iconRes = R.drawable.ic_vibration,
                     enabled = controller.hasRumble,
                     value = (settings.rumble * 100f).fastRoundToInt(),
                     valueFrom = 0,
@@ -348,6 +365,7 @@ internal fun AxisGroup(
     Header(label)
     Slider(
         label = tr("Deadzone"),
+        iconRes = R.drawable.ic_tune,
         value = (values.deadzone * 100f).fastRoundToInt(),
         valueFrom = 0,
         valueTo = 100,
@@ -356,6 +374,7 @@ internal fun AxisGroup(
     )
     Slider(
         label = tr("Range"),
+        iconRes = R.drawable.ic_tune,
         value = (values.range * 100f).fastRoundToInt(),
         valueFrom = 50,
         valueTo = 200,
@@ -394,13 +413,24 @@ internal fun ControllerSelectDialog(
                     .verticalScroll(rememberScrollState()),
             ) {
                 controllers.forEach {
-                    Text(text = it.name, modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            onSelect(it)
-                            onDismissRequest()
-                        }
-                        .padding(vertical = 16.dp, horizontal = 8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onSelect(it)
+                                onDismissRequest()
+                            }
+                            .padding(vertical = 16.dp, horizontal = 8.dp)
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_controller),
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(text = it.name)
+                    }
                 }
             }
 
@@ -412,6 +442,12 @@ internal fun ControllerSelectDialog(
                     .padding(8.dp)
                     .align(Alignment.End),
             ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_close),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
                 Text(tr("Cancel"))
             }
         }
@@ -478,12 +514,29 @@ internal fun InputBindingPopup(
                             .padding(top = 8.dp),
                         horizontalArrangement = Arrangement.End
                     ) {
-                        TextButton(onClick = onClear) { Text(tr("Clear")) }
+                        TextButton(onClick = onClear) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_delete),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(tr("Clear"))
+                        }
                         Spacer(modifier = Modifier.width(8.dp))
-                        TextButton(onClick = onDismiss) { Text(tr("Cancel")) }
+                        TextButton(onClick = onDismiss) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_close),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(tr("Cancel"))
+                        }
                     }
                 }
             }
         }
     }
 }
+

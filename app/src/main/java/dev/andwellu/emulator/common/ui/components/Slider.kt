@@ -6,7 +6,13 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -15,8 +21,10 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -31,6 +39,7 @@ fun Slider(
     valueTo: Int,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    iconRes: Int? = null,
     @IntRange(from = 0) steps: Int = (valueTo - valueFrom - 1).coerceAtLeast(0),
     labelFormatter: (Int) -> String,
     onValueChange: (Int) -> Unit,
@@ -52,14 +61,27 @@ fun Slider(
             .padding(8.dp)
             .alpha(if (enabled) 1f else 0.6f)
     ) {
-        Text(
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(bottom = 8.dp),
-            text = label,
-            fontWeight = FontWeight.Medium,
-            fontSize = 16.sp,
-        )
+        ) {
+            if (iconRes != null) {
+                Icon(
+                    painter = painterResource(iconRes),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+            }
+            Text(
+                text = label,
+                fontWeight = FontWeight.Medium,
+                fontSize = 16.sp,
+            )
+        }
         Text(
-            modifier = Modifier.padding(top = 8.dp),
+            modifier = Modifier.padding(start = if (iconRes != null) 28.dp else 0.dp, top = 8.dp),
             text = labelFormatter(sliderValue.roundToInt()),
             fontWeight = FontWeight.Light,
             fontSize = 14.sp,
@@ -85,6 +107,7 @@ fun Slider(
     valueTo: Int,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    iconRes: Int? = null,
     @IntRange(from = 0) steps: Int = (valueTo - valueFrom - 1).coerceAtLeast(0),
     labelFormatter: (Int) -> String,
     onValueChange: (Int) -> Unit,
@@ -98,6 +121,7 @@ fun Slider(
         valueTo = valueTo,
         modifier = modifier,
         enabled = enabled,
+        iconRes = iconRes,
         steps = steps,
         labelFormatter = labelFormatter,
         onValueChange = onValueChange,

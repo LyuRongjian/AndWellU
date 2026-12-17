@@ -187,9 +187,15 @@ private fun DriverListItem(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             RadioButton(selected = selected, onClick = onSelect)
+            Icon(
+                painter = painterResource(R.drawable.ic_memory),
+                contentDescription = null,
+                tint = androidx.compose.material3.MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(start = 4.dp),
+            )
             Text(
                 modifier = Modifier
-                    .padding(horizontal = 4.dp)
+                    .padding(horizontal = 8.dp)
                     .basicMarquee(iterations = Int.MAX_VALUE)
                     .weight(1.0f),
                 text = driverLabel,

@@ -10,10 +10,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -36,9 +38,11 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.nativeKeyCode
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.andwellu.emulator.R
 import dev.andwellu.emulator.common.android.inputevent.isFromPhysicalController
 import dev.andwellu.emulator.common.android.keyevent.keyCodeToDisplayName
 import dev.andwellu.emulator.common.settings.HotkeyAction
@@ -72,6 +76,14 @@ fun HotkeySettingsScreen(
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                Icon(
+                    painter = painterResource(hotkeyActionIconRes(action)),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .padding(end = 12.dp)
+                        .size(22.dp),
+                )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = hotkeyActionToString(action),
@@ -198,9 +210,25 @@ private fun HotkeyBindingDialog(
                         .padding(top = 8.dp),
                     horizontalArrangement = Arrangement.End
                 ) {
-                    TextButton(onClick = onClear) { Text(tr("Clear")) }
+                    TextButton(onClick = onClear) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_delete),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(tr("Clear"))
+                    }
                     Spacer(modifier = Modifier.width(8.dp))
-                    TextButton(onClick = onDismiss) { Text(tr("Cancel")) }
+                    TextButton(onClick = onDismiss) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_close),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(tr("Cancel"))
+                    }
                 }
             }
         }
@@ -211,6 +239,12 @@ private fun hotkeyActionToString(hotkeyAction: HotkeyAction) = when (hotkeyActio
     HotkeyAction.QUIT -> tr("Quit")
     HotkeyAction.TOGGLE_MENU -> tr("Toggle menu")
     HotkeyAction.SHOW_EMULATED_USB_DEVICES_DIALOG -> tr("Show Emulated USB Devices dialog")
+}
+
+private fun hotkeyActionIconRes(hotkeyAction: HotkeyAction) = when (hotkeyAction) {
+    HotkeyAction.QUIT -> R.drawable.ic_logout
+    HotkeyAction.TOGGLE_MENU -> R.drawable.ic_menu_open
+    HotkeyAction.SHOW_EMULATED_USB_DEVICES_DIALOG -> R.drawable.ic_usb
 }
 
 @Composable

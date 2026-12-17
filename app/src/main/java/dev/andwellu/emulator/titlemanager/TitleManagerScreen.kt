@@ -16,8 +16,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -292,7 +295,7 @@ private fun TitleCompressProgressDialog(
         dismissButton = {
             TextButton(
                 onClick = { showCancelConfirmDialog = true },
-                content = { Text(tr("Cancel")) },
+                content = { DialogButtonContent(R.drawable.ic_close, tr("Cancel")) },
             )
         }
     )
@@ -307,12 +310,12 @@ private fun TitleCompressProgressDialog(
                     onCancel()
                     showCancelConfirmDialog = false
                 }) {
-                    Text(tr("Yes"))
+                    DialogButtonContent(R.drawable.ic_check, tr("Yes"))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showCancelConfirmDialog = false }) {
-                    Text(tr("No"))
+                    DialogButtonContent(R.drawable.ic_close, tr("No"))
                 }
             }
         )
@@ -368,10 +371,10 @@ private fun TitleCompressConfirmationDialog(
         },
         onDismissRequest = onDismiss,
         confirmButton = {
-            TextButton(onClick = onConfirm) { Text(tr("OK")) }
+            TextButton(onClick = onConfirm) { DialogButtonContent(R.drawable.ic_check, tr("OK")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(tr("Cancel")) }
+            TextButton(onClick = onDismiss) { DialogButtonContent(R.drawable.ic_close, tr("Cancel")) }
         }
     )
 }
@@ -414,7 +417,7 @@ private fun TitleInstallProgressDialog(
         onDismissRequest = {},
         confirmButton = {},
         dismissButton = {
-            TextButton(onClick = { showCancelConfirmDialog = true }) { Text(tr("Cancel")) }
+            TextButton(onClick = { showCancelConfirmDialog = true }) { DialogButtonContent(R.drawable.ic_close, tr("Cancel")) }
         }
     )
 
@@ -425,9 +428,9 @@ private fun TitleInstallProgressDialog(
                 Text(tr("Do you really want to cancel the installation process?\n\nCanceling the process will delete the applied files."))
             },
             onDismissRequest = { showCancelConfirmDialog = false },
-            confirmButton = { TextButton(onClick = onCancel) { Text(tr("Yes")) } },
+            confirmButton = { TextButton(onClick = onCancel) { DialogButtonContent(R.drawable.ic_check, tr("Yes")) } },
             dismissButton = {
-                TextButton(onClick = { showCancelConfirmDialog = false }) { Text(tr("No")) }
+                TextButton(onClick = { showCancelConfirmDialog = false }) { DialogButtonContent(R.drawable.ic_close, tr("No")) }
             }
         )
 }
@@ -474,10 +477,10 @@ Do you still want to continue with the installation? It will replace the current
         },
         onDismissRequest = onDismissRequest,
         confirmButton = {
-            TextButton(onClick = onConfirm) { Text(tr("Yes")) }
+            TextButton(onClick = onConfirm) { DialogButtonContent(R.drawable.ic_check, tr("Yes")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismissRequest) { Text(tr("No")) }
+            TextButton(onClick = onDismissRequest) { DialogButtonContent(R.drawable.ic_close, tr("No")) }
         }
     )
 }
@@ -655,8 +658,14 @@ private fun TitleDropDownMenu(
     var expandMenu by rememberSaveable { mutableStateOf(false) }
 
     @Composable
-    fun DropdownMenuItem(text: String, onClick: () -> Unit) {
+    fun DropdownMenuItem(text: String, iconRes: Int, onClick: () -> Unit) {
         DropdownMenuItem(
+            leadingIcon = {
+                Icon(
+                    painter = painterResource(iconRes),
+                    contentDescription = null,
+                )
+            },
             text = { Text(text) },
             onClick = {
                 expandMenu = false
@@ -675,10 +684,11 @@ private fun TitleDropDownMenu(
         DropdownMenu(
             expanded = expandMenu,
             onDismissRequest = { expandMenu = false }) {
-            DropdownMenuItem(tr("Delete"), onDeleteClicked)
+            DropdownMenuItem(tr("Delete"), R.drawable.ic_delete, onDeleteClicked)
             if (titleEntry.type != EntryType.Save && titleEntry.format != EntryFormat.WUA)
                 DropdownMenuItem(
                     tr("Convert to WUA"),
+                    R.drawable.ic_box,
                     onCompressClicked
                 )
         }
@@ -746,11 +756,11 @@ private fun DeleteTitleConfirmationDialog(
                     onDismissRequest()
                     onConfirmDelete()
                 },
-                content = { Text(tr("Yes")) },
+                content = { DialogButtonContent(R.drawable.ic_check, tr("Yes")) },
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismissRequest) { Text(tr("No")) }
+            TextButton(onClick = onDismissRequest) { DialogButtonContent(R.drawable.ic_close, tr("No")) }
         }
     )
 }
@@ -861,3 +871,16 @@ private fun entryTypeToString(entryType: EntryType) = when (entryType) {
 
 private fun formatTitleId(titleId: Long) =
     String.format("%08x-%08x", titleId shr 32, titleId and 0xFFFFFFFF)
+
+@Composable
+private fun DialogButtonContent(iconRes: Int, text: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(text)
+    }
+}

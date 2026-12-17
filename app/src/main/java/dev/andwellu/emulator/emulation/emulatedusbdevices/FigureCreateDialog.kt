@@ -12,6 +12,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.andwellu.emulator.common.ui.components.GenericDialog
+import dev.andwellu.emulator.common.ui.components.MaterialButtonIconText
+import dev.andwellu.emulator.R
 import dev.andwellu.emulator.common.ui.localization.tr
 
 @Composable
@@ -26,11 +28,11 @@ fun FigureCreateDialog(
         onDismissRequest = onDismiss,
         buttons = {
             Row(modifier = Modifier.align(Alignment.End)) {
-                TextButton(onClick = onDismiss) { Text(tr("Cancel")) }
+                TextButton(onClick = onDismiss) { MaterialButtonIconText(R.drawable.ic_close, tr("Cancel")) }
                 TextButton(onClick = {
                     onCreate()
                     onDismiss()
-                }) { Text(tr("Create")) }
+                }) { MaterialButtonIconText(R.drawable.ic_add, tr("Create")) }
             }
         },
     ) {

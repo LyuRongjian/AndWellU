@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -179,6 +180,11 @@ fun ControllerSettingsPanel(
         tr("Controller mapping"),
         tr("Calibration"),
     )
+    val tabIcons = listOf(
+        R.drawable.ic_controller,
+        R.drawable.ic_tune,
+        R.drawable.ic_track_changes,
+    )
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -187,6 +193,13 @@ fun ControllerSettingsPanel(
                     Tab(
                         selected = selectedTab == index,
                         onClick = { selectedTab = index },
+                        icon = {
+                            Icon(
+                                painter = painterResource(tabIcons[index]),
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        },
                         text = { Text(text = title) },
                     )
                 }
@@ -318,6 +331,12 @@ private fun ConnectedControllersTab(
                 modifier = Modifier.weight(1f),
             )
             OutlinedButton(onClick = onRefresh) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_refresh),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
                 Text(tr("Refresh"))
             }
         }
@@ -370,6 +389,14 @@ private fun ConnectedControllersTab(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_controller),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .padding(end = 8.dp)
+                                    .size(22.dp),
+                            )
                             Text(
                                 text = controller.name,
                                 fontSize = 18.sp,
@@ -409,6 +436,12 @@ private fun ConnectedControllersTab(
                             onClick = { onConfigure(controller) },
                             modifier = Modifier.align(Alignment.End),
                         ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_swap_horiz),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(tr("Set emulated type"))
                         }
                     }
@@ -462,6 +495,7 @@ private fun ConfigureControllerDialog(
                 )
                 SingleSelection(
                     label = tr("Controller"),
+                    iconRes = R.drawable.ic_controller,
                     choice = slot,
                     choices = ControllerSlotChoices,
                     choiceToString = { tr("Controller {0}", it + 1) },
@@ -477,6 +511,7 @@ private fun ConfigureControllerDialog(
                 )
                 SingleSelection(
                     label = tr("Emulated controller"),
+                    iconRes = R.drawable.ic_videogame_asset,
                     choice = controllerType,
                     choices = EmulatedControllerChoices,
                     choiceToString = { controllerTypeToString(it) },
@@ -498,6 +533,12 @@ private fun ConfigureControllerDialog(
                     horizontalArrangement = Arrangement.End,
                 ) {
                     TextButton(onClick = onDismiss) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_close),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text(tr("Cancel"))
                     }
                     Spacer(modifier = Modifier.width(8.dp))
@@ -508,6 +549,12 @@ private fun ConfigureControllerDialog(
                             }
                         },
                     ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_check),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text(tr("Apply"))
                     }
                 }
@@ -537,6 +584,7 @@ private fun ControllerMappingTab(
     ) {
         SingleSelection(
             label = tr("Controller"),
+            iconRes = R.drawable.ic_controller,
             choice = controllerIndex,
             choices = ControllerSlotChoices,
             choiceToString = { tr("Controller {0}", it + 1) },
@@ -545,6 +593,7 @@ private fun ControllerMappingTab(
 
         SingleSelection(
             label = tr("Emulated controller"),
+            iconRes = R.drawable.ic_videogame_asset,
             choice = controllerType,
             choices = EmulatedControllerChoices,
             choiceToString = { controllerTypeToString(it) },
@@ -566,6 +615,12 @@ private fun ControllerMappingTab(
                 onClick = onAutoMap,
                 enabled = controllers.isNotEmpty(),
             ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_auto_fix_high),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
                 Text(tr("Auto map"))
             }
         }
@@ -632,6 +687,12 @@ private fun ControllerCalibrationTab(
                 modifier = Modifier.weight(1f),
             )
             OutlinedButton(onClick = onRefresh) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_refresh),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
                 Text(tr("Refresh"))
             }
         }
@@ -653,6 +714,7 @@ private fun ControllerCalibrationTab(
 
         SingleSelection(
             label = tr("Controller"),
+            iconRes = R.drawable.ic_controller,
             choice = activeController?.controller,
             choices = controllers,
             choiceToString = { it?.name ?: "" },
@@ -696,12 +758,19 @@ private fun ControllerCalibrationTab(
             },
             modifier = Modifier.padding(horizontal = 8.dp),
         ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_restart_alt),
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(4.dp))
             Text(tr("Restore default calibration"))
         }
 
         Header(tr("Other"))
         Toggle(
             label = tr("Use motion"),
+            iconRes = R.drawable.ic_screen_rotation,
             checked = settings.motion &&
                 controllerType == EmulatedControllerType.VPAD &&
                 controller.hasMotion,
@@ -716,6 +785,7 @@ private fun ControllerCalibrationTab(
 
         Slider(
             label = tr("Rumble"),
+            iconRes = R.drawable.ic_vibration,
             enabled = controller.hasRumble,
             value = (settings.rumble * 100f).fastRoundToInt(),
             valueFrom = 0,

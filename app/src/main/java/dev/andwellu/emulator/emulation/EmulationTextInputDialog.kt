@@ -21,6 +21,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import dev.andwellu.emulator.R
+import dev.andwellu.emulator.common.ui.components.MaterialButtonIconText
 import dev.andwellu.emulator.common.ui.localization.tr
 import dev.andwellu.emulator.nativeinterface.NativeSwkbd
 
@@ -73,7 +75,7 @@ fun EmulationTextInputDialog() {
                         enabled = swkbdStateData.text.isNotEmpty(),
                         onClick = { onDone() },
                     ) {
-                        Text(tr("Done"))
+                        MaterialButtonIconText(R.drawable.ic_check, tr("Done"))
                     }
                 }
             }

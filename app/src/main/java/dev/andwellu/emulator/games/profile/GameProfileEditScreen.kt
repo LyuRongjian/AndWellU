@@ -1,5 +1,6 @@
 package dev.andwellu.emulator.games.profile
 
+import dev.andwellu.emulator.R
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
@@ -46,6 +47,7 @@ fun GameProfileEditScreen(
         Header(text = game.name)
         Toggle(
             label = tr("Load shared libraries"),
+            iconRes = R.drawable.ic_library_books,
             description = tr("Load libraries from the cafeLibs directory"),
             initialCheckedState = {
                 NativeGameTitles.isLoadingSharedLibrariesForTitleEnabled(
@@ -60,6 +62,7 @@ fun GameProfileEditScreen(
         )
         Toggle(
             label = tr("Shader multiplication accuracy"),
+            iconRes = R.drawable.ic_functions,
             description = tr("Controls the accuracy of floating point multiplication in shaders"),
             initialCheckedState = {
                 NativeGameTitles.isShaderMultiplicationAccuracyForTitleEnabled(
@@ -74,6 +77,7 @@ fun GameProfileEditScreen(
         )
         SingleSelection(
             label = tr("CPU mode"),
+            iconRes = R.drawable.ic_memory,
             initialChoice = { NativeGameTitles.getCpuModeForTitle(titleId) },
             choices = listOf(
                 NativeGameTitles.CPUMode.SINGLECOREINTERPRETER,
@@ -85,6 +89,7 @@ fun GameProfileEditScreen(
             onChoiceChanged = { cpuMode -> NativeGameTitles.setCpuModeForTitle(titleId, cpuMode) })
         SingleSelection(
             label = tr("Thread quantum"),
+            iconRes = R.drawable.ic_speed,
             initialChoice = { NativeGameTitles.getThreadQuantumForTitle(titleId) },
             choices = NativeGameTitles.THREAD_QUANTUM_VALUES,
             choiceToString = { it.toString() },
@@ -94,6 +99,7 @@ fun GameProfileEditScreen(
         if (supportsLoadingCustomDrivers) {
             SingleSelection(
                 label = tr("Custom driver"),
+                iconRes = R.drawable.ic_developer_board,
                 choice = selectedDriverSetting,
                 choices = driverSettingChoices,
                 choiceToString = ::customDriverSettingChoiceToString,
@@ -116,3 +122,4 @@ private fun cpuModeToString(cpuMode: Int): String = when (cpuMode) {
     NativeGameTitles.CPUMode.MULTICORERECOMPILER -> tr("Multi-core recompiler")
     else -> tr("Auto (recommended)")
 }
+

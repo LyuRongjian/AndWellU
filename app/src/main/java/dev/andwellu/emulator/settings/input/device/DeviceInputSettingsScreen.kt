@@ -50,6 +50,7 @@ fun DeviceInputSettingsScreen(navigateBack: () -> Unit) {
     ) {
         SingleSelection(
             label = tr("Device controller"),
+            iconRes = R.drawable.ic_smartphone,
             initialChoice = { NativeInput.getDeviceControllerIndex() },
             choices = ControllerIndexChoices,
             isChoiceEnabled = { !NativeInput.isControllerDisabled(it) },
@@ -81,6 +82,7 @@ fun DeviceInputSettingsScreen(navigateBack: () -> Unit) {
 
         Slider(
             label = tr("Rumble"),
+            iconRes = R.drawable.ic_vibration,
             initialValue = { (NativeInput.getDeviceRumble() * 100f).toInt() },
             steps = 19,
             valueFrom = 0,
@@ -100,3 +102,4 @@ fun DeviceInputSettingsScreen(navigateBack: () -> Unit) {
         )
     }
 }
+

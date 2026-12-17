@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.andwellu.emulator.R
 import dev.andwellu.emulator.common.ui.components.GenericDialog
+import dev.andwellu.emulator.common.ui.components.MaterialButtonIconText
 import dev.andwellu.emulator.common.ui.components.NumericUIntField
 import dev.andwellu.emulator.common.ui.components.SearchableDropdown
 import dev.andwellu.emulator.common.ui.components.Toggle
@@ -75,9 +76,9 @@ fun DimensionsToypadTab(
                     onTempRemove(index)
                     moveForSlot = Pair(pad, index)
                 },
-            ) { Text(tr("Move")) }
-            Button(onClick = { selectForSlot = Pair(pad, index) }) { Text(tr("Select")) }
-            Button(enabled = slot != null, onClick = { onClear(pad, index) }) { Text(tr("Clear")) }
+            ) { MaterialButtonIconText(R.drawable.ic_move, tr("Move")) }
+            Button(onClick = { selectForSlot = Pair(pad, index) }) { MaterialButtonIconText(R.drawable.ic_check, tr("Select")) }
+            Button(enabled = slot != null, onClick = { onClear(pad, index) }) { MaterialButtonIconText(R.drawable.ic_delete, tr("Clear")) }
         }
 
         HorizontalDivider()
@@ -85,8 +86,8 @@ fun DimensionsToypadTab(
 
     EmulatedUSBDeviceTabContent {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { showCreateDialog = true }) { Text(tr("Create")) }
-            Button(onClick = { showInstalledFigures = true }) { Text(tr("Manage list")) }
+            Button(onClick = { showCreateDialog = true }) { MaterialButtonIconText(R.drawable.ic_add, tr("Create")) }
+            Button(onClick = { showInstalledFigures = true }) { MaterialButtonIconText(R.drawable.ic_lists, tr("Manage list")) }
         }
 
         DimensionsRow(painterResource(R.drawable.toypad_top_left), 2, 0)
