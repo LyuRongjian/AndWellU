@@ -14,7 +14,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -48,6 +51,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastRoundToInt
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.viewmodel.MutableCreationExtras
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.andwellu.emulator.R
@@ -68,6 +72,14 @@ import dev.andwellu.emulator.settings.input.controller.emulatedcontroller.VPADIn
 import dev.andwellu.emulator.settings.input.controller.emulatedcontroller.WiimoteControllerInputs
 
 private val ControllerSlotChoices = (0..<NativeInput.MAX_CONTROLLERS).toList()
+
+private val EmulatedControllerChoices = listOf(
+    EmulatedControllerType.DISABLED,
+    EmulatedControllerType.VPAD,
+    EmulatedControllerType.PRO,
+    EmulatedControllerType.CLASSIC,
+    EmulatedControllerType.WIIMOTE,
+)
 
 @Composable
 fun ControllerSettingsOverlay(
@@ -129,6 +141,7 @@ fun ControllerSettingsPanel(
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showMapAllInputsDialog by rememberSaveable { mutableStateOf(false) }
+    var configuringController by remember { mutableStateOf<InputController?>(null) }
 
     DisposableEffect(Unit) {
         val inputManager = context.getSystemService(Context.INPUT_SERVICE) as? InputManager
@@ -184,6 +197,7 @@ fun ControllerSettingsPanel(
                     controllers = controllers,
                     activeController = activeController,
                     onSelect = viewModel::setActiveController,
+                    onConfigure = { configuringController = it },
                     onRefresh = {
                         viewModel.refreshAvailableControllers()
                     },
@@ -254,6 +268,28 @@ fun ControllerSettingsPanel(
             onSelect = { viewModel.mapAllInputs(it.id) },
         )
     }
+
+    configuringController?.let { controller ->
+        val initialSlot = controllers.indexOf(controller)
+            .coerceIn(ControllerSlotChoices.first(), ControllerSlotChoices.last())
+        ConfigureControllerDialog(
+            controller = controller,
+            initialSlot = initialSlot,
+            getControllerType = viewModel::getControllerTypeAt,
+            isControllerTypeAllowed = viewModel::isControllerTypeAllowedForSlot,
+            onDismiss = { configuringController = null },
+            onApply = { slotIndex, controllerType ->
+                val configured = viewModel.configureController(controller, slotIndex, controllerType)
+                if (!configured) {
+                    snackbarHostState.showMessage(
+                        coroutineScope,
+                        tr("This controller type is not available")
+                    )
+                }
+                configured
+            },
+        )
+    }
 }
 
 @Composable
@@ -261,6 +297,7 @@ private fun ConnectedControllersTab(
     controllers: List<InputController>,
     activeController: ActiveController?,
     onSelect: (InputController?) -> Unit,
+    onConfigure: (InputController) -> Unit,
     onRefresh: () -> Unit,
 ) {
     Column(
@@ -368,6 +405,110 @@ private fun ConnectedControllersTab(
                                 )
                             }
                         }
+                        OutlinedButton(
+                            onClick = { onConfigure(controller) },
+                            modifier = Modifier.align(Alignment.End),
+                        ) {
+                            Text(tr("Set emulated type"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConfigureControllerDialog(
+    controller: InputController,
+    initialSlot: Int,
+    getControllerType: (Int) -> Int,
+    isControllerTypeAllowed: (Int, Int) -> Boolean,
+    onDismiss: () -> Unit,
+    onApply: (Int, Int) -> Boolean,
+) {
+    var slot by remember(controller.descriptor) { mutableIntStateOf(initialSlot) }
+    var controllerType by remember(controller.descriptor) {
+        mutableIntStateOf(
+            getControllerType(initialSlot).let {
+                if (it == EmulatedControllerType.DISABLED) EmulatedControllerType.VPAD else it
+            }
+        )
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            modifier = Modifier
+                .sizeIn(maxWidth = 560.dp)
+                .fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+            ) {
+                Text(
+                    text = tr("Configure controller"),
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = controller.name,
+                    fontSize = 15.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 4.dp),
+                )
+                SingleSelection(
+                    label = tr("Controller"),
+                    choice = slot,
+                    choices = ControllerSlotChoices,
+                    choiceToString = { tr("Controller {0}", it + 1) },
+                    onChoiceChanged = { newSlot ->
+                        slot = newSlot
+                        val existingType = getControllerType(newSlot)
+                        controllerType = if (existingType == EmulatedControllerType.DISABLED) {
+                            EmulatedControllerType.VPAD
+                        } else {
+                            existingType
+                        }
+                    },
+                )
+                SingleSelection(
+                    label = tr("Emulated controller"),
+                    choice = controllerType,
+                    choices = EmulatedControllerChoices,
+                    choiceToString = { controllerTypeToString(it) },
+                    isChoiceEnabled = { isControllerTypeAllowed(slot, it) },
+                    onChoiceChanged = { controllerType = it },
+                )
+                if (controllerType != EmulatedControllerType.DISABLED) {
+                    Text(
+                        text = tr("This controller will be auto-mapped to the selected slot."),
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(tr("Cancel"))
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            if (onApply(slot, controllerType)) {
+                                onDismiss()
+                            }
+                        },
+                    ) {
+                        Text(tr("Apply"))
                     }
                 }
             }
@@ -405,13 +546,7 @@ private fun ControllerMappingTab(
         SingleSelection(
             label = tr("Emulated controller"),
             choice = controllerType,
-            choices = listOf(
-                EmulatedControllerType.DISABLED,
-                EmulatedControllerType.VPAD,
-                EmulatedControllerType.PRO,
-                EmulatedControllerType.CLASSIC,
-                EmulatedControllerType.WIIMOTE,
-            ),
+            choices = EmulatedControllerChoices,
             choiceToString = { controllerTypeToString(it) },
             isChoiceEnabled = isControllerTypeAllowed,
             onChoiceChanged = onControllerTypeChanged,

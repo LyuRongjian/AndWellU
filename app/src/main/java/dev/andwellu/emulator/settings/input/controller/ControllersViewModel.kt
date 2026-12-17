@@ -56,8 +56,6 @@ class ControllersViewModel(initialControllerIndex: Int) : ViewModel() {
         _buttonToBind.value = null
     }
 
-    private var controllersCount = NativeInput.ControllerCount(0, 0)
-
     private fun getControllerMapping(buttonId: Int) =
         buttonId to NativeInput.getControllerMapping(controllerIndex, buttonId)
 
@@ -82,6 +80,26 @@ class ControllersViewModel(initialControllerIndex: Int) : ViewModel() {
     fun mapKeyEvent(keyEvent: KeyEvent, buttonId: Int) {
         InputMapper.mapKeyEventToMappingId(controllerIndex, buttonId, keyEvent)
         _controls.value += getControllerMapping(buttonId)
+    }
+
+    fun getControllerTypeAt(index: Int): Int = NativeInput.getControllerType(index)
+
+    fun configureController(
+        controller: InputController,
+        slotIndex: Int,
+        controllerType: Int,
+    ): Boolean {
+        if (!isControllerTypeAllowedForSlot(slotIndex, controllerType)) {
+            return false
+        }
+
+        selectControllerIndex(slotIndex)
+        setControllerType(controllerType)
+
+        if (controllerType != NativeInput.EmulatedControllerType.DISABLED) {
+            mapAllInputs(controller.id)
+        }
+        return true
     }
 
     fun refreshAvailableControllers(): Boolean {
@@ -135,25 +153,29 @@ class ControllersViewModel(initialControllerIndex: Int) : ViewModel() {
     }
 
     private fun refreshControllerData() {
-        controllersCount = NativeInput.getControllersCount()
         _controls.value = NativeInput.getControllerMappings(controllerIndex)
     }
 
-    fun isControllerTypeAllowed(controllerType: Int): Boolean {
+    fun isControllerTypeAllowed(controllerType: Int): Boolean =
+        isControllerTypeAllowedForSlot(controllerIndex, controllerType)
+
+    fun isControllerTypeAllowedForSlot(index: Int, controllerType: Int): Boolean {
         if (controllerType == NativeInput.EmulatedControllerType.DISABLED) {
             return true
         }
 
-        val currentControllerType = this.controllerType.value
+        val currentControllerType = NativeInput.getControllerType(index)
+        val counts = NativeInput.getControllersCount()
 
         if (controllerType == NativeInput.EmulatedControllerType.VPAD) {
-            return currentControllerType == NativeInput.EmulatedControllerType.VPAD || controllersCount.vpadCount < NativeInput.MAX_VPAD_CONTROLLERS
+            return currentControllerType == NativeInput.EmulatedControllerType.VPAD ||
+                counts.vpadCount < NativeInput.MAX_VPAD_CONTROLLERS
         }
 
         val isWPAD = currentControllerType != NativeInput.EmulatedControllerType.VPAD
                 && currentControllerType != NativeInput.EmulatedControllerType.DISABLED
 
-        return isWPAD || controllersCount.wpadCount < NativeInput.MAX_WPAD_CONTROLLERS
+        return isWPAD || counts.wpadCount < NativeInput.MAX_WPAD_CONTROLLERS
     }
 
     private val _activeController = MutableStateFlow<ActiveController?>(null)

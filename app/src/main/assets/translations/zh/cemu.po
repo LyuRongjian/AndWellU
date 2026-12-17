@@ -1345,3 +1345,18 @@ msgstr "恢复默认校准"
 
 msgid "Other"
 msgstr "其他"
+
+msgid "Set emulated type"
+msgstr "设置模拟类型"
+
+msgid "Configure controller"
+msgstr "配置手柄"
+
+msgid "Apply"
+msgstr "应用"
+
+msgid "This controller will be auto-mapped to the selected slot."
+msgstr "应用后会自动把该手柄的按键映射到所选槽位。"
+
+msgid "This controller type is not available"
+msgstr "该模拟控制器类型数量已达上限"
