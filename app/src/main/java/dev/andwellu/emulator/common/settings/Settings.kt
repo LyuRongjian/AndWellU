@@ -14,6 +14,11 @@ import java.io.OutputStream
 @Serializable
 data class EmulationSettings(
     val gamePadPosition: GamePadPosition = GamePadPosition.RIGHT,
+    val padWidthFraction: Float = 0.34f,
+    val padOpacity: Float = 1f,
+    // Normalized travel within the screen bounds (0..1). Negative X means "use the default side".
+    val padPosX: Float = -1f,
+    val padPosY: Float = 0.62f,
 )
 
 @Serializable

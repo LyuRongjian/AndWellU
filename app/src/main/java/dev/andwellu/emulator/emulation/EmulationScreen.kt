@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -40,6 +41,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -51,15 +53,16 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -111,6 +114,7 @@ fun EmulationScreen(
     val isEmulationInitialized by viewModel.isEmulationInitialized.collectAsState()
     val sideMenuState by viewModel.sideMenuState.collectAsState()
     val gamePadPosition by viewModel.gamePadPosition.collectAsState()
+    val padAppearance by viewModel.padAppearance.collectAsState()
     val isInputOverlayVisible by viewModel.isInputOverlayVisible.collectAsState()
     val inputOverlaySettings by viewModel.inputOverlaySettings.collectAsState()
 
@@ -168,6 +172,9 @@ fun EmulationScreen(
                 ) {
                     EmulationSideMenuContent(
                         sideMenuState = sideMenuState,
+                        gamePadPosition = gamePadPosition,
+                        padAppearance = padAppearance,
+                        onPadAppearanceChange = viewModel::updatePadAppearance,
                         updateState = {
                             viewModel.updateSideMenuState(it)
                             setMotionSensorEnabled(it.isMotionEnabled)
@@ -203,6 +210,8 @@ fun EmulationScreen(
         EmulationSurfaces(
             sideMenuState = sideMenuState,
             gamePadPosition = gamePadPosition,
+            padAppearance = padAppearance,
+            onPadAppearanceChange = viewModel::updatePadAppearance,
             mainHolderCallback = viewModel.mainHolderCallback,
             padHolderCallback = viewModel.padHolderCallback,
             onInitializeEmulation = viewModel::initializeEmulation,
@@ -308,6 +317,9 @@ private fun EditInputsLayout(
 @Composable
 private fun EmulationSideMenuContent(
     sideMenuState: SideMenuState,
+    gamePadPosition: GamePadPosition?,
+    padAppearance: PadAppearance,
+    onPadAppearanceChange: (PadAppearance) -> Unit,
     updateState: (SideMenuState) -> Unit,
     onSetInputOverlayEnabled: (Boolean) -> Unit,
     onShowEmulatedUSBDevices: () -> Unit,
@@ -332,6 +344,14 @@ private fun EmulationSideMenuContent(
         checked = sideMenuState.isPadVisible,
         onCheckedChange = { updateState(sideMenuState.copy(isPadVisible = it)) },
     )
+
+    if (sideMenuState.isPadVisible) {
+        PadAppearanceControls(
+            gamePadPosition = gamePadPosition,
+            appearance = padAppearance,
+            onAppearanceChange = onPadAppearanceChange,
+        )
+    }
 
     TextButtonItem(
         label = tr("Emulated USB Devices"),
@@ -360,6 +380,160 @@ private fun EmulationSideMenuContent(
         label = tr("Exit"),
         onClick = onQuit,
     )
+}
+
+@Composable
+private fun PadAppearanceControls(
+    gamePadPosition: GamePadPosition?,
+    appearance: PadAppearance,
+    onAppearanceChange: (PadAppearance) -> Unit,
+) {
+    val minWidthFraction = 0.18f
+    val maxWidthFraction = 0.65f
+    val minOpacity = 0.2f
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
+    ) {
+        Text(
+            text = "${tr("GamePad size")}  ${(appearance.widthFraction * 100f).roundToInt()}%",
+            fontSize = 14.sp,
+        )
+        Slider(
+            value = appearance.widthFraction.coerceIn(minWidthFraction, maxWidthFraction),
+            valueRange = minWidthFraction..maxWidthFraction,
+            modifier = Modifier.width(240.dp),
+            onValueChange = { onAppearanceChange(appearance.copy(widthFraction = it)) },
+        )
+
+        Text(
+            text = "${tr("GamePad opacity")}  ${(appearance.opacity * 100f).roundToInt()}%",
+            fontSize = 14.sp,
+        )
+        Slider(
+            value = appearance.opacity.coerceIn(minOpacity, 1f),
+            valueRange = minOpacity..1f,
+            modifier = Modifier.width(240.dp),
+            onValueChange = { onAppearanceChange(appearance.copy(opacity = it)) },
+        )
+
+        Text(
+            text = tr("GamePad position"),
+            fontSize = 14.sp,
+        )
+        PadPositionPicker(
+            gamePadPosition = gamePadPosition,
+            appearance = appearance,
+            onAppearanceChange = onAppearanceChange,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+    }
+}
+
+/**
+ * A small 16:9 map of the screen. Dragging inside it moves the GamePad marker
+ * (its position, size and opacity mirror the real floating GamePad).
+ */
+@Composable
+private fun PadPositionPicker(
+    gamePadPosition: GamePadPosition?,
+    appearance: PadAppearance,
+    onAppearanceChange: (PadAppearance) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val startOnLeft = gamePadPosition == null ||
+        gamePadPosition == GamePadPosition.LEFT ||
+        gamePadPosition == GamePadPosition.ABOVE
+
+    val pickerWidth = 240.dp
+    val pickerHeight = pickerWidth * 9f / 16f
+
+    Box(
+        modifier = modifier
+            .width(pickerWidth)
+            .height(pickerHeight)
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color(0xFF2B2B2B))
+            .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(6.dp)),
+    ) {
+        val density = LocalDensity.current
+        val pickerWidthPx = with(density) { pickerWidth.toPx() }
+        val pickerHeightPx = with(density) { pickerHeight.toPx() }
+        val markerWidth = pickerWidth * appearance.widthFraction
+        val markerHeight = markerWidth * 9f / 16f
+        val maxOffsetX = with(density) { (pickerWidth - markerWidth).coerceAtLeast(0.dp).toPx() }
+        val maxOffsetY = with(density) { (pickerHeight - markerHeight).coerceAtLeast(0.dp).toPx() }
+        val defaultPosX = if (startOnLeft) 0f else 1f
+        val posX = (if (appearance.posX < 0f) defaultPosX else appearance.posX).coerceIn(0f, 1f)
+        val posY = appearance.posY.coerceIn(0f, 1f)
+        val currentAppearance by rememberUpdatedState(appearance)
+        val currentOnAppearanceChange by rememberUpdatedState(onAppearanceChange)
+        val currentStartOnLeft by rememberUpdatedState(startOnLeft)
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(maxOffsetX, maxOffsetY) {
+                    var accX = 0f
+                    var accY = 0f
+                    detectDragGestures(
+                        onDragStart = { start ->
+                            val a = currentAppearance
+                            val startX = (if (a.posX < 0f) {
+                                if (currentStartOnLeft) 0f else 1f
+                            } else {
+                                a.posX
+                            }).coerceIn(0f, 1f)
+                            val startY = a.posY.coerceIn(0f, 1f)
+                            accX = startX * maxOffsetX
+                            accY = startY * maxOffsetY
+                            val markerW = pickerWidthPx * a.widthFraction
+                            val markerH = markerW * 9f / 16f
+                            val insideMarker = start.x in accX..(accX + markerW) &&
+                                start.y in accY..(accY + markerH)
+                            if (!insideMarker && maxOffsetX > 0f && maxOffsetY > 0f) {
+                                accX = (start.x - markerW / 2f).coerceIn(0f, maxOffsetX)
+                                accY = (start.y - markerH / 2f).coerceIn(0f, maxOffsetY)
+                                currentOnAppearanceChange(
+                                    currentAppearance.copy(
+                                        posX = accX / maxOffsetX,
+                                        posY = accY / maxOffsetY,
+                                    )
+                                )
+                            }
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            accX = (accX + dragAmount.x).coerceIn(0f, maxOffsetX)
+                            accY = (accY + dragAmount.y).coerceIn(0f, maxOffsetY)
+                            currentOnAppearanceChange(
+                                currentAppearance.copy(
+                                    posX = if (maxOffsetX > 0f) accX / maxOffsetX else 0f,
+                                    posY = if (maxOffsetY > 0f) accY / maxOffsetY else 0f,
+                                )
+                            )
+                        },
+                    )
+                },
+        ) {
+            Box(
+                modifier = Modifier
+                    .offset {
+                        IntOffset(
+                            (posX * maxOffsetX).roundToInt(),
+                            (posY * maxOffsetY).roundToInt(),
+                        )
+                    }
+                    .size(markerWidth, markerHeight)
+                    .alpha(appearance.opacity.coerceIn(0f, 1f))
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(Color.White.copy(alpha = 0.85f))
+                    .border(1.dp, Color.Black.copy(alpha = 0.5f), RoundedCornerShape(3.dp)),
+            )
+        }
+    }
 }
 
 @Composable
@@ -416,6 +590,8 @@ private fun TextButtonItem(
 private fun EmulationSurfaces(
     sideMenuState: SideMenuState,
     gamePadPosition: GamePadPosition?,
+    padAppearance: PadAppearance,
+    onPadAppearanceChange: (PadAppearance) -> Unit,
     mainHolderCallback: SurfaceHolder.Callback,
     padHolderCallback: SurfaceHolder.Callback,
     onInitializeEmulation: () -> Unit
@@ -462,6 +638,8 @@ private fun EmulationSurfaces(
         if (sideMenuState.isPadVisible && padHasContent) {
             FloatingPadSurface(
                 gamePadPosition = gamePadPosition,
+                appearance = padAppearance,
+                onAppearanceChange = onPadAppearanceChange,
                 padHolderCallback = padHolderCallback,
             )
         }
@@ -521,22 +699,29 @@ private fun MovieOverlaySurface(active: Boolean) {
 @Composable
 private fun FloatingPadSurface(
     gamePadPosition: GamePadPosition,
+    appearance: PadAppearance,
+    onAppearanceChange: (PadAppearance) -> Unit,
     padHolderCallback: SurfaceHolder.Callback,
 ) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val density = LocalDensity.current
-        val padWidth = maxWidth * 0.34f
+        val padWidth = maxWidth * appearance.widthFraction
         val padHeight = padWidth * 9f / 16f
-        val maxOffsetX = with(density) { (maxWidth - padWidth).toPx() }
-        val maxOffsetY = with(density) { (maxHeight - padHeight).toPx() }
+        val maxOffsetX = with(density) { (maxWidth - padWidth).toPx() }.coerceAtLeast(0f)
+        val maxOffsetY = with(density) { (maxHeight - padHeight).toPx() }.coerceAtLeast(0f)
         val startOnLeft = gamePadPosition == GamePadPosition.LEFT || gamePadPosition == GamePadPosition.ABOVE
-        var offsetX by remember { mutableFloatStateOf(if (startOnLeft) 0f else maxOffsetX) }
-        var offsetY by remember { mutableFloatStateOf(maxOffsetY * 0.62f) }
+        val posX = if (appearance.posX < 0f) (if (startOnLeft) 0f else 1f) else appearance.posX
+        val posY = appearance.posY.coerceIn(0f, 1f)
+        val offsetX = posX.coerceIn(0f, 1f) * maxOffsetX
+        val offsetY = posY * maxOffsetY
+        val currentAppearance by rememberUpdatedState(appearance)
+        val currentOnAppearanceChange by rememberUpdatedState(onAppearanceChange)
 
         Box(
             modifier = Modifier
                 .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
                 .size(padWidth, padHeight)
+                .alpha(appearance.opacity.coerceIn(0f, 1f))
                 .border(1.dp, Color.White.copy(alpha = 0.55f))
         ) {
             EmulationSurface(
@@ -547,17 +732,28 @@ private fun FloatingPadSurface(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(10.dp)
+                    .height(14.dp)
                     .align(Alignment.TopCenter)
                     .pointerInput(maxOffsetX, maxOffsetY) {
+                        var accX = 0f
+                        var accY = 0f
                         detectDragGestures(
+                            onDragStart = {
+                                val a = currentAppearance
+                                val startX = if (a.posX < 0f) (if (startOnLeft) 0f else 1f) else a.posX
+                                accX = startX.coerceIn(0f, 1f) * maxOffsetX
+                                accY = a.posY.coerceIn(0f, 1f) * maxOffsetY
+                            },
                             onDrag = { change, dragAmount ->
                                 change.consume()
-                                offsetX = (offsetX + dragAmount.x).coerceIn(0f, maxOffsetX)
-                                offsetY = (offsetY + dragAmount.y).coerceIn(0f, maxOffsetY)
-                            },
-                            onDragEnd = {
-                                offsetX = if (offsetX < maxOffsetX / 2f) 0f else maxOffsetX
+                                accX = (accX + dragAmount.x).coerceIn(0f, maxOffsetX)
+                                accY = (accY + dragAmount.y).coerceIn(0f, maxOffsetY)
+                                currentOnAppearanceChange(
+                                    currentAppearance.copy(
+                                        posX = if (maxOffsetX > 0f) accX / maxOffsetX else 0f,
+                                        posY = if (maxOffsetY > 0f) accY / maxOffsetY else 0f,
+                                    )
+                                )
                             },
                         )
                     },

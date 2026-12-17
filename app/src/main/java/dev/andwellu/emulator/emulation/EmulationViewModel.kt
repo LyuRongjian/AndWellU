@@ -25,6 +25,7 @@ import dev.andwellu.emulator.nativeinterface.NativeException
 import dev.andwellu.emulator.nativeinterface.NativeInput
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,6 +40,13 @@ data class SideMenuState(
     val isTVReplacedWithPad: Boolean = false,
     val isPadVisible: Boolean = true,
     val isInputOverlayVisible: Boolean = false,
+)
+
+data class PadAppearance(
+    val widthFraction: Float = 0.34f,
+    val opacity: Float = 1f,
+    val posX: Float = -1f,
+    val posY: Float = 0.62f,
 )
 
 class ConditionFlags(
@@ -80,6 +88,10 @@ class EmulationViewModel(
     private val _sideMenuState = MutableStateFlow(SideMenuState())
     val sideMenuState = _sideMenuState.asStateFlow()
 
+    private val _padAppearance = MutableStateFlow(PadAppearance())
+    val padAppearance = _padAppearance.asStateFlow()
+    private var padAppearanceSaveJob: Job? = null
+
     val isInputOverlayVisible =
         sideMenuState.map { it.isInputOverlayVisible }
             .stateIn(
@@ -97,6 +109,30 @@ class EmulationViewModel(
         viewModelScope.launch {
             val settings = dataStore.data.first()
             _sideMenuState.update { it.copy(isInputOverlayVisible = settings.inputOverlaySettings.isOverlayEnabled) }
+            _padAppearance.value = PadAppearance(
+                widthFraction = settings.emulationSettings.padWidthFraction,
+                opacity = settings.emulationSettings.padOpacity,
+                posX = settings.emulationSettings.padPosX,
+                posY = settings.emulationSettings.padPosY,
+            )
+        }
+    }
+
+    fun updatePadAppearance(appearance: PadAppearance) {
+        _padAppearance.value = appearance
+        padAppearanceSaveJob?.cancel()
+        padAppearanceSaveJob = viewModelScope.launch {
+            delay(250)
+            dataStore.updateData {
+                it.copy(
+                    emulationSettings = it.emulationSettings.copy(
+                        padWidthFraction = appearance.widthFraction,
+                        padOpacity = appearance.opacity,
+                        padPosX = appearance.posX,
+                        padPosY = appearance.posY,
+                    )
+                )
+            }
         }
     }
 

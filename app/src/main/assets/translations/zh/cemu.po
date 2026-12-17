@@ -488,6 +488,12 @@ msgstr "GamePad 声道"
 msgid "GamePad position"
 msgstr "GamePad 位置"
 
+msgid "GamePad size"
+msgstr "GamePad 大小"
+
+msgid "GamePad opacity"
+msgstr "GamePad 透明度"
+
 msgid "Gamepad volume"
 msgstr "GamePad 音量"
 
