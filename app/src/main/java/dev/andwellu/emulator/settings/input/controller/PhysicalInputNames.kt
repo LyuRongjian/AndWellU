@@ -82,12 +82,12 @@ internal fun activeInputNamesForAxes(axisValues: Map<Int, Float>): Set<String> {
 
     val leftTrigger = maxOf(
         axisValues[MotionEvent.AXIS_LTRIGGER] ?: 0f,
-        axisValues[MotionEvent.AXIS_GAS] ?: 0f,
+        axisValues[MotionEvent.AXIS_BRAKE] ?: 0f,
     )
     if (leftTrigger > INPUT_AXIS_THRESHOLD) names += "X-Trigger+"
     val rightTrigger = maxOf(
         axisValues[MotionEvent.AXIS_RTRIGGER] ?: 0f,
-        axisValues[MotionEvent.AXIS_BRAKE] ?: 0f,
+        axisValues[MotionEvent.AXIS_GAS] ?: 0f,
     )
     if (rightTrigger > INPUT_AXIS_THRESHOLD) names += "Y-Trigger+"
 

@@ -16,8 +16,8 @@ private fun getNativeAxisKey(axis: Int, isPositive: Boolean): Int? {
             MotionEvent.AXIS_Y -> NativeInput.Axis.Y_POS
             MotionEvent.AXIS_RX, MotionEvent.AXIS_Z -> NativeInput.Axis.ROTATION_X_POS
             MotionEvent.AXIS_RY, MotionEvent.AXIS_RZ -> NativeInput.Axis.ROTATION_Y_POS
-            MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_GAS -> NativeInput.Axis.TRIGGER_X_POS
-            MotionEvent.AXIS_RTRIGGER, MotionEvent.AXIS_BRAKE -> NativeInput.Axis.TRIGGER_Y_POS
+            MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_BRAKE -> NativeInput.Axis.TRIGGER_X_POS
+            MotionEvent.AXIS_RTRIGGER, MotionEvent.AXIS_GAS -> NativeInput.Axis.TRIGGER_Y_POS
             MotionEvent.AXIS_HAT_X -> NativeInput.Axis.DPAD_RIGHT
             MotionEvent.AXIS_HAT_Y -> NativeInput.Axis.DPAD_DOWN
             else -> null
@@ -223,7 +223,7 @@ object InputMapper {
             ClassicControllerButtons.ZL,
                 -> arrayOf(
                     AxisInputMapping.LTRIGGER,
-                    AxisInputMapping.GAS,
+                    AxisInputMapping.BRAKE,
                     ButtonInputMapping.BUTTON_L2,
                 )
 
@@ -232,7 +232,7 @@ object InputMapper {
             ClassicControllerButtons.ZR,
                 -> arrayOf(
                     AxisInputMapping.RTRIGGER,
-                    AxisInputMapping.BRAKE,
+                    AxisInputMapping.GAS,
                     ButtonInputMapping.BUTTON_R2,
                 )
 
