@@ -76,7 +76,7 @@ void EmulatedControllerManager::SetMapping(uint64 mappingId, ControllerPtr contr
 		m_emulatedController->add_controller(controller);
 	else
 		controller = *controllerIt;
-	m_emulatedController->set_mapping(mappingId, controller, buttonId);
+	m_emulatedController->set_mapping_exclusive(mappingId, controller, buttonId);
 }
 
 std::optional<std::string> EmulatedControllerManager::GetMapping(uint64 mapping) const

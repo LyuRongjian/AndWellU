@@ -1,5 +1,7 @@
 #include "input/emulated/EmulatedController.h"
 
+#include <optional>
+
 #include "input/api/Controller.h"
 
 #if HAS_WIIMOTE
@@ -354,6 +356,60 @@ void EmulatedController::set_mapping(uint64 mapping, const std::shared_ptr<Contr
                                      uint64 button)
 {
 	std::scoped_lock lock(m_mutex);
+	m_mappings[mapping] = { controller, button };
+}
+
+void EmulatedController::set_mapping_exclusive(uint64 mapping, const std::shared_ptr<ControllerBase>& controller,
+                                               uint64 button)
+{
+	std::scoped_lock lock(m_mutex);
+
+	std::optional<Mapping> previous;
+	if (const auto it = m_mappings.find(mapping); it != m_mappings.end())
+	{
+		const auto previousController = it->second.controller.lock();
+		const bool sameInput = previousController && controller &&
+			previousController->api() == controller->api() &&
+			previousController->uuid() == controller->uuid() &&
+			it->second.button == button;
+		if (!sameInput)
+			previous = it->second;
+	}
+
+	bool movedPrevious = false;
+	for (auto it = m_mappings.begin(); it != m_mappings.end();)
+	{
+		if (it->first == mapping)
+		{
+			++it;
+			continue;
+		}
+
+		const auto mappedController = it->second.controller.lock();
+		const bool conflict = mappedController && controller &&
+			mappedController->api() == controller->api() &&
+			mappedController->uuid() == controller->uuid() &&
+			it->second.button == button;
+		if (!conflict)
+		{
+			++it;
+			continue;
+		}
+
+		if (!movedPrevious && previous.has_value())
+		{
+			// Swap: the button that owned this input gets the previous binding of
+			// the button being remapped.
+			it->second = *previous;
+			movedPrevious = true;
+			++it;
+		}
+		else
+		{
+			it = m_mappings.erase(it);
+		}
+	}
+
 	m_mappings[mapping] = { controller, button };
 }
 

@@ -80,6 +80,10 @@ public:
 	void delete_mapping(uint64 mapping);
 	void clear_mappings();
 	void set_mapping(uint64 mapping, const std::shared_ptr<ControllerBase>& controller_base, uint64 button);
+	// Like set_mapping(), but keeps one physical input bound to one logical button:
+	// if another button already uses the same controller/button, swap their bindings
+	// (or clear the other button when this mapping had no previous binding).
+	void set_mapping_exclusive(uint64 mapping, const std::shared_ptr<ControllerBase>& controller_base, uint64 button);
 
 	virtual uint32 get_emulated_button_flag(uint32 mapping) const = 0;
 

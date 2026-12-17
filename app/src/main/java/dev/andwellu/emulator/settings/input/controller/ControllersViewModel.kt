@@ -96,7 +96,9 @@ class ControllersViewModel(initialControllerIndex: Int) : ViewModel() {
 
     fun mapKeyEvent(keyEvent: KeyEvent, buttonId: Int) {
         InputMapper.mapKeyEventToMappingId(controllerIndex, buttonId, keyEvent)
-        _controls.value += getControllerMapping(buttonId)
+        // A remap can swap the binding of another button that previously used
+        // the same physical input, so refresh every logical button's mapping.
+        refreshControllerData()
     }
 
     fun getControllerTypeAt(index: Int): Int = NativeInput.getControllerType(index)
@@ -165,7 +167,7 @@ class ControllersViewModel(initialControllerIndex: Int) : ViewModel() {
         buttonId: Int,
     ): Boolean {
         if (InputMapper.tryMapMotionEventToMappingId(controllerIndex, buttonId, snapshot)) {
-            _controls.value += getControllerMapping(buttonId)
+            refreshControllerData()
             return true
         }
         return false

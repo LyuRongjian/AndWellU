@@ -15,6 +15,8 @@ internal val TRACKED_MOTION_AXES = intArrayOf(
     MotionEvent.AXIS_RZ,
     MotionEvent.AXIS_LTRIGGER,
     MotionEvent.AXIS_RTRIGGER,
+    MotionEvent.AXIS_GAS,
+    MotionEvent.AXIS_BRAKE,
     MotionEvent.AXIS_HAT_X,
     MotionEvent.AXIS_HAT_Y,
 )
@@ -51,10 +53,12 @@ internal fun physicalInputNameForKeyCode(keyCode: Int): String? = when (keyCode)
     KeyEvent.KEYCODE_BUTTON_14 -> "Button 14"
     KeyEvent.KEYCODE_BUTTON_15 -> "Button 15"
     KeyEvent.KEYCODE_BUTTON_16 -> "Button 16"
-    KeyEvent.KEYCODE_DPAD_UP -> "DPAD-Up"
-    KeyEvent.KEYCODE_DPAD_DOWN -> "DPAD-Down"
-    KeyEvent.KEYCODE_DPAD_LEFT -> "DPAD-Left"
-    KeyEvent.KEYCODE_DPAD_RIGHT -> "DPAD-Right"
+    // Native ControllerBase::get_button_name() falls back to "Button {keyCode}" for
+    // Android DPAD key codes (19-22), so match that name for preview highlighting.
+    KeyEvent.KEYCODE_DPAD_UP -> "Button 19"
+    KeyEvent.KEYCODE_DPAD_DOWN -> "Button 20"
+    KeyEvent.KEYCODE_DPAD_LEFT -> "Button 21"
+    KeyEvent.KEYCODE_DPAD_RIGHT -> "Button 22"
     else -> null
 }
 
@@ -76,9 +80,15 @@ internal fun activeInputNamesForAxes(axisValues: Map<Int, Float>): Set<String> {
     addBipolar(MotionEvent.AXIS_HAT_X, "DPAD-Right", "DPAD-Left")
     addBipolar(MotionEvent.AXIS_HAT_Y, "DPAD-Down", "DPAD-Up")
 
-    val leftTrigger = axisValues[MotionEvent.AXIS_LTRIGGER] ?: 0f
+    val leftTrigger = maxOf(
+        axisValues[MotionEvent.AXIS_LTRIGGER] ?: 0f,
+        axisValues[MotionEvent.AXIS_GAS] ?: 0f,
+    )
     if (leftTrigger > INPUT_AXIS_THRESHOLD) names += "X-Trigger+"
-    val rightTrigger = axisValues[MotionEvent.AXIS_RTRIGGER] ?: 0f
+    val rightTrigger = maxOf(
+        axisValues[MotionEvent.AXIS_RTRIGGER] ?: 0f,
+        axisValues[MotionEvent.AXIS_BRAKE] ?: 0f,
+    )
     if (rightTrigger > INPUT_AXIS_THRESHOLD) names += "Y-Trigger+"
 
     return names
