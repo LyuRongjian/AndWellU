@@ -196,6 +196,10 @@ private fun createIntentForGame(context: Context, game: Game): Intent {
     )
     intent.action = Intent.ACTION_VIEW
     intent.putExtra(EmulationActivity.EXTRA_LAUNCH_PATH, game.path)
+    intent.putExtra(
+        EmulationActivity.EXTRA_GAME_TITLE_ID,
+        "%016X".format(java.util.Locale.US, game.titleId),
+    )
 
     return intent
 }

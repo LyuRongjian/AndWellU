@@ -12,13 +12,25 @@ import java.io.InputStream
 import java.io.OutputStream
 
 @Serializable
+data class PadAppearance(
+    val widthFraction: Float = 0.34f,
+    val opacity: Float = 1f,
+    // Normalized travel within the screen bounds (0..1). Negative X means "use the default side".
+    val posX: Float = -1f,
+    val posY: Float = 0.62f,
+)
+
+@Serializable
 data class EmulationSettings(
     val gamePadPosition: GamePadPosition = GamePadPosition.RIGHT,
+    // GamePad overlay appearance is stored per game title ID. The four flat fields
+    // below are the legacy global values; they are kept so existing settings files
+    // still decode and are no longer written.
     val padWidthFraction: Float = 0.34f,
     val padOpacity: Float = 1f,
-    // Normalized travel within the screen bounds (0..1). Negative X means "use the default side".
     val padPosX: Float = -1f,
     val padPosY: Float = 0.62f,
+    val padAppearances: Map<String, PadAppearance> = emptyMap(),
 )
 
 @Serializable

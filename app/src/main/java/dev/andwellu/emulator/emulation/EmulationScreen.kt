@@ -78,6 +78,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.andwellu.emulator.R
 import dev.andwellu.emulator.common.settings.GamePadPosition
 import dev.andwellu.emulator.common.settings.HotkeyAction
+import dev.andwellu.emulator.common.settings.PadAppearance
 import dev.andwellu.emulator.common.ui.extensions.showMessage
 import dev.andwellu.emulator.common.ui.localization.tr
 import dev.andwellu.emulator.emulation.emulatedusbdevices.EmulatedUSBDevicesDialog
@@ -95,12 +96,14 @@ import kotlin.math.roundToInt
 @Composable
 fun EmulationScreen(
     gamePath: String,
+    gameTitleId: String? = null,
     setMotionSensorEnabled: (Boolean) -> Unit,
     setInputListeningEnabled: (Boolean) -> Unit,
     onQuit: () -> Unit,
     viewModel: EmulationViewModel = viewModel(
         factory = EmulationViewModel.Factory, extras = MutableCreationExtras().apply {
             set(EmulationViewModel.LAUNCH_PATH_KEY, gamePath)
+            set(EmulationViewModel.GAME_TITLE_ID_KEY, gameTitleId)
         }),
 ) {
     val snackbarHostState = remember { SnackbarHostState() }

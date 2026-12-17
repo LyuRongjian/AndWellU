@@ -19,6 +19,7 @@ import dev.andwellu.emulator.common.settings.AppSettingsStore
 import dev.andwellu.emulator.common.settings.InputOverlayRect
 import dev.andwellu.emulator.common.settings.InputOverlaySettings
 import dev.andwellu.emulator.common.settings.OverlayInputConfig
+import dev.andwellu.emulator.common.settings.PadAppearance
 import dev.andwellu.emulator.nativeinterface.NativeEmulation
 import dev.andwellu.emulator.nativeinterface.NativeEmulation.PrepareTitleResult
 import dev.andwellu.emulator.nativeinterface.NativeException
@@ -40,13 +41,6 @@ data class SideMenuState(
     val isTVReplacedWithPad: Boolean = false,
     val isPadVisible: Boolean = true,
     val isInputOverlayVisible: Boolean = false,
-)
-
-data class PadAppearance(
-    val widthFraction: Float = 0.34f,
-    val opacity: Float = 1f,
-    val posX: Float = -1f,
-    val posY: Float = 0.62f,
 )
 
 class ConditionFlags(
@@ -80,8 +74,11 @@ sealed interface NativeError {
 
 class EmulationViewModel(
     private val launchPath: String,
+    private val gameTitleId: String? = null,
     private val dataStore: DataStore<AppSettings> = AppSettingsStore.dataStore
 ) : ViewModel() {
+    private val padAppearanceKey: String =
+        gameTitleId?.takeIf { it.isNotBlank() } ?: launchPath
     private val _emulationError = MutableStateFlow<NativeError?>(null)
     val emulationError = _emulationError.asStateFlow()
 
@@ -109,12 +106,8 @@ class EmulationViewModel(
         viewModelScope.launch {
             val settings = dataStore.data.first()
             _sideMenuState.update { it.copy(isInputOverlayVisible = settings.inputOverlaySettings.isOverlayEnabled) }
-            _padAppearance.value = PadAppearance(
-                widthFraction = settings.emulationSettings.padWidthFraction,
-                opacity = settings.emulationSettings.padOpacity,
-                posX = settings.emulationSettings.padPosX,
-                posY = settings.emulationSettings.padPosY,
-            )
+            _padAppearance.value = settings.emulationSettings.padAppearances[padAppearanceKey]
+                ?: PadAppearance()
         }
     }
 
@@ -124,12 +117,11 @@ class EmulationViewModel(
         padAppearanceSaveJob = viewModelScope.launch {
             delay(250)
             dataStore.updateData {
+                val emulationSettings = it.emulationSettings
                 it.copy(
-                    emulationSettings = it.emulationSettings.copy(
-                        padWidthFraction = appearance.widthFraction,
-                        padOpacity = appearance.opacity,
-                        padPosX = appearance.posX,
-                        padPosY = appearance.posY,
+                    emulationSettings = emulationSettings.copy(
+                        padAppearances = emulationSettings.padAppearances +
+                            (padAppearanceKey to appearance),
                     )
                 )
             }
@@ -312,10 +304,12 @@ class EmulationViewModel(
 
     companion object {
         val LAUNCH_PATH_KEY = object : CreationExtras.Key<String> {}
+        val GAME_TITLE_ID_KEY = object : CreationExtras.Key<String?> {}
         val Factory: ViewModelProvider.Factory = viewModelFactory {
             initializer {
                 EmulationViewModel(
-                    this[LAUNCH_PATH_KEY] as String
+                    this[LAUNCH_PATH_KEY] as String,
+                    this[GAME_TITLE_ID_KEY] as String?,
                 )
             }
         }

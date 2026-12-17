@@ -137,12 +137,14 @@ class EmulationActivity : AppCompatActivity() {
         }
 
         val gamePath = getGamePath()
+        val gameTitleId = intent.extras?.getString(EXTRA_GAME_TITLE_ID)
 
         setContent {
             TranslatableContent {
                 ActivityContent {
                     EmulationScreen(
                         gamePath = gamePath,
+                        gameTitleId = gameTitleId,
                         setMotionSensorEnabled = inputManager::setDeviceMotionEnabled,
                         onQuit = ::onQuit,
                         setInputListeningEnabled = { processInputEvents = it },
@@ -247,5 +249,6 @@ class EmulationActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_LAUNCH_PATH: String = BuildConfig.APPLICATION_ID + ".LaunchPath"
+        const val EXTRA_GAME_TITLE_ID: String = BuildConfig.APPLICATION_ID + ".GameTitleId"
     }
 }
