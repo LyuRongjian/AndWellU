@@ -689,7 +689,7 @@ private fun ControllerMappingTab(
 }
 
 @Composable
-private fun ControllerCalibrationTab(
+internal fun ControllerCalibrationTab(
     controllers: List<InputController>,
     controllerType: Int,
     activeController: ActiveController?,

@@ -7,6 +7,16 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.merge
 
 object GamepadInputSource {
+    data class MotionSnapshot(
+        val source: Int,
+        val deviceDescriptor: String?,
+        val deviceName: String?,
+        val deviceIsVirtual: Boolean,
+        val axisValues: Map<Int, Float>,
+    ) {
+        fun getAxisValue(axis: Int): Float = axisValues[axis] ?: 0f
+    }
+
     private val _motionEvents = MutableSharedFlow<InputEvent.Motion>(extraBufferCapacity = 64)
     val motionEvent = _motionEvents.asSharedFlow()
     val hasMotionSubscribers: Boolean
@@ -20,12 +30,26 @@ object GamepadInputSource {
     val events = merge(_motionEvents, _keyEvents)
 
     sealed class InputEvent {
-        data class Motion(val motionEvent: MotionEvent) : InputEvent()
+        data class Motion(val snapshot: MotionSnapshot) : InputEvent()
         data class Key(val keyEvent: KeyEvent) : InputEvent()
     }
 
     fun emitMotion(event: MotionEvent) {
-        _motionEvents.tryEmit(InputEvent.Motion(event))
+        val device = event.device
+        val axisValues = buildMap {
+            device?.motionRanges?.forEach { range ->
+                val value = event.getAxisValue(range.axis)
+                if (value != 0f) put(range.axis, value)
+            }
+        }
+        val snapshot = MotionSnapshot(
+            source = event.source,
+            deviceDescriptor = device?.descriptor,
+            deviceName = device?.name,
+            deviceIsVirtual = device?.isVirtual ?: true,
+            axisValues = axisValues,
+        )
+        _motionEvents.tryEmit(InputEvent.Motion(snapshot))
     }
 
     fun emitKey(event: KeyEvent) {

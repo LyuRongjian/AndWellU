@@ -4,6 +4,7 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import dev.andwellu.emulator.common.android.inputevent.isFromPhysicalController
+import dev.andwellu.emulator.common.input.GamepadInputSource
 import dev.andwellu.emulator.nativeinterface.NativeInput
 import dev.andwellu.emulator.nativeinterface.NativeInput.setControllerMapping
 import kotlin.math.abs
@@ -40,30 +41,28 @@ object InputMapper {
     fun tryMapMotionEventToMappingId(
         controllerIndex: Int,
         mappingId: Int,
-        event: MotionEvent,
+        snapshot: GamepadInputSource.MotionSnapshot,
     ): Boolean {
-        if (!event.isFromPhysicalController()) {
+        if (!snapshot.isFromPhysicalController()) {
             return false
         }
 
-        val device = event.device
         var maxAbsAxisValue = 0.0f
         var maxAxis = -1
-        val actionPointerIndex = event.actionIndex
 
-        for (motionRange in device.motionRanges) {
-            val axisValue = event.getAxisValue(motionRange.axis, actionPointerIndex)
-            val axis = getNativeAxisKey(motionRange.axis, axisValue > 0) ?: continue
+        snapshot.axisValues.forEach { (axis, axisValue) ->
+            val nativeAxis = getNativeAxisKey(axis, axisValue > 0) ?: return@forEach
             if (abs(axisValue.toDouble()) > maxAbsAxisValue) {
-                maxAxis = axis
+                maxAxis = nativeAxis
                 maxAbsAxisValue = abs(axisValue.toDouble()).toFloat()
             }
         }
 
         if (maxAbsAxisValue > MIN_ABS_AXIS_VALUE) {
+            val descriptor = snapshot.deviceDescriptor ?: return false
             setControllerMapping(
-                device.descriptor,
-                device.name,
+                descriptor,
+                snapshot.deviceName ?: "",
                 controllerIndex,
                 mappingId,
                 maxAxis

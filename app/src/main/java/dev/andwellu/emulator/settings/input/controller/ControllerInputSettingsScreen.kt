@@ -3,7 +3,6 @@ package dev.andwellu.emulator.settings.input.controller
 import android.os.VibrationEffect
 import android.view.InputDevice
 import android.view.KeyEvent
-import android.view.MotionEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -458,7 +457,7 @@ internal fun ControllerSelectDialog(
 internal fun InputBindingPopup(
     buttonName: String,
     mapKeyEvent: (KeyEvent) -> Unit,
-    mapMotionEvent: (MotionEvent) -> Unit,
+    mapMotionEvent: (GamepadInputSource.MotionSnapshot) -> Unit,
     onClear: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -466,7 +465,7 @@ internal fun InputBindingPopup(
         GamepadInputSource.events.collect { event ->
             when (event) {
                 is GamepadInputSource.InputEvent.Key -> mapKeyEvent(event.keyEvent)
-                is GamepadInputSource.InputEvent.Motion -> mapMotionEvent(event.motionEvent)
+                is GamepadInputSource.InputEvent.Motion -> mapMotionEvent(event.snapshot)
             }
         }
     }

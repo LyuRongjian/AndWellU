@@ -1363,3 +1363,24 @@ msgstr "该模拟控制器类型数量已达上限"
 
 msgid "Filter"
 msgstr "筛选"
+
+msgid "Swipe to choose controller type"
+msgstr "左右滑动选择控制器类型"
+
+msgid "This controller slot is turned off"
+msgstr "该控制器槽位已关闭"
+
+msgid "Angle"
+msgstr "角度"
+
+msgid "Offset"
+msgstr "偏移量"
+
+msgid "Rebinding {0}: press a button or move a stick now"
+msgstr "正在重映射 {0}：请按下按键或拨动摇杆"
+
+msgid "Long press a button on the silhouette to rebind it. Move the sticks to see angle and offset."
+msgstr "长按剪影上的按键可重新映射；拨动摇杆可查看角度和偏移量。"
+
+msgid "Connected controller {0}"
+msgstr "已连接 · 控制器 {0}"

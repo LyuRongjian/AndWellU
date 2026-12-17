@@ -27,6 +27,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.rememberNavController
 import dev.andwellu.emulator.about.AboutAndWellURoute
 import dev.andwellu.emulator.about.aboutAndWellUNavigation
+import dev.andwellu.emulator.common.android.inputevent.isFromPhysicalController
 import dev.andwellu.emulator.common.android.storage.DefaultGamesDirectory
 import dev.andwellu.emulator.common.android.storage.PublicGameLibrary
 import dev.andwellu.emulator.common.input.GamepadInputSource
@@ -54,7 +55,7 @@ class MainActivity : AppCompatActivity() {
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         GamepadInputSource.emitMotion(event)
 
-        if (GamepadInputSource.hasMotionSubscribers) {
+        if (GamepadInputSource.hasMotionSubscribers && event.isFromPhysicalController()) {
             return true
         }
 
@@ -64,7 +65,7 @@ class MainActivity : AppCompatActivity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         GamepadInputSource.emitKey(event)
 
-        if (GamepadInputSource.hasKeySubscribers) {
+        if (GamepadInputSource.hasKeySubscribers && event.isFromPhysicalController()) {
             return true
         }
 

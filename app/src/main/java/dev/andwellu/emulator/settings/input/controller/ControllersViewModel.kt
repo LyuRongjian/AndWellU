@@ -1,7 +1,6 @@
 package dev.andwellu.emulator.settings.input.controller
 
 import android.view.KeyEvent
-import android.view.MotionEvent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.CreationExtras
@@ -11,9 +10,11 @@ import dev.andwellu.emulator.common.android.inputdevice.hasMotion
 import dev.andwellu.emulator.common.android.inputdevice.hasRumble
 import dev.andwellu.emulator.common.android.inputdevice.listGameControllers
 import dev.andwellu.emulator.common.android.inputdevice.toControllerInfo
+import dev.andwellu.emulator.common.input.GamepadInputSource
 import dev.andwellu.emulator.nativeinterface.NativeInput
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 data class ButtonInfo(
     val name: String,
@@ -34,8 +35,17 @@ data class ActiveController(
 )
 
 class ControllersViewModel(initialControllerIndex: Int) : ViewModel() {
-    var controllerIndex: Int = initialControllerIndex
-        private set
+    private var _controllerIndex: Int = initialControllerIndex
+    var controllerIndex: Int
+        get() = _controllerIndex
+        private set(value) {
+            _controllerIndex = value
+            _controllerIndexFlow.value = value
+        }
+
+    private val _controllerIndexFlow = MutableStateFlow(initialControllerIndex)
+    val controllerIndexFlow = _controllerIndexFlow.asStateFlow()
+
     private var _controllerType = MutableStateFlow(NativeInput.getControllerType(controllerIndex))
     val controllerType = _controllerType.asStateFlow()
 
@@ -67,6 +77,13 @@ class ControllersViewModel(initialControllerIndex: Int) : ViewModel() {
         controllerIndex = index
         _controllerType.value = NativeInput.getControllerType(index)
         refreshControllerData()
+    }
+
+    fun selectControllerForDevice(controller: InputController) {
+        val index = _controllers.value.indexOfFirst { it.descriptor == controller.descriptor }
+            .coerceIn(0, NativeInput.MAX_CONTROLLERS - 1)
+        selectControllerIndex(index)
+        setActiveController(controller)
     }
 
     fun setControllerType(controllerType: Int) {
@@ -120,10 +137,14 @@ class ControllersViewModel(initialControllerIndex: Int) : ViewModel() {
 
         NativeInput.setControllers(gameControllers.map { it.toControllerInfo() }.toTypedArray())
 
-        setActiveController(
-            inputControllers.firstOrNull { it.descriptor == previousDescriptor }
-                ?: inputControllers.firstOrNull()
-        )
+        val active = inputControllers.firstOrNull { it.descriptor == previousDescriptor }
+            ?: inputControllers.firstOrNull()
+        if (active != null) {
+            val activeIndex = inputControllers.indexOf(active)
+                .coerceIn(0, NativeInput.MAX_CONTROLLERS - 1)
+            selectControllerIndex(activeIndex)
+        }
+        setActiveController(active)
 
         return gameControllers.isNotEmpty()
     }
@@ -139,8 +160,11 @@ class ControllersViewModel(initialControllerIndex: Int) : ViewModel() {
         buttons.forEach { _controls.value += getControllerMapping(it.nativeKeyCode) }
     }
 
-    fun tryMapMotionEvent(motionEvent: MotionEvent, buttonId: Int): Boolean {
-        if (InputMapper.tryMapMotionEventToMappingId(controllerIndex, buttonId, motionEvent)) {
+    fun tryMapMotionEvent(
+        snapshot: GamepadInputSource.MotionSnapshot,
+        buttonId: Int,
+    ): Boolean {
+        if (InputMapper.tryMapMotionEventToMappingId(controllerIndex, buttonId, snapshot)) {
             _controls.value += getControllerMapping(buttonId)
             return true
         }
