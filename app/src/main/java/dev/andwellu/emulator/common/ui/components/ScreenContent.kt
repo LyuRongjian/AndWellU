@@ -20,6 +20,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
@@ -28,6 +29,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.dropUnlessResumed
 import dev.andwellu.emulator.R
+
+/**
+ * When true, ScreenContent/ScreenContentLazy hides the top app bar back arrow.
+ * Used by the tablet settings detail pane, where navigation back to the
+ * category list is handled by the sidebar.
+ */
+val LocalHideScreenBackButton = compositionLocalOf { false }
 
 @Composable
 fun ScreenContent(
@@ -124,6 +132,7 @@ private fun ScreenContentGeneric(
     actions: @Composable RowScope.() -> Unit = {},
     content: @Composable () -> Unit,
 ) {
+    val hideBackButton = LocalHideScreenBackButton.current
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         snackbarHost = snackbarHost,
@@ -132,11 +141,13 @@ private fun ScreenContentGeneric(
                 actions = actions,
                 title = appBarTitle,
                 navigationIcon = {
-                    IconButton(onClick = dropUnlessResumed { navigateBack() }) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_arrow_back),
-                            contentDescription = null,
-                        )
+                    if (!hideBackButton) {
+                        IconButton(onClick = dropUnlessResumed { navigateBack() }) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_arrow_back),
+                                contentDescription = null,
+                            )
+                        }
                     }
                 },
             )
