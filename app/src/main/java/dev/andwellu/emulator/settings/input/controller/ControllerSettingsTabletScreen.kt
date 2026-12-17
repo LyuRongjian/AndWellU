@@ -834,7 +834,7 @@ private fun BindingStatusBar(
         }
     } else if (showHint) {
         Text(
-            text = tr("Long press a button on the silhouette to rebind it. Move the sticks to see angle and offset."),
+            text = tr("Long press a button on the controller to rebind it. Move the sticks to see angle and offset."),
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,

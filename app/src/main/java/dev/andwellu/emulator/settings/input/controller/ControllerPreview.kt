@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -21,6 +22,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -38,6 +40,9 @@ import kotlin.math.min
 internal const val PREVIEW_DESIGN_WIDTH = 600f
 internal const val PREVIEW_DESIGN_HEIGHT = 340f
 
+private const val CIRCLE_HIT_SLOP = 5.5f
+private const val RECT_HIT_SLOP = 3.5f
+
 internal data class StickVector(
     val x: Float = 0f,
     val y: Float = 0f,
@@ -53,12 +58,27 @@ internal data class StickVector(
 
 internal enum class StickSource { Left, Right }
 
+private enum class ControlPresentation {
+    /** 普通实体按键，空闲时也绘制完整按钮。 */
+    Button,
+
+    /** 肩键等贴近机身轮廓的半透明按键条，空闲时更低调，按下时完整高亮。 */
+    Soft,
+}
+
+private enum class ControlIcon { None, Home, Tv, Mic }
+
 private sealed interface PreviewShape {
     fun contains(point: Offset): Boolean
+    fun center(): Offset
+    fun halfHeight(): Float
 
     data class Circle(val cx: Float, val cy: Float, val r: Float) : PreviewShape {
         override fun contains(point: Offset): Boolean =
-            hypot((point.x - cx).toDouble(), (point.y - cy).toDouble()) <= r + 4f
+            hypot((point.x - cx).toDouble(), (point.y - cy).toDouble()) <= r + CIRCLE_HIT_SLOP
+
+        override fun center(): Offset = Offset(cx, cy)
+        override fun halfHeight(): Float = r
     }
 
     data class RoundRect(
@@ -69,7 +89,11 @@ private sealed interface PreviewShape {
         val radius: Float,
     ) : PreviewShape {
         override fun contains(point: Offset): Boolean =
-            point.x in (x - 3f)..(x + w + 3f) && point.y in (y - 3f)..(y + h + 3f)
+            point.x in (x - RECT_HIT_SLOP)..(x + w + RECT_HIT_SLOP) &&
+                point.y in (y - RECT_HIT_SLOP)..(y + h + RECT_HIT_SLOP)
+
+        override fun center(): Offset = Offset(x + w / 2f, y + h / 2f)
+        override fun halfHeight(): Float = h / 2f
     }
 }
 
@@ -77,7 +101,10 @@ private data class PreviewControl(
     val id: Int,
     val label: String,
     val shape: PreviewShape,
-    val textSize: Float = 13f,
+    val textSize: Float = 10f,
+    val presentation: ControlPresentation = ControlPresentation.Button,
+    val icon: ControlIcon = ControlIcon.None,
+    val iconSize: Float = 10f,
 )
 
 private data class StickSpec(
@@ -90,6 +117,8 @@ private data class StickSpec(
     val leftId: Int,
     val rightId: Int,
     val source: StickSource,
+    val knobRatio: Float = 0.62f,
+    val clickLabelOffset: Offset = Offset(0f, radius + 10f),
 )
 
 private data class ControllerSpec(
@@ -97,25 +126,37 @@ private data class ControllerSpec(
     val controls: List<PreviewControl>,
     val sticks: List<StickSpec>,
     val body: DrawScope.(PreviewColors) -> Unit,
-    val extra: DrawScope.(PreviewColors) -> Unit = {},
 )
 
 private data class PreviewColors(
-    val body: Color,
-    val bodyShade: Color,
-    val outline: Color,
-    val screen: Color,
-    val button: Color,
+    val bodyTop: Color,
+    val bodyMid: Color,
+    val bodyBottom: Color,
+    val bodyOutline: Color,
+    val bodyHighlight: Color,
+    val recess: Color,
+    val recessBorder: Color,
+    val screenTop: Color,
+    val screenMid: Color,
+    val screenBottom: Color,
+    val screenBorder: Color,
+    val buttonTop: Color,
+    val buttonBottom: Color,
     val buttonBorder: Color,
-    val text: Color,
+    val buttonText: Color,
+    val highlight: Color,
+    val shadow: Color,
+    val stickWellTop: Color,
+    val stickWellBottom: Color,
+    val stickKnobTop: Color,
+    val stickKnobBottom: Color,
+    val stickKnobDish: Color,
+    val stickBorder: Color,
     val active: Color,
     val activeText: Color,
     val pending: Color,
     val pendingBorder: Color,
     val pendingText: Color,
-    val stickWell: Color,
-    val stickKnob: Color,
-    val stickLine: Color,
 )
 
 private fun circle(
@@ -124,8 +165,19 @@ private fun circle(
     cx: Float,
     cy: Float,
     r: Float,
-    textSize: Float = 13f,
-) = PreviewControl(id, label, PreviewShape.Circle(cx, cy, r), textSize)
+    textSize: Float = 10f,
+    presentation: ControlPresentation = ControlPresentation.Button,
+    icon: ControlIcon = ControlIcon.None,
+    iconSize: Float = 10f,
+) = PreviewControl(
+    id = id,
+    label = label,
+    shape = PreviewShape.Circle(cx, cy, r),
+    textSize = textSize,
+    presentation = presentation,
+    icon = icon,
+    iconSize = iconSize,
+)
 
 private fun pill(
     id: Int,
@@ -135,8 +187,15 @@ private fun pill(
     w: Float,
     h: Float,
     radius: Float = h / 2f,
-    textSize: Float = 10f,
-) = PreviewControl(id, label, PreviewShape.RoundRect(x, y, w, h, radius), textSize)
+    textSize: Float = 9f,
+    presentation: ControlPresentation = ControlPresentation.Button,
+) = PreviewControl(
+    id = id,
+    label = label,
+    shape = PreviewShape.RoundRect(x, y, w, h, radius),
+    textSize = textSize,
+    presentation = presentation,
+)
 
 private fun addDpad(
     target: MutableList<PreviewControl>,
@@ -150,51 +209,96 @@ private fun addDpad(
     rightId: Int,
 ) {
     val half = armThickness / 2f
-    target += pill(upId, "", cx - half, cy - armLength, armThickness, armLength, 5f)
-    target += pill(downId, "", cx - half, cy, armThickness, armLength, 5f)
-    target += pill(leftId, "", cx - armLength, cy - half, armLength, armThickness, 5f)
-    target += pill(rightId, "", cx, cy - half, armLength, armThickness, 5f)
+    target += pill(upId, "", cx - half, cy - armLength, armThickness, armLength, 4.5f)
+    target += pill(downId, "", cx - half, cy, armThickness, armLength, 4.5f)
+    target += pill(leftId, "", cx - armLength, cy - half, armLength, armThickness, 4.5f)
+    target += pill(rightId, "", cx, cy - half, armLength, armThickness, 4.5f)
 }
 
 private val BodyStroke = Stroke(2.2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-private val DetailStroke = Stroke(1.2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
-private fun DrawScope.drawControllerBody(path: Path, colors: PreviewColors) {
-    withTransform({ translate(0f, 3f) }) {
-        drawPath(path, colors.bodyShade)
+private fun DrawScope.drawShell(
+    path: Path,
+    colors: PreviewColors,
+    topY: Float,
+    bottomY: Float,
+) {
+    withTransform({ translate(0f, 4.5f) }) {
+        drawPath(path, colors.shadow.copy(alpha = 0.30f))
     }
-    drawPath(path, colors.body)
-    drawPath(path, colors.outline, style = BodyStroke)
+    drawPath(
+        path = path,
+        brush = Brush.verticalGradient(
+            colors = listOf(colors.bodyTop, colors.bodyMid, colors.bodyBottom),
+            startY = topY,
+            endY = bottomY,
+        ),
+    )
+    drawPath(
+        path = path,
+        brush = Brush.verticalGradient(
+            colors = listOf(
+                colors.bodyHighlight,
+                colors.bodyOutline,
+                colors.bodyOutline.copy(alpha = 0.72f),
+            ),
+            startY = topY,
+            endY = bottomY,
+        ),
+        style = BodyStroke,
+    )
 }
 
 private fun buildVpadSpec(): ControllerSpec {
     val controls = mutableListOf<PreviewControl>()
-    // Shoulder buttons
-    controls += pill(VPADButton.ZL, "ZL", 64f, 14f, 96f, 20f, 13f, 10f)
-    controls += pill(VPADButton.ZR, "ZR", 440f, 14f, 96f, 20f, 13f, 10f)
-    controls += pill(VPADButton.L, "L", 82f, 38f, 84f, 22f, 11f, 10f)
-    controls += pill(VPADButton.R, "R", 434f, 38f, 84f, 22f, 11f, 10f)
-    // Face buttons (Nintendo diamond)
-    controls += circle(VPADButton.X, "X", 466f, 100f, 16f, 15f)
-    controls += circle(VPADButton.Y, "Y", 436f, 130f, 16f, 15f)
-    controls += circle(VPADButton.A, "A", 496f, 130f, 16f, 15f)
-    controls += circle(VPADButton.B, "B", 466f, 160f, 16f, 15f)
+    // Shoulder zones at the upper corners
+    controls += pill(
+        VPADButton.ZL, "ZL", 49.9f, 28.3f, 74.3f, 18.4f, 9f, 8.4f,
+        ControlPresentation.Soft,
+    )
+    controls += pill(
+        VPADButton.L, "L", 49.9f, 46.7f, 74.3f, 18.3f, 9f, 8.6f,
+        ControlPresentation.Soft,
+    )
+    controls += pill(
+        VPADButton.ZR, "ZR", 475.8f, 28.3f, 74.3f, 18.4f, 9f, 8.4f,
+        ControlPresentation.Soft,
+    )
+    controls += pill(
+        VPADButton.R, "R", 475.8f, 46.7f, 74.3f, 18.3f, 9f, 8.6f,
+        ControlPresentation.Soft,
+    )
+    // Face buttons
+    controls += circle(VPADButton.X, "X", 499.6f, 138.8f, 11.2f, 10f)
+    controls += circle(VPADButton.Y, "Y", 475.4f, 160.1f, 11f, 10f)
+    controls += circle(VPADButton.A, "A", 521.4f, 160.1f, 11.2f, 10f)
+    controls += circle(VPADButton.B, "B", 499.1f, 180.9f, 11.2f, 10f)
     // D-pad
     addDpad(
-        controls, 122f, 220f, 30f, 20f,
+        controls, 103.3f, 163.1f, 24f, 14f,
         VPADButton.UP, VPADButton.DOWN, VPADButton.LEFT, VPADButton.RIGHT,
     )
-    // Center extra buttons
-    controls += circle(VPADButton.MINUS, "-", 250f, 208f, 11f, 14f)
-    controls += circle(VPADButton.HOME, "HOME", 300f, 208f, 13f, 7f)
-    controls += circle(VPADButton.PLUS, "+", 350f, 208f, 11f, 14f)
-    controls += circle(VPADButton.MIC, "MIC", 270f, 240f, 11f, 7f)
-    controls += circle(VPADButton.SCREEN, "TV", 330f, 240f, 11f, 7f)
+    // Center buttons on the right side
+    controls += circle(VPADButton.PLUS, "+", 474.9f, 214.1f, 8.8f, 10.5f)
+    controls += circle(VPADButton.MINUS, "-", 474.9f, 242.3f, 8.8f, 10.5f)
+    // Bottom row: home, mic and screen buttons use neutral icons instead of logos/silkscreen
+    controls += circle(
+        VPADButton.HOME, "HOME", 300f, 284.4f, 14.5f, 6.5f,
+        icon = ControlIcon.Home, iconSize = 14f,
+    )
+    controls += circle(
+        VPADButton.MIC, "MIC", 267.8f, 287.4f, 10f, 6f,
+        icon = ControlIcon.Mic, iconSize = 10.5f,
+    )
+    controls += circle(
+        VPADButton.SCREEN, "TV", 412.9f, 286f, 10.5f, 6.5f,
+        icon = ControlIcon.Tv, iconSize = 11.5f,
+    )
 
     val sticks = listOf(
         StickSpec(
-            center = Offset(122f, 130f),
-            radius = 31f,
+            center = Offset(82f, 99.2f),
+            radius = 29f,
             clickId = VPADButton.STICKL,
             clickLabel = "L3",
             upId = VPADButton.STICKL_UP,
@@ -202,10 +306,11 @@ private fun buildVpadSpec(): ControllerSpec {
             leftId = VPADButton.STICKL_LEFT,
             rightId = VPADButton.STICKL_RIGHT,
             source = StickSource.Left,
+            clickLabelOffset = Offset(0f, 39f),
         ),
         StickSpec(
-            center = Offset(472f, 220f),
-            radius = 28f,
+            center = Offset(518.9f, 99.2f),
+            radius = 29f,
             clickId = VPADButton.STICKR,
             clickLabel = "R3",
             upId = VPADButton.STICKR_UP,
@@ -213,91 +318,138 @@ private fun buildVpadSpec(): ControllerSpec {
             leftId = VPADButton.STICKR_LEFT,
             rightId = VPADButton.STICKR_RIGHT,
             source = StickSource.Right,
+            clickLabelOffset = Offset(0f, 39f),
         ),
     )
+
+    val bodyPath = Path().apply {
+        moveTo(104f, 30f)
+        lineTo(496f, 30f)
+        cubicTo(540f, 30f, 566f, 58f, 566f, 102f)
+        lineTo(566f, 240f)
+        cubicTo(566f, 286f, 528f, 312f, 472f, 312f)
+        lineTo(128f, 312f)
+        cubicTo(72f, 312f, 34f, 286f, 34f, 240f)
+        lineTo(34f, 102f)
+        cubicTo(34f, 58f, 60f, 30f, 104f, 30f)
+        close()
+    }
 
     return ControllerSpec(
         title = "Wii U GamePad",
         controls = controls,
         sticks = sticks,
         body = { colors ->
-            val path = Path().apply {
-                moveTo(106f, 44f)
-                lineTo(494f, 44f)
-                cubicTo(540f, 44f, 558f, 64f, 558f, 108f)
-                lineTo(557f, 242f)
-                cubicTo(557f, 276f, 526f, 304f, 480f, 304f)
-                lineTo(120f, 304f)
-                cubicTo(74f, 304f, 43f, 276f, 43f, 242f)
-                lineTo(42f, 108f)
-                cubicTo(42f, 64f, 60f, 44f, 106f, 44f)
+            drawShell(bodyPath, colors, 30f, 312f)
+            // Recessed display bezel
+            drawRoundRect(
+                color = colors.recess,
+                topLeft = Offset(151f, 82f),
+                size = Size(298f, 172f),
+                cornerRadius = CornerRadius(12f),
+            )
+            drawRoundRect(
+                color = colors.recessBorder.copy(alpha = 0.85f),
+                topLeft = Offset(151f, 82f),
+                size = Size(298f, 172f),
+                cornerRadius = CornerRadius(12f),
+                style = Stroke(1.6f),
+            )
+            // Glass
+            drawRoundRect(
+                brush = Brush.linearGradient(
+                    colors = listOf(colors.screenTop, colors.screenMid, colors.screenBottom),
+                    start = Offset(161f, 92f),
+                    end = Offset(439f, 244f),
+                ),
+                topLeft = Offset(161f, 92f),
+                size = Size(278f, 152f),
+                cornerRadius = CornerRadius(6f),
+            )
+            // Soft diagonal reflections (kept inside the glass)
+            val reflectionA = Path().apply {
+                moveTo(176f, 96f)
+                lineTo(238f, 96f)
+                lineTo(194f, 240f)
+                lineTo(168f, 240f)
                 close()
             }
-            drawControllerBody(path, colors)
-            // Recessed screen bezel and display (16:9 glass)
+            drawPath(reflectionA, colors.highlight.copy(alpha = 0.045f))
+            val reflectionB = Path().apply {
+                moveTo(254f, 96f)
+                lineTo(270f, 96f)
+                lineTo(226f, 240f)
+                lineTo(210f, 240f)
+                close()
+            }
+            drawPath(reflectionB, colors.highlight.copy(alpha = 0.03f))
             drawRoundRect(
-                color = colors.bodyShade,
-                topLeft = Offset(182f, 60f),
-                size = Size(232f, 130f),
-                cornerRadius = CornerRadius(18f),
+                color = colors.screenBorder,
+                topLeft = Offset(161f, 92f),
+                size = Size(278f, 152f),
+                cornerRadius = CornerRadius(6f),
+                style = Stroke(1.3f),
+            )
+            // Camera lens above the screen
+            drawCircle(colors.recess, 6.5f, Offset(300f, 58f))
+            drawCircle(colors.screenBorder, 5.7f, Offset(300f, 58f), style = Stroke(1.2f))
+            drawCircle(colors.screenMid, 2.3f, Offset(300f, 58f))
+            // Bottom speaker slots
+            drawRoundRect(
+                color = colors.recessBorder.copy(alpha = 0.55f),
+                topLeft = Offset(118f, 286f),
+                size = Size(18f, 4f),
+                cornerRadius = CornerRadius(2f),
             )
             drawRoundRect(
-                color = colors.outline.copy(alpha = 0.55f),
-                topLeft = Offset(182f, 60f),
-                size = Size(232f, 130f),
-                cornerRadius = CornerRadius(18f),
-                style = DetailStroke,
+                color = colors.recessBorder.copy(alpha = 0.55f),
+                topLeft = Offset(464f, 286f),
+                size = Size(18f, 4f),
+                cornerRadius = CornerRadius(2f),
             )
-            drawRoundRect(
-                color = colors.screen,
-                topLeft = Offset(195f, 67f),
-                size = Size(206f, 116f),
-                cornerRadius = CornerRadius(8f),
-            )
-            drawRoundRect(
-                color = colors.outline.copy(alpha = 0.65f),
-                topLeft = Offset(195f, 67f),
-                size = Size(206f, 116f),
-                cornerRadius = CornerRadius(8f),
-                style = DetailStroke,
-            )
-            // Soft glare on the glass
-            drawLine(
-                color = colors.outline.copy(alpha = 0.22f),
-                start = Offset(208f, 75f),
-                end = Offset(250f, 75f),
-                strokeWidth = 2f,
-                cap = StrokeCap.Round,
-            )
-            // Camera lens above the display
-            drawCircle(colors.bodyShade, 4.2f, Offset(300f, 51f))
-            drawCircle(colors.outline.copy(alpha = 0.8f), 2.2f, Offset(300f, 51f))
         },
     )
 }
 
 private fun buildProSpec(): ControllerSpec {
     val controls = mutableListOf<PreviewControl>()
-    controls += pill(ProButton.ZL, "ZL", 76f, 16f, 128f, 20f, 13f, 10f)
-    controls += pill(ProButton.ZR, "ZR", 396f, 16f, 128f, 20f, 13f, 10f)
-    controls += pill(ProButton.L, "L", 96f, 40f, 108f, 22f, 11f, 10f)
-    controls += pill(ProButton.R, "R", 396f, 40f, 108f, 22f, 11f, 10f)
-    controls += circle(ProButton.MINUS, "-", 264f, 84f, 11f, 14f)
-    controls += circle(ProButton.HOME, "HOME", 300f, 80f, 14f, 7f)
-    controls += circle(ProButton.PLUS, "+", 336f, 84f, 11f, 14f)
-    controls += circle(ProButton.X, "X", 445f, 104f, 16f, 15f)
-    controls += circle(ProButton.Y, "Y", 415f, 134f, 16f, 15f)
-    controls += circle(ProButton.A, "A", 475f, 134f, 16f, 15f)
-    controls += circle(ProButton.B, "B", 445f, 164f, 16f, 15f)
+    // Shoulder controls
+    controls += pill(
+        ProButton.ZL, "ZL", 163.6f, 12.3f, 34.5f, 16.9f, 8f, 8.2f,
+        ControlPresentation.Soft,
+    )
+    controls += pill(
+        ProButton.L, "L", 160.5f, 29.2f, 40.7f, 12.6f, 6.3f, 8.2f,
+        ControlPresentation.Soft,
+    )
+    controls += pill(
+        ProButton.ZR, "ZR", 401.9f, 12.3f, 34.5f, 16.9f, 8f, 8.2f,
+        ControlPresentation.Soft,
+    )
+    controls += pill(
+        ProButton.R, "R", 398.8f, 29.2f, 40.7f, 12.6f, 6.3f, 8.2f,
+        ControlPresentation.Soft,
+    )
+    // Face buttons (diamond layout)
+    controls += circle(ProButton.X, "X", 380.3f, 154.3f, 15.5f, 12.5f)
+    controls += circle(ProButton.Y, "Y", 349.2f, 181.3f, 15.2f, 12.5f)
+    controls += circle(ProButton.A, "A", 412.2f, 181.3f, 15.2f, 12.5f)
+    controls += circle(ProButton.B, "B", 380.9f, 207.3f, 15.2f, 12.5f)
     addDpad(
-        controls, 155f, 236f, 30f, 20f,
+        controls, 218.8f, 182.2f, 31f, 18f,
         ProButton.UP, ProButton.DOWN, ProButton.LEFT, ProButton.RIGHT,
     )
+    controls += circle(ProButton.MINUS, "-", 263.6f, 129.9f, 10f, 11f)
+    controls += circle(
+        ProButton.HOME, "HOME", 299.4f, 129.9f, 11.5f, 6.2f,
+        icon = ControlIcon.Home, iconSize = 10.5f,
+    )
+    controls += circle(ProButton.PLUS, "+", 335.1f, 130.2f, 10f, 11f)
 
     val sticks = listOf(
         StickSpec(
-            center = Offset(155f, 136f),
-            radius = 31f,
+            center = Offset(172.1f, 117.6f),
+            radius = 27.5f,
             clickId = ProButton.STICKL,
             clickLabel = "L3",
             upId = ProButton.STICKL_UP,
@@ -305,10 +457,11 @@ private fun buildProSpec(): ControllerSpec {
             leftId = ProButton.STICKL_LEFT,
             rightId = ProButton.STICKL_RIGHT,
             source = StickSource.Left,
+            clickLabelOffset = Offset(0f, 37f),
         ),
         StickSpec(
-            center = Offset(445f, 236f),
-            radius = 30f,
+            center = Offset(427.9f, 117.6f),
+            radius = 27.5f,
             clickId = ProButton.STICKR,
             clickLabel = "R3",
             upId = ProButton.STICKR_UP,
@@ -316,42 +469,66 @@ private fun buildProSpec(): ControllerSpec {
             leftId = ProButton.STICKR_LEFT,
             rightId = ProButton.STICKR_RIGHT,
             source = StickSource.Right,
+            clickLabelOffset = Offset(0f, 37f),
         ),
     )
+
+    val bodyPath = Path().apply {
+        moveTo(300f, 46f)
+        cubicTo(268f, 46f, 246f, 38f, 224f, 36f)
+        cubicTo(190f, 33f, 168f, 44f, 152f, 66f)
+        cubicTo(122f, 96f, 84f, 142f, 84f, 190f)
+        cubicTo(84f, 240f, 100f, 288f, 132f, 315f)
+        cubicTo(154f, 333f, 188f, 326f, 200f, 298f)
+        cubicTo(210f, 274f, 228f, 262f, 262f, 262f)
+        lineTo(338f, 262f)
+        cubicTo(372f, 262f, 390f, 274f, 400f, 298f)
+        cubicTo(412f, 326f, 446f, 333f, 468f, 315f)
+        cubicTo(500f, 288f, 516f, 240f, 516f, 190f)
+        cubicTo(516f, 142f, 478f, 96f, 448f, 66f)
+        cubicTo(432f, 44f, 410f, 33f, 376f, 36f)
+        cubicTo(354f, 38f, 332f, 46f, 300f, 46f)
+        close()
+    }
 
     return ControllerSpec(
         title = "Wii U Pro Controller",
         controls = controls,
         sticks = sticks,
         body = { colors ->
-            val path = Path().apply {
-                moveTo(140f, 46f)
-                lineTo(460f, 46f)
-                cubicTo(524f, 46f, 562f, 78f, 562f, 138f)
-                cubicTo(562f, 196f, 548f, 254f, 514f, 302f)
-                cubicTo(490f, 334f, 446f, 334f, 418f, 294f)
-                cubicTo(404f, 274f, 388f, 268f, 362f, 268f)
-                lineTo(238f, 268f)
-                cubicTo(212f, 268f, 196f, 274f, 182f, 294f)
-                cubicTo(154f, 334f, 110f, 334f, 86f, 302f)
-                cubicTo(52f, 254f, 38f, 196f, 38f, 138f)
-                cubicTo(38f, 78f, 76f, 46f, 140f, 46f)
-                close()
+            drawShell(bodyPath, colors, 34f, 330f)
+            // Subtle grip shading arcs
+            val leftGrip = Path().apply {
+                moveTo(125f, 92f)
+                cubicTo(102f, 124f, 96f, 172f, 104f, 214f)
             }
-            drawControllerBody(path, colors)
-            // Center glossy strip
+            drawPath(
+                leftGrip,
+                colors.highlight.copy(alpha = 0.12f),
+                style = Stroke(4.5f, cap = StrokeCap.Round),
+            )
+            val rightGrip = Path().apply {
+                moveTo(475f, 92f)
+                cubicTo(498f, 124f, 504f, 172f, 496f, 214f)
+            }
+            drawPath(
+                rightGrip,
+                colors.highlight.copy(alpha = 0.12f),
+                style = Stroke(4.5f, cap = StrokeCap.Round),
+            )
+            // Center concave strip
             drawRoundRect(
-                color = colors.bodyShade,
-                topLeft = Offset(268f, 178f),
-                size = Size(64f, 14f),
-                cornerRadius = CornerRadius(7f),
+                color = colors.recess.copy(alpha = 0.55f),
+                topLeft = Offset(264f, 199f),
+                size = Size(72f, 11f),
+                cornerRadius = CornerRadius(5.5f),
             )
             drawRoundRect(
-                color = colors.outline.copy(alpha = 0.45f),
-                topLeft = Offset(268f, 178f),
-                size = Size(64f, 14f),
-                cornerRadius = CornerRadius(7f),
-                style = DetailStroke,
+                color = colors.recessBorder.copy(alpha = 0.55f),
+                topLeft = Offset(264f, 199f),
+                size = Size(72f, 11f),
+                cornerRadius = CornerRadius(5.5f),
+                style = Stroke(1f),
             )
         },
     )
@@ -359,26 +536,41 @@ private fun buildProSpec(): ControllerSpec {
 
 private fun buildClassicSpec(): ControllerSpec {
     val controls = mutableListOf<PreviewControl>()
-    controls += pill(ClassicButton.ZL, "ZL", 92f, 22f, 132f, 20f, 13f, 10f)
-    controls += pill(ClassicButton.ZR, "ZR", 376f, 22f, 132f, 20f, 13f, 10f)
-    controls += pill(ClassicButton.L, "L", 112f, 46f, 112f, 22f, 11f, 10f)
-    controls += pill(ClassicButton.R, "R", 376f, 46f, 112f, 22f, 11f, 10f)
-    controls += circle(ClassicButton.MINUS, "-", 264f, 86f, 11f, 14f)
-    controls += circle(ClassicButton.HOME, "HOME", 300f, 82f, 14f, 7f)
-    controls += circle(ClassicButton.PLUS, "+", 336f, 86f, 11f, 14f)
-    controls += circle(ClassicButton.X, "X", 440f, 130f, 16f, 15f)
-    controls += circle(ClassicButton.Y, "Y", 410f, 160f, 16f, 15f)
-    controls += circle(ClassicButton.A, "A", 470f, 160f, 16f, 15f)
-    controls += circle(ClassicButton.B, "B", 440f, 190f, 16f, 15f)
+    controls += pill(
+        ClassicButton.ZL, "ZL", 135f, 15.9f, 84f, 15.8f, 8f, 8.8f,
+        ControlPresentation.Soft,
+    )
+    controls += pill(
+        ClassicButton.L, "L", 135f, 31.7f, 84f, 16.1f, 8f, 8.8f,
+        ControlPresentation.Soft,
+    )
+    controls += pill(
+        ClassicButton.ZR, "ZR", 381f, 15.9f, 84f, 15.8f, 8f, 8.8f,
+        ControlPresentation.Soft,
+    )
+    controls += pill(
+        ClassicButton.R, "R", 381f, 31.7f, 84f, 16.1f, 8f, 8.8f,
+        ControlPresentation.Soft,
+    )
     addDpad(
-        controls, 155f, 234f, 29f, 20f,
+        controls, 163.7f, 113.5f, 39.5f, 23f,
         ClassicButton.UP, ClassicButton.DOWN, ClassicButton.LEFT, ClassicButton.RIGHT,
     )
+    controls += circle(ClassicButton.X, "X", 437.2f, 84.3f, 17f, 12.5f)
+    controls += circle(ClassicButton.Y, "Y", 395.3f, 115.3f, 17f, 12.5f)
+    controls += circle(ClassicButton.A, "A", 477.3f, 115.3f, 17f, 12.5f)
+    controls += circle(ClassicButton.B, "B", 437.2f, 146.3f, 17f, 12.5f)
+    controls += circle(ClassicButton.MINUS, "-", 267.6f, 115.3f, 9.8f, 11f)
+    controls += circle(
+        ClassicButton.HOME, "HOME", 300.5f, 115.3f, 11f, 6f,
+        icon = ControlIcon.Home, iconSize = 10f,
+    )
+    controls += circle(ClassicButton.PLUS, "+", 333.3f, 115.3f, 9.8f, 11f)
 
     val sticks = listOf(
         StickSpec(
-            center = Offset(155f, 136f),
-            radius = 31f,
+            center = Offset(227.5f, 186.4f),
+            radius = 40f,
             clickId = null,
             clickLabel = null,
             upId = ClassicButton.STICKL_UP,
@@ -386,10 +578,11 @@ private fun buildClassicSpec(): ControllerSpec {
             leftId = ClassicButton.STICKL_LEFT,
             rightId = ClassicButton.STICKL_RIGHT,
             source = StickSource.Left,
+            knobRatio = 0.70f,
         ),
         StickSpec(
-            center = Offset(445f, 252f),
-            radius = 27f,
+            center = Offset(371.6f, 186.4f),
+            radius = 40f,
             clickId = null,
             clickLabel = null,
             upId = ClassicButton.STICKR_UP,
@@ -397,42 +590,42 @@ private fun buildClassicSpec(): ControllerSpec {
             leftId = ClassicButton.STICKR_LEFT,
             rightId = ClassicButton.STICKR_RIGHT,
             source = StickSource.Right,
+            knobRatio = 0.70f,
         ),
     )
+
+    val bodyPath = Path().apply {
+        moveTo(156f, 32f)
+        cubicTo(220f, 26f, 380f, 26f, 444f, 32f)
+        cubicTo(492f, 36f, 518f, 78f, 516f, 130f)
+        cubicTo(514f, 172f, 498f, 205f, 494f, 240f)
+        cubicTo(490f, 278f, 484f, 318f, 452f, 324f)
+        cubicTo(426f, 329f, 410f, 306f, 406f, 278f)
+        cubicTo(402f, 252f, 390f, 236f, 360f, 232f)
+        lineTo(240f, 232f)
+        cubicTo(210f, 236f, 198f, 252f, 194f, 278f)
+        cubicTo(190f, 306f, 174f, 329f, 148f, 324f)
+        cubicTo(116f, 318f, 110f, 278f, 106f, 240f)
+        cubicTo(102f, 205f, 86f, 172f, 84f, 130f)
+        cubicTo(82f, 78f, 108f, 36f, 156f, 32f)
+        close()
+    }
 
     return ControllerSpec(
         title = "Wii U Classic Controller",
         controls = controls,
         sticks = sticks,
         body = { colors ->
-            val path = Path().apply {
-                moveTo(142f, 54f)
-                lineTo(458f, 54f)
-                cubicTo(520f, 54f, 554f, 84f, 554f, 142f)
-                cubicTo(554f, 196f, 542f, 250f, 512f, 288f)
-                cubicTo(490f, 316f, 456f, 320f, 428f, 298f)
-                cubicTo(414f, 288f, 402f, 280f, 382f, 276f)
-                lineTo(218f, 276f)
-                cubicTo(198f, 280f, 186f, 288f, 172f, 298f)
-                cubicTo(144f, 320f, 110f, 316f, 88f, 288f)
-                cubicTo(58f, 250f, 46f, 196f, 46f, 142f)
-                cubicTo(46f, 84f, 80f, 54f, 142f, 54f)
-                close()
+            drawShell(bodyPath, colors, 28f, 328f)
+            // Subtle highlight across the upper face
+            val gloss = Path().apply {
+                moveTo(148f, 54f)
+                cubicTo(210f, 43f, 390f, 43f, 452f, 54f)
             }
-            drawControllerBody(path, colors)
-            // Subtle center detail
-            drawRoundRect(
-                color = colors.bodyShade,
-                topLeft = Offset(268f, 204f),
-                size = Size(64f, 12f),
-                cornerRadius = CornerRadius(6f),
-            )
-            drawRoundRect(
-                color = colors.outline.copy(alpha = 0.4f),
-                topLeft = Offset(268f, 204f),
-                size = Size(64f, 12f),
-                cornerRadius = CornerRadius(6f),
-                style = DetailStroke,
+            drawPath(
+                gloss,
+                colors.highlight.copy(alpha = 0.20f),
+                style = Stroke(3f, cap = StrokeCap.Round),
             )
         },
     )
@@ -440,25 +633,29 @@ private fun buildClassicSpec(): ControllerSpec {
 
 private fun buildWiimoteSpec(): ControllerSpec {
     val controls = mutableListOf<PreviewControl>()
-    controls += circle(WiimoteButton.MINUS, "-", 236f, 42f, 11f, 14f)
-    controls += circle(WiimoteButton.PLUS, "+", 294f, 42f, 11f, 14f)
     addDpad(
-        controls, 265f, 96f, 30f, 20f,
+        controls, 195f, 61.8f, 19.8f, 10.5f,
         WiimoteButton.UP, WiimoteButton.DOWN, WiimoteButton.LEFT, WiimoteButton.RIGHT,
     )
-    controls += circle(WiimoteButton.A, "A", 265f, 164f, 22f, 17f)
-    controls += circle(WiimoteButton.B, "B", 265f, 206f, 12f, 12f)
-    controls += pill(WiimoteButton.ONE, "1", 221f, 229f, 38f, 22f, 10f, 11f)
-    controls += pill(WiimoteButton.TWO, "2", 271f, 229f, 38f, 22f, 10f, 11f)
-    controls += circle(WiimoteButton.HOME, "HOME", 265f, 281f, 13f, 7f)
-    // Nunchuk buttons
-    controls += circle(WiimoteButton.NUNCHUCK_C, "C", 482f, 176f, 12f, 12f)
-    controls += circle(WiimoteButton.NUNCHUCK_Z, "Z", 482f, 304f, 13f, 12f)
+    controls += circle(WiimoteButton.A, "A", 195f, 109.8f, 14f, 12f)
+    controls += circle(WiimoteButton.MINUS, "-", 173.9f, 162.6f, 7.8f, 9.5f)
+    controls += circle(
+        WiimoteButton.HOME, "HOME", 195f, 162.6f, 8.6f, 5.2f,
+        icon = ControlIcon.Home, iconSize = 8.2f,
+    )
+    controls += circle(WiimoteButton.PLUS, "+", 216.8f, 162.6f, 7.8f, 9.5f)
+    controls += pill(WiimoteButton.ONE, "1", 180f, 235.2f, 30f, 22f, 11f, 10f)
+    controls += pill(WiimoteButton.TWO, "2", 180f, 264.2f, 30f, 22f, 11f, 10f)
+    // B trigger is on the back; draw it as a small side trigger tab
+    controls += pill(WiimoteButton.B, "B", 226f, 103f, 25f, 31f, 11f, 11f)
+    // C / Z sit on the partially hidden face of the Nunchuk in profile
+    controls += circle(WiimoteButton.NUNCHUCK_C, "C", 429.7f, 59.6f, 11f, 10f)
+    controls += circle(WiimoteButton.NUNCHUCK_Z, "Z", 411.8f, 80.7f, 11f, 10f)
 
     val sticks = listOf(
         StickSpec(
-            center = Offset(482f, 238f),
-            radius = 31f,
+            center = Offset(482.6f, 75.4f),
+            radius = 16f,
             clickId = null,
             clickLabel = null,
             upId = WiimoteButton.NUNCHUCK_UP,
@@ -466,73 +663,114 @@ private fun buildWiimoteSpec(): ControllerSpec {
             leftId = WiimoteButton.NUNCHUCK_LEFT,
             rightId = WiimoteButton.NUNCHUCK_RIGHT,
             source = StickSource.Left,
+            knobRatio = 0.62f,
         ),
     )
+
+    val wiimotePath = Path().apply {
+        moveTo(157f, 32f)
+        cubicTo(157f, 17f, 173f, 10f, 195f, 10f)
+        cubicTo(217f, 10f, 233f, 17f, 233f, 32f)
+        cubicTo(234.3f, 110f, 234.8f, 200f, 232f, 296f)
+        cubicTo(231f, 316f, 216f, 330f, 195f, 330f)
+        cubicTo(174f, 330f, 159f, 316f, 158f, 296f)
+        cubicTo(155.2f, 200f, 155.7f, 110f, 157f, 32f)
+        close()
+    }
+    val nunchukPath = Path().apply {
+        moveTo(445f, 44f)
+        cubicTo(470f, 40f, 492f, 52f, 498f, 76f)
+        cubicTo(503f, 96f, 496f, 122f, 490f, 150f)
+        cubicTo(482f, 190f, 478f, 224f, 466f, 252f)
+        cubicTo(462f, 262f, 458f, 268f, 452f, 270f)
+        cubicTo(446f, 272f, 441f, 266f, 437f, 256f)
+        cubicTo(424f, 226f, 419f, 190f, 424f, 148f)
+        cubicTo(427f, 122f, 434f, 104f, 432f, 92f)
+        cubicTo(420f, 92f, 405f, 86f, 402f, 76f)
+        cubicTo(400f, 67f, 412f, 62f, 424f, 60f)
+        cubicTo(431f, 52f, 436f, 46f, 445f, 44f)
+        close()
+    }
 
     return ControllerSpec(
         title = "Wiimote",
         controls = controls,
         sticks = sticks,
         body = { colors ->
-            // Nunchuk cable, tucked behind both shells
-            val cord = Path().apply {
-                moveTo(306f, 324f)
-                cubicTo(352f, 336f, 390f, 318f, 406f, 282f)
-                cubicTo(420f, 252f, 424f, 200f, 446f, 152f)
+            // Nunchuk cable looping from the Wiimote bottom to the Nunchuk connector
+            val cable = Path().apply {
+                moveTo(451.5f, 286f)
+                cubicTo(451.5f, 326f, 350f, 338f, 195f, 327f)
             }
             drawPath(
-                cord,
-                colors.outline.copy(alpha = 0.85f),
-                style = Stroke(2.6f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                cable,
+                colors.shadow.copy(alpha = 0.25f),
+                style = Stroke(4.2f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+            drawPath(
+                cable,
+                colors.bodyOutline.copy(alpha = 0.92f),
+                style = Stroke(2.7f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+            drawPath(
+                cable,
+                colors.bodyHighlight.copy(alpha = 0.22f),
+                style = Stroke(0.9f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+            // Nunchuk connector collar
+            drawRoundRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(colors.buttonTop, colors.buttonBottom),
+                    startY = 262f,
+                    endY = 288f,
+                ),
+                topLeft = Offset(442.5f, 262f),
+                size = Size(18f, 24f),
+                cornerRadius = CornerRadius(5f),
+            )
+            drawRoundRect(
+                color = colors.bodyOutline,
+                topLeft = Offset(442.5f, 262f),
+                size = Size(18f, 24f),
+                cornerRadius = CornerRadius(5f),
+                style = Stroke(1.6f),
             )
             // Wii Remote body
-            val wiimote = Path().apply {
-                moveTo(232f, 6f)
-                lineTo(298f, 6f)
-                cubicTo(320f, 6f, 333f, 20f, 333f, 44f)
-                cubicTo(333f, 112f, 335f, 190f, 333f, 286f)
-                cubicTo(332f, 314f, 314f, 334f, 286f, 334f)
-                lineTo(244f, 334f)
-                cubicTo(216f, 334f, 198f, 314f, 197f, 286f)
-                cubicTo(195f, 190f, 197f, 112f, 197f, 44f)
-                cubicTo(197f, 20f, 210f, 6f, 232f, 6f)
-                close()
-            }
-            drawControllerBody(wiimote, colors)
+            drawShell(wiimotePath, colors, 10f, 332f)
             // Speaker holes
-            for (i in 0..2) {
-                drawCircle(
-                    colors.outline.copy(alpha = 0.6f),
-                    1.8f,
-                    Offset(247f + i * 18f, 260f),
-                )
+            for (row in 0..2) {
+                for (col in 0..3) {
+                    drawCircle(
+                        colors.recessBorder.copy(alpha = 0.62f),
+                        1.15f,
+                        Offset(183.5f + col * 7.6f, 193f + row * 7.6f),
+                    )
+                }
             }
             // Wrist strap slot
             drawRoundRect(
-                color = colors.screen,
-                topLeft = Offset(252f, 314f),
-                size = Size(26f, 7f),
-                cornerRadius = CornerRadius(3.5f),
+                color = colors.recess,
+                topLeft = Offset(184f, 312f),
+                size = Size(22f, 5.5f),
+                cornerRadius = CornerRadius(2.8f),
             )
             drawRoundRect(
-                color = colors.outline.copy(alpha = 0.5f),
-                topLeft = Offset(252f, 314f),
-                size = Size(26f, 7f),
-                cornerRadius = CornerRadius(3.5f),
-                style = DetailStroke,
+                color = colors.recessBorder.copy(alpha = 0.7f),
+                topLeft = Offset(184f, 312f),
+                size = Size(22f, 5.5f),
+                cornerRadius = CornerRadius(2.8f),
+                style = Stroke(1f),
             )
-            // Nunchuk body
-            val nunchuk = Path().apply {
-                moveTo(472f, 144f)
-                cubicTo(510f, 138f, 542f, 160f, 546f, 194f)
-                cubicTo(550f, 226f, 536f, 256f, 520f, 282f)
-                cubicTo(508f, 302f, 502f, 324f, 476f, 326f)
-                cubicTo(448f, 328f, 426f, 312f, 424f, 286f)
-                cubicTo(422f, 262f, 438f, 242f, 442f, 218f)
-                cubicTo(446f, 192f, 440f, 162f, 472f, 144f)
-                close()
-            }
-            drawControllerBody(nunchuk, colors)
+            // Nunchuk shell
+            drawShell(nunchukPath, colors, 40f, 282f)
+            // Stick socket on the Nunchuk
+            drawCircle(colors.recess, 19f, Offset(482.6f, 75.4f))
+            drawCircle(
+                colors.recessBorder.copy(alpha = 0.75f),
+                19f,
+                Offset(482.6f, 75.4f),
+                style = Stroke(1.4f),
+            )
         },
     )
 }
@@ -552,40 +790,364 @@ private fun controllerSpec(type: Int): ControllerSpec = when (type) {
     else -> buildDisabledSpec()
 }
 
-private fun PreviewShape.center(): Offset = when (this) {
-    is PreviewShape.Circle -> Offset(cx, cy)
-    is PreviewShape.RoundRect -> Offset(x + w / 2f, y + h / 2f)
+private fun DrawScope.drawShapeFill(shape: PreviewShape, color: Color, offsetY: Float = 0f) {
+    withTransform({ translate(0f, offsetY) }) {
+        when (shape) {
+            is PreviewShape.Circle -> drawCircle(color, shape.r, Offset(shape.cx, shape.cy))
+            is PreviewShape.RoundRect -> drawRoundRect(
+                color = color,
+                topLeft = Offset(shape.x, shape.y),
+                size = Size(shape.w, shape.h),
+                cornerRadius = CornerRadius(shape.radius),
+            )
+        }
+    }
 }
 
-private fun PreviewShape.draw(
-    drawScope: DrawScope,
-    fill: Color,
-    border: Color,
-    strokeWidth: Float,
-) {
-    with(drawScope) {
-        when (this@draw) {
-            is PreviewShape.Circle -> {
-                drawCircle(fill, r, Offset(cx, cy))
-                drawCircle(border, r, Offset(cx, cy), style = Stroke(strokeWidth))
-            }
-
-            is PreviewShape.RoundRect -> {
-                drawRoundRect(
-                    color = fill,
-                    topLeft = Offset(x, y),
-                    size = Size(w, h),
-                    cornerRadius = CornerRadius(radius),
-                )
-                drawRoundRect(
-                    color = border,
-                    topLeft = Offset(x, y),
-                    size = Size(w, h),
-                    cornerRadius = CornerRadius(radius),
-                    style = Stroke(strokeWidth),
-                )
-            }
+private fun DrawScope.drawShapeBorder(shape: PreviewShape, color: Color, width: Float, offsetY: Float = 0f) {
+    withTransform({ translate(0f, offsetY) }) {
+        when (shape) {
+            is PreviewShape.Circle -> drawCircle(
+                color = color,
+                radius = shape.r,
+                center = Offset(shape.cx, shape.cy),
+                style = Stroke(width),
+            )
+            is PreviewShape.RoundRect -> drawRoundRect(
+                color = color,
+                topLeft = Offset(shape.x, shape.y),
+                size = Size(shape.w, shape.h),
+                cornerRadius = CornerRadius(shape.radius),
+                style = Stroke(width),
+            )
         }
+    }
+}
+
+private fun DrawScope.drawShapeGradient(
+    shape: PreviewShape,
+    colors: List<Color>,
+) {
+    val center = shape.center()
+    val half = shape.halfHeight()
+    val brush = Brush.verticalGradient(
+        colors = colors,
+        startY = center.y - half,
+        endY = center.y + half,
+    )
+    when (shape) {
+        is PreviewShape.Circle -> drawCircle(
+            brush = brush,
+            radius = shape.r,
+            center = center,
+        )
+        is PreviewShape.RoundRect -> drawRoundRect(
+            brush = brush,
+            topLeft = Offset(shape.x, shape.y),
+            size = Size(shape.w, shape.h),
+            cornerRadius = CornerRadius(shape.radius),
+        )
+    }
+}
+
+private fun DrawScope.drawHomeIcon(center: Offset, size: Float, color: Color) {
+    val s = size / 2f
+    val path = Path().apply {
+        moveTo(center.x, center.y - s)
+        lineTo(center.x + s, center.y - s * 0.05f)
+        lineTo(center.x + s * 0.78f, center.y - s * 0.05f)
+        lineTo(center.x + s * 0.78f, center.y + s * 0.85f)
+        lineTo(center.x + s * 0.22f, center.y + s * 0.85f)
+        lineTo(center.x + s * 0.22f, center.y + s * 0.25f)
+        lineTo(center.x - s * 0.22f, center.y + s * 0.25f)
+        lineTo(center.x - s * 0.22f, center.y + s * 0.85f)
+        lineTo(center.x - s * 0.78f, center.y + s * 0.85f)
+        lineTo(center.x - s * 0.78f, center.y - s * 0.05f)
+        lineTo(center.x - s, center.y - s * 0.05f)
+        close()
+    }
+    drawPath(path, color)
+}
+
+private fun DrawScope.drawTvIcon(center: Offset, size: Float, color: Color) {
+    val w = size * 1.06f
+    val h = size * 0.78f
+    val stroke = size * 0.16f
+    drawRoundRect(
+        color = color,
+        topLeft = Offset(center.x - w / 2f, center.y - h / 2f - size * 0.05f),
+        size = Size(w, h),
+        cornerRadius = CornerRadius(size * 0.16f),
+        style = Stroke(stroke),
+    )
+    drawLine(
+        color = color,
+        start = Offset(center.x - size * 0.24f, center.y + h / 2f + size * 0.18f),
+        end = Offset(center.x + size * 0.24f, center.y + h / 2f + size * 0.18f),
+        strokeWidth = stroke,
+        cap = StrokeCap.Round,
+    )
+}
+
+private fun DrawScope.drawMicIcon(center: Offset, size: Float, color: Color) {
+    val capsuleWidth = size * 0.36f
+    val capsuleHeight = size * 0.58f
+    drawRoundRect(
+        color = color,
+        topLeft = Offset(center.x - capsuleWidth / 2f, center.y - size * 0.58f),
+        size = Size(capsuleWidth, capsuleHeight),
+        cornerRadius = CornerRadius(capsuleWidth / 2f),
+    )
+    val stroke = size * 0.14f
+    drawArc(
+        color = color,
+        startAngle = 0f,
+        sweepAngle = 180f,
+        useCenter = false,
+        topLeft = Offset(center.x - size * 0.38f, center.y - size * 0.18f),
+        size = Size(size * 0.76f, size * 0.72f),
+        style = Stroke(stroke, cap = StrokeCap.Round),
+    )
+    drawLine(
+        color = color,
+        start = Offset(center.x, center.y + size * 0.36f),
+        end = Offset(center.x, center.y + size * 0.62f),
+        strokeWidth = stroke,
+        cap = StrokeCap.Round,
+    )
+}
+
+private fun DrawScope.drawControl(
+    control: PreviewControl,
+    active: Boolean,
+    pending: Boolean,
+    colors: PreviewColors,
+) {
+    val softIdle = control.presentation == ControlPresentation.Soft && !active && !pending
+    val shape = control.shape
+    // Round buttons grow slightly when active so they feel pressed
+    val drawnShape = if (active && shape is PreviewShape.Circle) {
+        shape.copy(r = shape.r * 1.05f)
+    } else {
+        shape
+    }
+    val center = drawnShape.center()
+
+    // Drop shadow
+    drawShapeFill(
+        drawnShape,
+        colors.shadow.copy(alpha = if (softIdle) 0.14f else 0.30f),
+        offsetY = if (softIdle) 1.2f else 2f,
+    )
+
+    // Body fill
+    val fillColors = when {
+        pending -> listOf(colors.pending, colors.pending.copy(alpha = 0.82f))
+        active -> listOf(colors.active, colors.active.copy(alpha = 0.82f))
+        softIdle -> listOf(
+            colors.buttonTop.copy(alpha = 0.55f),
+            colors.buttonBottom.copy(alpha = 0.50f),
+        )
+        else -> listOf(colors.buttonTop, colors.buttonBottom)
+    }
+    drawShapeGradient(drawnShape, fillColors)
+
+    // Top gloss for round buttons
+    if (!softIdle && drawnShape is PreviewShape.Circle) {
+        val r = drawnShape.r
+        drawArc(
+            color = colors.highlight.copy(alpha = if (active || pending) 0.25f else 0.38f),
+            startAngle = 205f,
+            sweepAngle = 130f,
+            useCenter = false,
+            topLeft = Offset(center.x - r * 0.72f, center.y - r * 0.72f),
+            size = Size(r * 1.44f, r * 1.44f),
+            style = Stroke(1.0f, cap = StrokeCap.Round),
+        )
+    }
+
+    // Border and glow
+    val borderColor = when {
+        pending -> colors.pendingBorder
+        active -> colors.active
+        softIdle -> colors.buttonBorder.copy(alpha = 0.58f)
+        else -> colors.buttonBorder
+    }
+    val borderWidth = when {
+        pending -> 2.8f
+        active -> 2.2f
+        softIdle -> 1.2f
+        else -> 1.5f
+    }
+    if (pending || active) {
+        drawShapeBorder(
+            drawnShape,
+            (if (pending) colors.pendingBorder else colors.active).copy(alpha = if (pending) 0.26f else 0.22f),
+            width = if (drawnShape is PreviewShape.Circle) 5.5f else 4.5f,
+        )
+    }
+    drawShapeBorder(drawnShape, borderColor, borderWidth)
+
+    // Label / icon
+    val textColor = when {
+        pending -> colors.pendingText
+        active -> colors.activeText
+        softIdle -> colors.buttonText.copy(alpha = 0.86f)
+        else -> colors.buttonText
+    }
+    when (control.icon) {
+        ControlIcon.None -> if (control.label.isNotEmpty()) {
+            drawLabel(control.label, center, control.textSize, textColor)
+        }
+        ControlIcon.Home -> drawHomeIcon(center, control.iconSize, textColor)
+        ControlIcon.Tv -> drawTvIcon(center, control.iconSize, textColor)
+        ControlIcon.Mic -> drawMicIcon(center, control.iconSize, textColor)
+    }
+}
+
+private fun DrawScope.drawStick(
+    stick: StickSpec,
+    vector: StickVector,
+    activeDirIds: Set<Int>,
+    clickActive: Boolean,
+    clickPending: Boolean,
+    colors: PreviewColors,
+) {
+    val r = stick.radius
+    val moving = vector.magnitude > 0.08f || activeDirIds.isNotEmpty()
+
+    // Synthesize a deflection from digital direction bindings when the stick itself isn't deflected
+    var vx = vector.x
+    var vy = vector.y
+    if (hypot(vx.toDouble(), vy.toDouble()) < 0.08 && activeDirIds.isNotEmpty()) {
+        var dx = 0f
+        var dy = 0f
+        if (stick.rightId in activeDirIds) dx += 1f
+        if (stick.leftId in activeDirIds) dx -= 1f
+        if (stick.downId in activeDirIds) dy += 1f
+        if (stick.upId in activeDirIds) dy -= 1f
+        vx = dx * 0.7f
+        vy = dy * 0.7f
+    }
+    vx = vx.coerceIn(-1f, 1f)
+    vy = vy.coerceIn(-1f, 1f)
+
+    // Well
+    drawCircle(colors.shadow.copy(alpha = 0.30f), r + 1.2f, stick.center + Offset(0f, 2f))
+    drawCircle(
+        brush = Brush.verticalGradient(
+            colors = listOf(colors.stickWellTop, colors.stickWellBottom),
+            startY = stick.center.y - r,
+            endY = stick.center.y + r,
+        ),
+        radius = r,
+        center = stick.center,
+    )
+    drawCircle(
+        colors.stickBorder.copy(alpha = 0.30f),
+        r * 0.84f,
+        stick.center,
+        style = Stroke(1f),
+    )
+    val ringColor = when {
+        clickPending -> colors.pendingBorder
+        clickActive || moving -> colors.active
+        else -> colors.stickBorder
+    }
+    if (clickPending || clickActive || moving) {
+        drawCircle(
+            ringColor.copy(alpha = 0.22f),
+            r + 2.6f,
+            stick.center,
+            style = Stroke(3.6f),
+        )
+    }
+    drawCircle(
+        ringColor,
+        r,
+        stick.center,
+        style = Stroke(
+            when {
+                clickPending -> 2.8f
+                clickActive || moving -> 2.4f
+                else -> 1.8f
+            },
+        ),
+    )
+
+    // Direction ticks when a stick direction binding is active
+    if (activeDirIds.isNotEmpty()) {
+        val tickRadius = r + 5.5f
+        if (stick.upId in activeDirIds) drawCircle(colors.active, 3f, Offset(stick.center.x, stick.center.y - tickRadius))
+        if (stick.downId in activeDirIds) drawCircle(colors.active, 3f, Offset(stick.center.x, stick.center.y + tickRadius))
+        if (stick.leftId in activeDirIds) drawCircle(colors.active, 3f, Offset(stick.center.x - tickRadius, stick.center.y))
+        if (stick.rightId in activeDirIds) drawCircle(colors.active, 3f, Offset(stick.center.x + tickRadius, stick.center.y))
+    }
+
+    // Moving knob
+    val travel = r * 0.42f
+    val knobCenter = Offset(
+        stick.center.x + vx * travel,
+        stick.center.y + vy * travel,
+    )
+    val knobR = r * stick.knobRatio
+    if (moving) {
+        drawLine(
+            color = colors.active.copy(alpha = 0.65f),
+            start = stick.center,
+            end = knobCenter,
+            strokeWidth = 1.8f,
+            cap = StrokeCap.Round,
+        )
+    }
+    drawCircle(colors.shadow.copy(alpha = 0.34f), knobR, knobCenter + Offset(0f, 2f))
+    drawCircle(
+        brush = Brush.verticalGradient(
+            colors = listOf(colors.stickKnobTop, colors.stickKnobBottom),
+            startY = knobCenter.y - knobR,
+            endY = knobCenter.y + knobR,
+        ),
+        radius = knobR,
+        center = knobCenter,
+    )
+    drawCircle(colors.stickKnobDish, knobR * 0.62f, knobCenter)
+    drawCircle(
+        colors.stickBorder.copy(alpha = 0.45f),
+        knobR * 0.62f,
+        knobCenter,
+        style = Stroke(0.9f),
+    )
+    drawArc(
+        color = colors.highlight.copy(alpha = 0.34f),
+        startAngle = 205f,
+        sweepAngle = 125f,
+        useCenter = false,
+        topLeft = Offset(knobCenter.x - knobR * 0.78f, knobCenter.y - knobR * 0.78f),
+        size = Size(knobR * 1.56f, knobR * 1.56f),
+        style = Stroke(knobR * 0.10f, cap = StrokeCap.Round),
+    )
+    val knobBorder = when {
+        clickPending -> colors.pendingBorder
+        moving || clickActive -> colors.active
+        else -> colors.stickBorder
+    }
+    drawCircle(
+        knobBorder,
+        knobR,
+        knobCenter,
+        style = Stroke(if (moving || clickPending || clickActive) 2.2f else 1.5f),
+    )
+    if (stick.clickLabel != null) {
+        drawLabel(
+            text = stick.clickLabel,
+            center = stick.center + stick.clickLabelOffset,
+            textSize = 8f,
+            color = if (clickActive || clickPending) {
+                if (clickPending) colors.pendingBorder else colors.active
+            } else {
+                colors.buttonText.copy(alpha = 0.78f)
+            },
+        )
     }
 }
 
@@ -602,23 +1164,70 @@ internal fun ControllerPreview(
 ) {
     val spec = remember(controllerType) { controllerSpec(controllerType) }
     val colorScheme = MaterialTheme.colorScheme
-    val colors = PreviewColors(
-        body = colorScheme.surfaceContainerHigh,
-        bodyShade = colorScheme.surfaceContainer,
-        outline = colorScheme.onSurfaceVariant.copy(alpha = 0.68f),
-        screen = colorScheme.surfaceContainerLowest,
-        button = colorScheme.surfaceContainerHighest,
-        buttonBorder = colorScheme.outline.copy(alpha = 0.65f),
-        text = colorScheme.onSurface,
-        active = colorScheme.primary,
-        activeText = colorScheme.onPrimary,
-        pending = colorScheme.tertiaryContainer,
-        pendingBorder = colorScheme.tertiary,
-        pendingText = colorScheme.onTertiaryContainer,
-        stickWell = colorScheme.surfaceContainerLowest,
-        stickKnob = colorScheme.onSurfaceVariant,
-        stickLine = colorScheme.tertiary,
-    )
+    val darkTheme = colorScheme.surface.luminance() < 0.5f
+    val colors = if (darkTheme) {
+        PreviewColors(
+            bodyTop = Color(0xFF3B4F69),
+            bodyMid = Color(0xFF27384E),
+            bodyBottom = Color(0xFF182334),
+            bodyOutline = Color(0xFF7A94B1),
+            bodyHighlight = Color(0xFFC6DDF5),
+            recess = Color(0xFF111B29),
+            recessBorder = Color(0xFF4A637E),
+            screenTop = Color(0xFF070C14),
+            screenMid = Color(0xFF102036),
+            screenBottom = Color(0xFF182E49),
+            screenBorder = Color(0xFF6C89A8),
+            buttonTop = Color(0xFF40556F),
+            buttonBottom = Color(0xFF26364B),
+            buttonBorder = Color(0xFF7D98B4),
+            buttonText = Color(0xFFE8F1FA),
+            highlight = Color(0xFFDCEBFA),
+            shadow = Color(0xFF02060B),
+            stickWellTop = Color(0xFF0A111B),
+            stickWellBottom = Color(0xFF1E2D42),
+            stickKnobTop = Color(0xFF425873),
+            stickKnobBottom = Color(0xFF23334A),
+            stickKnobDish = Color(0xFF2B3D55),
+            stickBorder = Color(0xFF7C97B3),
+            active = colorScheme.primary,
+            activeText = colorScheme.onPrimary,
+            pending = colorScheme.tertiaryContainer,
+            pendingBorder = colorScheme.tertiary,
+            pendingText = colorScheme.onTertiaryContainer,
+        )
+    } else {
+        PreviewColors(
+            bodyTop = Color(0xFFFFFFFF),
+            bodyMid = Color(0xFFEEF3FA),
+            bodyBottom = Color(0xFFCCD8E8),
+            bodyOutline = Color(0xFF8CA3BD),
+            bodyHighlight = Color(0xFFFFFFFF),
+            recess = Color(0xFFC5D3E4),
+            recessBorder = Color(0xFF8FA5BF),
+            screenTop = Color(0xFF0B131E),
+            screenMid = Color(0xFF14263B),
+            screenBottom = Color(0xFF1B334D),
+            screenBorder = Color(0xFF7891AD),
+            buttonTop = Color(0xFFFFFFFF),
+            buttonBottom = Color(0xFFD7E2F0),
+            buttonBorder = Color(0xFF849CB8),
+            buttonText = Color(0xFF21344B),
+            highlight = Color(0xFFFFFFFF),
+            shadow = Color(0xFF1A2B3E),
+            stickWellTop = Color(0xFFB3C4D8),
+            stickWellBottom = Color(0xFFDCE6F2),
+            stickKnobTop = Color(0xFFFFFFFF),
+            stickKnobBottom = Color(0xFFCDD9E8),
+            stickKnobDish = Color(0xFFE4ECF6),
+            stickBorder = Color(0xFF8198B3),
+            active = colorScheme.primary,
+            activeText = colorScheme.onPrimary,
+            pending = colorScheme.tertiaryContainer,
+            pendingBorder = colorScheme.tertiary,
+            pendingText = colorScheme.onTertiaryContainer,
+        )
+    }
 
     val activeIds = remember(controlsMapping, activeInputNames) {
         controlsMapping.filterValues { mappingName ->
@@ -636,7 +1245,7 @@ internal fun ControllerPreview(
                 hypot(
                     (designPoint.x - stick.center.x).toDouble(),
                     (designPoint.y - stick.center.y).toDouble(),
-                ) <= stick.radius
+                ) <= stick.radius + 3f
         }?.let {
             return it.clickId!! to (it.clickLabel ?: "")
         }
@@ -700,7 +1309,6 @@ internal fun ControllerPreview(
             scale(scale, scale, pivot = Offset.Zero)
         }) {
             spec.body.invoke(this, colors)
-            spec.extra.invoke(this, colors)
 
             // Sticks
             spec.sticks.forEach { stick ->
@@ -712,113 +1320,24 @@ internal fun ControllerPreview(
                     .filter { it in activeIds }.toSet()
                 val clickActive = stick.clickId != null && stick.clickId in activeIds
                 val clickPending = stick.clickId != null && stick.clickId == pendingControlId
-                val moving = vector.magnitude > 0.08f || activeDirIds.isNotEmpty()
-                val ringColor = when {
-                    clickPending -> colors.pendingBorder
-                    clickActive || moving -> colors.active
-                    else -> colors.buttonBorder
-                }
-                val wellColor = when {
-                    clickPending -> colors.pending
-                    else -> colors.stickWell
-                }
-                drawCircle(wellColor, stick.radius, stick.center)
-                drawCircle(
-                    colors.outline.copy(alpha = 0.28f),
-                    stick.radius * 0.78f,
-                    stick.center,
-                    style = Stroke(1f),
+                drawStick(
+                    stick = stick,
+                    vector = vector,
+                    activeDirIds = activeDirIds,
+                    clickActive = clickActive,
+                    clickPending = clickPending,
+                    colors = colors,
                 )
-                drawCircle(
-                    ringColor,
-                    stick.radius,
-                    stick.center,
-                    style = Stroke(2.2f),
-                )
-                // Direction ticks around the rim
-                val tickRadius = stick.radius + 5f
-                val ticks = listOf(
-                    Offset(stick.center.x, stick.center.y - tickRadius) to stick.upId,
-                    Offset(stick.center.x, stick.center.y + tickRadius) to stick.downId,
-                    Offset(stick.center.x - tickRadius, stick.center.y) to stick.leftId,
-                    Offset(stick.center.x + tickRadius, stick.center.y) to stick.rightId,
-                )
-                ticks.forEach { (pos, id) ->
-                    if (id in activeIds) {
-                        drawCircle(colors.active, 3.5f, pos)
-                    }
-                }
-                val travel = stick.radius * 0.42f
-                val knobCenter = Offset(
-                    stick.center.x + vector.x.coerceIn(-1f, 1f) * travel,
-                    stick.center.y + vector.y.coerceIn(-1f, 1f) * travel,
-                )
-                drawLine(
-                    color = if (moving) colors.active else colors.stickLine,
-                    start = stick.center,
-                    end = knobCenter,
-                    strokeWidth = 3f,
-                    cap = StrokeCap.Round,
-                )
-                val knobColor = when {
-                    clickPending -> colors.pendingBorder
-                    clickActive || moving -> colors.active
-                    else -> colors.stickKnob
-                }
-                drawCircle(knobColor, stick.radius * 0.42f, knobCenter)
-                if (!clickActive && !clickPending && !moving) {
-                    drawCircle(
-                        colors.outline.copy(alpha = 0.45f),
-                        stick.radius * 0.42f,
-                        knobCenter,
-                        style = Stroke(1f),
-                    )
-                }
-                drawCircle(colors.button, stick.radius * 0.22f, knobCenter)
-                if (stick.clickLabel != null) {
-                    drawLabel(
-                        text = stick.clickLabel,
-                        center = Offset(stick.center.x, stick.center.y + stick.radius + 13f),
-                        textSize = 8f,
-                        color = if (clickActive) colors.active else colors.text.copy(alpha = 0.75f),
-                    )
-                }
             }
 
             // Buttons
             spec.controls.forEach { control ->
-                val active = control.id in activeIds
-                val pending = control.id == pendingControlId
-                val fill = when {
-                    pending -> colors.pending
-                    active -> colors.active
-                    else -> colors.button
-                }
-                val border = when {
-                    pending -> colors.pendingBorder
-                    active -> colors.active
-                    else -> colors.buttonBorder
-                }
-                val textColor = when {
-                    pending -> colors.pendingText
-                    active -> colors.activeText
-                    else -> colors.text
-                }
-                val shape = if (active && control.shape is PreviewShape.Circle) {
-                    val c = control.shape
-                    PreviewShape.Circle(c.cx, c.cy, c.r * 1.08f)
-                } else {
-                    control.shape
-                }
-                shape.draw(this, fill, border, if (pending) 3f else 1.5f)
-                if (control.label.isNotEmpty()) {
-                    drawLabel(
-                        text = control.label,
-                        center = shape.center(),
-                        textSize = control.textSize,
-                        color = textColor,
-                    )
-                }
+                drawControl(
+                    control = control,
+                    active = control.id in activeIds,
+                    pending = control.id == pendingControlId,
+                    colors = colors,
+                )
             }
         }
     }
