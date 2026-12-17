@@ -20,6 +20,6 @@ fun controllerTypeToString(type: Int) = when (type) {
     EmulatedControllerType.VPAD -> tr("Wii U GamePad")
     EmulatedControllerType.PRO -> tr("Wii U Pro Controller")
     EmulatedControllerType.WIIMOTE -> tr("Wiimote")
-    EmulatedControllerType.CLASSIC -> tr("Wii U Classic Controller")
+    EmulatedControllerType.CLASSIC -> tr("Wii Classic Controller")
     else -> throw IllegalArgumentException("Invalid controller type: $type")
 }

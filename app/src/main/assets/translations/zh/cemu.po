@@ -1139,8 +1139,8 @@ msgstr "垂直同步"
 msgid "Warning"
 msgstr "警告"
 
-msgid "Wii U Classic Controller"
-msgstr "Wii U 经典手柄"
+msgid "Wii Classic Controller"
+msgstr "Wii 经典控制器"
 
 msgid "Wii U GamePad"
 msgstr "Wii U GamePad"

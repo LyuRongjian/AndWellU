@@ -34,8 +34,10 @@ import dev.andwellu.emulator.nativeinterface.NativeInput.ProButton
 import dev.andwellu.emulator.nativeinterface.NativeInput.VPADButton
 import dev.andwellu.emulator.nativeinterface.NativeInput.WiimoteButton
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.sin
 
 internal const val PREVIEW_DESIGN_WIDTH = 600f
 internal const val PREVIEW_DESIGN_HEIGHT = 340f
@@ -119,6 +121,8 @@ private data class StickSpec(
     val source: StickSource,
     val knobRatio: Float = 0.62f,
     val clickLabelOffset: Offset = Offset(0f, radius + 10f),
+    /** 大于等于 3 时用正多边形摇杆槽（经典控制器为八边形凹槽）；0 表示圆形。 */
+    val socketSides: Int = 0,
 )
 
 private data class ControllerSpec(
@@ -413,43 +417,43 @@ private fun buildVpadSpec(): ControllerSpec {
 
 private fun buildProSpec(): ControllerSpec {
     val controls = mutableListOf<PreviewControl>()
-    // Shoulder controls
+    // Shoulder controls tucked along the upper shoulder slopes
     controls += pill(
-        ProButton.ZL, "ZL", 163.6f, 12.3f, 34.5f, 16.9f, 8f, 8.2f,
+        ProButton.ZL, "ZL", 173f, 26f, 28f, 17f, 8.5f, 7.6f,
         ControlPresentation.Soft,
     )
     controls += pill(
-        ProButton.L, "L", 160.5f, 29.2f, 40.7f, 12.6f, 6.3f, 8.2f,
+        ProButton.L, "L", 150f, 43f, 68f, 15.5f, 7.7f, 8f,
         ControlPresentation.Soft,
     )
     controls += pill(
-        ProButton.ZR, "ZR", 401.9f, 12.3f, 34.5f, 16.9f, 8f, 8.2f,
+        ProButton.ZR, "ZR", 399f, 26f, 28f, 17f, 8.5f, 7.6f,
         ControlPresentation.Soft,
     )
     controls += pill(
-        ProButton.R, "R", 398.8f, 29.2f, 40.7f, 12.6f, 6.3f, 8.2f,
+        ProButton.R, "R", 382f, 43f, 68f, 15.5f, 7.7f, 8f,
         ControlPresentation.Soft,
     )
-    // Face buttons (diamond layout)
-    controls += circle(ProButton.X, "X", 380.3f, 154.3f, 15.5f, 12.5f)
-    controls += circle(ProButton.Y, "Y", 349.2f, 181.3f, 15.2f, 12.5f)
-    controls += circle(ProButton.A, "A", 412.2f, 181.3f, 15.2f, 12.5f)
-    controls += circle(ProButton.B, "B", 380.9f, 207.3f, 15.2f, 12.5f)
+    // Face buttons (diamond layout, lower right)
+    controls += circle(ProButton.X, "X", 376f, 169f, 14.2f, 12f)
+    controls += circle(ProButton.Y, "Y", 345f, 194f, 14.2f, 12f)
+    controls += circle(ProButton.A, "A", 407f, 194f, 14.2f, 12f)
+    controls += circle(ProButton.B, "B", 376f, 220f, 14.2f, 12f)
     addDpad(
-        controls, 218.8f, 182.2f, 31f, 18f,
+        controls, 222f, 186f, 32f, 18.5f,
         ProButton.UP, ProButton.DOWN, ProButton.LEFT, ProButton.RIGHT,
     )
-    controls += circle(ProButton.MINUS, "-", 263.6f, 129.9f, 10f, 11f)
+    controls += circle(ProButton.MINUS, "-", 265f, 147f, 10f, 11f)
     controls += circle(
-        ProButton.HOME, "HOME", 299.4f, 129.9f, 11.5f, 6.2f,
+        ProButton.HOME, "HOME", 300f, 147f, 11.5f, 6.2f,
         icon = ControlIcon.Home, iconSize = 10.5f,
     )
-    controls += circle(ProButton.PLUS, "+", 335.1f, 130.2f, 10f, 11f)
+    controls += circle(ProButton.PLUS, "+", 335f, 147f, 10f, 11f)
 
     val sticks = listOf(
         StickSpec(
-            center = Offset(172.1f, 117.6f),
-            radius = 27.5f,
+            center = Offset(182f, 127f),
+            radius = 29.5f,
             clickId = ProButton.STICKL,
             clickLabel = "L3",
             upId = ProButton.STICKL_UP,
@@ -457,11 +461,12 @@ private fun buildProSpec(): ControllerSpec {
             leftId = ProButton.STICKL_LEFT,
             rightId = ProButton.STICKL_RIGHT,
             source = StickSource.Left,
-            clickLabelOffset = Offset(0f, 37f),
+            knobRatio = 0.64f,
+            clickLabelOffset = Offset(0f, 40f),
         ),
         StickSpec(
-            center = Offset(427.9f, 117.6f),
-            radius = 27.5f,
+            center = Offset(418f, 127f),
+            radius = 29.5f,
             clickId = ProButton.STICKR,
             clickLabel = "R3",
             upId = ProButton.STICKR_UP,
@@ -469,25 +474,31 @@ private fun buildProSpec(): ControllerSpec {
             leftId = ProButton.STICKR_LEFT,
             rightId = ProButton.STICKR_RIGHT,
             source = StickSource.Right,
-            clickLabelOffset = Offset(0f, 37f),
+            knobRatio = 0.64f,
+            clickLabelOffset = Offset(0f, 40f),
         ),
     )
 
+    // Wide, chunky symmetrical shell with full rounded grips and a high central arch
     val bodyPath = Path().apply {
-        moveTo(300f, 46f)
-        cubicTo(268f, 46f, 246f, 38f, 224f, 36f)
-        cubicTo(190f, 33f, 168f, 44f, 152f, 66f)
-        cubicTo(122f, 96f, 84f, 142f, 84f, 190f)
-        cubicTo(84f, 240f, 100f, 288f, 132f, 315f)
-        cubicTo(154f, 333f, 188f, 326f, 200f, 298f)
-        cubicTo(210f, 274f, 228f, 262f, 262f, 262f)
-        lineTo(338f, 262f)
-        cubicTo(372f, 262f, 390f, 274f, 400f, 298f)
-        cubicTo(412f, 326f, 446f, 333f, 468f, 315f)
-        cubicTo(500f, 288f, 516f, 240f, 516f, 190f)
-        cubicTo(516f, 142f, 478f, 96f, 448f, 66f)
-        cubicTo(432f, 44f, 410f, 33f, 376f, 36f)
-        cubicTo(354f, 38f, 332f, 46f, 300f, 46f)
+        moveTo(300f, 67f)
+        cubicTo(265f, 67f, 245f, 54f, 224f, 44f)
+        cubicTo(206f, 35f, 186f, 28f, 168f, 32f)
+        cubicTo(148f, 38f, 137f, 62f, 126f, 88f)
+        cubicTo(110f, 125f, 95f, 175f, 95f, 230f)
+        cubicTo(95f, 268f, 99f, 300f, 112f, 318f)
+        cubicTo(122f, 332f, 141f, 334f, 154f, 323f)
+        cubicTo(168f, 311f, 176f, 288f, 190f, 273f)
+        cubicTo(202f, 260f, 224f, 252f, 252f, 251f)
+        lineTo(348f, 251f)
+        cubicTo(376f, 252f, 398f, 260f, 410f, 273f)
+        cubicTo(424f, 288f, 432f, 311f, 446f, 323f)
+        cubicTo(459f, 334f, 478f, 332f, 488f, 318f)
+        cubicTo(501f, 300f, 505f, 268f, 505f, 230f)
+        cubicTo(505f, 175f, 490f, 125f, 474f, 88f)
+        cubicTo(463f, 62f, 452f, 38f, 432f, 32f)
+        cubicTo(414f, 28f, 394f, 35f, 376f, 44f)
+        cubicTo(355f, 54f, 335f, 67f, 300f, 67f)
         close()
     }
 
@@ -496,39 +507,25 @@ private fun buildProSpec(): ControllerSpec {
         controls = controls,
         sticks = sticks,
         body = { colors ->
-            drawShell(bodyPath, colors, 34f, 330f)
-            // Subtle grip shading arcs
+            drawShell(bodyPath, colors, 32f, 334f)
+            // Soft highlights tracing the outer grip curves
             val leftGrip = Path().apply {
-                moveTo(125f, 92f)
-                cubicTo(102f, 124f, 96f, 172f, 104f, 214f)
+                moveTo(138f, 88f)
+                cubicTo(116f, 120f, 106f, 165f, 112f, 205f)
             }
             drawPath(
                 leftGrip,
-                colors.highlight.copy(alpha = 0.12f),
+                colors.highlight.copy(alpha = 0.11f),
                 style = Stroke(4.5f, cap = StrokeCap.Round),
             )
             val rightGrip = Path().apply {
-                moveTo(475f, 92f)
-                cubicTo(498f, 124f, 504f, 172f, 496f, 214f)
+                moveTo(462f, 88f)
+                cubicTo(484f, 120f, 494f, 165f, 488f, 205f)
             }
             drawPath(
                 rightGrip,
-                colors.highlight.copy(alpha = 0.12f),
+                colors.highlight.copy(alpha = 0.11f),
                 style = Stroke(4.5f, cap = StrokeCap.Round),
-            )
-            // Center concave strip
-            drawRoundRect(
-                color = colors.recess.copy(alpha = 0.55f),
-                topLeft = Offset(264f, 199f),
-                size = Size(72f, 11f),
-                cornerRadius = CornerRadius(5.5f),
-            )
-            drawRoundRect(
-                color = colors.recessBorder.copy(alpha = 0.55f),
-                topLeft = Offset(264f, 199f),
-                size = Size(72f, 11f),
-                cornerRadius = CornerRadius(5.5f),
-                style = Stroke(1f),
             )
         },
     )
@@ -536,41 +533,42 @@ private fun buildProSpec(): ControllerSpec {
 
 private fun buildClassicSpec(): ControllerSpec {
     val controls = mutableListOf<PreviewControl>()
+    // Shoulder controls peek along the top edge of the flat body
     controls += pill(
-        ClassicButton.ZL, "ZL", 135f, 15.9f, 84f, 15.8f, 8f, 8.8f,
+        ClassicButton.ZL, "ZL", 146f, 31f, 64f, 15f, 7.5f, 7.8f,
         ControlPresentation.Soft,
     )
     controls += pill(
-        ClassicButton.L, "L", 135f, 31.7f, 84f, 16.1f, 8f, 8.8f,
+        ClassicButton.L, "L", 132f, 46f, 88f, 16f, 8f, 8.2f,
         ControlPresentation.Soft,
     )
     controls += pill(
-        ClassicButton.ZR, "ZR", 381f, 15.9f, 84f, 15.8f, 8f, 8.8f,
+        ClassicButton.ZR, "ZR", 390f, 31f, 64f, 15f, 7.5f, 7.8f,
         ControlPresentation.Soft,
     )
     controls += pill(
-        ClassicButton.R, "R", 381f, 31.7f, 84f, 16.1f, 8f, 8.8f,
+        ClassicButton.R, "R", 380f, 46f, 88f, 16f, 8f, 8.2f,
         ControlPresentation.Soft,
     )
     addDpad(
-        controls, 163.7f, 113.5f, 39.5f, 23f,
+        controls, 155f, 138f, 39.5f, 23f,
         ClassicButton.UP, ClassicButton.DOWN, ClassicButton.LEFT, ClassicButton.RIGHT,
     )
-    controls += circle(ClassicButton.X, "X", 437.2f, 84.3f, 17f, 12.5f)
-    controls += circle(ClassicButton.Y, "Y", 395.3f, 115.3f, 17f, 12.5f)
-    controls += circle(ClassicButton.A, "A", 477.3f, 115.3f, 17f, 12.5f)
-    controls += circle(ClassicButton.B, "B", 437.2f, 146.3f, 17f, 12.5f)
-    controls += circle(ClassicButton.MINUS, "-", 267.6f, 115.3f, 9.8f, 11f)
+    controls += circle(ClassicButton.X, "X", 438f, 104f, 17f, 12.5f)
+    controls += circle(ClassicButton.Y, "Y", 394f, 137f, 17f, 12.5f)
+    controls += circle(ClassicButton.A, "A", 482f, 137f, 17f, 12.5f)
+    controls += circle(ClassicButton.B, "B", 438f, 171f, 17f, 12.5f)
+    controls += circle(ClassicButton.MINUS, "-", 264f, 137f, 9.8f, 11f)
     controls += circle(
-        ClassicButton.HOME, "HOME", 300.5f, 115.3f, 11f, 6f,
+        ClassicButton.HOME, "HOME", 300f, 137f, 11f, 6f,
         icon = ControlIcon.Home, iconSize = 10f,
     )
-    controls += circle(ClassicButton.PLUS, "+", 333.3f, 115.3f, 9.8f, 11f)
+    controls += circle(ClassicButton.PLUS, "+", 336f, 137f, 9.8f, 11f)
 
     val sticks = listOf(
         StickSpec(
-            center = Offset(227.5f, 186.4f),
-            radius = 40f,
+            center = Offset(230f, 215f),
+            radius = 39f,
             clickId = null,
             clickLabel = null,
             upId = ClassicButton.STICKL_UP,
@@ -578,11 +576,12 @@ private fun buildClassicSpec(): ControllerSpec {
             leftId = ClassicButton.STICKL_LEFT,
             rightId = ClassicButton.STICKL_RIGHT,
             source = StickSource.Left,
-            knobRatio = 0.70f,
+            knobRatio = 0.68f,
+            socketSides = 8,
         ),
         StickSpec(
-            center = Offset(371.6f, 186.4f),
-            radius = 40f,
+            center = Offset(370f, 215f),
+            radius = 39f,
             clickId = null,
             clickLabel = null,
             upId = ClassicButton.STICKR_UP,
@@ -590,42 +589,55 @@ private fun buildClassicSpec(): ControllerSpec {
             leftId = ClassicButton.STICKR_LEFT,
             rightId = ClassicButton.STICKR_RIGHT,
             source = StickSource.Right,
-            knobRatio = 0.70f,
+            knobRatio = 0.68f,
+            socketSides = 8,
         ),
     )
 
+    // Original Wii Classic Controller: low, flat, soap-bar shell without grips
     val bodyPath = Path().apply {
-        moveTo(156f, 32f)
-        cubicTo(220f, 26f, 380f, 26f, 444f, 32f)
-        cubicTo(492f, 36f, 518f, 78f, 516f, 130f)
-        cubicTo(514f, 172f, 498f, 205f, 494f, 240f)
-        cubicTo(490f, 278f, 484f, 318f, 452f, 324f)
-        cubicTo(426f, 329f, 410f, 306f, 406f, 278f)
-        cubicTo(402f, 252f, 390f, 236f, 360f, 232f)
-        lineTo(240f, 232f)
-        cubicTo(210f, 236f, 198f, 252f, 194f, 278f)
-        cubicTo(190f, 306f, 174f, 329f, 148f, 324f)
-        cubicTo(116f, 318f, 110f, 278f, 106f, 240f)
-        cubicTo(102f, 205f, 86f, 172f, 84f, 130f)
-        cubicTo(82f, 78f, 108f, 36f, 156f, 32f)
+        moveTo(300f, 40f)
+        cubicTo(312f, 40f, 324f, 43f, 334f, 50f)
+        cubicTo(360f, 52f, 392f, 52f, 420f, 56f)
+        cubicTo(448f, 58f, 472f, 65f, 488f, 79f)
+        cubicTo(512f, 94f, 526f, 120f, 528f, 150f)
+        cubicTo(532f, 190f, 520f, 232f, 488f, 266f)
+        cubicTo(454f, 295f, 382f, 300f, 300f, 300f)
+        cubicTo(218f, 300f, 146f, 295f, 112f, 266f)
+        cubicTo(80f, 232f, 68f, 190f, 72f, 150f)
+        cubicTo(74f, 120f, 88f, 94f, 112f, 79f)
+        cubicTo(128f, 65f, 152f, 58f, 180f, 56f)
+        cubicTo(208f, 52f, 240f, 52f, 266f, 50f)
+        cubicTo(276f, 43f, 288f, 40f, 300f, 40f)
         close()
     }
 
     return ControllerSpec(
-        title = "Wii U Classic Controller",
+        title = "Wii Classic Controller",
         controls = controls,
         sticks = sticks,
         body = { colors ->
-            drawShell(bodyPath, colors, 28f, 328f)
-            // Subtle highlight across the upper face
+            drawShell(bodyPath, colors, 40f, 300f)
+            // Soft glossy sweep across the upper face
             val gloss = Path().apply {
-                moveTo(148f, 54f)
-                cubicTo(210f, 43f, 390f, 43f, 452f, 54f)
+                moveTo(154f, 76f)
+                cubicTo(210f, 66f, 390f, 66f, 446f, 76f)
             }
             drawPath(
                 gloss,
-                colors.highlight.copy(alpha = 0.20f),
-                style = Stroke(3f, cap = StrokeCap.Round),
+                colors.highlight.copy(alpha = 0.24f),
+                style = Stroke(2.6f, cap = StrokeCap.Round),
+            )
+            // Subtle molded parting line above the lower edge
+            val seam = Path().apply {
+                moveTo(88f, 238f)
+                cubicTo(150f, 258f, 235f, 264f, 300f, 264f)
+                cubicTo(365f, 264f, 450f, 258f, 512f, 238f)
+            }
+            drawPath(
+                seam,
+                colors.recessBorder.copy(alpha = 0.26f),
+                style = Stroke(1.3f, cap = StrokeCap.Round),
             )
         },
     )
@@ -1005,6 +1017,19 @@ private fun DrawScope.drawControl(
     }
 }
 
+private fun regularPolygonPath(center: Offset, radius: Float, sides: Int): Path {
+    val phase = -Math.PI / 2.0 + Math.PI / sides
+    return Path().apply {
+        for (index in 0 until sides) {
+            val angle = phase + index * 2.0 * Math.PI / sides
+            val x = center.x + radius * cos(angle).toFloat()
+            val y = center.y + radius * sin(angle).toFloat()
+            if (index == 0) moveTo(x, y) else lineTo(x, y)
+        }
+        close()
+    }
+}
+
 private fun DrawScope.drawStick(
     stick: StickSpec,
     vector: StickVector,
@@ -1032,48 +1057,81 @@ private fun DrawScope.drawStick(
     vx = vx.coerceIn(-1f, 1f)
     vy = vy.coerceIn(-1f, 1f)
 
-    // Well
-    drawCircle(colors.shadow.copy(alpha = 0.30f), r + 1.2f, stick.center + Offset(0f, 2f))
-    drawCircle(
-        brush = Brush.verticalGradient(
-            colors = listOf(colors.stickWellTop, colors.stickWellBottom),
-            startY = stick.center.y - r,
-            endY = stick.center.y + r,
-        ),
-        radius = r,
-        center = stick.center,
-    )
-    drawCircle(
-        colors.stickBorder.copy(alpha = 0.30f),
-        r * 0.84f,
-        stick.center,
-        style = Stroke(1f),
-    )
+    // Well (round on most pads, octagonal on the original Classic Controller)
+    val socketPath = if (stick.socketSides >= 3) {
+        regularPolygonPath(stick.center, r, stick.socketSides)
+    } else {
+        null
+    }
+    if (socketPath != null) {
+        withTransform({ translate(0f, 2f) }) {
+            drawPath(socketPath, colors.shadow.copy(alpha = 0.30f))
+        }
+        drawPath(
+            path = socketPath,
+            brush = Brush.verticalGradient(
+                colors = listOf(colors.stickWellTop, colors.stickWellBottom),
+                startY = stick.center.y - r,
+                endY = stick.center.y + r,
+            ),
+        )
+        drawPath(
+            path = regularPolygonPath(stick.center, r * 0.84f, stick.socketSides),
+            color = colors.stickBorder.copy(alpha = 0.30f),
+            style = Stroke(1f, join = StrokeJoin.Round),
+        )
+    } else {
+        drawCircle(colors.shadow.copy(alpha = 0.30f), r + 1.2f, stick.center + Offset(0f, 2f))
+        drawCircle(
+            brush = Brush.verticalGradient(
+                colors = listOf(colors.stickWellTop, colors.stickWellBottom),
+                startY = stick.center.y - r,
+                endY = stick.center.y + r,
+            ),
+            radius = r,
+            center = stick.center,
+        )
+        drawCircle(
+            colors.stickBorder.copy(alpha = 0.30f),
+            r * 0.84f,
+            stick.center,
+            style = Stroke(1f),
+        )
+    }
     val ringColor = when {
         clickPending -> colors.pendingBorder
         clickActive || moving -> colors.active
         else -> colors.stickBorder
     }
     if (clickPending || clickActive || moving) {
-        drawCircle(
-            ringColor.copy(alpha = 0.22f),
-            r + 2.6f,
-            stick.center,
-            style = Stroke(3.6f),
-        )
+        if (socketPath != null) {
+            drawPath(
+                path = regularPolygonPath(stick.center, r + 2.6f, stick.socketSides),
+                color = ringColor.copy(alpha = 0.22f),
+                style = Stroke(3.6f, join = StrokeJoin.Round),
+            )
+        } else {
+            drawCircle(
+                ringColor.copy(alpha = 0.22f),
+                r + 2.6f,
+                stick.center,
+                style = Stroke(3.6f),
+            )
+        }
     }
-    drawCircle(
-        ringColor,
-        r,
-        stick.center,
-        style = Stroke(
-            when {
-                clickPending -> 2.8f
-                clickActive || moving -> 2.4f
-                else -> 1.8f
-            },
-        ),
+    val socketStroke = Stroke(
+        width = when {
+            clickPending -> 2.8f
+            clickActive || moving -> 2.4f
+            else -> 1.8f
+        },
+        join = StrokeJoin.Round,
     )
+    if (socketPath != null) {
+        drawPath(socketPath, ringColor, style = socketStroke)
+    } else {
+        drawCircle(ringColor, r, stick.center, style = socketStroke)
+    }
 
     // Direction ticks when a stick direction binding is active
     if (activeDirIds.isNotEmpty()) {
