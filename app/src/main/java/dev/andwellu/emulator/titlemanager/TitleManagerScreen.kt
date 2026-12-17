@@ -12,17 +12,22 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -38,6 +43,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -53,12 +59,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.andwellu.emulator.R
@@ -149,52 +158,74 @@ fun TitleManagerScreen(
             )
         }
 
-    ScreenContentLazy(
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        appBarText = tr("Title manager"),
-        navigateBack = navigateBack,
-        actions = {
-            IconButton(onClick = {
-                titleListViewModel.refresh()
-                showNotificationMessage(tr("Refreshing titles"))
-            }) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_refresh),
-                    contentDescription = null
-                )
-            }
-            IconButton(onClick = { showFilterSheet = true }) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_filter),
-                    contentDescription = null
-                )
-            }
-            IconButton(onClick = { installTitleLauncher.launch(null) }) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_add),
-                    contentDescription = null
-                )
-            }
-        }
-    ) {
-        items(items = titleEntries, key = { it.locationUID }) {
-            TitleEntryListItem(
-                titleEntry = it,
-                onDeleteRequest = {
-                    titleListViewModel.deleteTitleEntry(
-                        titleEntry = it,
-                        context = context,
-                        callback = { result ->
-                            when (result) {
-                                DeleteResult.FINISHED -> showNotificationMessage(tr("Deleted title entry"))
-                                DeleteResult.ERROR -> showNotificationMessage(tr("Failed to delete title entry"))
-                            }
-                        })
-                },
-                onCompressRequested = {
-                    titleListViewModel.queueTitleForCompression(it)
+    fun requestDeleteTitleEntry(titleEntry: TitleEntry) {
+        titleListViewModel.deleteTitleEntry(
+            titleEntry = titleEntry,
+            context = context,
+            callback = { result ->
+                when (result) {
+                    DeleteResult.FINISHED -> showNotificationMessage(tr("Deleted title entry"))
+                    DeleteResult.ERROR -> showNotificationMessage(tr("Failed to delete title entry"))
                 }
+            })
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        if (maxWidth >= 720.dp && maxWidth > maxHeight) {
+            TitleManagerTabletContent(
+                entries = titleEntries,
+                query = filter.query,
+                snackbarHostState = snackbarHostState,
+                onNavigateBack = navigateBack,
+                onRefresh = {
+                    titleListViewModel.refresh()
+                    showNotificationMessage(tr("Refreshing titles"))
+                },
+                onFilterClick = { showFilterSheet = true },
+                onImportClick = { installTitleLauncher.launch(null) },
+                onQueryChange = titleListViewModel::setFilterQuery,
+                onDeleteRequest = ::requestDeleteTitleEntry,
+                onCompressRequest = { titleListViewModel.queueTitleForCompression(it) },
             )
+        } else {
+            ScreenContentLazy(
+                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                appBarText = tr("Title manager"),
+                navigateBack = navigateBack,
+                actions = {
+                    IconButton(onClick = {
+                        titleListViewModel.refresh()
+                        showNotificationMessage(tr("Refreshing titles"))
+                    }) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_refresh),
+                            contentDescription = null
+                        )
+                    }
+                    IconButton(onClick = { showFilterSheet = true }) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_filter),
+                            contentDescription = null
+                        )
+                    }
+                    IconButton(onClick = { installTitleLauncher.launch(null) }) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_add),
+                            contentDescription = null
+                        )
+                    }
+                }
+            ) {
+                items(items = titleEntries, key = { it.locationUID }) {
+                    TitleEntryListItem(
+                        titleEntry = it,
+                        onDeleteRequest = { requestDeleteTitleEntry(it) },
+                        onCompressRequested = {
+                            titleListViewModel.queueTitleForCompression(it)
+                        }
+                    )
+                }
+            }
         }
     }
     if (showFilterSheet) {
@@ -494,6 +525,73 @@ private fun TitleFilterBottomSheet(
     onTogglePath: (EntryPath) -> Unit,
     onDismissRequest: () -> Unit,
 ) {
+    val configuration = LocalConfiguration.current
+    val isTabletLandscape =
+        configuration.screenWidthDp >= 720 && configuration.screenWidthDp > configuration.screenHeightDp
+
+    if (isTabletLandscape) {
+        Dialog(
+            onDismissRequest = onDismissRequest,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier
+                        .widthIn(max = 700.dp)
+                        .fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .padding(horizontal = 24.dp, vertical = 16.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = tr("Filter"),
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = onDismissRequest) {
+                                DialogButtonContent(R.drawable.ic_check, tr("Apply"))
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        FilterSection(
+                            label = tr("Types"),
+                            filterValues = EntryType.entries.map { (it to (it in filter.types)) },
+                            valueToLabel = { entryTypeToString(it) },
+                            onToggle = onToggleType,
+                        )
+                        FilterSection(
+                            label = tr("Formats"),
+                            filterValues = EntryFormat.entries.map { (it to (it in filter.formats)) },
+                            valueToLabel = { formatToString(it) },
+                            onToggle = onToggleFormat,
+                        )
+                        FilterSection(
+                            label = tr("Locations"),
+                            filterValues = EntryPath.entries.map { (it to (it in filter.paths)) },
+                            valueToLabel = { pathToString(it) },
+                            onToggle = onTogglePath,
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
+
     ModalBottomSheet(
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         onDismissRequest = onDismissRequest,
@@ -527,6 +625,38 @@ private fun TitleFilterBottomSheet(
                 onToggle = onTogglePath,
             )
         }
+    }
+}
+
+@Composable
+private fun <T : Enum<T>> FilterSection(
+    label: String,
+    filterValues: List<Pair<T, Boolean>>,
+    valueToLabel: @Composable (T) -> String,
+    onToggle: (T) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = label,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Spacer(Modifier.height(6.dp))
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            filterValues.forEach { (value, selected) ->
+                FilterChip(
+                    label = valueToLabel(value),
+                    selected = selected,
+                    onToggle = { onToggle(value) },
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
     }
 }
 
@@ -611,17 +741,27 @@ private fun TitleEntryListItem(
             verticalAlignment = Alignment.CenterVertically
         ) {
             TitleEntryIcon(titleEntry.type)
-            Text(
+            Column(
                 modifier = Modifier
                     .padding(horizontal = 4.dp)
-                    .basicMarquee(iterations = Int.MAX_VALUE)
-                    .weight(1.0f),
-                text = titleEntry.name,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-            )
+                    .weight(1.0f)
+            ) {
+                Text(
+                    modifier = Modifier.basicMarquee(iterations = Int.MAX_VALUE),
+                    text = titleEntry.name,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = titleEntrySubtitle(titleEntry),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             TitleDropDownMenu(
                 titleEntry = titleEntry,
                 onDeleteClicked = { showDeleteConfirmationDialog = true },
@@ -773,7 +913,7 @@ private fun getTitleEntryInfo(titleEntry: TitleEntry) = MessageFormat.format(
 )
 
 @Composable
-private fun TitleEntryIcon(entryType: EntryType, modifier: Modifier = Modifier) {
+internal fun TitleEntryIcon(entryType: EntryType, modifier: Modifier = Modifier) {
     val iconId = when (entryType) {
         EntryType.Base -> R.drawable.ic_controller
         EntryType.Update -> R.drawable.ic_upgrade
@@ -847,7 +987,7 @@ private fun TitleEntryInfo(name: String, value: String) {
     )
 }
 
-private fun formatToString(entryFormat: EntryFormat) = when (entryFormat) {
+internal fun formatToString(entryFormat: EntryFormat) = when (entryFormat) {
     EntryFormat.Folder -> tr("Folder")
     EntryFormat.WUD -> tr("WUD")
     EntryFormat.NUS -> tr("NUS")
@@ -856,12 +996,12 @@ private fun formatToString(entryFormat: EntryFormat) = when (entryFormat) {
     EntryFormat.SaveFolder -> tr("Save folder")
 }
 
-private fun pathToString(entryPath: EntryPath) = when (entryPath) {
+internal fun pathToString(entryPath: EntryPath) = when (entryPath) {
     EntryPath.MLC -> tr("MLC")
     EntryPath.GamePaths -> tr("Game paths")
 }
 
-private fun entryTypeToString(entryType: EntryType) = when (entryType) {
+internal fun entryTypeToString(entryType: EntryType) = when (entryType) {
     EntryType.Base -> tr("Base")
     EntryType.Update -> tr("Update")
     EntryType.Dlc -> tr("DLC")
@@ -869,7 +1009,7 @@ private fun entryTypeToString(entryType: EntryType) = when (entryType) {
     EntryType.System -> tr("System")
 }
 
-private fun formatTitleId(titleId: Long) =
+internal fun formatTitleId(titleId: Long) =
     String.format("%08x-%08x", titleId shr 32, titleId and 0xFFFFFFFF)
 
 @Composable

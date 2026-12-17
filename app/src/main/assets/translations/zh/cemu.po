@@ -1360,3 +1360,6 @@ msgstr "应用后会自动把该手柄的按键映射到所选槽位。"
 
 msgid "This controller type is not available"
 msgstr "该模拟控制器类型数量已达上限"
+
+msgid "Filter"
+msgstr "筛选"
