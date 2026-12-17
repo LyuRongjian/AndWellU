@@ -3,6 +3,8 @@
 package dev.andwellu.emulator.titlemanager
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -47,6 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -72,13 +75,26 @@ fun TitleManagerTabletContent(
 ) {
     var selectedUid by rememberSaveable { mutableStateOf<Long?>(null) }
     var showSearch by rememberSaveable { mutableStateOf(false) }
+    var hadSearchFocus by remember { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
+    val sidebarInteraction = remember { MutableInteractionSource() }
+    val detailInteraction = remember { MutableInteractionSource() }
     val selectedEntry = entries.firstOrNull { it.locationUID == selectedUid } ?: entries.firstOrNull()
+
+    fun dismissSearch() {
+        if (showSearch) {
+            hadSearchFocus = false
+            showSearch = false
+            focusManager.clearFocus()
+        }
+    }
 
     LaunchedEffect(showSearch) {
         if (showSearch) {
             focusRequester.requestFocus()
+        } else {
+            hadSearchFocus = false
         }
     }
 
@@ -92,7 +108,15 @@ fun TitleManagerTabletContent(
                     .width(sidebarWidth)
                     .fillMaxHeight(),
             ) {
-                Column(modifier = Modifier.fillMaxSize()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable(
+                            interactionSource = sidebarInteraction,
+                            indication = null,
+                            onClick = { dismissSearch() },
+                        )
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -100,7 +124,10 @@ fun TitleManagerTabletContent(
                             .padding(start = 4.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        IconButton(onClick = onNavigateBack) {
+                        IconButton(onClick = {
+                            dismissSearch()
+                            onNavigateBack()
+                        }) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_arrow_back),
                                 contentDescription = null,
@@ -121,6 +148,7 @@ fun TitleManagerTabletContent(
                                 if (showSearch) {
                                     focusManager.clearFocus()
                                     onQueryChange("")
+                                    hadSearchFocus = false
                                     showSearch = false
                                 } else {
                                     showSearch = true
@@ -132,7 +160,10 @@ fun TitleManagerTabletContent(
                                 contentDescription = null,
                             )
                         }
-                        IconButton(onClick = onRefresh) {
+                        IconButton(onClick = {
+                            dismissSearch()
+                            onRefresh()
+                        }) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_refresh),
                                 contentDescription = null,
@@ -147,6 +178,14 @@ fun TitleManagerTabletContent(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 12.dp, vertical = 4.dp)
+                                .onFocusChanged { state ->
+                                    if (state.isFocused) {
+                                        hadSearchFocus = true
+                                    } else if (hadSearchFocus) {
+                                        hadSearchFocus = false
+                                        showSearch = false
+                                    }
+                                }
                                 .focusRequester(focusRequester),
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
@@ -179,7 +218,10 @@ fun TitleManagerTabletContent(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedButton(
-                            onClick = onFilterClick,
+                            onClick = {
+                                dismissSearch()
+                                onFilterClick()
+                            },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
                         ) {
@@ -192,7 +234,10 @@ fun TitleManagerTabletContent(
                             Text(tr("Filter"))
                         }
                         Button(
-                            onClick = onImportClick,
+                            onClick = {
+                                dismissSearch()
+                                onImportClick()
+                            },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
                         ) {
@@ -228,7 +273,10 @@ fun TitleManagerTabletContent(
                                 TitleTabletListItem(
                                     titleEntry = entry,
                                     selected = entry.locationUID == selectedEntry?.locationUID,
-                                    onClick = { selectedUid = entry.locationUID },
+                                    onClick = {
+                                        dismissSearch()
+                                        selectedUid = entry.locationUID
+                                    },
                                 )
                             }
                         }
@@ -245,7 +293,12 @@ fun TitleManagerTabletContent(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .background(MaterialTheme.colorScheme.background),
+                    .background(MaterialTheme.colorScheme.background)
+                    .clickable(
+                        interactionSource = detailInteraction,
+                        indication = null,
+                        onClick = { dismissSearch() },
+                    ),
             ) {
                 if (selectedEntry == null) {
                     Box(
@@ -260,8 +313,14 @@ fun TitleManagerTabletContent(
                 } else {
                     TitleTabletDetail(
                         titleEntry = selectedEntry,
-                        onDeleteRequest = { onDeleteRequest(selectedEntry) },
-                        onCompressRequest = { onCompressRequest(selectedEntry) },
+                        onDeleteRequest = {
+                            dismissSearch()
+                            onDeleteRequest(selectedEntry)
+                        },
+                        onCompressRequest = {
+                            dismissSearch()
+                            onCompressRequest(selectedEntry)
+                        },
                     )
                 }
 
