@@ -3756,15 +3756,12 @@ void VulkanRenderer::renderTarget_setViewport(float x, float y, float width, flo
 	float vpNewY = y + height;
 	float vpNewWidth = width;
 	float vpNewHeight = -height;
-#ifdef __ANDROID__
-	// Adreno 650 hangs on tiny negative-height viewports used for font/icon
-	// atlases (e.g. 16x16 glyph draws). Keep normal Y-flip for scene targets.
-	if (width <= 32.0f && height <= 32.0f)
-	{
-		vpNewY = y;
-		vpNewHeight = height;
-	}
-#endif
+	// 注意：这里必须对所有尺寸的视口一视同仁地做 Y 翻转（负高度视口）。
+	// 之前 Android 分支曾对小视口（<=32x32）跳过翻转以规避 Adreno 挂死，但那会让
+	// 小尺寸 render target（例如 1x8 直方图/曝光状态纹理）的几何纵向翻转，
+	// 叠加 PA_SU_SC_MODE_CNTL 的 CCW 背面剔除后整个 draw 被剔除、状态纹理永远
+	// 更新不了（Pikmin 3 雪地隔帧闪烁的根因）。Y 翻转同时影响屏幕位置和绕序判定，
+	// 两者必须由同一套视口变换决定。
 
 	if (m_state.currentViewport.x == vpNewX && m_state.currentViewport.y == vpNewY && m_state.currentViewport.width == vpNewWidth && m_state.currentViewport.height == vpNewHeight && m_state.currentViewport.minDepth == nearZ && m_state.currentViewport.maxDepth == farZ)
 		return; // viewport did not change
