@@ -15,6 +15,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import dev.andwellu.emulator.BuildConfig
 import dev.andwellu.emulator.common.android.inputevent.isFromPhysicalController
+import dev.andwellu.emulator.common.input.GamepadInputSource
 import dev.andwellu.emulator.common.settings.AppSettingsStore
 import dev.andwellu.emulator.common.ui.components.ActivityContent
 import dev.andwellu.emulator.common.ui.localization.TranslatableContent
@@ -72,6 +73,12 @@ class EmulationActivity : AppCompatActivity() {
     private var processInputEvents = true
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        GamepadInputSource.emitMotion(event)
+
+        if (GamepadInputSource.hasMotionSubscribers) {
+            return true
+        }
+
         if (processInputEvents && InputHandler.onMotionEvent(event)) {
             return true
         }
@@ -80,6 +87,12 @@ class EmulationActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        GamepadInputSource.emitKey(event)
+
+        if (GamepadInputSource.hasKeySubscribers) {
+            return true
+        }
+
         HotkeyManager.onKeyEvent(event)
 
         if (processInputEvents && InputHandler.onKeyEvent(event)) {

@@ -340,7 +340,7 @@ private fun ControllerSettingsDialog(
 }
 
 @Composable
-private fun AxisGroup(
+internal fun AxisGroup(
     label: String,
     values: NativeInput.AxisSetting,
     onValuesChanged: (NativeInput.AxisSetting) -> Unit
@@ -365,7 +365,7 @@ private fun AxisGroup(
 }
 
 @Composable
-private fun ControllerSelectDialog(
+internal fun ControllerSelectDialog(
     controllers: List<InputController>,
     onDismissRequest: () -> Unit,
     onSelect: (InputController) -> Unit,
@@ -419,7 +419,7 @@ private fun ControllerSelectDialog(
 }
 
 @Composable
-private fun InputBindingPopup(
+internal fun InputBindingPopup(
     buttonName: String,
     mapKeyEvent: (KeyEvent) -> Unit,
     mapMotionEvent: (MotionEvent) -> Unit,

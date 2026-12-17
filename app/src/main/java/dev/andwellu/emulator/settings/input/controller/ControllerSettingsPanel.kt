@@ -1,0 +1,604 @@
+package dev.andwellu.emulator.settings.input.controller
+
+import android.content.Context
+import android.hardware.input.InputManager
+import android.os.VibrationEffect
+import android.view.InputDevice
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.util.fastRoundToInt
+import androidx.lifecycle.viewmodel.MutableCreationExtras
+import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.andwellu.emulator.R
+import dev.andwellu.emulator.common.android.inputdevice.tryUseVibrator
+import dev.andwellu.emulator.common.input.InputDeviceListener
+import dev.andwellu.emulator.common.ui.components.Header
+import dev.andwellu.emulator.common.ui.components.SingleSelection
+import dev.andwellu.emulator.common.ui.components.Slider
+import dev.andwellu.emulator.common.ui.components.Toggle
+import dev.andwellu.emulator.common.ui.extensions.showMessage
+import dev.andwellu.emulator.common.ui.localization.controllerTypeToString
+import dev.andwellu.emulator.common.ui.localization.tr
+import dev.andwellu.emulator.nativeinterface.NativeInput
+import dev.andwellu.emulator.nativeinterface.NativeInput.EmulatedControllerType
+import dev.andwellu.emulator.settings.input.controller.emulatedcontroller.ClassicControllerInputs
+import dev.andwellu.emulator.settings.input.controller.emulatedcontroller.ProControllerInputs
+import dev.andwellu.emulator.settings.input.controller.emulatedcontroller.VPADInputs
+import dev.andwellu.emulator.settings.input.controller.emulatedcontroller.WiimoteControllerInputs
+
+private val ControllerSlotChoices = (0..<NativeInput.MAX_CONTROLLERS).toList()
+
+@Composable
+fun ControllerSettingsOverlay(
+    onDismiss: () -> Unit,
+    viewModel: ControllersViewModel = viewModel(
+        key = "in_game_controller_settings",
+        factory = ControllersViewModel.Factory,
+        extras = MutableCreationExtras().apply {
+            set(ControllersViewModel.CONTROLLER_INDEX_KEY, 0)
+        },
+    ),
+) {
+    BackHandler(onBack = onDismiss)
+
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_close),
+                        contentDescription = null,
+                    )
+                }
+                Text(
+                    text = tr("Controller settings"),
+                    fontSize = 18.sp,
+                )
+            }
+            ControllerSettingsPanel(
+                viewModel = viewModel,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+fun ControllerSettingsPanel(
+    viewModel: ControllersViewModel,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val controllers by viewModel.controllers.collectAsState()
+    val controllerType by viewModel.controllerType.collectAsState()
+    val controls by viewModel.controls.collectAsState()
+    val activeController by viewModel.activeController.collectAsState()
+    val buttonToBind by viewModel.buttonToBind.collectAsState()
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
+
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var showMapAllInputsDialog by rememberSaveable { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        val inputManager = context.getSystemService(Context.INPUT_SERVICE) as? InputManager
+        val listener = object : InputDeviceListener {
+            override fun onInputDeviceChanged() {
+                viewModel.refreshAvailableControllers()
+            }
+        }
+        inputManager?.registerInputDeviceListener(listener, null)
+        viewModel.refreshAvailableControllers()
+        onDispose {
+            inputManager?.unregisterInputDeviceListener(listener)
+            viewModel.save()
+        }
+    }
+
+    fun refreshControllers(onControllersAvailable: () -> Unit) {
+        if (viewModel.refreshAvailableControllers()) {
+            onControllersAvailable()
+        } else {
+            snackbarHostState.showMessage(coroutineScope, tr("No controllers available"))
+        }
+    }
+
+    fun onInputClick(buttonName: String, buttonId: Int) {
+        viewModel.setButtonToBind(ButtonInfo(buttonName, buttonId))
+    }
+
+    fun onInputLongClick(buttonId: Int) {
+        viewModel.clearButtonMapping(buttonId)
+    }
+
+    val tabTitles = listOf(
+        tr("Connected controllers"),
+        tr("Controller mapping"),
+        tr("Calibration"),
+    )
+
+    Box(modifier = modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            PrimaryTabRow(selectedTabIndex = selectedTab) {
+                tabTitles.forEachIndexed { index, title ->
+                    Tab(
+                        selected = selectedTab == index,
+                        onClick = { selectedTab = index },
+                        text = { Text(text = title) },
+                    )
+                }
+            }
+
+            when (selectedTab) {
+                0 -> ConnectedControllersTab(
+                    controllers = controllers,
+                    activeController = activeController,
+                    onSelect = viewModel::setActiveController,
+                    onRefresh = {
+                        viewModel.refreshAvailableControllers()
+                    },
+                )
+
+                1 -> ControllerMappingTab(
+                    controllers = controllers,
+                    controllerIndex = viewModel.controllerIndex,
+                    controllerType = controllerType,
+                    controls = controls,
+                    isControllerTypeAllowed = viewModel::isControllerTypeAllowed,
+                    onSlotChanged = { viewModel.selectControllerIndex(it) },
+                    onControllerTypeChanged = viewModel::setControllerType,
+                    onAutoMap = {
+                        refreshControllers { showMapAllInputsDialog = true }
+                    },
+                    onInputClick = ::onInputClick,
+                    onInputLongClick = ::onInputLongClick,
+                )
+
+                2 -> ControllerCalibrationTab(
+                    controllers = controllers,
+                    controllerType = controllerType,
+                    activeController = activeController,
+                    onSelectController = viewModel::setActiveController,
+                    onSetControllerSettings = viewModel::setControllerSettings,
+                    onRefresh = {
+                        viewModel.refreshAvailableControllers()
+                    },
+                )
+            }
+        }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(16.dp),
+        )
+    }
+
+    buttonToBind?.let {
+        InputBindingPopup(
+            buttonName = it.name,
+            mapKeyEvent = { event ->
+                viewModel.mapKeyEvent(event, it.id)
+                viewModel.clearButtonToBind()
+            },
+            mapMotionEvent = { event ->
+                if (viewModel.tryMapMotionEvent(event, it.id)) {
+                    viewModel.clearButtonToBind()
+                }
+            },
+            onClear = {
+                viewModel.clearButtonMapping(it.id)
+                viewModel.clearButtonToBind()
+            },
+            onDismiss = {
+                viewModel.clearButtonToBind()
+            },
+        )
+    }
+
+    if (showMapAllInputsDialog) {
+        ControllerSelectDialog(
+            controllers = controllers,
+            onDismissRequest = { showMapAllInputsDialog = false },
+            onSelect = { viewModel.mapAllInputs(it.id) },
+        )
+    }
+}
+
+@Composable
+private fun ConnectedControllersTab(
+    controllers: List<InputController>,
+    activeController: ActiveController?,
+    onSelect: (InputController?) -> Unit,
+    onRefresh: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = tr("Connected controllers"),
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedButton(onClick = onRefresh) {
+                Text(tr("Refresh"))
+            }
+        }
+
+        if (controllers.isEmpty()) {
+            Spacer(Modifier.height(24.dp))
+            Text(
+                text = tr("No controllers connected"),
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                text = tr("Connect a controller via Bluetooth or USB, then tap Refresh."),
+                fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            Text(
+                text = tr("Connected: {0}", controllers.size),
+                fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = tr("Tap a controller to select it for calibration."),
+                fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            controllers.forEach { controller ->
+                val selected =
+                    activeController?.controller?.descriptor == controller.descriptor
+                Card(
+                    onClick = { onSelect(controller) },
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (selected) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = controller.name,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (selected) {
+                                Text(
+                                    text = tr("Selected"),
+                                    fontSize = 14.sp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                        Text(
+                            text = controller.descriptor,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (controller.hasMotion) {
+                                Text(
+                                    text = tr("Motion"),
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (controller.hasRumble) {
+                                Text(
+                                    text = tr("Rumble"),
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ControllerMappingTab(
+    controllers: List<InputController>,
+    controllerIndex: Int,
+    controllerType: Int,
+    controls: Map<Int, String>,
+    isControllerTypeAllowed: (Int) -> Boolean,
+    onSlotChanged: (Int) -> Unit,
+    onControllerTypeChanged: (Int) -> Unit,
+    onAutoMap: () -> Unit,
+    onInputClick: (String, Int) -> Unit,
+    onInputLongClick: (Int) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(12.dp),
+    ) {
+        SingleSelection(
+            label = tr("Controller"),
+            choice = controllerIndex,
+            choices = ControllerSlotChoices,
+            choiceToString = { tr("Controller {0}", it + 1) },
+            onChoiceChanged = onSlotChanged,
+        )
+
+        SingleSelection(
+            label = tr("Emulated controller"),
+            choice = controllerType,
+            choices = listOf(
+                EmulatedControllerType.DISABLED,
+                EmulatedControllerType.VPAD,
+                EmulatedControllerType.PRO,
+                EmulatedControllerType.CLASSIC,
+                EmulatedControllerType.WIIMOTE,
+            ),
+            choiceToString = { controllerTypeToString(it) },
+            isChoiceEnabled = isControllerTypeAllowed,
+            onChoiceChanged = onControllerTypeChanged,
+        )
+
+        if (controllerType == EmulatedControllerType.DISABLED) {
+            return@Column
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = onAutoMap,
+                enabled = controllers.isNotEmpty(),
+            ) {
+                Text(tr("Auto map"))
+            }
+        }
+
+        Text(
+            text = tr("Tap a control, then press a button on the controller to bind it. Long press to clear."),
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        )
+
+        when (controllerType) {
+            EmulatedControllerType.VPAD -> VPADInputs(
+                controllerIndex = controllerIndex,
+                onInputClick = onInputClick,
+                onInputLongClick = onInputLongClick,
+                controlsMapping = controls,
+            )
+
+            EmulatedControllerType.PRO -> ProControllerInputs(
+                onInputClick = onInputClick,
+                onInputLongClick = onInputLongClick,
+                controlsMapping = controls,
+            )
+
+            EmulatedControllerType.CLASSIC -> ClassicControllerInputs(
+                onInputClick = onInputClick,
+                onInputLongClick = onInputLongClick,
+                controlsMapping = controls,
+            )
+
+            EmulatedControllerType.WIIMOTE -> WiimoteControllerInputs(
+                onInputClick = onInputClick,
+                onInputLongClick = onInputLongClick,
+                controlsMapping = controls,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ControllerCalibrationTab(
+    controllers: List<InputController>,
+    controllerType: Int,
+    activeController: ActiveController?,
+    onSelectController: (InputController?) -> Unit,
+    onSetControllerSettings: (InputController, NativeInput.ControllerSettings) -> Unit,
+    onRefresh: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = tr("Calibration"),
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedButton(onClick = onRefresh) {
+                Text(tr("Refresh"))
+            }
+        }
+
+        if (controllers.isEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            Text(
+                text = tr("No controllers connected"),
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                text = tr("Connect a controller via Bluetooth or USB, then tap Refresh."),
+                fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            return@Column
+        }
+
+        SingleSelection(
+            label = tr("Controller"),
+            choice = activeController?.controller,
+            choices = controllers,
+            choiceToString = { it?.name ?: "" },
+            onChoiceChanged = { onSelectController(it) },
+        )
+
+        val active = activeController ?: return@Column
+        val controller = active.controller
+        val settings = active.settings
+
+        fun updateSettings(newSettings: NativeInput.ControllerSettings) {
+            onSetControllerSettings(controller, newSettings)
+        }
+
+        Text(
+            text = tr("Tap a controller above, then tune its deadzone and range so that sticks and triggers center correctly."),
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        )
+
+        AxisGroup(
+            label = tr("Left stick"),
+            values = settings.axis,
+            onValuesChanged = { updateSettings(settings.copy(axis = it)) },
+        )
+        AxisGroup(
+            label = tr("Right stick"),
+            values = settings.rotation,
+            onValuesChanged = { updateSettings(settings.copy(rotation = it)) },
+        )
+        AxisGroup(
+            label = tr("Triggers"),
+            values = settings.trigger,
+            onValuesChanged = { updateSettings(settings.copy(trigger = it)) },
+        )
+
+        TextButton(
+            onClick = {
+                updateSettings(NativeInput.ControllerSettings())
+            },
+            modifier = Modifier.padding(horizontal = 8.dp),
+        ) {
+            Text(tr("Restore default calibration"))
+        }
+
+        Header(tr("Other"))
+        Toggle(
+            label = tr("Use motion"),
+            checked = settings.motion &&
+                controllerType == EmulatedControllerType.VPAD &&
+                controller.hasMotion,
+            onCheckedChanged = { updateSettings(settings.copy(motion = it)) },
+            enabled = controllerType == EmulatedControllerType.VPAD && controller.hasMotion,
+            description = when {
+                controllerType != EmulatedControllerType.VPAD -> tr("Requires Wii U GamePad")
+                !controller.hasMotion -> tr("Controller has no motion sensors")
+                else -> null
+            },
+        )
+
+        Slider(
+            label = tr("Rumble"),
+            enabled = controller.hasRumble,
+            value = (settings.rumble * 100f).fastRoundToInt(),
+            valueFrom = 0,
+            steps = 19,
+            valueTo = 100,
+            labelFormatter = { "$it%" },
+            onValueChange = {
+                val rumble = it / 100f
+                updateSettings(settings.copy(rumble = rumble))
+
+                val amplitude = (255 * rumble).toInt()
+                InputDevice.getDevice(controller.id)?.tryUseVibrator {
+                    cancel()
+                    if (amplitude in 1..255) {
+                        vibrate(VibrationEffect.createOneShot(500L, amplitude))
+                    }
+                }
+            },
+        )
+    }
+}

@@ -33,7 +33,9 @@ data class ActiveController(
     val settings: NativeInput.ControllerSettings
 )
 
-class ControllersViewModel(val controllerIndex: Int) : ViewModel() {
+class ControllersViewModel(initialControllerIndex: Int) : ViewModel() {
+    var controllerIndex: Int = initialControllerIndex
+        private set
     private var _controllerType = MutableStateFlow(NativeInput.getControllerType(controllerIndex))
     val controllerType = _controllerType.asStateFlow()
 
@@ -58,6 +60,16 @@ class ControllersViewModel(val controllerIndex: Int) : ViewModel() {
 
     private fun getControllerMapping(buttonId: Int) =
         buttonId to NativeInput.getControllerMapping(controllerIndex, buttonId)
+
+    fun selectControllerIndex(index: Int) {
+        if (index == controllerIndex) {
+            return
+        }
+        save()
+        controllerIndex = index
+        _controllerType.value = NativeInput.getControllerType(index)
+        refreshControllerData()
+    }
 
     fun setControllerType(controllerType: Int) {
         if (!isControllerTypeAllowed(controllerType) || _controllerType.value == controllerType)
@@ -84,10 +96,16 @@ class ControllersViewModel(val controllerIndex: Int) : ViewModel() {
                 hasRumble = it.hasRumble(),
             )
         }
-        setActiveController(inputControllers.firstOrNull())
+
+        val previousDescriptor = _activeController.value?.controller?.descriptor
         _controllers.value = inputControllers
 
         NativeInput.setControllers(gameControllers.map { it.toControllerInfo() }.toTypedArray())
+
+        setActiveController(
+            inputControllers.firstOrNull { it.descriptor == previousDescriptor }
+                ?: inputControllers.firstOrNull()
+        )
 
         return gameControllers.isNotEmpty()
     }

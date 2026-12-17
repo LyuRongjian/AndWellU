@@ -41,6 +41,7 @@ import dev.andwellu.emulator.nativeinterface.NativeGameTitles
 import dev.andwellu.emulator.nativeinterface.NativeGameTitles.Game
 import dev.andwellu.emulator.nativeinterface.NativeGraphicPacks
 import dev.andwellu.emulator.nativeinterface.NativeSettings
+import dev.andwellu.emulator.settings.ControllerSettingsRoute
 import dev.andwellu.emulator.settings.SettingsRoute
 import dev.andwellu.emulator.settings.settingsNavigation
 import dev.andwellu.emulator.titlemanager.TitleManagerRoute
@@ -179,6 +180,7 @@ private fun MainNav() {
             startGame = { startGame(context, it) },
             tryCreateShortcut = { tryCreateShortcutForGame(context, it) },
             goToSettings = { navController.navigate(SettingsRoute) },
+            goToControllerSettings = { navController.navigate(ControllerSettingsRoute) },
             goToTitleManager = { navController.navigate(TitleManagerRoute) },
             goToGraphicPacks = { navController.navigate(GraphicPacksRoute) },
             goToAboutAndWellU = { navController.navigate(AboutAndWellURoute) },

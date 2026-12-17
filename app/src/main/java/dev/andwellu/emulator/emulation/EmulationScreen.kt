@@ -89,6 +89,7 @@ import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurfaceView.Inpu
 import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurfaceView.InputMode.EDIT_POSITION
 import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurfaceView.InputMode.EDIT_SIZE
 import dev.andwellu.emulator.nativeinterface.NativeEmulation
+import dev.andwellu.emulator.settings.input.controller.ControllerSettingsOverlay
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -112,6 +113,7 @@ fun EmulationScreen(
     var showQuitConfirmationDialog by remember { mutableStateOf(false) }
     var inputOverlayInputMode by rememberSaveable { mutableStateOf(DEFAULT) }
     var showEmulatedUSBDevices by remember { mutableStateOf(false) }
+    var showControllerSettings by rememberSaveable { mutableStateOf(false) }
 
     val emulationError by viewModel.emulationError.collectAsState()
     val isEmulationInitialized by viewModel.isEmulationInitialized.collectAsState()
@@ -148,8 +150,8 @@ fun EmulationScreen(
         }
     }
 
-    LaunchedEffect(drawerState.isClosed) {
-        setInputListeningEnabled(drawerState.isClosed)
+    LaunchedEffect(drawerState.isClosed, showControllerSettings) {
+        setInputListeningEnabled(drawerState.isClosed && !showControllerSettings)
     }
 
     LaunchedEffect(Unit) {
@@ -199,6 +201,10 @@ fun EmulationScreen(
                         },
                         onQuit = {
                             showQuitConfirmationDialog = true
+                            closeDrawer()
+                        },
+                        onShowControllerSettings = {
+                            showControllerSettings = true
                             closeDrawer()
                         },
                         onShowEmulatedUSBDevices = {
@@ -276,6 +282,12 @@ fun EmulationScreen(
         )
     }
 
+    if (showControllerSettings) {
+        ControllerSettingsOverlay(
+            onDismiss = { showControllerSettings = false },
+        )
+    }
+
     EmulationTextInputDialog()
 }
 
@@ -325,6 +337,7 @@ private fun EmulationSideMenuContent(
     onPadAppearanceChange: (PadAppearance) -> Unit,
     updateState: (SideMenuState) -> Unit,
     onSetInputOverlayEnabled: (Boolean) -> Unit,
+    onShowControllerSettings: () -> Unit,
     onShowEmulatedUSBDevices: () -> Unit,
     onEditInputOverlay: () -> Unit,
     onResetInputOverlay: () -> Unit,
@@ -355,6 +368,11 @@ private fun EmulationSideMenuContent(
             onAppearanceChange = onPadAppearanceChange,
         )
     }
+
+    TextButtonItem(
+        label = tr("Controller settings"),
+        onClick = onShowControllerSettings,
+    )
 
     TextButtonItem(
         label = tr("Emulated USB Devices"),

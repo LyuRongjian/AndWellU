@@ -128,6 +128,7 @@ fun GamesListScreen(
     goToGameEditProfile: (Game) -> Unit,
     startGame: (Game) -> Unit,
     goToSettings: () -> Unit,
+    goToControllerSettings: () -> Unit,
     goToTitleManager: () -> Unit,
     goToGraphicPacks: () -> Unit,
     goToAboutAndWellU: () -> Unit,
@@ -351,6 +352,7 @@ fun GamesListScreen(
                     busy = refreshing || importingPackage,
                     onImport = { runImport(showResult = true) },
                     goToSettings = goToSettings,
+                    goToControllerSettings = goToControllerSettings,
                     goToTitleManager = goToTitleManager,
                     goToGraphicPacks = goToGraphicPacks,
                     goToAboutAndWellU = goToAboutAndWellU,
@@ -621,6 +623,7 @@ private fun LibraryTopBar(
     busy: Boolean,
     onImport: () -> Unit,
     goToSettings: () -> Unit,
+    goToControllerSettings: () -> Unit,
     goToTitleManager: () -> Unit,
     goToGraphicPacks: () -> Unit,
     goToAboutAndWellU: () -> Unit,
@@ -713,6 +716,7 @@ private fun LibraryTopBar(
             Spacer(Modifier.width(2.dp))
             GameListToolBarActionsMenu(
                 goToSettings = goToSettings,
+                goToControllerSettings = goToControllerSettings,
                 importGames = onImport,
                 goToTitleManager = goToTitleManager,
                 goToGraphicPacks = goToGraphicPacks,
@@ -1818,6 +1822,7 @@ private fun GameListToolBarActionsMenu(
     shareLogFile: () -> Unit,
     importGames: () -> Unit,
     goToSettings: () -> Unit,
+    goToControllerSettings: () -> Unit,
     goToTitleManager: () -> Unit,
     goToGraphicPacks: () -> Unit,
     goToAboutAndWellU: () -> Unit,
@@ -1851,6 +1856,10 @@ private fun GameListToolBarActionsMenu(
             DropdownMenuItem(
                 onClick = goToSettings,
                 text = tr("Settings")
+            )
+            DropdownMenuItem(
+                onClick = goToControllerSettings,
+                text = tr("Controller settings")
             )
             DropdownMenuItem(
                 onClick = goToGraphicPacks,

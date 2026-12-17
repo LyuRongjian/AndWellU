@@ -53,6 +53,7 @@ fun NavGraphBuilder.gamesNavigation(
     startGame: (NativeGameTitles.Game) -> Unit,
     tryCreateShortcut: (NativeGameTitles.Game) -> Boolean,
     goToSettings: () -> Unit,
+    goToControllerSettings: () -> Unit,
     goToTitleManager: () -> Unit,
     goToGraphicPacks: () -> Unit,
     goToAboutAndWellU: () -> Unit,
@@ -72,6 +73,7 @@ fun NavGraphBuilder.gamesNavigation(
                     navController.navigate(GameListRoutes.GameDetailsRoute)
                 },
                 goToSettings = goToSettings,
+                goToControllerSettings = goToControllerSettings,
                 goToTitleManager = goToTitleManager,
                 goToGraphicPacks = goToGraphicPacks,
                 goToAboutAndWellU = goToAboutAndWellU,

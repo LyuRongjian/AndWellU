@@ -1291,3 +1291,57 @@ msgstr "还没有游玩记录"
 
 msgid "Hours: {0} Minutes: {1}"
 msgstr "{0} 小时 {1} 分钟"
+
+msgid "Connected controllers"
+msgstr "已连接手柄"
+
+msgid "Controller mapping"
+msgstr "手柄映射"
+
+msgid "Calibration"
+msgstr "校准"
+
+msgid "Refresh"
+msgstr "刷新"
+
+msgid "Selected"
+msgstr "已选择"
+
+msgid "Motion"
+msgstr "体感"
+
+msgid "No controllers connected"
+msgstr "未检测到已连接的手柄"
+
+msgid "Connect a controller via Bluetooth or USB, then tap Refresh."
+msgstr "请通过蓝牙或 USB 连接手柄，然后点击刷新。"
+
+msgid "Connected: {0}"
+msgstr "已连接：{0} 个"
+
+msgid "Tap a controller to select it for calibration."
+msgstr "点击一个手柄，将其选为校准对象。"
+
+msgid "Auto map"
+msgstr "自动映射"
+
+msgid "Tap a control, then press a button on the controller to bind it. Long press to clear."
+msgstr "点击一个按键项，再按下手柄上的按键完成绑定；长按可清除。"
+
+msgid "Tap a controller above, then tune its deadzone and range so that sticks and triggers center correctly."
+msgstr "先在上方选择手柄，再调整死区和范围，让摇杆与扳机回中准确。"
+
+msgid "Left stick"
+msgstr "左摇杆"
+
+msgid "Right stick"
+msgstr "右摇杆"
+
+msgid "Triggers"
+msgstr "扳机"
+
+msgid "Restore default calibration"
+msgstr "恢复默认校准"
+
+msgid "Other"
+msgstr "其他"

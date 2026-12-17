@@ -13,6 +13,7 @@ import dev.andwellu.emulator.settings.gamespath.GamePathsScreen
 import dev.andwellu.emulator.settings.general.GeneralSettingsScreen
 import dev.andwellu.emulator.settings.graphics.GraphicsSettingsScreen
 import dev.andwellu.emulator.settings.input.controller.ControllerInputSettingsScreen
+import dev.andwellu.emulator.settings.input.controller.ControllerSettingsScreen
 import dev.andwellu.emulator.settings.input.device.DeviceInputSettingsScreen
 import dev.andwellu.emulator.settings.input.hotkeys.HotkeySettingsScreen
 import dev.andwellu.emulator.settings.input.InputSettingsScreen
@@ -22,6 +23,9 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 object SettingsRoute
+
+@Serializable
+object ControllerSettingsRoute
 
 private object SettingsRoutes {
     @Serializable
@@ -74,6 +78,10 @@ private object SettingsRoutes {
 }
 
 fun NavGraphBuilder.settingsNavigation(navController: NavHostController) {
+    composable<ControllerSettingsRoute> {
+        ControllerSettingsScreen(navigateBack = { navController.popBackStack() })
+    }
+
     navigation<SettingsRoute>(startDestination = SettingsRoutes.SettingsHomeScreenRoute) {
         composable<SettingsRoutes.SettingsHomeScreenRoute> {
             SettingsHomeScreen(
