@@ -139,6 +139,21 @@ namespace H264
 		return cached != 0;
 	}
 
+	// OE360: buffered sessions are routed to the software decoder (see DecodeMC). Opt back
+	// in with debug.andwellu.h264hw_buffered=1 to measure the hardware path on such streams.
+	static bool WyHardwareBufferedAllowed()
+	{
+		static int cached = -1;
+		if (cached < 0)
+		{
+			char propVal[92]{};
+			cached = 0;
+			if (__system_property_get("debug.andwellu.h264hw_buffered", propVal) > 0)
+				cached = (std::atoi(propVal) != 0) ? 1 : 0;
+		}
+		return cached != 0;
+	}
+
 	static int64_t WySteadyClockUs()
 	{
 		return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -220,9 +235,25 @@ namespace H264
 		// frame can become ready at any moment; poll finely while waiting
 		bool WantsFinePoll() const override { return true; }
 
-		void Init(bool isBufferedMode)
+		void Init(bool isBufferedMode) override
 		{
 			m_isBufferedMode = isBufferedMode;
+			// OE360: buffered movie sessions cannot be served by the hardware pipeline.
+			// In buffered mode the guest queues access units without waiting for a picture
+			// and only collects decoded frames when it flushes the session, so the codec's
+			// steady 30fps output never reaches the screen: measured on the Mi 10S with
+			// PIKMIN 3's opening (1280x720, buffered=true) the guest received 1.6 pictures
+			// per second while the timestamps advanced in real time - a slide show with
+			// normal audio. The software decoder completes every slice with its own picture
+			// right away, so hand the session over before the first slice is decoded.
+			// Non-buffered sessions (MH3G's opening: 1920x1088, buffered=false, one picture
+			// per slice) keep the hardware path.
+			// debug.andwellu.h264hw_buffered=1 opts back in for experiments.
+			if (m_isBufferedMode && !WyHardwareBufferedAllowed())
+			{
+				fallbackToSoftware(nullptr, "buffered session (hardware delivery stalls)");
+				m_decodeSem.increment(); // let the idle decode thread leave its wait and exit
+			}
 		}
 
 	  private:
