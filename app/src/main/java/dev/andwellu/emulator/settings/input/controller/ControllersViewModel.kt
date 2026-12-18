@@ -3,6 +3,7 @@ package dev.andwellu.emulator.settings.input.controller
 import android.view.KeyEvent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -11,10 +12,13 @@ import dev.andwellu.emulator.common.android.inputdevice.hasRumble
 import dev.andwellu.emulator.common.android.inputdevice.listGameControllers
 import dev.andwellu.emulator.common.android.inputdevice.toControllerInfo
 import dev.andwellu.emulator.common.input.GamepadInputSource
+import dev.andwellu.emulator.common.settings.AppSettingsStore
 import dev.andwellu.emulator.nativeinterface.NativeInput
+import dev.andwellu.emulator.settings.input.enabledControllerSlots
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 data class ButtonInfo(
     val name: String,
@@ -91,6 +95,33 @@ class ControllersViewModel(initialControllerIndex: Int) : ViewModel() {
             return
         _controllerType.value = controllerType
         NativeInput.setControllerType(controllerIndex, controllerType)
+        // OE360: a type picked here is a deliberate choice; the start-up default
+        // policy must not replace it (see NativeInput.applyDefaultControllerPolicy)
+        if (controllerIndex == 0) {
+            viewModelScope.launch {
+                AppSettingsStore.dataStore.updateData {
+                    it.copy(emulationSettings = it.emulationSettings.copy(isControllerTypeChosenManually = true))
+                }
+            }
+        }
+        if (controllerType == NativeInput.EmulatedControllerType.DISABLED) {
+            // Keep the single virtual controller bound to an enabled slot.
+            viewModelScope.launch {
+                val fallback = enabledControllerSlots().firstOrNull()?.index
+                if (fallback != null) {
+                    AppSettingsStore.dataStore.updateData {
+                        val overlay = it.inputOverlaySettings
+                        if (overlay.controllerIndex == controllerIndex) {
+                            it.copy(
+                                inputOverlaySettings = overlay.copy(controllerIndex = fallback)
+                            )
+                        } else {
+                            it
+                        }
+                    }
+                }
+            }
+        }
         refreshControllerData()
     }
 

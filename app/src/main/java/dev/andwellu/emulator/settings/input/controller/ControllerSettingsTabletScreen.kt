@@ -556,18 +556,15 @@ fun ControllerSettingsTabletScreen(
 
     if (showCalibrationDialog) {
         Dialog(onDismissRequest = { showCalibrationDialog = false }) {
+            // OE361: sized by the window (the content scrolls inside), never taller than it
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 modifier = Modifier
-                    .widthIn(min = 480.dp, max = 720.dp)
-                    .heightIn(max = 520.dp),
+                    .fillMaxWidth(0.92f)
+                    .fillMaxHeight(0.9f),
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(480.dp),
-                ) {
+                Box(modifier = Modifier.fillMaxSize()) {
                     ControllerCalibrationTab(
                         controllers = controllers,
                         controllerType = controllerType,

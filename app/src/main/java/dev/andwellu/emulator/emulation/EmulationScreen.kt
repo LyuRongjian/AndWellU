@@ -708,9 +708,16 @@ private fun EmulationSurfaces(
         // expanded only while the decoder is actually presenting frames into it.
         var movieActive by remember { mutableStateOf(false) }
         LaunchedEffect(Unit) {
+            // OE359: poll at refresh rate while a movie is up so the overlay tracks the
+            // decoder within a frame or two, and hide only after three inactive polls so
+            // a movie resuming on the same session (H264DECEnd -> H264DECBegin) does not
+            // blink the overlay off and on.
+            var inactivePolls = 0
             while (true) {
-                movieActive = NativeEmulation.isMovieDirectActive()
-                delay(50)
+                val active = NativeEmulation.isMovieDirectActive()
+                inactivePolls = if (active) 0 else inactivePolls + 1
+                movieActive = active || (movieActive && inactivePolls < 3)
+                delay(if (movieActive) 16 else 50)
             }
         }
         if (android.os.Build.VERSION.SDK_INT > 30) {

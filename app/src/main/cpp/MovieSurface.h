@@ -20,8 +20,9 @@
 // SurfaceFlinger at a time we schedule, independently of the flip loop.
 namespace MovieDirect
 {
-	// debug.andwellu.moviedirect (default 1). 0 keeps the frame going through
-	// guest memory exactly as before, for A/B testing.
+	// debug.andwellu.moviedirect (default 0, OE359). 1 routes full-screen movies to the
+	// overlay Surface; the default keeps frames going through guest memory exactly as
+	// the software decoder does.
 	bool Enabled();
 
 	// Called from the UI thread with the overlay Surface, or with nullptr when the
@@ -57,5 +58,9 @@ namespace MovieDirect
 	// overlay finally expands (the single hitch at the start of a cutscene).
 	void NotifySessionArmed();
 	void NotifySessionDisarmed();
+	// OE359: the movie stopped (H264DECEnd/Close). Drops the armed state so the overlay
+	// leaves with the picture instead of staying up until the codec is destroyed.
+	void NotifySessionEnded();
+	bool IsSessionArmed();
 	bool IsActive();
 }

@@ -275,6 +275,44 @@ Java_dev_andwellu_emulator_nativeinterface_NativeInput_ensureDefaultEmulatedCont
 		controller.SetType(EmulatedController::Type::VPAD);
 }
 
+extern "C" [[maybe_unused]] JNIEXPORT jint JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeInput_applyDefaultControllerPolicy(JNIEnv*, [[maybe_unused]] jclass clazz, jint index, jboolean hasPhysicalGamepad, jboolean userChoseType)
+{
+	// OE360: see the Kotlin declaration. Runs after InputManager::load() so the saved
+	// profile is known, and before any screen builds its input overlay.
+	auto& manager = EmulatedControllerManager::GetController(index);
+	auto emulated = InputManager::instance().get_controller(index);
+	if (!emulated)
+	{
+		manager.SetType(EmulatedController::Type::VPAD);
+		InputManager::instance().save(index);
+		cemuLog_log(LogType::Force, "Input: slot {} has no controller, created default Wii U GamePad", index);
+		return static_cast<jint>(EmulatedController::Type::VPAD);
+	}
+	const auto type = emulated->type();
+	if (hasPhysicalGamepad || userChoseType || type == EmulatedController::Type::VPAD)
+		return static_cast<jint>(type);
+	// a profile that drives a physical gamepad (Android controller attached or button
+	// mappings configured) belongs to the user; an empty one is the old automatic default
+	bool hasGamepadSetup = false;
+	for (const auto& c : emulated->get_controllers())
+	{
+		if (c->api() == InputAPI::Android)
+			hasGamepadSetup = true;
+	}
+	for (uint64 mapping = 1; mapping <= emulated->get_highest_mapping_id() && !hasGamepadSetup; ++mapping)
+	{
+		if (emulated->get_mapping_controller(mapping) != nullptr)
+			hasGamepadSetup = true;
+	}
+	if (hasGamepadSetup)
+		return static_cast<jint>(type);
+	cemuLog_log(LogType::Force, "Input: slot {} profile type {} has no gamepad attached and none is connected, defaulting to Wii U GamePad", index, (int)type);
+	manager.SetType(EmulatedController::Type::VPAD);
+	InputManager::instance().save(index);
+	return static_cast<jint>(EmulatedController::Type::VPAD);
+}
+
 extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
 Java_dev_andwellu_emulator_nativeinterface_NativeInput_setControllerMapping(JNIEnv* env, [[maybe_unused]] jclass clazz, jstring deviceDescriptor, jstring deviceName, jint index, jint mappingId, jint buttonId)
 {

@@ -167,7 +167,19 @@ namespace H264
 					target = (int64_t)flipNow;
 				}
 				if ((int64_t)flipNow + 2 < target)
-					return false; // frame not due on the flip grid yet
+				{
+					// OE359: if the display is not flipping (app in the background, or a
+					// game that presents the movie another way) the grid never advances;
+					// release anyway instead of stalling the movie until the Execute timeout
+					if (flipNow != m_flipGridLastFlip)
+					{
+						m_flipGridLastFlip = flipNow;
+						m_flipGridLastFlipChange = std::chrono::steady_clock::now();
+						return false; // frame not due on the flip grid yet
+					}
+					if (std::chrono::steady_clock::now() - m_flipGridLastFlipChange < std::chrono::milliseconds(100))
+						return false; // frame not due on the flip grid yet
+				}
 				// OE350p24c: release two flips EARLY (flipNow >= target-2). The
 				// game's movie feed loop wobbles +/-1 flip around the grid (2026-12-14
 				// mode-5b trace: 331 feeds at 1-flip interval, 314 at 3-flip), so a
@@ -210,6 +222,14 @@ namespace H264
 		// Execute wait loop. No-op for backends that don't need it.
 		virtual void PumpOutput() {}
 
+	// OE359: true once the backend handed its session to another backend (hardware ->
+	// software fallback); the guest's Execute wait loop must stop waiting on it
+	virtual bool IsAbandoned() const { return false; }
+
+	// OE359: backends whose frames become ready independently of the game's feed loop
+	// ask for a short poll interval in the Execute wait loop
+	virtual bool WantsFinePoll() const { return false; }
+
 		coreinit::OSEvent& GetFlushEvent()
 		{
 			return *m_flushEvt;
@@ -251,5 +271,7 @@ namespace H264
 		bool m_flipGridInit{ false };
 		uint32 m_flipGridStartFlip{ 0 }; // flip counter when the first frame of the session was anchored
 		double m_flipGridStartTs{ 0.0 }; // guest PTS (ms) of the first anchored frame
+		uint32 m_flipGridLastFlip{ 0 }; // OE359: flip counter last seen by the grid check
+		std::chrono::steady_clock::time_point m_flipGridLastFlipChange{}; // ...and when it last changed
 	};
 }

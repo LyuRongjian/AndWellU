@@ -1,8 +1,15 @@
 package dev.andwellu.emulator.settings.inputoverlay
 
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.andwellu.emulator.R
 import dev.andwellu.emulator.common.settings.OverlayInputConfig
@@ -11,10 +18,10 @@ import dev.andwellu.emulator.common.ui.components.ScreenContent
 import dev.andwellu.emulator.common.ui.components.SingleSelection
 import dev.andwellu.emulator.common.ui.components.Slider
 import dev.andwellu.emulator.common.ui.components.Toggle
+import dev.andwellu.emulator.common.ui.localization.controllerTypeToString
 import dev.andwellu.emulator.common.ui.localization.tr
 import dev.andwellu.emulator.nativeinterface.NativeInput
-
-private val ControllerIndexChoices = (0..<NativeInput.MAX_CONTROLLERS).toList()
+import dev.andwellu.emulator.settings.input.enabledControllerSlots
 
 @Composable
 fun InputOverlaySettingsScreen(
@@ -22,6 +29,16 @@ fun InputOverlaySettingsScreen(
     navigateBack: () -> Unit,
 ) {
     val overlaySettings by viewModel.overlaySettings.collectAsState()
+    val enabledSlots = remember { enabledControllerSlots() }
+
+    LaunchedEffect(overlaySettings.controllerIndex, enabledSlots) {
+        viewModel.ensureControllerIndexValid(overlaySettings.controllerIndex)
+    }
+
+    val boundIndex = enabledSlots
+        .firstOrNull { it.index == overlaySettings.controllerIndex }
+        ?.index
+        ?: enabledSlots.firstOrNull()?.index
 
     @Composable
     fun VisibleInputToggle(inputName: String, input: OverlayInputConfig, iconRes: Int = R.drawable.ic_controller) {
@@ -34,16 +51,40 @@ fun InputOverlaySettingsScreen(
     }
 
     ScreenContent(
-        appBarText = tr("Input overlay settings"),
+        appBarText = tr("Virtual controller"),
         navigateBack = navigateBack
     ) {
         Toggle(
-            label = tr("Input overlay"),
+            label = tr("Enable virtual controller"),
             iconRes = R.drawable.ic_touch_app,
-            description = tr("Enable input overlay"),
+            description = tr("Only one virtual controller can exist on screen"),
             checked = overlaySettings.isOverlayEnabled,
             onCheckedChanged = { viewModel.setOverlayEnabled(it) }
         )
+
+        if (boundIndex != null) {
+            SingleSelection(
+                label = tr("Bind to"),
+                iconRes = R.drawable.ic_controller,
+                choice = boundIndex,
+                choices = enabledSlots.map { it.index },
+                choiceToString = {
+                    tr(
+                        "Player {0} ({1})",
+                        it + 1,
+                        controllerTypeToString(NativeInput.getControllerType(it)),
+                    )
+                },
+                onChoiceChanged = { viewModel.setControllerIndex(it) },
+            )
+        } else {
+            Text(
+                text = tr("No enabled controllers"),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+        }
 
         Toggle(
             label = tr("Vibrate"),
@@ -62,15 +103,6 @@ fun InputOverlaySettingsScreen(
             valueTo = 255,
             onValueChange = { viewModel.setAlpha(it) },
             labelFormatter = { it.toString() },
-        )
-
-        SingleSelection(
-            label = tr("Overlay controller"),
-            iconRes = R.drawable.ic_controller,
-            choice = overlaySettings.controllerIndex,
-            choices = ControllerIndexChoices,
-            choiceToString = { tr("Controller {0}", it + 1) },
-            onChoiceChanged = { viewModel.setControllerIndex(it) },
         )
 
         Header(tr("Visible Inputs"))
@@ -100,5 +132,3 @@ fun InputOverlaySettingsScreen(
         VisibleInputToggle(tr("D-pad"), OverlayInputConfig.DPAD, R.drawable.ic_open_with)
     }
 }
-
-

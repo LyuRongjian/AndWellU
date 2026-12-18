@@ -343,7 +343,6 @@ fun GamesListScreen(
                     onRefresh = { runImport(showResult = true) },
                 ),
         ) {
-            val isLandscape = maxWidth > maxHeight && maxWidth >= 600.dp
             val detailsPaneWidth = (maxWidth * 0.36f).coerceIn(280.dp, 380.dp)
 
             Column(modifier = Modifier.fillMaxSize()) {
@@ -378,7 +377,7 @@ fun GamesListScreen(
                             )
                         }
                     },
-                    compact = isLandscape,
+                    compact = true,
                 )
 
                 when {
@@ -404,7 +403,7 @@ fun GamesListScreen(
                         )
                     }
 
-                    isLandscape -> {
+                    else -> {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -459,53 +458,6 @@ fun GamesListScreen(
                                     )
                                 }
                             }
-                        }
-                    }
-
-                    else -> {
-                        if (heroGame != null) {
-                            GameHeroCard(
-                                game = heroGame,
-                                actions = actions,
-                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                            )
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        LibraryFilterRow(
-                            filter = libraryFilter,
-                            onFilterChange = { libraryFilter = it },
-                            count = visibleGames.size,
-                            style = gameListStyle,
-                            onStyleChange = gamesListViewModel::setGameListStyle,
-                        )
-
-                        if (visibleGames.isEmpty()) {
-                            MessageState(
-                                iconRes = emptyFilterIconRes(libraryFilter),
-                                title = emptyFilterTitle(libraryFilter),
-                                actionLabel = tr("Clear filter"),
-                                onAction = { libraryFilter = LibraryFilter.ALL },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth(),
-                            )
-                        } else {
-                            GameLibraryView(
-                                games = visibleGames,
-                                style = gameListStyle,
-                                selectedTitleId = heroGame?.titleId,
-                                actions = actions,
-                                onSelect = { selectedTitleId = it },
-                                contentPadding = PaddingValues(
-                                    start = 20.dp,
-                                    end = 20.dp,
-                                    top = 12.dp,
-                                    bottom = 28.dp,
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .weight(1f),
-                            )
                         }
                     }
                 }

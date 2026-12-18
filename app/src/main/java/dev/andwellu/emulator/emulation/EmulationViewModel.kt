@@ -165,7 +165,8 @@ class EmulationViewModel(
         _sideMenuState.update { it.copy(isInputOverlayVisible = enabled) }
         viewModelScope.launch {
             dataStore.updateData {
-                it.copy(inputOverlaySettings = it.inputOverlaySettings.copy(isOverlayEnabled = enabled))
+                it.copy(inputOverlaySettings = it.inputOverlaySettings.copy(isOverlayEnabled = enabled),
+                    emulationSettings = it.emulationSettings.copy(isOverlayVisibilityChosenManually = true))
             }
         }
     }

@@ -1384,3 +1384,51 @@ msgstr "长按手柄上的按键可重新映射；拨动摇杆可查看角度和
 
 msgid "Connected controller {0}"
 msgstr "已连接 · 控制器 {0}"
+
+msgid "Input sources"
+msgstr "输入源"
+
+msgid "Virtual controller"
+msgstr "虚拟手柄"
+
+msgid "Only one on screen"
+msgstr "全屏唯一"
+
+msgid "External controllers"
+msgstr "外接手柄"
+
+msgid "Configure mapping and calibration"
+msgstr "配置映射与校准"
+
+msgid "No external controller detected"
+msgstr "未检测到外接手柄"
+
+msgid "Controllers"
+msgstr "模拟控制器"
+
+msgid "Player {0}"
+msgstr "玩家 {0}"
+
+msgid "Player {0} ({1})"
+msgstr "玩家 {0}（{1}）"
+
+msgid "Add controller"
+msgstr "添加控制器"
+
+msgid "Enable another player controller"
+msgstr "启用另一个玩家控制器"
+
+msgid "No enabled controllers"
+msgstr "没有启用的控制器"
+
+msgid "Enable virtual controller"
+msgstr "启用虚拟手柄"
+
+msgid "Only one virtual controller can exist on screen"
+msgstr "屏幕上只能有一个虚拟手柄，切换绑定不会创建第二个"
+
+msgid "Bind to"
+msgstr "绑定到"
+
+msgid "Input source: Virtual controller ({0})"
+msgstr "输入源：虚拟手柄（{0}）"

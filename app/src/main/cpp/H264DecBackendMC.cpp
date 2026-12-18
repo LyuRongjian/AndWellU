@@ -28,23 +28,30 @@
 // This revision uses the NDK synchronous API (libmediandk) exclusively: no JNI, no
 // JVM attachment, no Java exceptions. The decoding contract is unchanged:
 //
-// - QueueForDecode enqueues one access unit per slice; a decode thread drives
-//   AMediaCodec in ByteBuffer mode and copies NV12 frames into guest memory.
+// OE359: delivery contract (memory output):
+//
+// - A slice is only completed once a decoded picture exists for it, exactly like
+//   the software decoder: the access unit is queued, the decode thread feeds the
+//   codec, and the slice stays "waiting" until a frame is delivered. Nothing is
+//   ever handed to the guest without a picture once the codec is producing, so
+//   there are no black or green placeholder frames mid-stream.
+// - Exception: warm-up. Hardware decoders hold their first pictures back until a few
+//   access units are queued, and the game feeds the next slice only after the
+//   previous one completes, so slices fed before the first output are completed with
+//   the last picture shown (frozen frame after a resume) or video black (first movie
+//   frames). The decoder's input latency is thus visible as a short black/frozen
+//   lead-in instead of a deadlock.
 // - Hardware decoders emit frames with a fixed pipeline latency, so every produced
 //   frame is copied into an internal backlog (freeing the codec output buffer
-//   immediately to keep the codec consuming input) and each incoming slice is
-//   completed with the oldest backlog frame. Playback is shifted by a constant
-//   pipeline depth which is invisible for cutscenes.
-// - During pipeline warm-up (no frame available yet) the slice is completed with a
-//   black frame and correct metadata: the callback must fire for every Execute in
-//   non-buffered mode (the game's player advances on callback count) and the guest
-//   must never see an uninitialized (green) buffer.
+//   immediately to keep the codec consuming input) and each waiting slice is
+//   completed with the oldest backlog frame.
 // - Display cropping from the SPS is passed through to the guest like the software
 //   decoder does (coded size delivered, e.g. 1920x1088 with 1080 visible).
 //
-// Fallback: if the device has no usable AVC hardware decoder, or output turns out
-// to be permanently unusable, the backend creates the software backend and swaps
-// itself out of the session map (the leaked backend object is intentional and rare).
+// Fallback: if the device has no usable AVC hardware decoder, output turns out to be
+// permanently unusable, or the codec stops producing frames, the backend creates the
+// software backend, re-feeds the slices still waiting for a picture and swaps itself
+// out of the session map (the leaked backend object is intentional and rare).
 
 namespace H264
 {
@@ -73,7 +80,15 @@ namespace H264
 	// consecutive deliveries are spaced by one content period instead of being handed
 	// out in pairs. Cost is at most one frame period of extra pipeline latency (invisible
 	// for cutscenes); nothing is dropped. debug.andwellu.delivgate=0 disables it.
-	static const int64_t WY_DELIV_GATE_MIN_US = 30000; // one 30fps content period
+	// OE359: the spacing is the stream's own frame period (from consecutive frame PTS,
+	// fallback below), not a fixed 30ms. The game's movie loop is serial and paced by
+	// our deliveries, so a 30ms floor let a 30fps movie run 0.5% fast against its audio
+	// (30.15-30.57/s measured); the stream period keeps it at the exact frame rate.
+	static const int64_t WY_DELIV_GATE_DEFAULT_US = 33367; // one 29.97fps content period
+	// The gate is re-checked by the guest's poll loop, so on average a frame waits half a
+	// poll interval past its due time; that is subtracted to keep the average rate at
+	// the stream's own frame rate.
+	static const int64_t WY_DELIV_GATE_POLL_COMP_US = 1500;
 
 	// OE352: minimum distance between "we decide to show this frame" and the time the
 	// compositor is asked to present it. Roughly one refresh, so a frame produced on
@@ -189,9 +204,21 @@ namespace H264
 				}
 			}
 			DrainAvailableOutputs();
+			CheckStall(WySteadyClockUs(), nullptr);
+			if (m_fallbackRequested.load() && !m_fallbackDone.load())
+				fallbackToSoftware(nullptr, "output copy failed");
+			TryDeliverWaiting();
 		}
 
 		bool IsFailed() const { return m_initFailed; }
+
+		// OE359: set once this backend handed its session over to the software decoder;
+		// the guest's Execute wait loop stops polling us when it sees this
+		bool IsAbandoned() const override { return m_fallbackDone.load(); }
+
+		// OE359: hardware output timing is decoupled from the game's feed loop, so a
+		// frame can become ready at any moment; poll finely while waiting
+		bool WantsFinePoll() const override { return true; }
 
 		void Init(bool isBufferedMode)
 		{
@@ -199,6 +226,13 @@ namespace H264
 		}
 
 	  private:
+		// OE359: a decoded picture awaiting delivery to a guest slice
+		struct BacklogFrame
+		{
+			std::vector<uint8> data;
+			double timestamp; // guest PTS (ms) of the access unit this picture came from
+		};
+
 		void DestroyCodec(bool keepOverlayArmed = false)
 		{
 			// OE353: swap the handles out under the lock, then tear the codec down
@@ -237,26 +271,74 @@ namespace H264
 				AMediaFormat_delete(format);
 		}
 
-		void fallbackToSoftware(DecodedSlice& currentSlice)
+		// OE359: may run on the decode thread or on the guest thread (PumpOutput), so it
+		// must be safe to call from both. Every slice still waiting for a picture is
+		// re-fed to the software backend in order, followed by the current slice.
+		void fallbackToSoftware(DecodedSlice* currentSlice, const char* reason)
 		{
-			if (m_fallbackDone)
+			if (m_fallbackDone.exchange(true))
 				return;
-			m_fallbackDone = true;
-			cemuLog_log(LogType::Force, "H264MC: falling back to software decoder (session {})", m_sessionHandle);
+			cemuLog_log(LogType::Force, "H264MC: falling back to software decoder (session {}, {})", m_sessionHandle, reason);
 			H264DecoderBackend* swBackend = CreateSWDecoderBackend();
+			m_swBackend = swBackend;
 			swBackend->SetSessionHandle(m_sessionHandle);
 			swBackend->Init(m_isBufferedMode);
-			// re-feed the current access unit so decoding resumes as seamlessly as possible
-			swBackend->QueueForDecode(currentSlice.dataToDecode.m_data, currentSlice.dataToDecode.m_length,
-				currentSlice.result.timestamp, currentSlice.result.imageOutput);
+			std::vector<uint32> waiting;
+			{
+				std::unique_lock _l(m_decodeQueueMtx);
+				waiting = m_waitingSlices;
+				m_waitingSlices.clear();
+				m_frameBacklog.clear();
+				m_displayQueue.clear();
+			}
+			for (uint32 idx : waiting)
+			{
+				DecodedSlice& ds = m_decodedSliceArray[idx];
+				swBackend->QueueForDecode(ds.dataToDecode.m_data, ds.dataToDecode.m_length, ds.result.timestamp, ds.result.imageOutput);
+				ds.isUsed = false;
+			}
+			if (currentSlice)
+				swBackend->QueueForDecode(currentSlice->dataToDecode.m_data, currentSlice->dataToDecode.m_length,
+					currentSlice->result.timestamp, currentSlice->result.imageOutput);
 			ReplaceDecoderSession(m_sessionHandle, swBackend);
-			// wake the game thread if it is waiting for a frame from us; the bounded wait in
-			// H264DECExecute prevents it from hanging on our now-abandoned event
+			// wake the game thread if it is waiting for a frame from us; it sees IsAbandoned()
+			// and returns an error so the game continues on the software session
 			coreinit::OSSignalEvent(m_displayQueueEvt);
 			coreinit::OSSignalEvent(m_flushEvt);
 			// exit the thread without touching our state further; this object leaks (rare, one per fallback)
 			m_detached = true;
 			m_threadShouldExit = true;
+		}
+
+		void fallbackToSoftware(DecodedSlice& currentSlice)
+		{
+			fallbackToSoftware(&currentSlice, "decode error");
+		}
+
+		// OE359: codec stall watchdog. A healthy decoder answers the first access unit
+		// within a few hundred ms and keeps a steady flow afterwards; if it never does
+		// (vendor decoder that accepts the stream but produces nothing), hand the
+		// session to software instead of leaving the guest waiting.
+		void CheckStall(int64_t nowUs, DecodedSlice* currentSlice)
+		{
+			if (!m_codec || m_fallbackDone.load())
+				return;
+			bool waiting;
+			{
+				std::lock_guard _l(m_decodeQueueMtx);
+				waiting = !m_waitingSlices.empty();
+			}
+			if (!waiting)
+				return;
+			if (m_framesOut.load() == 0)
+			{
+				if (nowUs - m_codecStartUs > 600000)
+					fallbackToSoftware(currentSlice, "codec produced no output");
+			}
+			else if (nowUs - m_lastOutputUs > 1500000)
+			{
+				fallbackToSoftware(currentSlice, "codec stalled");
+			}
 		}
 
 		bool ExtractNalUnits(const uint8* data, uint32 len)
@@ -430,6 +512,7 @@ namespace H264
 			}
 
 			AMediaCodec* codec = AMediaCodec_createDecoderByType("video/avc");
+			const int64_t createUs = WySteadyClockUs();
 			if (!codec)
 			{
 				cemuLog_log(LogType::Force, "H264MC: AMediaCodec_createDecoderByType failed");
@@ -455,6 +538,7 @@ namespace H264
 				AMediaFormat_delete(format);
 				return false;
 			}
+			m_configureUs = WySteadyClockUs();
 			st = AMediaCodec_start(codec);
 			if (st != AMEDIA_OK)
 			{
@@ -465,6 +549,7 @@ namespace H264
 				AMediaFormat_delete(format);
 				return false;
 			}
+			m_startUs = WySteadyClockUs();
 			m_format = format;
 			m_surfaceWindow = surfaceWindow;
 			m_surfaceMode = (surfaceWindow != nullptr);
@@ -472,6 +557,9 @@ namespace H264
 			m_surfaceGen = MovieDirect::GetSurfaceGeneration();
 			m_presentBaseNs = 0;
 			m_presentPts0Us = 0;
+			m_codecStartUs = WySteadyClockUs();
+			m_lastOutputUs = m_codecStartUs;
+			m_outputsSinceReset.store(0);
 			if (m_surfaceMode)
 			{
 				// reveal the overlay now, while the codec is still warming up, so the
@@ -487,7 +575,9 @@ namespace H264
 				std::lock_guard _codecLock(m_codecMtx);
 				m_codec = codec;
 			}
-			cemuLog_log(LogType::Force, "H264MC: MediaCodec session started ({}x{}, buffered={}, surface={})", spsWidth, spsHeight, m_isBufferedMode, m_surfaceMode);
+			cemuLog_log(LogType::Force, "H264MC: MediaCodec session started ({}x{}, buffered={}, surface={}, create={}ms configure={}ms start={}ms)",
+				spsWidth, spsHeight, m_isBufferedMode, m_surfaceMode,
+				(m_configureUs - createUs) / 1000, (m_startUs - m_configureUs) / 1000, (m_codecStartUs - m_startUs) / 1000);
 			return true;
 		}
 
@@ -594,11 +684,26 @@ namespace H264
 
 		void DecodeMC(DecodedSlice& decodedSlice)
 		{
+			// OE359: the session was handed to software while this slice was queued
+			// (stall watchdog on the guest thread); forward it so no frame is lost
+			if (m_fallbackDone.load())
+			{
+				if (m_swBackend)
+					m_swBackend->QueueForDecode(decodedSlice.dataToDecode.m_data, decodedSlice.dataToDecode.m_length,
+						decodedSlice.result.timestamp, decodedSlice.result.imageOutput);
+				return;
+			}
 			if (m_initFailed)
 			{
 				// hardware path is unusable (codec creation failed early)
 				fallbackToSoftware(decodedSlice);
 				return;
+			}
+			if (m_surfaceMode && m_movieArmed && !MovieDirect::IsSessionArmed())
+			{
+				// OE359: the movie resumed on the same session (H264DECEnd without Close);
+				// bring the overlay back before the next frame is rendered into it
+				MovieDirect::NotifySessionArmed();
 			}
 			// OE358: the overlay Surface was replaced or destroyed (app backgrounded) since
 			// this session was built. A MediaCodec session is bound to the window it was
@@ -672,7 +777,7 @@ namespace H264
 			// dequeueInputBuffer while finished frames sit unreleased -- the source of the
 			// burst/drought output cadence (70-80ms droughts followed by 0ms double-push).
 			DrainAvailableOutputs();
-			if (m_errorCount.load() >= 30)
+			if (m_errorCount.load() >= 30 || m_fallbackRequested.load())
 			{
 				fallbackToSoftware(decodedSlice);
 				return;
@@ -688,6 +793,7 @@ namespace H264
 				fallbackToSoftware(decodedSlice);
 				return;
 			}
+			m_framesFed.fetch_add(1);
 			// drain all available outputs into the backlog. Hardware decoders emit frames
 			// with a fixed pipeline latency, so frames arrive while a different slice than
 			// their producer is being processed. We copy every produced frame into an
@@ -695,7 +801,7 @@ namespace H264
 			// stalling the codec) and deliver the oldest backlog frame to each incoming
 			// slice. See file header for the delivery contract.
 			DrainAvailableOutputs();
-			if (m_errorCount.load() >= 30)
+			if (m_errorCount.load() >= 30 || m_fallbackRequested.load())
 			{
 				fallbackToSoftware(decodedSlice);
 				return;
@@ -814,13 +920,22 @@ namespace H264
 				uint32 frameHeight = m_guestFrameHeight;
 				uint32 bytesPerRow = m_guestFrameStride;
 				std::vector<uint8> frame;
+				m_lastOutputUs.store(WySteadyClockUs());
 				if (outBuf && outSize > 0 && m_outStride > 0)
 				{
 					frame.resize((size_t)bytesPerRow * frameHeight * 3 / 2);
 					if (!CopyOutputToNV12(outBuf + info.offset, outSize, frame.data(), bytesPerRow, frameWidth, frameHeight))
 					{
-						cemuLog_log(LogType::Force, "H264MC: output copy failed ({}x{})", frameWidth, frameHeight);
+						cemuLog_log(LogType::Force, "H264MC: output copy failed ({}x{}) streak={}", frameWidth, frameHeight, m_copyFailStreak.load() + 1);
 						frame.clear();
+						// OE359: a codec whose buffers we cannot read is unusable; after a few
+						// consecutive failures hand the session to software
+						if (m_copyFailStreak.fetch_add(1) + 1 >= 5)
+							m_fallbackRequested.store(true);
+					}
+					else
+					{
+						m_copyFailStreak.store(0);
 					}
 				}
 				AMediaCodec_releaseOutputBuffer(m_codec, (size_t)outIdx, false);
@@ -828,17 +943,31 @@ namespace H264
 				{
 					// OE349o86: probe - codec produced a frame (a=pts low32, b=backlog size after push)
 					FPSTrace_VideoEvent(1, (uint32)(info.presentationTimeUs & 0xFFFFFFFF), (uint32)(m_frameBacklog.size() + 1), 0);
+					m_framesOut.fetch_add(1);
+					m_outputsSinceReset.fetch_add(1);
 					std::unique_lock _l(m_decodeQueueMtx);
 					m_backlogStride = bytesPerRow;
 					m_backlogWidth = frameWidth;
 					m_backlogHeight = frameHeight;
-					m_frameBacklog.emplace_back(std::move(frame));
+					// OE359: keep the frame's own PTS so the guest sees true presentation times
+					const int64_t framePtsUs = (int64_t)info.presentationTimeUs;
+					if (m_lastBacklogPtsUs != 0 && framePtsUs > m_lastBacklogPtsUs)
+					{
+						const int64_t period = framePtsUs - m_lastBacklogPtsUs;
+						if (period >= 10000 && period <= 100000)
+							m_framePeriodUs.store(period); // stream frame period, used by the delivery gate
+					}
+					m_lastBacklogPtsUs = framePtsUs;
+					m_frameBacklog.push_back({ std::move(frame), (double)framePtsUs / 1000.0 });
 					if (m_frameBacklog.size() > 6)
 					{
 						m_frameBacklog.pop_front(); // consumer stalled; keep the freshest frames
 						m_dropCount.fetch_add(1);
 						o56::LogBacklog(6, m_dropCount.load());
 					}
+					_l.unlock();
+					// a slice that was waiting for a picture can be completed now
+					TryDeliverWaiting();
 				}
 			}
 		}
@@ -916,15 +1045,16 @@ namespace H264
 				if (pending >= 2 && m_lastDeliverUs != 0)
 				{
 					const int64_t sinceUs = WySteadyClockUs() - m_lastDeliverUs;
-					if (sinceUs >= 0 && sinceUs < WY_DELIV_GATE_MIN_US)
+					if (sinceUs >= 0 && sinceUs < m_framePeriodUs)
 					{
-						const int64_t waitUs = WY_DELIV_GATE_MIN_US - sinceUs;
+						const int64_t waitUs = m_framePeriodUs - sinceUs;
 						std::this_thread::sleep_for(std::chrono::microseconds(waitUs));
 						FPSTrace_VideoEvent(5, (uint32)(waitUs / 1000), (uint32)pending, 0);
 					}
 				}
 			}
 			std::vector<uint8> frame;
+			double frameTs = 0.0;
 			uint32 stride = 0, width = 0, height = 0;
 			size_t backlogDepth = 0;
 			{
@@ -932,7 +1062,9 @@ namespace H264
 				backlogDepth = m_frameBacklog.size();
 				if (!m_frameBacklog.empty() && decodedSlice.result.imageOutput != nullptr)
 				{
-					frame = std::move(m_frameBacklog.front());
+					BacklogFrame& bf = m_frameBacklog.front();
+					frame = std::move(bf.data);
+					frameTs = bf.timestamp;
 					m_frameBacklog.pop_front();
 					stride = m_backlogStride;
 					width = m_backlogWidth;
@@ -946,9 +1078,13 @@ namespace H264
 				FPSTrace_VideoEvent(2, (uint32)backlogDepth, (uint32)(backlogDepth > 0 ? backlogDepth - 1 : 0), 0);
 				m_lastDeliverUs = WySteadyClockUs(); // OE350p27: delivery gate reference point
 				std::memcpy(decodedSlice.result.imageOutput, frame.data(), frame.size());
+				m_lastFrame = std::move(frame); // kept for warm-up repeats after a resume
 				std::unique_lock _l(m_decodeQueueMtx);
 				decodedSlice.result.isDecoded = true;
 				decodedSlice.result.hasFrame = true;
+				// OE359: the frame carries its own presentation time (it was decoded from an
+				// earlier access unit), not the time of the slice it completes
+				decodedSlice.result.timestamp = frameTs;
 				decodedSlice.result.frameWidth = (sint32)width;
 				decodedSlice.result.frameHeight = (sint32)height;
 				decodedSlice.result.bytesPerRow = stride;
@@ -964,18 +1100,10 @@ namespace H264
 				_l.unlock();
 				coreinit::OSSignalEvent(m_displayQueueEvt);
 			}
-			else
+			else if (decodedSlice.result.imageOutput == nullptr)
 			{
-				// pipeline warm-up: complete without a frame but still fill the
-				// guest's buffer with proper video-range black (Y=16, UV=128 — a
-				// plain memset(0) renders GREEN) and report correct metadata — the
-				// callback always fires (the game's player advances on callback
-				// count) and must never show an uninitialized (green) buffer
-				m_underrunCount.fetch_add(1);
-				o56::LogBacklog((uint32)backlogDepth, m_underrunCount.load());
-				// OE349o86: probe - guest Execute starved (no backlog frame)
-				FPSTrace_VideoEvent(3, (uint32)backlogDepth, 0, 0);
-				FillBlackFrame(decodedSlice.result.imageOutput);
+				// the guest did not provide an output buffer for this slice; complete it
+				// with metadata only
 				std::unique_lock _l(m_decodeQueueMtx);
 				decodedSlice.result.isDecoded = true;
 				decodedSlice.result.hasFrame = false;
@@ -991,22 +1119,195 @@ namespace H264
 				_l.unlock();
 				coreinit::OSSignalEvent(m_displayQueueEvt);
 			}
+			else
+			{
+				// OE359: no picture yet. Two different situations:
+				// - Warm-up (the codec has not emitted anything since it was started or
+				//   flushed): hardware decoders hold the first pictures back until several
+				//   access units are queued, while the game feeds the next slice only after
+				//   this one completes. The slice has to be completed now or neither side
+				//   moves. It is completed with the last picture shown (a frozen frame at a
+				//   resume) or video black (very first frames), never with garbage.
+				// - Mid-stream (codec momentarily late): like the software decoder, the slice
+				//   stays incomplete until a frame exists for it; the guest waits in
+				//   H264DECExecute and pumps codec outputs meanwhile.
+				if (m_outputsSinceReset.load() == 0)
+				{
+					m_underrunCount.fetch_add(1);
+					// OE349o86: probe - slice completed without a picture (warm-up)
+					FPSTrace_VideoEvent(3, (uint32)backlogDepth, (uint32)(m_lastFrame.empty() ? 0 : 1), 0);
+					const bool repeated = !m_lastFrame.empty() && decodedSlice.result.imageOutput != nullptr &&
+						m_lastFrame.size() <= m_guestFrameSize;
+					if (repeated)
+						std::memcpy(decodedSlice.result.imageOutput, m_lastFrame.data(), m_lastFrame.size());
+					else
+						FillBlackFrame(decodedSlice.result.imageOutput);
+					std::unique_lock _l(m_decodeQueueMtx);
+					m_lastImageOutput = decodedSlice.result.imageOutput;
+					decodedSlice.result.isDecoded = true;
+					decodedSlice.result.hasFrame = repeated;
+					decodedSlice.result.frameWidth = (sint32)m_guestFrameWidth;
+					decodedSlice.result.frameHeight = (sint32)m_guestFrameHeight;
+					decodedSlice.result.bytesPerRow = m_guestFrameStride;
+					decodedSlice.result.cropEnable = (m_cropTop | m_cropBottom | m_cropLeft | m_cropRight) != 0;
+					decodedSlice.result.cropTop = m_cropTop;
+					decodedSlice.result.cropBottom = m_cropBottom;
+					decodedSlice.result.cropLeft = m_cropLeft;
+					decodedSlice.result.cropRight = m_cropRight;
+					m_displayQueue.push_back(sliceIndex);
+					_l.unlock();
+					coreinit::OSSignalEvent(m_displayQueueEvt);
+					return;
+				}
+				std::unique_lock _l(m_decodeQueueMtx);
+				m_lastImageOutput = decodedSlice.result.imageOutput;
+				m_waitingSlices.push_back(sliceIndex);
+			}
+		}
+
+		// OE359: completes a waiting slice with a backlog frame (caller holds no locks)
+		void CompleteWaitingSlice(DecodedSlice& ds, BacklogFrame& bf, uint32 sliceIndex)
+		{
+			if (ds.result.imageOutput && !bf.data.empty())
+			{
+				std::memcpy(ds.result.imageOutput, bf.data.data(), bf.data.size());
+				m_lastFrame = std::move(bf.data);
+			}
+			std::unique_lock _l(m_decodeQueueMtx);
+			ds.result.isDecoded = true;
+			ds.result.hasFrame = true;
+			ds.result.timestamp = bf.timestamp;
+			ds.result.frameWidth = (sint32)m_backlogWidth;
+			ds.result.frameHeight = (sint32)m_backlogHeight;
+			ds.result.bytesPerRow = m_backlogStride;
+			ds.result.cropEnable = (m_cropTop | m_cropBottom | m_cropLeft | m_cropRight) != 0;
+			ds.result.cropTop = m_cropTop;
+			ds.result.cropBottom = m_cropBottom;
+			ds.result.cropLeft = m_cropLeft;
+			ds.result.cropRight = m_cropRight;
+			m_displayQueue.push_back(sliceIndex);
+			_l.unlock();
+			coreinit::OSSignalEvent(m_displayQueueEvt);
+		}
+
+		// OE359: hands buffered frames to slices that are waiting for a picture. Called
+		// whenever a frame enters the backlog or a slice starts waiting, and from the
+		// guest's Execute wait loop (PumpOutput) while a gated frame is being held.
+		void TryDeliverWaiting()
+		{
+			while (true)
+			{
+				BacklogFrame bf;
+				uint32 sliceIndex;
+				{
+					std::unique_lock _l(m_decodeQueueMtx);
+					if (m_waitingSlices.empty() || m_frameBacklog.empty())
+						return;
+					// OE350p27: spread burst deliveries. When a spare frame is buffered, hold
+					// this one until one content period has passed since the last delivery.
+					const int64_t nowUs = WySteadyClockUs();
+					const int64_t gateUs = m_framePeriodUs.load() - WY_DELIV_GATE_POLL_COMP_US; // see WY_DELIV_GATE_POLL_COMP_US
+					const bool gated = WyDelivGateEnabled() && m_frameBacklog.size() >= 2 && m_lastDeliverUs != 0 &&
+						nowUs >= m_lastDeliverUs && nowUs - m_lastDeliverUs < gateUs;
+					if (gated)
+						return;
+					bf = std::move(m_frameBacklog.front());
+					m_frameBacklog.pop_front();
+					sliceIndex = m_waitingSlices.front();
+					m_waitingSlices.erase(m_waitingSlices.begin());
+					m_lastDeliverUs = nowUs;
+					// OE349o86: probe - frame delivered to guest (a=backlog depth before, b=depth after)
+					FPSTrace_VideoEvent(2, (uint32)(m_frameBacklog.size() + 1), (uint32)m_frameBacklog.size(), 0);
+				}
+				CompleteWaitingSlice(m_decodedSliceArray[sliceIndex], bf, sliceIndex);
+			}
 		}
 
 		void FlushMC()
 		{
+			// OE359: the hardware pipeline still holds the pictures for the last access
+			// units fed. Software decoding hands those trailing frames to H264DECEnd's
+			// drain loop; do the same so a movie is not cut short by the pipeline depth.
+			const int64_t startUs = WySteadyClockUs();
+			int64_t lastProgressUs = startUs;
 			{
 				std::lock_guard _codecLock(m_codecMtx); // OE349p18b: PumpOutput may drain concurrently
-				if (m_codec)
+				while (m_codec && m_framesOut.load() < m_framesFed.load() && WySteadyClockUs() - startUs < 150000)
 				{
-					AMediaCodec_flush(m_codec);
+					const uint32 before = m_framesOut.load();
+					DrainOutputsLocked();
+					if (m_fallbackDone.load())
+						break;
+					if (m_framesOut.load() != before)
+						lastProgressUs = WySteadyClockUs();
+					else if (WySteadyClockUs() - lastProgressUs > 40000)
+						break; // nothing more is coming out of the pipeline
+					else
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
 				}
 			}
-			std::unique_lock _l(m_decodeQueueMtx);
-			for (auto& slice : m_decodedSliceArray)
-				slice.isUsed = false;
-			m_displayQueue.clear();
-			m_frameBacklog.clear();
+			TryDeliverWaiting();
+			bool signalled = false;
+			{
+				std::unique_lock _l(m_decodeQueueMtx);
+				// slices that never received a picture are completed without one, so the
+				// guest's in-flight accounting stays balanced
+				for (uint32 idx : m_waitingSlices)
+				{
+					DecodedSlice& ds = m_decodedSliceArray[idx];
+					FillBlackFrame(ds.result.imageOutput);
+					ds.result.isDecoded = true;
+					ds.result.hasFrame = false;
+					ds.result.frameWidth = (sint32)m_guestFrameWidth;
+					ds.result.frameHeight = (sint32)m_guestFrameHeight;
+					ds.result.bytesPerRow = m_guestFrameStride;
+					ds.result.cropEnable = (m_cropTop | m_cropBottom | m_cropLeft | m_cropRight) != 0;
+					ds.result.cropTop = m_cropTop;
+					ds.result.cropBottom = m_cropBottom;
+					ds.result.cropLeft = m_cropLeft;
+					ds.result.cropRight = m_cropRight;
+					m_displayQueue.push_back(idx);
+					signalled = true;
+				}
+				m_waitingSlices.clear();
+				// frames left in the backlog past the slices go to the most recent guest
+				// output buffer, exactly where the software decoder's flush puts them
+				while (!m_frameBacklog.empty() && m_lastImageOutput != nullptr)
+				{
+					BacklogFrame bf = std::move(m_frameBacklog.front());
+					m_frameBacklog.pop_front();
+					DecodedSlice& ds = GetFreeDecodedSliceEntry();
+					std::memcpy(m_lastImageOutput, bf.data.data(), bf.data.size());
+					ds.result.imageOutput = m_lastImageOutput;
+					ds.result.isDecoded = true;
+					ds.result.hasFrame = true;
+					ds.result.timestamp = bf.timestamp;
+					ds.result.frameWidth = (sint32)m_backlogWidth;
+					ds.result.frameHeight = (sint32)m_backlogHeight;
+					ds.result.bytesPerRow = m_backlogStride;
+					ds.result.cropEnable = (m_cropTop | m_cropBottom | m_cropLeft | m_cropRight) != 0;
+					ds.result.cropTop = m_cropTop;
+					ds.result.cropBottom = m_cropBottom;
+					ds.result.cropLeft = m_cropLeft;
+					ds.result.cropRight = m_cropRight;
+					m_displayQueue.push_back((uint32)std::distance(m_decodedSliceArray.data(), &ds));
+					cemuLog_log(LogType::Force, "H264MC: flush delivered trailing frame pts={:.3f}", bf.timestamp);
+					signalled = true;
+				}
+			}
+			if (signalled)
+				coreinit::OSSignalEvent(m_displayQueueEvt);
+			{
+				std::lock_guard _codecLock(m_codecMtx);
+				if (m_codec)
+					AMediaCodec_flush(m_codec);
+			}
+			// the decoder will again hold its first pictures back until it has been fed a
+			// few access units; slices fed before that are completed with the last picture
+			m_outputsSinceReset.store(0);
+			m_framesFed.store(0);
+			m_framesOut.store(0);
+			m_lastBacklogPtsUs = 0;
 		}
 
 		void DecoderThread()
@@ -1057,14 +1358,32 @@ namespace H264
 		bool m_isBufferedMode = false;
 		bool m_initFailed = false;
 		bool m_detached = false;
-		bool m_fallbackDone = false;
+		std::atomic_bool m_fallbackDone{false};
+		H264DecoderBackend* m_swBackend = nullptr; // OE359: set once the session was handed over
 		std::atomic<sint32> m_errorCount{0};
 		std::vector<uint8> m_sps;
 		std::vector<uint8> m_pps;
 		// decoded NV12 frames awaiting delivery; hardware decoders emit frames with
 		// a pipeline delay so the frame for the current Execute call is always a few
 		// access units old (constant shift, invisible for video playback)
-		std::deque<std::vector<uint8>> m_frameBacklog;
+		std::deque<BacklogFrame> m_frameBacklog;
+		// OE359: slices (indices into m_decodedSliceArray) that have been fed to the codec
+		// but not yet completed with a picture
+		std::vector<uint32> m_waitingSlices;
+		void* m_lastImageOutput = nullptr; // most recent guest output buffer, used for flush trailing frames
+		std::atomic<uint32> m_framesFed{0};
+		std::atomic<uint32> m_framesOut{0};
+		// frames emitted since the codec was started or flushed; zero means warm-up
+		std::atomic<uint32> m_outputsSinceReset{0};
+		std::vector<uint8> m_lastFrame; // last picture handed to the guest (warm-up repeat)
+		std::atomic<int64_t> m_lastOutputUs{0};
+		int64_t m_codecStartUs = 0;
+		int64_t m_configureUs = 0;
+		int64_t m_startUs = 0;
+		std::atomic<uint32> m_copyFailStreak{0};
+		std::atomic_bool m_fallbackRequested{false};
+		std::atomic<int64_t> m_framePeriodUs{ WY_DELIV_GATE_DEFAULT_US }; // delivery gate spacing
+		int64_t m_lastBacklogPtsUs = 0; // PTS of the last frame pushed to the backlog (codec mutex)
 		uint32 m_backlogStride = 0;
 		uint32 m_backlogWidth = 0;
 		uint32 m_backlogHeight = 0;
@@ -1096,5 +1415,11 @@ namespace H264
 			return nullptr;
 		}
 		return backend;
+	}
+
+	// OE359: see the declaration in H264Dec.cpp
+	void NotifyMovieSessionEnded()
+	{
+		MovieDirect::NotifySessionEnded();
 	}
 };

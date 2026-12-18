@@ -189,6 +189,17 @@ object NativeInput {
     @JvmStatic
     external fun ensureDefaultEmulatedController(controllerIndex: Int)
 
+    /**
+     * OE360: start-up default controller policy, run once the saved controller profiles
+     * are loaded. Player [index] always ends up with an emulated controller; when no
+     * physical gamepad is connected it is a Wii U GamePad, so the DRC channel exists
+     * for games that read menu/demo input from it. A non-GamePad profile is switched to
+     * GamePad only if it was never set up for a physical gamepad (no Android controller,
+     * no button mappings) and [userChoseType] is false. Returns the resulting type.
+     */
+    @JvmStatic
+    external fun applyDefaultControllerPolicy(index: Int, hasPhysicalGamepad: Boolean, userChoseType: Boolean): Int
+
     @JvmStatic
     external fun getControllerType(index: Int): Int
 

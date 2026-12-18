@@ -71,6 +71,7 @@ import dev.andwellu.emulator.settings.input.controller.emulatedcontroller.Classi
 import dev.andwellu.emulator.settings.input.controller.emulatedcontroller.ProControllerInputs
 import dev.andwellu.emulator.settings.input.controller.emulatedcontroller.VPADInputs
 import dev.andwellu.emulator.settings.input.controller.emulatedcontroller.WiimoteControllerInputs
+import dev.andwellu.emulator.settings.inputoverlay.InputOverlaySettingsViewModel
 
 @Composable
 fun ControllerInputSettingsScreen(
@@ -92,6 +93,8 @@ fun ControllerInputSettingsScreen(
     val controllerType by viewModel.controllerType.collectAsState()
     val controls by viewModel.controls.collectAsState()
     val activeController by viewModel.activeController.collectAsState()
+    val overlayViewModel: InputOverlaySettingsViewModel = viewModel()
+    val overlaySettings by overlayViewModel.overlaySettings.collectAsState()
 
     var showMapAllInputsDialog by rememberSaveable { mutableStateOf(false) }
     var showControllerSettingsDialog by rememberSaveable { mutableStateOf(false) }
@@ -117,7 +120,7 @@ fun ControllerInputSettingsScreen(
 
     ScreenContent(
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        appBarText = tr("Controller {0}", controllerIndex + 1),
+        appBarText = tr("Player {0}", controllerIndex + 1),
         navigateBack = navigateBack,
     ) {
         SingleSelection(
@@ -138,6 +141,16 @@ fun ControllerInputSettingsScreen(
 
         if (controllerType == EmulatedControllerType.DISABLED) {
             return@ScreenContent
+        }
+
+        if (overlaySettings.controllerIndex == controllerIndex) {
+            val virtualState = if (overlaySettings.isOverlayEnabled) tr("Enabled") else tr("Disabled")
+            Text(
+                text = tr("Input source: Virtual controller ({0})", virtualState),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
         }
 
         Row(

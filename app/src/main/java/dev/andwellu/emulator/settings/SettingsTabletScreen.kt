@@ -50,7 +50,10 @@ private enum class SettingsCategory(val titleKey: String, val iconRes: Int) {
 }
 
 @Composable
-fun SettingsTabletScreen(navigateBack: () -> Unit) {
+fun SettingsTabletScreen(
+    navigateBack: () -> Unit,
+    goToControllerSettingsScreen: () -> Unit,
+) {
     var selectedCategory by rememberSaveable { mutableStateOf(SettingsCategory.General) }
     var detail by rememberSaveable { mutableStateOf("") }
 
@@ -78,6 +81,7 @@ fun SettingsTabletScreen(navigateBack: () -> Unit) {
             category = selectedCategory,
             detail = detail,
             onDetailChange = { detail = it },
+            goToControllerSettingsScreen = goToControllerSettingsScreen,
         )
     }
 }
@@ -87,6 +91,7 @@ private fun SettingsDetailPane(
     category: SettingsCategory,
     detail: String,
     onDetailChange: (String) -> Unit,
+    goToControllerSettingsScreen: () -> Unit,
 ) {
     val navigateBackToCategory = { onDetailChange("") }
 
@@ -104,6 +109,7 @@ private fun SettingsDetailPane(
                     goToControllerSettings = { index ->
                         onDetailChange("$DETAIL_CONTROLLER_PREFIX$index")
                     },
+                    goToExternalControllerSettings = goToControllerSettingsScreen,
                     goToHostInputSettings = { onDetailChange(DETAIL_DEVICE_INPUT) },
                     goToHotkeySettings = { onDetailChange(DETAIL_HOTKEYS) },
                 )

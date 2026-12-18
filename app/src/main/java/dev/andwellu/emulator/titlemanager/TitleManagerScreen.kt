@@ -40,14 +40,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -59,7 +57,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -71,7 +68,6 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.andwellu.emulator.R
-import dev.andwellu.emulator.common.ui.components.ScreenContentLazy
 import dev.andwellu.emulator.common.ui.extensions.formatBytes
 import dev.andwellu.emulator.common.ui.localization.regionToString
 import dev.andwellu.emulator.common.ui.localization.tr
@@ -170,64 +166,22 @@ fun TitleManagerScreen(
             })
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        if (maxWidth >= 720.dp && maxWidth > maxHeight) {
-            TitleManagerTabletContent(
-                entries = titleEntries,
-                query = filter.query,
-                snackbarHostState = snackbarHostState,
-                onNavigateBack = navigateBack,
-                onRefresh = {
-                    titleListViewModel.refresh()
-                    showNotificationMessage(tr("Refreshing titles"))
-                },
-                onFilterClick = { showFilterSheet = true },
-                onImportClick = { installTitleLauncher.launch(null) },
-                onQueryChange = titleListViewModel::setFilterQuery,
-                onDeleteRequest = ::requestDeleteTitleEntry,
-                onCompressRequest = { titleListViewModel.queueTitleForCompression(it) },
-            )
-        } else {
-            ScreenContentLazy(
-                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-                appBarText = tr("Title manager"),
-                navigateBack = navigateBack,
-                actions = {
-                    IconButton(onClick = {
-                        titleListViewModel.refresh()
-                        showNotificationMessage(tr("Refreshing titles"))
-                    }) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_refresh),
-                            contentDescription = null
-                        )
-                    }
-                    IconButton(onClick = { showFilterSheet = true }) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_filter),
-                            contentDescription = null
-                        )
-                    }
-                    IconButton(onClick = { installTitleLauncher.launch(null) }) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_add),
-                            contentDescription = null
-                        )
-                    }
-                }
-            ) {
-                items(items = titleEntries, key = { it.locationUID }) {
-                    TitleEntryListItem(
-                        titleEntry = it,
-                        onDeleteRequest = { requestDeleteTitleEntry(it) },
-                        onCompressRequested = {
-                            titleListViewModel.queueTitleForCompression(it)
-                        }
-                    )
-                }
-            }
-        }
-    }
+    // OE361: the app is locked to landscape, so the two-pane layout is the only one
+    TitleManagerTabletContent(
+        entries = titleEntries,
+        query = filter.query,
+        snackbarHostState = snackbarHostState,
+        onNavigateBack = navigateBack,
+        onRefresh = {
+            titleListViewModel.refresh()
+            showNotificationMessage(tr("Refreshing titles"))
+        },
+        onFilterClick = { showFilterSheet = true },
+        onImportClick = { installTitleLauncher.launch(null) },
+        onQueryChange = titleListViewModel::setFilterQuery,
+        onDeleteRequest = ::requestDeleteTitleEntry,
+        onCompressRequest = { titleListViewModel.queueTitleForCompression(it) },
+    )
     if (showFilterSheet) {
         TitleFilterBottomSheet(
             filter = filter,
@@ -525,11 +479,7 @@ private fun TitleFilterBottomSheet(
     onTogglePath: (EntryPath) -> Unit,
     onDismissRequest: () -> Unit,
 ) {
-    val configuration = LocalConfiguration.current
-    val isTabletLandscape =
-        configuration.screenWidthDp >= 720 && configuration.screenWidthDp > configuration.screenHeightDp
-
-    if (isTabletLandscape) {
+    run {
         Dialog(
             onDismissRequest = onDismissRequest,
             properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -588,42 +538,6 @@ private fun TitleFilterBottomSheet(
                     }
                 }
             }
-        }
-        return
-    }
-
-    ModalBottomSheet(
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        onDismissRequest = onDismissRequest,
-    ) {
-        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-            TextField(
-                modifier = Modifier
-                    .padding(16.dp)
-                    .fillMaxWidth(),
-                singleLine = true,
-                value = filter.query,
-                onValueChange = onFilterQueryChanged,
-                label = { Text(tr("Search titles")) }
-            )
-            FilterRow(
-                filterRowLabel = tr("Types"),
-                filterValues = EntryType.entries.map { (it to (it in filter.types)) },
-                valueToLabel = { entryTypeToString(it) },
-                onToggle = onToggleType,
-            )
-            FilterRow(
-                filterRowLabel = tr("Formats"),
-                filterValues = EntryFormat.entries.map { (it to (it in filter.formats)) },
-                valueToLabel = { formatToString(it) },
-                onToggle = onToggleFormat,
-            )
-            FilterRow(
-                filterRowLabel = tr("Locations"),
-                filterValues = EntryPath.entries.map { (it to (it in filter.paths)) },
-                valueToLabel = { pathToString(it) },
-                onToggle = onTogglePath,
-            )
         }
     }
 }

@@ -36,21 +36,16 @@ namespace MovieDirect
 		if (cached < 0)
 		{
 			char propVal[92]{};
-			cached = 1;
+			// OE359: direct Surface output is opt-in (debug.andwellu.moviedirect=1).
+			// Measured against guest-memory delivery on the Mi 10S: the codec releases
+			// frames in bursts (release intervals 1v..6v), the game's own movie texture
+			// never receives a picture (so the end of a movie jumps from the overlay to
+			// a stale scene), game-side fades and UI are hidden under the overlay, and
+			// on Android 10/11 (Odin) a second SurfaceView breaks the main TextureView.
+			cached = 0;
 			if (__system_property_get("debug.andwellu.moviedirect", propVal) > 0)
 			{
 				cached = (std::atoi(propVal) != 0) ? 1 : 0;
-			}
-			else
-			{
-				// Android 10/11 (Odin) renders the main canvas through a TextureView and
-				// has no movie overlay surface (a second SurfaceView/TextureView breaks
-				// composition). Let the MediaCodec backend write decoded frames to guest
-				// memory instead of direct Surface output.
-				char sdkVal[8]{};
-				if (__system_property_get("ro.build.version.sdk", sdkVal) > 0 &&
-					std::atoi(sdkVal) <= 30)
-					cached = 0;
 			}
 		}
 		return cached != 0;
@@ -117,6 +112,17 @@ namespace MovieDirect
 	{
 		if (s_armedSessions.fetch_sub(1) <= 1)
 			s_armedSessions.store(0);
+	}
+
+	void NotifySessionEnded()
+	{
+		s_armedSessions.store(0);
+		s_lastFrameMs.store(0);
+	}
+
+	bool IsSessionArmed()
+	{
+		return s_armedSessions.load() > 0;
 	}
 
 	bool IsActive()

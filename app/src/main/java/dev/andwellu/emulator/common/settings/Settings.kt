@@ -31,6 +31,13 @@ data class EmulationSettings(
     val padPosX: Float = -1f,
     val padPosY: Float = 0.62f,
     val padAppearances: Map<String, PadAppearance> = emptyMap(),
+    // OE360: set once the user picks an emulated controller type in the controller
+    // settings; the start-up default policy (GamePad when no gamepad is connected)
+    // leaves a deliberate choice alone
+    val isControllerTypeChosenManually: Boolean = false,
+    // OE360: set once the user toggled the touch overlay; the start-up default policy
+    // only turns the overlay on while it has never been touched
+    val isOverlayVisibilityChosenManually: Boolean = false,
 )
 
 @Serializable

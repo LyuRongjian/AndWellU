@@ -2,6 +2,7 @@ package dev.andwellu.emulator
 
 import android.app.Application
 import dev.andwellu.emulator.common.android.context.internalFolder
+import dev.andwellu.emulator.common.android.inputdevice.listGameControllers
 import dev.andwellu.emulator.common.android.storage.DefaultGamesDirectory
 import dev.andwellu.emulator.common.android.storage.PublicGameLibrary
 import dev.andwellu.emulator.common.settings.AppSettingsStore
@@ -14,6 +15,7 @@ import dev.andwellu.emulator.nativeinterface.NativeEmulation.initializeEmulation
 import dev.andwellu.emulator.nativeinterface.NativeEmulation.setDPI
 import dev.andwellu.emulator.nativeinterface.NativeFiles
 import dev.andwellu.emulator.nativeinterface.NativeGraphicPacks.refreshGraphicPacks
+import dev.andwellu.emulator.nativeinterface.NativeInput
 import dev.andwellu.emulator.nativeinterface.NativeLogging.crashLog
 import dev.andwellu.emulator.nativeinterface.NativeSwkbd.initializeSwkbd
 import kotlinx.coroutines.flow.first
@@ -39,7 +41,59 @@ class AndWellUApplication : Application() {
 
         initializeCemu()
 
+        applyDefaultControllerPolicy()
+
         saveDataFiles()
+    }
+
+    // OE360: start-up controller policy. Profiles are loaded by initializeEmulation();
+    // with no physical gamepad connected the on-screen controller is a Wii U GamePad
+    // (see NativeInput.applyDefaultControllerPolicy) and the touch overlay is turned on
+    // unless the user has already decided its visibility. With a gamepad connected the
+    // saved configuration is left untouched.
+    private fun applyDefaultControllerPolicy() {
+        runBlocking {
+            val settings = AppSettingsStore.dataStore.data.first()
+            val hasPhysicalGamepad = listGameControllers().isNotEmpty()
+            val emulationSettings = settings.emulationSettings
+            val type = NativeInput.applyDefaultControllerPolicy(
+                0,
+                hasPhysicalGamepad,
+                emulationSettings.isControllerTypeChosenManually,
+            )
+            android.util.Log.d(
+                "AndWellUInput",
+                "default controller policy: gamepad=$hasPhysicalGamepad typeChosenManually=${emulationSettings.isControllerTypeChosenManually} type=$type",
+            )
+
+            // The on-screen virtual controller is a single global input source. If its
+            // saved target slot is disabled (or otherwise missing), rebind it to the
+            // first enabled emulated controller instead of leaving an empty overlay.
+            val enabledSlots = (0 until NativeInput.MAX_CONTROLLERS).filter { index ->
+                !NativeInput.isControllerDisabled(index)
+            }
+            val currentOverlayIndex = settings.inputOverlaySettings.controllerIndex
+            val overlayIndex = if (currentOverlayIndex in enabledSlots) {
+                currentOverlayIndex
+            } else {
+                enabledSlots.firstOrNull() ?: 0
+            }
+
+            val shouldEnableOverlay = !hasPhysicalGamepad &&
+                !emulationSettings.isOverlayVisibilityChosenManually &&
+                !settings.inputOverlaySettings.isOverlayEnabled
+
+            if (shouldEnableOverlay || overlayIndex != currentOverlayIndex) {
+                AppSettingsStore.dataStore.updateData {
+                    it.copy(
+                        inputOverlaySettings = it.inputOverlaySettings.copy(
+                            isOverlayEnabled = it.inputOverlaySettings.isOverlayEnabled || shouldEnableOverlay,
+                            controllerIndex = overlayIndex,
+                        )
+                    )
+                }
+            }
+        }
     }
 
     private fun initializeTranslations() {

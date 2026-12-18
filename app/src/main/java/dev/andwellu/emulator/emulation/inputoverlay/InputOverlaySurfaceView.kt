@@ -91,7 +91,9 @@ class InputOverlaySurfaceView(context: Context) : View(context), OnTouchListener
     }
 
     fun applySettings(inputOverlaySettings: InputOverlaySettings) {
-        if (this.settings == inputOverlaySettings) {
+        // OE360: the emulated controller type can change after the view was built
+        // (start-up default policy); rebuild the buttons when it no longer matches
+        if (this.settings == inputOverlaySettings && nativeControllerType == getControllerType(controllerIndex)) {
             return
         }
 

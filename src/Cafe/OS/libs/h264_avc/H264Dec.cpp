@@ -41,6 +41,10 @@ namespace H264
 	// replaces the backend object associated with a session handle (used when the hardware backend falls back to software)
 	void ReplaceDecoderSession(uint32 handle, H264DecoderBackend* backend);
 
+	// OE359: a movie stopped (H264DECEnd/H264DECClose); lets the direct-output overlay
+	// disappear with the movie instead of lingering over the next scene
+	void NotifyMovieSessionEnded();
+
 	// parses dimensions from an SPS NAL (payload without start code)
 	bool ParseSPSDimensions(uint8* data, uint32 length, uint32& widthOut, uint32& heightOut);
 
@@ -519,6 +523,10 @@ namespace o35 {
 
 	uint32 H264DECClose(void* workMemory)
 	{
+		cemuLog_log(LogType::Force, "H264DECClose()");
+#if defined(__ANDROID__)
+		NotifyMovieSessionEnded();
+#endif
 		if (workMemory)
 		{
 			H264Context* ctx = (H264Context*)workMemory;
@@ -540,9 +548,13 @@ namespace o35 {
 		{
 			session->Init(ctx->Param.outputPerFrame == 0);
 			ctx->decoderState.isFirstBegin = false;
+			cemuLog_log(LogType::Force, "H264DECBegin(): first begin (buffered={})", ctx->Param.outputPerFrame == 0);
 		}
 		else
+		{
 			ctx->decoderState.isTryingToRecover = true;
+			cemuLog_log(LogType::Force, "H264DECBegin(): resume");
+		}
 		//ctx->decoderState.numFramesInFlight = 0;
 		_ReleaseDecoderSession(session);
 		return 0;
@@ -570,8 +582,15 @@ namespace o35 {
 				break;
 			// todo - output all frames in a single callback?
 			H264DoFrameOutputCallback(ctx, decodeResult);
-			ctx->decoderState.numFramesInFlight--;
+			// OE359: a flush can hand over more pictures than there were slices in
+			// flight (trailing decoder frames), same as the software decoder
+			if (ctx->decoderState.numFramesInFlight > 0)
+				ctx->decoderState.numFramesInFlight--;
 		}
+		cemuLog_log(LogType::Force, "H264DECEnd(): flushed, {} frames still in flight", (uint32)ctx->decoderState.numFramesInFlight);
+#if defined(__ANDROID__)
+		NotifyMovieSessionEnded();
+#endif
 		cemu_assert_debug(ctx->decoderState.numFramesInFlight == 0); // no frames should be in flight anymore. Exact behavior is not well understood but we may have to output dummy frames if necessary
 		_ReleaseDecoderSession(session);
 		// does not destroy decoder session, keeps it mostly intact so playback can resume after the next H264DECBegin call (potentially at a different location in the stream)
@@ -846,7 +865,13 @@ namespace o35 {
 				// (if slow) beat only juddered while the opening phase settled.
 				// OE349p23: mode 4 releases frames on an absolute grid — 29.97fps
 				// exact rate AND zero jitter, without stretching the game loop.
-				int vpacingMode = 2;
+				// OE359: on-demand pop. The game's movie loop is serial and paced by our
+			// deliveries, so this runs the video at the stream's own frame rate (30.1/s
+			// for MH3G's 30fps movie, 29.99/s with software decoding). Flip-grid release
+			// (mode 5) gives a more uniform 2-flip cadence but caps the video at half the
+			// display flip rate (29.7/s measured, ~1% slow against the audio clock), so it
+			// stays opt-in via debug.andwellu.vpacing.
+			int vpacingMode = 2;
 #if defined(__ANDROID__)
 				{
 					char pv[16]{};
@@ -954,7 +979,7 @@ namespace o35 {
 				// OE349p23: mode 4 polls at ~3.3ms so grid-due pops land without
 				// quantization jitter (10ms polls would smear pops by up to 10ms
 				// back onto the screen); scale the timeout limit accordingly.
-				const bool finePoll = (vpacingMode == 4 || vpacingMode == 5);
+				const bool finePoll = (vpacingMode == 4 || vpacingMode == 5) || session->WantsFinePoll();
 				if (++waitCount > (finePoll ? 600 : 200))
 				{
 					cemuLog_log(LogType::Force, "H264DECExecute(): frame output timeout, returning error to guest");
@@ -967,6 +992,15 @@ namespace o35 {
 				// unreleased until the next slice, so the pacing metronome frequently
 				// popped from an empty backlog (33/40ms cadence wobble -> visible judder)
 				session->PumpOutput();
+				// OE359: the backend gave up while we were waiting (hardware -> software
+				// fallback); return the error the game's recovery path expects instead of
+				// timing out on a backend that will never answer
+				if (session->IsAbandoned())
+				{
+					cemuLog_log(LogType::Force, "H264DECExecute(): backend replaced while waiting, returning error to guest");
+					FPSTrace_VideoEvent(18, waitCount, 0x401, ctx->decoderState.numFramesInFlight);
+					return 0x400;
+				}
 			}
 		}
 		_ReleaseDecoderSession(session);
