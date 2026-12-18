@@ -41,6 +41,7 @@ namespace H264
 		};
 
 		static constexpr uint32 CMD_FLUSH = 0xFFFFFFFF;
+		static constexpr uint32 CMD_DRAIN = 0xFFFFFFFE;
 
 	  public:
 		struct DecodeResult
@@ -82,6 +83,8 @@ namespace H264
 
 		virtual void Init(bool isBufferedMode) = 0;
 
+		virtual bool CanResumeWithoutFlush() const { return false; }
+
 		// called right after session creation, used by backends that may replace themselves at runtime (OE349o56 hardware backend)
 		virtual void SetSessionHandle(uint32 handle) {}
 
@@ -110,7 +113,14 @@ namespace H264
 			m_decodeSem.increment();
 		}
 
-		bool GetFrameOutputIfReady(DecodeResult& result)
+		void QueueDrain()
+		{
+			std::unique_lock _l(m_decodeQueueMtx);
+			m_decodeQueue.push_back(CMD_DRAIN);
+			m_decodeSem.increment();
+		}
+
+		bool GetFrameOutputIfReady(DecodeResult& result, bool bypassPacing = false)
 		{
 			std::unique_lock _l(m_decodeQueueMtx);
 			if(m_displayQueue.empty())
@@ -124,7 +134,7 @@ namespace H264
 			// whole-movie stutter). Holding decoded frames in the display queue
 			// until an absolute 29.97fps grid makes every pop instant and the
 			// delivery beat perfectly regular, like the PC build.
-			if (m_releasePacing.load(std::memory_order_relaxed))
+			if (!bypassPacing && m_releasePacing.load(std::memory_order_relaxed))
 			{
 				using clock = std::chrono::steady_clock;
 				auto now = clock::now();
@@ -147,7 +157,7 @@ namespace H264
 			// same rare single-flip corrections the native player makes.
 			// Measurement (native player, SF timestats, 1176 frames): 2v=99.2%,
 			// 1v=0.5%, 3v=0.17%, dropped=0.
-			if (m_flipGridPacing.load(std::memory_order_relaxed))
+			if (!bypassPacing && m_flipGridPacing.load(std::memory_order_relaxed))
 			{
 				uint32 flipNow = H264::g_movieFlipCount.load(std::memory_order_relaxed);
 				double ts = m_decodedSliceArray[m_displayQueue.front()].result.timestamp; // guest PTS, milliseconds
@@ -255,7 +265,7 @@ namespace H264
 		CounterSemaphore m_decodeSem;
 		std::vector<uint32> m_displayQueue; // indices into m_decodedSliceArray, in order of frame display output
 		coreinit::OSEvent* m_displayQueueEvt; // signalled when a new frame is ready for display
-		coreinit::OSEvent* m_flushEvt; // signalled after flush operation finished and all queued slices are decoded
+		coreinit::OSEvent* m_flushEvt; // signalled after flush or drain, once all queued slices are decoded
 
 		// frame output queue
 		std::mutex m_frameOutputMtx;

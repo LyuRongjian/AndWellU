@@ -1,6 +1,7 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/HW/MMU/MMU.h" // OE349p10d: read guest trampoline words
 #include <chrono> // OE349p6 delivery pacing
+#include <cstdlib>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h> // OE349p12: vpacing mode property
 #endif
@@ -83,6 +84,8 @@ namespace H264
 			uint32 numFramesInFlight{0};
 			bool isFirstBegin{true};
 			bool isTryingToRecover{false};
+			bool hasEnded{false};
+			bool endPreservedDecoder{false};
 			std::chrono::steady_clock::time_point nextDeliveryTime{}; // OE349p6: wall-clock pacing schedule (mode 0)
 			uint32 lastDeliveryFlipCount = 0; // OE349p11: flip count at the last successful pop
 			uint32 flipPulldownDebt = 0; // OE349p11: 2:2:2:3 pulldown accumulator (2001 flips / 1000 frames)
@@ -521,6 +524,29 @@ namespace o35 {
 		return 0;
 	}
 
+	void H264DoFrameOutputCallback(H264Context* ctx, H264DecoderBackend::DecodeResult& decodeResult);
+
+	static bool UseLegacyH264Resume()
+	{
+#if defined(__ANDROID__)
+		char propVal[PROP_VALUE_MAX]{};
+		return __system_property_get("debug.andwellu.h264resume", propVal) > 0 && atoi(propVal) != 0;
+#else
+		return false;
+#endif
+	}
+
+	static void H264DrainOutput(H264Context* ctx, H264DecoderBackend* session, bool bypassPacing)
+	{
+		H264DecoderBackend::DecodeResult decodeResult;
+		while (session->GetFrameOutputIfReady(decodeResult, bypassPacing))
+		{
+			H264DoFrameOutputCallback(ctx, decodeResult);
+			if (ctx->decoderState.numFramesInFlight > 0)
+				ctx->decoderState.numFramesInFlight--;
+		}
+	}
+
 	uint32 H264DECClose(void* workMemory)
 	{
 		cemuLog_log(LogType::Force, "H264DECClose()");
@@ -530,6 +556,21 @@ namespace o35 {
 		if (workMemory)
 		{
 			H264Context* ctx = (H264Context*)workMemory;
+			H264DecoderBackend* session = _AcquireDecoderSession(ctx->sessionHandle);
+			if (session && ctx->decoderState.endPreservedDecoder)
+			{
+				// 真正关闭时才释放 DPB，并回调 End 时仍在等待重排的片尾帧。
+				coreinit::OSEvent* flushEvt = &session->GetFlushEvent();
+				coreinit::OSResetEvent(flushEvt);
+				session->QueueFlush();
+				coreinit::OSWaitEvent(flushEvt);
+				H264DrainOutput(ctx, session, true);
+				if (ctx->decoderState.numFramesInFlight != 0)
+					cemuLog_log(LogType::Force, "H264DECClose(): {} frames still in flight after final flush", (uint32)ctx->decoderState.numFramesInFlight);
+				ctx->decoderState.endPreservedDecoder = false;
+			}
+			if (session)
+				_ReleaseDecoderSession(session);
 			_DestroyDecoderSession(ctx->sessionHandle);
 		}
 		return 0;
@@ -552,15 +593,17 @@ namespace o35 {
 		}
 		else
 		{
-			ctx->decoderState.isTryingToRecover = true;
+			// 只有 DPB 确实保留时才能续解；属性为 1 时恢复旧的等待 IDR 行为。
+			ctx->decoderState.isTryingToRecover = UseLegacyH264Resume() || !session->CanResumeWithoutFlush()
+				|| (ctx->decoderState.hasEnded && !ctx->decoderState.endPreservedDecoder);
+			ctx->decoderState.hasEnded = false;
+			ctx->decoderState.endPreservedDecoder = false;
 			cemuLog_log(LogType::Force, "H264DECBegin(): resume");
 		}
 		//ctx->decoderState.numFramesInFlight = 0;
 		_ReleaseDecoderSession(session);
 		return 0;
 	}
-
-	void H264DoFrameOutputCallback(H264Context* ctx, H264DecoderBackend::DecodeResult& decodeResult);
 
 	H264DEC_STATUS H264DECEnd(void* workMemory)
 	{
@@ -573,25 +616,21 @@ namespace o35 {
 		}
 		coreinit::OSEvent* flushEvt = &session->GetFlushEvent();
 		coreinit::OSResetEvent(flushEvt);
-		session->QueueFlush();
+		const bool preserveDecoder = session->CanResumeWithoutFlush() && !UseLegacyH264Resume();
+		if (preserveDecoder)
+			session->QueueDrain();
+		else
+			session->QueueFlush();
 		coreinit::OSWaitEvent(flushEvt);
-		while(true)
-		{
-			H264DecoderBackend::DecodeResult decodeResult;
-			if( !session->GetFrameOutputIfReady(decodeResult) )
-				break;
-			// todo - output all frames in a single callback?
-			H264DoFrameOutputCallback(ctx, decodeResult);
-			// OE359: a flush can hand over more pictures than there were slices in
-			// flight (trailing decoder frames), same as the software decoder
-			if (ctx->decoderState.numFramesInFlight > 0)
-				ctx->decoderState.numFramesInFlight--;
-		}
-		cemuLog_log(LogType::Force, "H264DECEnd(): flushed, {} frames still in flight", (uint32)ctx->decoderState.numFramesInFlight);
+		H264DrainOutput(ctx, session, preserveDecoder);
+		ctx->decoderState.hasEnded = true;
+		ctx->decoderState.endPreservedDecoder = preserveDecoder;
+		cemuLog_log(LogType::Force, "H264DECEnd(): {}, {} frames still in flight", preserveDecoder ? "drained" : "flushed", (uint32)ctx->decoderState.numFramesInFlight);
 #if defined(__ANDROID__)
 		NotifyMovieSessionEnded();
 #endif
-		cemu_assert_debug(ctx->decoderState.numFramesInFlight == 0); // no frames should be in flight anymore. Exact behavior is not well understood but we may have to output dummy frames if necessary
+		if (!preserveDecoder)
+			cemu_assert_debug(ctx->decoderState.numFramesInFlight == 0);
 		_ReleaseDecoderSession(session);
 		// does not destroy decoder session, keeps it mostly intact so playback can resume after the next H264DECBegin call (potentially at a different location in the stream)
 		return H264DEC_STATUS::SUCCESS;

@@ -62,6 +62,8 @@ namespace H264
 			Destroy();
 		}
 
+		bool CanResumeWithoutFlush() const override { return m_isBufferedMode; }
+
 		void Init(bool isBufferedMode)
 		{
 			ih264d_create_ip_t s_create_ip{ 0 };
@@ -522,9 +524,11 @@ namespace H264
 				uint32 decodeIndex = m_decodeQueue.front();
 				m_decodeQueue.erase(m_decodeQueue.begin());
 				_l.unlock();
-				if(decodeIndex == CMD_FLUSH)
+				if(decodeIndex == CMD_FLUSH || decodeIndex == CMD_DRAIN)
 				{
-					Flush();
+					// End 只等待已提交的解码任务，保留参考帧和尚未重排完的帧。
+					if (decodeIndex == CMD_FLUSH)
+						Flush();
 					_l.lock();
 					cemu_assert_debug(m_decodeQueue.empty()); // after flushing the queue should be empty since the sender is waiting for the flush to complete
 					_l.unlock();
