@@ -23,6 +23,17 @@ data class PadAppearance(
 @Serializable
 data class EmulationSettings(
     val gamePadPosition: GamePadPosition = GamePadPosition.RIGHT,
+    val gamePadLayoutMode: GamePadLayoutMode = GamePadLayoutMode.EDGE_DRAWER,
+    // DIAGONAL_SPLIT: screen corner the GamePad is docked to (TV takes the opposite corner)
+    val gamePadCorner: GamePadCorner = GamePadCorner.BOTTOM_RIGHT,
+    // GamePad width as a fraction of the screen width (16:9 is always kept).
+    // Kept per layout so switching layouts restores the last size used in each.
+    val gamePadDrawerWidthFraction: Float = 0.42f,
+    // EDGE_DRAWER: edge the drawer slides out from
+    val gamePadDrawerSide: GamePadDrawerSide = GamePadDrawerSide.RIGHT,
+    val gamePadDiagonalWidthFraction: Float = 0.27f,
+    // Blurred copy of the game picture behind the TV / GamePad windows (false = plain black)
+    val gamePadBackgroundBlur: Boolean = true,
     // GamePad overlay appearance is stored per game title ID. The four flat fields
     // below are the legacy global values; they are kept so existing settings files
     // still decode and are no longer written.

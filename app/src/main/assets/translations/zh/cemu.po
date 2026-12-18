@@ -968,6 +968,36 @@ msgstr "显示虚拟按键"
 msgid "Performance overlay"
 msgstr "性能监控 Overlay"
 
+msgid "GamePad layout"
+msgstr "GamePad 布局"
+
+msgid "Edge drawer"
+msgstr "贴边抽屉"
+
+msgid "Diagonal split"
+msgstr "对角线分屏"
+
+msgid "GamePad corner"
+msgstr "GamePad 位置"
+
+msgid "GamePad side"
+msgstr "GamePad 抽屉方向"
+
+msgid "Left drawer"
+msgstr "左抽屉"
+
+msgid "Right drawer"
+msgstr "右抽屉"
+
+msgid "Expand GamePad"
+msgstr "展开 GamePad"
+
+msgid "Collapse GamePad"
+msgstr "收起 GamePad"
+
+msgid "Blurred background"
+msgstr "背景高斯虚化"
+
 msgid "CPU temperature"
 msgstr "CPU 温度"
 

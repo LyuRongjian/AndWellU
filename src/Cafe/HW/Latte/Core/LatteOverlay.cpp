@@ -588,6 +588,10 @@ void LatteOverlay_translateScreenPosition(ScreenPosition pos, const Vector2f& wi
 
 void LatteOverlay_render(bool pad_view)
 {
+	// The GamePad (DRC) surface only shows the game's own picture: no stats overlay and no
+	// notifications are drawn on it, everything goes to the TV surface.
+	if (pad_view)
+		return;
 	const auto& config = GetConfig();
 	const bool overlayVisible = config.overlay.enabled && config.overlay.position != ScreenPosition::kDisabled;
 	if(!overlayVisible && config.notification.position == ScreenPosition::kDisabled)

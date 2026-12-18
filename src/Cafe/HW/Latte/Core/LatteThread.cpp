@@ -57,7 +57,6 @@ void LatteHandleOSScreen_prepareTextures()
 	osScreenDRCTex[1] = LatteHandleOSScreen_getOrCreateScreenTex(LatteGPUState.osScreen.screen[1].physPtr + 896 * 480 * 4, 854, 480, 0x380);
 }
 
-void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPadView);
 
 bool LatteHandleOSScreen_TV()
 {

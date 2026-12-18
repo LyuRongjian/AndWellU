@@ -180,7 +180,7 @@ public:
 
 	void DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter,
 									sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight,
-									bool padView, bool clearBackground) override;
+									bool padView, bool clearBackground, sint32 sourceVisibleWidth = 0, sint32 sourceVisibleHeight = 0) override;
 	bool BeginFrame(bool mainWindow) override;
 
 	// flush control

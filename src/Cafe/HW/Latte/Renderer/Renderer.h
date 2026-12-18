@@ -77,7 +77,7 @@ public:
 
 	virtual void DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter,
 												sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight,
-												bool padView, bool clearBackground) = 0;
+												bool padView, bool clearBackground, sint32 sourceVisibleWidth = 0, sint32 sourceVisibleHeight = 0) = 0;
 	virtual bool BeginFrame(bool mainWindow) = 0;
 
 	// flush control

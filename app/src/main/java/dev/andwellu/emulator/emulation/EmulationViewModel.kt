@@ -18,8 +18,10 @@ import dev.andwellu.emulator.common.settings.AppSettings
 import dev.andwellu.emulator.common.settings.AppSettingsStore
 import dev.andwellu.emulator.common.settings.InputOverlayRect
 import dev.andwellu.emulator.common.settings.InputOverlaySettings
+import dev.andwellu.emulator.common.settings.GamePadCorner
+import dev.andwellu.emulator.common.settings.GamePadDrawerSide
+import dev.andwellu.emulator.common.settings.GamePadLayoutMode
 import dev.andwellu.emulator.common.settings.OverlayInputConfig
-import dev.andwellu.emulator.common.settings.PadAppearance
 import dev.andwellu.emulator.nativeinterface.NativeEmulation
 import dev.andwellu.emulator.nativeinterface.NativeEmulation.PrepareTitleResult
 import dev.andwellu.emulator.nativeinterface.NativeException
@@ -43,6 +45,12 @@ data class SideMenuState(
     val isPadVisible: Boolean = true,
     val isInputOverlayVisible: Boolean = false,
     val isPerformanceOverlayVisible: Boolean = true,
+    val gamePadLayoutMode: GamePadLayoutMode = GamePadLayoutMode.EDGE_DRAWER,
+    val gamePadCorner: GamePadCorner = GamePadCorner.BOTTOM_RIGHT,
+    val gamePadDrawerSide: GamePadDrawerSide = GamePadDrawerSide.RIGHT,
+    val isGamePadBackgroundBlurEnabled: Boolean = true,
+    // true once the stored settings were applied (the screen must not create surfaces before)
+    val isSettingsLoaded: Boolean = false,
 )
 
 class ConditionFlags(
@@ -79,17 +87,18 @@ class EmulationViewModel(
     private val gameTitleId: String? = null,
     private val dataStore: DataStore<AppSettings> = AppSettingsStore.dataStore
 ) : ViewModel() {
-    private val padAppearanceKey: String =
-        gameTitleId?.takeIf { it.isNotBlank() } ?: launchPath
     private val _emulationError = MutableStateFlow<NativeError?>(null)
     val emulationError = _emulationError.asStateFlow()
 
     private val _sideMenuState = MutableStateFlow(SideMenuState())
     val sideMenuState = _sideMenuState.asStateFlow()
 
-    private val _padAppearance = MutableStateFlow(PadAppearance())
-    val padAppearance = _padAppearance.asStateFlow()
-    private var padAppearanceSaveJob: Job? = null
+    // GamePad width fractions (screen width) per layout; null until DataStore was read
+    val gamePadDrawerWidthFraction = dataStore.data.map { it.emulationSettings.gamePadDrawerWidthFraction }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    val gamePadDiagonalWidthFraction = dataStore.data.map { it.emulationSettings.gamePadDiagonalWidthFraction }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    private var gamePadSizeSaveJob: Job? = null
 
     val isInputOverlayVisible =
         sideMenuState.map { it.isInputOverlayVisible }
@@ -114,23 +123,66 @@ class EmulationViewModel(
                         NativeSettings.getOverlayPosition() != NativeSettings.OverlayScreenPosition.DISABLED,
                 )
             }
-            _padAppearance.value = settings.emulationSettings.padAppearances[padAppearanceKey]
-                ?: PadAppearance()
+            _sideMenuState.update {
+                it.copy(
+                    gamePadLayoutMode = settings.emulationSettings.gamePadLayoutMode,
+                    gamePadCorner = settings.emulationSettings.gamePadCorner,
+                    gamePadDrawerSide = settings.emulationSettings.gamePadDrawerSide,
+                    isGamePadBackgroundBlurEnabled = settings.emulationSettings.gamePadBackgroundBlur,
+                    isSettingsLoaded = true,
+                )
+            }
         }
     }
 
-    fun updatePadAppearance(appearance: PadAppearance) {
-        _padAppearance.value = appearance
-        padAppearanceSaveJob?.cancel()
-        padAppearanceSaveJob = viewModelScope.launch {
-            delay(250)
+    fun setGamePadLayoutMode(mode: GamePadLayoutMode) {
+        _sideMenuState.update { it.copy(gamePadLayoutMode = mode) }
+        viewModelScope.launch {
             dataStore.updateData {
-                val emulationSettings = it.emulationSettings
+                it.copy(emulationSettings = it.emulationSettings.copy(gamePadLayoutMode = mode))
+            }
+        }
+    }
+
+    fun setGamePadDrawerSide(side: GamePadDrawerSide) {
+        _sideMenuState.update { it.copy(gamePadDrawerSide = side) }
+        viewModelScope.launch {
+            dataStore.updateData {
+                it.copy(emulationSettings = it.emulationSettings.copy(gamePadDrawerSide = side))
+            }
+        }
+    }
+
+    fun setGamePadCorner(corner: GamePadCorner) {
+        _sideMenuState.update { it.copy(gamePadCorner = corner) }
+        viewModelScope.launch {
+            dataStore.updateData {
+                it.copy(emulationSettings = it.emulationSettings.copy(gamePadCorner = corner))
+            }
+        }
+    }
+
+    fun setGamePadBackgroundBlurEnabled(enabled: Boolean) {
+        _sideMenuState.update { it.copy(isGamePadBackgroundBlurEnabled = enabled) }
+        viewModelScope.launch {
+            dataStore.updateData {
+                it.copy(emulationSettings = it.emulationSettings.copy(gamePadBackgroundBlur = enabled))
+            }
+        }
+    }
+
+    // called on every drag frame; the write is debounced, the UI uses the in-memory value
+    fun setGamePadWidthFraction(mode: GamePadLayoutMode, fraction: Float) {
+        gamePadSizeSaveJob?.cancel()
+        gamePadSizeSaveJob = viewModelScope.launch {
+            delay(300)
+            dataStore.updateData {
+                val es = it.emulationSettings
                 it.copy(
-                    emulationSettings = emulationSettings.copy(
-                        padAppearances = emulationSettings.padAppearances +
-                            (padAppearanceKey to appearance),
-                    )
+                    emulationSettings = when (mode) {
+                        GamePadLayoutMode.EDGE_DRAWER -> es.copy(gamePadDrawerWidthFraction = fraction)
+                        GamePadLayoutMode.DIAGONAL_SPLIT -> es.copy(gamePadDiagonalWidthFraction = fraction)
+                    }
                 )
             }
         }

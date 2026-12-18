@@ -467,7 +467,7 @@ void MetalRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool padV
 
 void MetalRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter,
 								sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight,
-								bool padView, bool clearBackground)
+								bool padView, bool clearBackground, sint32 sourceVisibleWidth, sint32 sourceVisibleHeight)
 {
     if (!AcquireDrawable(!padView))
         return;

@@ -7,7 +7,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.dropUnlessResumed
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.andwellu.emulator.R
-import dev.andwellu.emulator.common.settings.GamePadPosition
 import dev.andwellu.emulator.common.ui.components.Button
 import dev.andwellu.emulator.common.ui.components.ScreenContent
 import dev.andwellu.emulator.common.ui.components.SingleSelection
@@ -65,23 +64,7 @@ fun GeneralSettingsScreen(
                 NativeSettings.ConsoleLanguage.TAIWANESE,
             ),
         )
-
-        SingleSelection(
-            label = tr("GamePad position"),
-            iconRes = R.drawable.ic_picture_in_picture_alt,
-            choice = emulationSettings.gamePadPosition,
-            onChoiceChanged = { viewModel.setGamePadPosition(it) },
-            choiceToString = { gamePadPositionToString(it) },
-            choices = GamePadPosition.entries,
-        )
     }
-}
-
-private fun gamePadPositionToString(position: GamePadPosition) = when (position) {
-    GamePadPosition.ABOVE -> tr("Above")
-    GamePadPosition.BELOW -> tr("Below")
-    GamePadPosition.LEFT -> tr("Left")
-    GamePadPosition.RIGHT -> tr("Right")
 }
 
 private fun consoleLanguageToString(channels: Int): String = when (channels) {

@@ -184,6 +184,15 @@ class EmulationActivity : AppCompatActivity() {
     }
 
     private fun setFullscreen() {
+        // Let the window extend under the display cutout (the curved edges of the Mi 10S
+        // letterboxed the window and left a black strip beside the picture). Layouts keep the
+        // surfaces inside the cutout-safe area themselves via WindowInsets.displayCutout.
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         // OE349odin2e: on Android 10/11 the new-insets fullscreen path
         // prevents SurfaceView punch-out surface creation on some firmware
         // (AYN Odin: holder.surface.isValid stays false forever). The legacy

@@ -3590,7 +3590,7 @@ void VulkanRenderer::ClearColorImage(LatteTextureVk* vkTexture, uint32 sliceInde
 	vkTexture->SetImageLayout(subresourceRange, outputLayout);
 }
 
-void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter, sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight, bool padView, bool clearBackground)
+void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter, sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight, bool padView, bool clearBackground, sint32 sourceVisibleWidth, sint32 sourceVisibleHeight)
 {
 	if(!AcquireNextSwapchainImage(!padView))
 		return;
@@ -3620,21 +3620,53 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	VkViewport viewport{};
 	viewport.x = imageX;
+	viewport.width = imageWidth;
 #ifdef __ANDROID__
-	// Adreno: negative viewport height on the final backbuffer blit can produce a black output.
-	viewport.y = imageY;
-	viewport.height = imageHeight;
+	// Scan buffers can have alignment padding on the right/bottom (e.g. 1920x1088 for
+	// 1920x1080 TV, 864x480 for 854x480 DRC). Enlarge the viewport proportionally so
+	// the visible source region fills the image area and the padded right/bottom edge
+	// is clipped by the scissor instead of shrinking the picture with black seams.
+	if (sourceVisibleWidth > 0 && sourceVisibleHeight > 0)
+	{
+		sint32 srcEffW = 0, srcEffH = 0;
+		texView->baseTexture->GetEffectiveSize(srcEffW, srcEffH, 0);
+		if (sourceVisibleWidth < srcEffW && srcEffW > 0)
+			viewport.width = (sint32)(((sint64)imageWidth * srcEffW + sourceVisibleWidth / 2) / sourceVisibleWidth);
+		sint32 viewportHeight = imageHeight;
+		if (sourceVisibleHeight < srcEffH && srcEffH > 0)
+			viewportHeight = (sint32)(((sint64)imageHeight * srcEffH + sourceVisibleHeight / 2) / sourceVisibleHeight);
+		// Adreno: negative viewport height on the final backbuffer blit can produce a black output.
+		viewport.y = imageY;
+		viewport.height = viewportHeight;
+	}
+	else
+	{
+		viewport.y = imageY;
+		viewport.height = imageHeight;
+	}
 #else
 	viewport.y = imageY + imageHeight;
 	viewport.height = -imageHeight;
 #endif
-	viewport.width = imageWidth;
 	viewport.minDepth = 0.0f;
 	viewport.maxDepth = 1.0f;
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &viewport);
 
 	VkRect2D scissor{};
-	scissor.extent = chainInfo.getExtent();
+	const VkExtent2D& swapchainExtent = chainInfo.getExtent();
+	const sint32 clipX = std::max(imageX, 0);
+	const sint32 clipY = std::max(imageY, 0);
+	const sint32 clipRight = std::min<sint32>(imageX + imageWidth, (sint32)swapchainExtent.width);
+	const sint32 clipBottom = std::min<sint32>(imageY + imageHeight, (sint32)swapchainExtent.height);
+	if (clipRight > clipX && clipBottom > clipY)
+	{
+		scissor.offset = {clipX, clipY};
+		scissor.extent = {(uint32)(clipRight - clipX), (uint32)(clipBottom - clipY)};
+	}
+	else
+	{
+		scissor.extent = swapchainExtent;
+	}
 	vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &scissor);
 
 	auto descriptSet = backbufferBlit_createDescriptorSet(m_swapchainDescriptorSetLayout, texViewVk, useLinearTexFilter);

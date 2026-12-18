@@ -878,6 +878,15 @@ void LatteRenderTarget_itHLEClearColorDepthStencil(uint32 clearMask,
 
 sint32 _currentOutputImageWidth = 0;
 sint32 _currentOutputImageHeight = 0;
+// Last visible (requested) scanout dimensions per physical scan buffer. Used when a
+// surface is presented directly (e.g. the Pad present path in VulkanRenderer::SwapBuffers)
+// without going through the scan-copy call that carries the unpadded size.
+static uint32 s_lastTVVisibleWidth = 0;
+static uint32 s_lastTVVisibleHeight = 0;
+static uint32 s_lastPadVisibleWidth = 0;
+static uint32 s_lastPadVisibleHeight = 0;
+static uint32 s_lastTVScanPhys = 0;
+static uint32 s_lastPadScanPhys = 0;
 
 // The present heuristics (lastTV / activeC0 substitution) can lock onto a stale
 // or UI-only render target. Keep them available for diagnosis but present the
@@ -896,12 +905,21 @@ void LatteRenderTarget_getScreenImageArea(sint32* x, sint32* y, sint32* width, s
 	sint32 scaledOutputY;
 	if (GetConfig().fullscreen_scaling == kKeepAspectRatio)
 	{
-		// calculate maximum possible resolution with intact aspect ratio
+		const sint32 srcW = std::max(_currentOutputImageWidth, 1);
+		const sint32 srcH = std::max(_currentOutputImageHeight, 1);
+		// calculate maximum possible resolution with intact aspect ratio (round to nearest pixel)
 		scaledOutputX = w;
-		scaledOutputY = _currentOutputImageHeight * w / std::max(_currentOutputImageWidth, 1);
+		scaledOutputY = (sint32)(((sint64)srcH * w + srcW / 2) / srcW);
 		if (scaledOutputY > h)
 		{
-			scaledOutputX = _currentOutputImageWidth * h / std::max(_currentOutputImageHeight, 1);
+			scaledOutputX = (sint32)(((sint64)srcW * h + srcH / 2) / srcH);
+			scaledOutputY = h;
+		}
+		// If the aspect ratio only misses the window by integer rounding (<1px), fill the
+		// surface instead of leaving a 1px black seam around windowed surfaces.
+		if (scaledOutputX >= w - 1 && scaledOutputY >= h - 1)
+		{
+			scaledOutputX = w;
 			scaledOutputY = h;
 		}
 	}
@@ -921,7 +939,7 @@ void LatteRenderTarget_getScreenImageArea(sint32* x, sint32* y, sint32* width, s
 		*fullHeight = h;
 }
 
-void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPadView)
+void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPadView, sint32 sourceVisibleWidth, sint32 sourceVisibleHeight)
 {
 	if (kUsePresentHeuristics && !isPadView && textureView->baseTexture->physAddress == 0xF4000800 && LatteRenderTarget_isLastTVContentActive())
 	{
@@ -967,8 +985,45 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 			}
 		}
 	}
-	_currentOutputImageWidth = effectiveWidth;
-	_currentOutputImageHeight = effectiveHeight;
+	// Scan buffers are often allocated with alignment padding (e.g. TV 1920x1088 for a
+	// 1920x1080 image, DRC 864x480 for 854x480). Those extra rows/columns are black and
+	// must not be presented as part of the image, otherwise keep-aspect scaling shrinks
+	// the picture and leaves a black seam around windowed surfaces.
+	sint32 visibleW = sourceVisibleWidth;
+	sint32 visibleH = sourceVisibleHeight;
+	if (visibleW <= 0 || visibleH <= 0)
+	{
+		const uint32 phys = textureView->baseTexture->physAddress;
+		if (isPadView && s_lastPadVisibleWidth > 0 && s_lastPadVisibleHeight > 0 &&
+			(s_lastPadScanPhys == 0 || s_lastPadScanPhys == phys))
+		{
+			visibleW = (sint32)s_lastPadVisibleWidth;
+			visibleH = (sint32)s_lastPadVisibleHeight;
+		}
+		else if (!isPadView && s_lastTVVisibleWidth > 0 && s_lastTVVisibleHeight > 0 &&
+			(s_lastTVScanPhys == 0 || s_lastTVScanPhys == phys))
+		{
+			visibleW = (sint32)s_lastTVVisibleWidth;
+			visibleH = (sint32)s_lastTVVisibleHeight;
+		}
+	}
+	sint32 presentSourceWidth = effectiveWidth;
+	sint32 presentSourceHeight = effectiveHeight;
+	if (visibleW > 0 && visibleH > 0 &&
+		visibleW <= effectiveWidth && visibleH <= effectiveHeight &&
+		(visibleW < effectiveWidth || visibleH < effectiveHeight) &&
+		!textureView->baseTexture->overwriteInfo.hasResolutionOverwrite)
+	{
+		const sint32 padX = effectiveWidth - visibleW;
+		const sint32 padY = effectiveHeight - visibleH;
+		if (padX <= 64 && padY <= 64)
+		{
+			presentSourceWidth = visibleW;
+			presentSourceHeight = visibleH;
+		}
+	}
+	_currentOutputImageWidth = presentSourceWidth;
+	_currentOutputImageHeight = presentSourceHeight;
 
 	sint32 imageX, imageY;
 	sint32 imageWidth, imageHeight;
@@ -1065,7 +1120,7 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 	cemu_assert(shader);
 	{
 		WyHleTimer wyHleT(8); // OE350b: scanCpy backbuffer quad (acquire+submit+record)
-		g_renderer->DrawBackbufferQuad(textureView, shader, filter==LatteTextureView::MagFilter::kLinear, imageX, imageY, imageWidth, imageHeight, isPadView, clearBackground);
+		g_renderer->DrawBackbufferQuad(textureView, shader, filter==LatteTextureView::MagFilter::kLinear, imageX, imageY, imageWidth, imageHeight, isPadView, clearBackground, presentSourceWidth, presentSourceHeight);
 	}
 	g_renderer->HandleScreenshotRequest(textureView, isPadView);
 	{
@@ -1182,12 +1237,29 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 		// Record the DRC source even when the Pad window is not open yet. The
 		// pixel probe needs this address to decide whether a Pad window should be
 		// created at all; gating the copy on IsPadWindowActive() would deadlock.
+		if (colorBufferWidth > 0 && colorBufferHeight > 0)
+		{
+			s_lastPadVisibleWidth = colorBufferWidth;
+			s_lastPadVisibleHeight = colorBufferHeight;
+			s_lastPadScanPhys = texView->baseTexture->physAddress;
+		}
 		LatteRenderTarget_setPadSurfacePhys(texView->baseTexture->physAddress);
 		if (g_renderer->IsPadWindowActive())
-			LatteRenderTarget_copyToBackbuffer(texView, true);
+			LatteRenderTarget_copyToBackbuffer(texView, true, colorBufferWidth, colorBufferHeight);
 	}
 	if (((renderTarget & RENDER_TARGET_TV) && !showDRC) || ((renderTarget & RENDER_TARGET_DRC) && showDRC))
-		LatteRenderTarget_copyToBackbuffer(texView, false);
+	{
+		if (renderTarget & RENDER_TARGET_TV)
+		{
+			if (colorBufferWidth > 0 && colorBufferHeight > 0)
+			{
+				s_lastTVVisibleWidth = colorBufferWidth;
+				s_lastTVVisibleHeight = colorBufferHeight;
+				s_lastTVScanPhys = texView->baseTexture->physAddress;
+			}
+		}
+		LatteRenderTarget_copyToBackbuffer(texView, false, colorBufferWidth, colorBufferHeight);
+	}
 }
 
 
