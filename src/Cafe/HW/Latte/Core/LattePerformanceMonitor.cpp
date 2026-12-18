@@ -314,6 +314,50 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		fprintf(f, "[O] %s opTop=%s\n", tbuf, (pos ? opBuf : "none"));
 		for (uint32 i = 0; i < 256; ++i) { performanceMonitor.cmdParseOpNs[i] = 0; performanceMonitor.cmdParseOpN[i] = 0; }
 	}
+	// OE360: texture readback attribution
+	{
+		char rbTop[256];
+		rbTop[0] = 0;
+		int pos = 0;
+		uint32 bIdx[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+		uint64 bVal[4] = { 0, 0, 0, 0 };
+		for (uint32 i = 0; i < performanceMonitor.wyRbTopN; ++i)
+		{
+			const uint64 b = performanceMonitor.wyRbTop[i].bytes;
+			for (int j = 0; j < 4; ++j)
+			{
+				if (b > bVal[j])
+				{
+					for (int k = 3; k > j; --k) { bVal[k] = bVal[k - 1]; bIdx[k] = bIdx[k - 1]; }
+					bVal[j] = b; bIdx[j] = i;
+					break;
+				}
+			}
+		}
+		for (int j = 0; j < 4; ++j)
+		{
+			if (bIdx[j] == 0xFFFFFFFFu || bVal[j] == 0) break;
+			const auto& e = performanceMonitor.wyRbTop[bIdx[j]];
+			pos += snprintf(rbTop + pos, sizeof(rbTop) - pos, "%s%08x:%ux%u/f%x/o%u:%u/%.2fMB",
+				(j ? "," : ""), e.phys, (uint32)e.w, (uint32)e.h, (uint32)e.fmt, (uint32)e.origin, e.cnt, (double)(e.bytes / (1024.0 * 1024.0)));
+			if (pos >= (int)sizeof(rbTop) - 1) break;
+		}
+		fprintf(f, "[R] %s rbInit=%u rbRe=%u rbSkipRes=%u rbO=%u/%u/%u/%u rbStart=%u rbFail=%u rbDone=%u rbForce=%u rbMB=%.2f rbBlk=%u rbBlkMB=%.2f rbSkipTest=%u top=%s\n",
+			tbuf, performanceMonitor.wyRbInit, performanceMonitor.wyRbRequeue, performanceMonitor.wyRbSkipRes,
+			performanceMonitor.wyRbOrig[0], performanceMonitor.wyRbOrig[1], performanceMonitor.wyRbOrig[2], performanceMonitor.wyRbOrig[3],
+			performanceMonitor.wyRbStart, performanceMonitor.wyRbFail, performanceMonitor.wyRbDone, performanceMonitor.wyRbForce,
+			(double)(performanceMonitor.wyRbDoneBytes / (1024.0 * 1024.0)),
+			performanceMonitor.wyRbBlk, (double)(performanceMonitor.wyRbBlkBytes / (1024.0 * 1024.0)),
+			performanceMonitor.wyRbSkipTest,
+			(rbTop[0] ? rbTop : "none"));
+		performanceMonitor.wyRbInit = 0; performanceMonitor.wyRbRequeue = 0; performanceMonitor.wyRbSkipRes = 0;
+		performanceMonitor.wyRbStart = 0; performanceMonitor.wyRbFail = 0; performanceMonitor.wyRbDone = 0; performanceMonitor.wyRbForce = 0;
+		performanceMonitor.wyRbDoneBytes = 0; performanceMonitor.wyRbBlk = 0; performanceMonitor.wyRbBlkBytes = 0;
+		performanceMonitor.wyRbSkipTest = 0;
+		for (int i = 0; i < 4; ++i) performanceMonitor.wyRbOrig[i] = 0;
+		for (uint32 i = 0; i < performanceMonitor.wyRbTopN; ++i) { auto& e = performanceMonitor.wyRbTop[i]; e.cnt = 0; e.done = 0; e.bytes = 0; }
+		performanceMonitor.wyRbTopN = 0;
+	}
 	performanceMonitor.wySkSecTot = 0; performanceMonitor.wySkSecPipe = 0; performanceMonitor.wySkSecRast = 0; performanceMonitor.wySkSecNoRT = 0;
 	performanceMonitor.wyRingUp = 0; performanceMonitor.wyRingFlush = 0; performanceMonitor.wyRingFlushItems = 0; performanceMonitor.wyRingPendHi = 0; performanceMonitor.wyRingSpill = 0; performanceMonitor.wyRingFall = 0; performanceMonitor.wyRingFill = 0; performanceMonitor.wyRingWrap = 0; performanceMonitor.wyRingHop = 0; performanceMonitor.wyRingDecline = 0; performanceMonitor.wyBchInflight = 0; performanceMonitor.wyBchSame = 0; performanceMonitor.wyClrDRe = 0; performanceMonitor.wyClrDSkip = 0;
 	s_lastBc = performanceMonitor.wyBcBytes; s_lastBcN = performanceMonitor.wyBcCnt;

@@ -178,6 +178,6 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
 	}
 	if (shouldReadback)
 	{
-		LatteTextureReadback_Initate(destinationView);
+		LatteTextureReadback_Initate(destinationView, 1); // OE360: origin 1 = surfaceCopy
 	}
 }

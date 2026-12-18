@@ -255,6 +255,22 @@ typedef struct
 	int64_t wyEndRa[24]{};
 	uint32 wyEndCnt[24]{};
 	uint32 wyEndN{};
+	// OE360: texture readback attribution (reset every stat cycle, printed on the [R] line)
+	uint32 wyRbInit{};		// Initiate: new queue entries
+	uint32 wyRbRequeue{};	// Initiate: already queued (dedup hit)
+	uint32 wyRbSkipRes{};	// Initiate: skipped because of resolution overwrite
+	uint32 wyRbOrig[4]{};	// Initiate by origin: 0=trackUpdates 1=surfaceCopy 2=other
+	uint32 wyRbStart{};		// StartTransfer: transfers started
+	uint32 wyRbFail{};		// StartTransfer: texture_createReadback returned null
+	uint32 wyRbDone{};		// UpdateFinishedTransfers: finished and written back to RAM
+	uint32 wyRbForce{};		// subset of wyRbDone that had to ForceFinish (blocking wait)
+	uint64 wyRbDoneBytes{};	// bytes written back to RAM
+	uint32 wyRbBlk{};		// LatteTextureReadback_ReadbackToLinearBlocking calls (synchronous)
+	uint64 wyRbBlkBytes{};
+	uint32 wyRbSkipTest{};	// OE360 实验：被临时跳过的 768x768 线性 RT 回读次数
+	struct WyRbSrc { uint32 phys; uint32 cnt; uint32 done; uint64 bytes; uint16 w, h; uint8 fmt; uint8 origin; };
+	WyRbSrc wyRbTop[12]{};
+	uint32 wyRbTopN{};
 }performanceMonitor_t;
 
 extern performanceMonitor_t performanceMonitor;

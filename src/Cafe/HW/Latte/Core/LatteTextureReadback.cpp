@@ -15,6 +15,32 @@ struct LatteTextureReadbackQueueEntry
 std::vector<LatteTextureReadbackQueueEntry> sTextureScheduledReadbacks; // readbacks that have been queued but the actual transfer has not yet been started
 std::queue<LatteTextureReadbackInfo*> sTextureActiveReadbackQueue; // readbacks in flight
 
+// OE360: 回读来源归因，按 (physAddr, 宽, 高, 格式) 聚合，最多记录 12 个来源
+static void wyRbTrackSource(MPTR phys, uint32 w, uint32 h, uint32 fmt, uint32 origin, uint32 bytes, bool isDone)
+{
+	performanceMonitor_t::WyRbSrc* top = performanceMonitor.wyRbTop;
+	for (uint32 i = 0; i < performanceMonitor.wyRbTopN; ++i)
+	{
+		if (top[i].phys == phys && top[i].w == (uint16)w && top[i].h == (uint16)h && top[i].fmt == (uint8)fmt)
+		{
+			if (isDone)
+				top[i].done++;
+			else
+			{
+				top[i].cnt++;
+				top[i].bytes += bytes;
+				top[i].origin = (uint8)origin;
+			}
+			return;
+		}
+	}
+	if (isDone || performanceMonitor.wyRbTopN >= 12)
+		return;
+	auto& e = top[performanceMonitor.wyRbTopN++];
+	e.phys = phys; e.w = (uint16)w; e.h = (uint16)h; e.fmt = (uint8)fmt; e.origin = (uint8)origin;
+	e.cnt = 1; e.done = 0; e.bytes = bytes;
+}
+
 void LatteTextureReadback_StartTransfer(LatteTextureView* textureView)
 {
 	cemuLog_log(LogType::TextureReadback, "[TextureReadback-Start] PhysAddr {:08x} Res {}x{} Fmt {} Slice {} Mip {}", textureView->baseTexture->physAddress, textureView->baseTexture->width, textureView->baseTexture->height, textureView->baseTexture->format, textureView->firstSlice, textureView->firstMip);
@@ -22,7 +48,11 @@ void LatteTextureReadback_StartTransfer(LatteTextureView* textureView)
 	// create info entry and store in ordered linked list
 	LatteTextureReadbackInfo* readbackInfo = g_renderer->texture_createReadback(textureView);
 	if (!readbackInfo)
+	{
+		performanceMonitor.wyRbFail++; // OE360
 		return;
+	}
+	performanceMonitor.wyRbStart++; // OE360
 	sTextureActiveReadbackQueue.push(readbackInfo);
 	readbackInfo->StartTransfer();
 	readbackInfo->transferStartTime = currentTick;
@@ -73,12 +103,25 @@ void LatteTextureReadback_NotifyTextureDeletion(LatteTexture* texture)
 	}
 }
 
-void LatteTextureReadback_Initate(LatteTextureView* textureView)
+void LatteTextureReadback_Initate(LatteTextureView* textureView, uint32 origin)
 {
+	// OE360 实验：PIKMIN 3 每帧回读一张 768x768 RGBA8 线性 RT（位于 0x122CB000），
+	// 随后 SYNC_ASYNC_OPERATIONS 又会 ForceFinish 整段等待（[F] async ~11-22ms/帧）。
+	// 先临时跳过它，验证画面是否依赖这份 RAM 内容，同时看 fps 收益。
+	{
+		LatteTexture* bt = textureView->baseTexture;
+		if (bt->physAddress == 0x122CB000 && bt->width == 768 && bt->height == 768 &&
+			bt->format == Latte::E_GX2SURFFMT::R8_G8_B8_A8_UNORM && bt->tileMode == Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED)
+		{
+			performanceMonitor.wyRbSkipTest++;
+			return;
+		}
+	}
 	// currently we don't support readback for resized textures
 	if (textureView->baseTexture->overwriteInfo.hasResolutionOverwrite)
 	{
 		cemuLog_log(LogType::Force, "Texture readback is not supported for textures with modified resolution. Texture: {:08x} {}x{}", textureView->baseTexture->physAddress, textureView->baseTexture->width, textureView->baseTexture->height);
+		performanceMonitor.wyRbSkipRes++; // OE360
 		return;
 	}
 	// check if texture isn't already queued for transfer
@@ -88,6 +131,7 @@ void LatteTextureReadback_Initate(LatteTextureView* textureView)
 		if (entry.textureView == textureView)
 		{
 			entry.lastUpdateDrawcallIndex = LatteGPUState.drawCallCounter;
+			performanceMonitor.wyRbRequeue++; // OE360
 			return;
 		}
 	}
@@ -97,6 +141,15 @@ void LatteTextureReadback_Initate(LatteTextureView* textureView)
 	queueEntry.textureView = textureView;
 	queueEntry.lastUpdateDrawcallIndex = LatteGPUState.drawCallCounter;
 	sTextureScheduledReadbacks.emplace_back(queueEntry);
+	// OE360: attribution
+	{
+		LatteTexture* bt = textureView->baseTexture;
+		const uint32 bpp = Latte::GetFormatBits(bt->format) / 8;
+		const uint32 bytes = bt->GetMipWidth(textureView->firstMip) * bt->GetMipHeight(textureView->firstMip) * bpp;
+		performanceMonitor.wyRbInit++;
+		performanceMonitor.wyRbOrig[origin & 3]++;
+		wyRbTrackSource(bt->physAddress, bt->width, bt->height, (uint32)bt->format, origin, bytes, false);
+	}
 }
 
 void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish)
@@ -146,6 +199,15 @@ void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish)
 #endif
 		uint8* pixelData = readbackInfo->GetData();
 		LatteTextureLoader_writeReadbackTextureToMemory(&readbackInfo->hostTextureCopy, readbackInfo->m_firstSlice, readbackInfo->m_firstMip, pixelData, readbackInfo->m_rowPitch);
+		// OE360: attribution
+		{
+			const uint32 doneBytes = readbackInfo->m_rowPitch * readbackInfo->hostTextureCopy.height;
+			performanceMonitor.wyRbDone++;
+			if (readbackInfo->forceFinish)
+				performanceMonitor.wyRbForce++;
+			performanceMonitor.wyRbDoneBytes += doneBytes;
+			wyRbTrackSource(readbackInfo->hostTextureCopy.physAddress, readbackInfo->hostTextureCopy.width, readbackInfo->hostTextureCopy.height, (uint32)readbackInfo->hostTextureCopy.format, 0, doneBytes, true);
+		}
 		readbackInfo->ReleaseData();
 		// get the original texture if it still exists and invalidate the current data hash
 		LatteTextureView* origTexView = LatteTextureViewLookupCache::lookupSlice(readbackInfo->hostTextureCopy.physAddress, readbackInfo->hostTextureCopy.width, readbackInfo->hostTextureCopy.height, readbackInfo->hostTextureCopy.pitch, 0, 0, readbackInfo->hostTextureCopy.format);
@@ -184,6 +246,9 @@ bool LatteTextureReadback_ReadbackToLinearBlocking(LatteTextureView* sourceView,
 
 	info->ReleaseData();
 	delete info;
+	// OE360: attribution
+	performanceMonitor.wyRbBlk++;
+	performanceMonitor.wyRbBlkBytes += (uint64)dstPitch * dstHeight * bpp;
 	return true;
 }
 

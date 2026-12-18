@@ -143,7 +143,7 @@ void LatteTC_UnloadAllTextures();
 
 // texture readback
 
-void LatteTextureReadback_Initate(LatteTextureView* textureView);
+void LatteTextureReadback_Initate(LatteTextureView* textureView, uint32 origin = 0); // OE360: origin 0=trackUpdates 1=surfaceCopy
 void LatteTextureReadback_StartTransfer(LatteTextureView* textureView);
 bool LatteTextureReadback_Update(bool forceStart = false);
 void LatteTextureReadback_NotifyTextureDeletion(LatteTexture* texture);
