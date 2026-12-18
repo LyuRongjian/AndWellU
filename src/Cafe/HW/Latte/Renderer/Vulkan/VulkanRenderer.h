@@ -221,6 +221,9 @@ public:
 	SwapchainInfoVk& GetChainInfo(bool mainWindow) const;
 
 	void StopUsingPadAndWait();
+#if BOOST_PLAT_ANDROID
+	static void SetPadPresentationVisible(bool visible);
+#endif
 	bool IsPadWindowActive() override;
 
 	void HandleScreenshotRequest(LatteTextureView* texView, bool padView) override;

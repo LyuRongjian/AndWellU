@@ -1059,6 +1059,15 @@ SwapchainInfoVk& VulkanRenderer::GetChainInfo(bool mainWindow) const
 	return *GetChainInfoPtr(mainWindow);
 }
 
+#if BOOST_PLAT_ANDROID
+static std::atomic_bool s_padPresentationVisible{true};
+
+void VulkanRenderer::SetPadPresentationVisible(bool visible)
+{
+	s_padPresentationVisible.store(visible, std::memory_order_relaxed);
+}
+#endif
+
 void VulkanRenderer::StopUsingPadAndWait()
 {
 #if BOOST_PLAT_ANDROID
@@ -1071,6 +1080,10 @@ void VulkanRenderer::StopUsingPadAndWait()
 
 bool VulkanRenderer::IsPadWindowActive()
 {
+#if BOOST_PLAT_ANDROID
+	if (!s_padPresentationVisible.load(std::memory_order_relaxed))
+		return false;
+#endif
 	return IsSwapchainInfoValid(false);
 }
 
@@ -3212,9 +3225,6 @@ VkPipeline VulkanRenderer::backbufferBlit_createGraphicsPipeline(VkDescriptorSet
 
 bool VulkanRenderer::AcquireNextSwapchainImage(bool mainWindow)
 {
-	if(!IsSwapchainInfoValid(mainWindow))
-		return false;
-
 	if(!mainWindow && m_destroyPadSwapchainNextAcquire.test())
 	{
 		RecreateSwapchain(mainWindow, true);
@@ -3222,6 +3232,9 @@ bool VulkanRenderer::AcquireNextSwapchainImage(bool mainWindow)
 		m_destroyPadSwapchainNextAcquire.notify_all();
 		return false;
 	}
+
+	if(!IsSwapchainInfoValid(mainWindow))
+		return false;
 
 	auto& chainInfo = GetChainInfo(mainWindow);
 
@@ -3446,6 +3459,10 @@ void VulkanBenchmarkPrintResults();
 void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 {
 #if BOOST_PLAT_ANDROID
+	// 抽屉隐藏时仍须处理销毁请求，否则 UI 线程会一直等待。
+	if (m_destroyPadSwapchainNextAcquire.test())
+		AcquireNextSwapchainImage(false);
+
 	// Present exactly what the game copied to the TV scan buffer. The lastTV
 	// heuristic selects UI-only or stale intermediates on some scenes.
 	static constexpr bool kUseLastTVPresentation = false;
@@ -3467,7 +3484,7 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 			}
 		}
 	}
-	if (!swapDRC && tvPresentationView && IsSwapchainInfoValid(false))
+	if (!swapDRC && tvPresentationView && IsPadWindowActive())
 	{
 		// GamePad is not producing a frame (TV-only scene). Mirror the final TV image
 		// so the single-window dual-screen layout still shows both displays.
@@ -3482,7 +3499,7 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 	// Some titles stop issuing GX2CopySurface for the DRC once the Pad is no
 	// longer TV-only, even though they keep drawing the DRC texture. Present the
 	// probed DRC texture directly so the floating Pad window is not left black.
-	if (IsSwapchainInfoValid(false) && LatteRenderTarget_isPadContentActive())
+	if (IsPadWindowActive() && LatteRenderTarget_isPadContentActive())
 	{
 		uint32 padPhys = LatteRenderTarget_getPadSurfacePhys();
 		if (padPhys != 0)
@@ -3496,7 +3513,7 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 			}
 		}
 	}
-	if (swapDRC && !IsSwapchainInfoValid(false))
+	if (swapDRC && !IsPadWindowActive())
 		swapDRC = false;
 #endif
 	SubmitCommandBuffer();

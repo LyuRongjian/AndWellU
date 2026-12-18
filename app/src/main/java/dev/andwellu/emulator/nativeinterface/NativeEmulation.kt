@@ -20,6 +20,9 @@ object NativeEmulation {
     external fun clearPadSurface()
 
     @JvmStatic
+    external fun setPadPresentationVisible(visible: Boolean)
+
+    @JvmStatic
     external fun isPadContentActive(): Boolean
 
     // OE352: overlay Surface for direct movie output. The decoder renders video

@@ -267,6 +267,12 @@ Java_dev_andwellu_emulator_nativeinterface_NativeEmulation_clearPadSurface([[may
 	WindowSystem::GetWindowInfo().pad_open = false;
 }
 
+extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeEmulation_setPadPresentationVisible([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz, jboolean visible)
+{
+	VulkanRenderer::SetPadPresentationVisible(visible == JNI_TRUE);
+}
+
 extern "C" [[maybe_unused]] JNIEXPORT jboolean JNICALL
 Java_dev_andwellu_emulator_nativeinterface_NativeEmulation_supportsLoadingCustomDriver([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz)
 {
