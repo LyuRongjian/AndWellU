@@ -30,6 +30,9 @@ extern std::atomic<uint32> g_o25_overlayButtonEvents;
 
 static void ProfileDumpToFile(bool isFinal);
 
+#if ANDWELLU_ENABLE_JIT_PROFILE
+// ---------------- diagnostic implementation (only built with -DANDWELLU_ENABLE_JIT_PROFILE=ON) ----------------
+
 // ---------------- sampled branch-target statistics ----------------
 // Called from generated code via PPCRecompilerProfile_SampleThunk (1/4096 sampled).
 static std::mutex s_profMutex;
@@ -59,7 +62,7 @@ static void ProfileDumpThreadFunc()
 {
 	// dedicated thread: dumping must never stall the PPC emulation threads
 	// (a stalled core changes multi-core timing and can trip upstream races)
-	cemuLog_log(LogType::Force, "[ProfDump] thread started, dumping every 30s");
+	cemuLog_log(LogType::Force, "[ProfDump] thread started, dumping every 10s");
 	while (!s_dumpStop.load(std::memory_order_relaxed))
 	{
 		for (int i = 0; i < 100 && !s_dumpStop.load(std::memory_order_relaxed); i++)
@@ -504,3 +507,30 @@ extern "C" __attribute__((naked)) void PPCRecompilerProfile_SampleThunk()
 #else
 extern "C" void PPCRecompilerProfile_SampleThunk() {} // non-AArch64 builds never call this
 #endif
+
+#else
+// ---------------- no-op stubs for the default build ----------------
+// Keep every symbol so callers (PPCRecompiler.cpp, generated-code emit) link unchanged;
+// nothing here touches profBranchCount, starts the dump thread or writes jit_profile.txt.
+
+std::atomic<bool> g_ppcPcSampleEnabled{ false };
+
+void PPCRecompilerProfile_InitInstanceData(void* instRaw)
+{
+	// commit the head page: prof fields live before the (page-aligned) jump table,
+	// which is submitted by allocateRange starting at offset 4096 - page 0 is otherwise never committed
+	MemMapper::AllocateMemory(instRaw, 4096, MemMapper::PAGE_PERMISSION::P_RW, true);
+	auto* inst = (PPCRecompilerInstanceData_t*)instRaw;
+	inst->profBranchCount = 0;
+	inst->profSampleThunk = nullptr; // no probe is emitted into JIT code when the macro is off, so no thunk is needed
+}
+
+extern "C" void PPCRecompilerProfile_SampleBranchTarget(uint32 targetAddr) {}
+
+void PPCRecompilerProfile_OnAttemptEnter(uint32 enterAddress, uint32 callerIP, uint32 callerPath) {}
+
+void PPCRecompilerProfile_OnBlockCompiled(uint32 addr, uint32 ppcSizeBytes) {}
+
+void PPCRecompilerProfile_ShutdownDump() {}
+
+#endif // ANDWELLU_ENABLE_JIT_PROFILE

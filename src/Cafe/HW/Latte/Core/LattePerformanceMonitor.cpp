@@ -156,7 +156,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	double sp = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[3]) / 1000.0;
 	double sd = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[4]) / 1000.0;
 	double sq = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[5]) / 1000.0;
-	double gpuMs = performanceMonitor.gpuExecuteNsAccum / 1e6; // OE345b
+	double gpuMs = performanceMonitor.gpuExecuteNsLastCycle / 1e6; // OE345b
 	double sh_ = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[6]) / 1000.0;
 	double su_ = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[7]) / 1000.0;
 	double sa = PPCTimer_tscToMicroseconds(performanceMonitor.dcSubStageNs[8]) / 1000.0; // OE346
@@ -338,9 +338,10 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.dcContinuedCount = 0;
 	for (int i = 0; i < 25; i++)
 		performanceMonitor.dcSubStageNs[i] = 0;
-	performanceMonitor.gpuExecuteNsAccum = 0;
 	performanceMonitor.cmdParseNsAccum = 0;
 	performanceMonitor.cmdParseCount = 0;
+	// gpuExecuteNsAccum is snapshotted and zeroed by LattePerformanceMonitor_frameEnd() (it
+	// used to be reset here only when the fps trace file could be opened)
 	performanceMonitor.wySnapUploadBytes = 0;
 	performanceMonitor.wySnapUploadCnt = 0;
 	performanceMonitor.wySnapUploadFullCnt = 0;
@@ -430,6 +431,19 @@ void LattePerformanceMonitor_frameEnd()
 		passedCycles = passedCycles * 1000ULL / totalElapsedTime;
 		uint32 rlps = (uint32)((uint64)recompilerLeaveCount * 1000ULL / (uint64)totalElapsedTime);
 		uint32 tlps = (uint32)((uint64)threadLeaveCount * 1000ULL / (uint64)totalElapsedTime);
+		// GPU busy snapshot: move the accumulated timestamp time of this cycle into the
+		// last-cycle fields before anything reads them. Done here (not inside the trace
+		// writer) so it also happens when fps_trace is disabled.
+		{
+			const uint32 now = GetTickCount();
+			static uint32 s_lastGpuSnapshotTick = 0;
+			performanceMonitor.gpuExecuteNsLastCycle = performanceMonitor.gpuExecuteNsAccum;
+			performanceMonitor.gpuExecuteCycleMs = s_lastGpuSnapshotTick != 0 ? (now - s_lastGpuSnapshotTick) : 1000;
+			performanceMonitor.gpuExecuteSamplesLastCycle = performanceMonitor.gpuExecuteSamples;
+			performanceMonitor.gpuExecuteSamples = 0;
+			performanceMonitor.gpuExecuteNsAccum = 0;
+			s_lastGpuSnapshotTick = now;
+		}
 		// set stats
 		performanceMonitor.stats.indexDataUploadPerFrame = indexDataUploadPerFrame;
 		FPSTrace_RecordSecond(fps, drawCallCounter / elapsedFrames, rlps, tlps, shaderBindsPerFrame);

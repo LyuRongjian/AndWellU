@@ -111,6 +111,78 @@ Java_dev_andwellu_emulator_nativeinterface_NativeSettings_setOverlayDebugEnabled
 	GetConfig().overlay.debug = enabled;
 }
 
+extern "C" [[maybe_unused]] JNIEXPORT jboolean JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeSettings_isOverlayEnabled([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz)
+{
+	return GetConfig().overlay.enabled;
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeSettings_setOverlayEnabled([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz, jboolean enabled)
+{
+	GetConfig().overlay.enabled = enabled;
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT jboolean JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeSettings_isOverlayCPUTemperatureEnabled([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz)
+{
+	return GetConfig().overlay.cpu_temperature;
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeSettings_setOverlayCPUTemperatureEnabled([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz, jboolean enabled)
+{
+	GetConfig().overlay.cpu_temperature = enabled;
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT jboolean JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeSettings_isOverlayGPULoadEnabled([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz)
+{
+	return GetConfig().overlay.gpu_load;
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeSettings_setOverlayGPULoadEnabled([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz, jboolean enabled)
+{
+	GetConfig().overlay.gpu_load = enabled;
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT jboolean JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeSettings_isOverlayGPUTemperatureEnabled([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz)
+{
+	return GetConfig().overlay.gpu_temperature;
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeSettings_setOverlayGPUTemperatureEnabled([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz, jboolean enabled)
+{
+	GetConfig().overlay.gpu_temperature = enabled;
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT jboolean JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeSettings_isOverlayMemoryUsageEnabled([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz)
+{
+	return GetConfig().overlay.memory_usage;
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeSettings_setOverlayMemoryUsageEnabled([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz, jboolean enabled)
+{
+	GetConfig().overlay.memory_usage = enabled;
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT jboolean JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeSettings_isOverlayDDRTemperatureEnabled([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz)
+{
+	return GetConfig().overlay.ddr_temperature;
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeSettings_setOverlayDDRTemperatureEnabled([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz, jboolean enabled)
+{
+	GetConfig().overlay.ddr_temperature = enabled;
+}
+
 extern "C" [[maybe_unused]] JNIEXPORT jint JNICALL
 Java_dev_andwellu_emulator_nativeinterface_NativeSettings_getNotificationsPosition([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz)
 {

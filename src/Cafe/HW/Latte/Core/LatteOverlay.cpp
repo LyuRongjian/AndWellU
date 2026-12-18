@@ -1,5 +1,6 @@
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
+#include "Cafe/HW/Latte/Core/LatteOverlaySensors.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/Account/Account.h"
 #include "config/CemuConfig.h"
@@ -78,7 +79,10 @@ void LatteOverlay_renderOverlay(ImVec2& position, ImVec2& pivot, sint32 directio
 	const ImVec4 color = ImGui::ColorConvertU32ToFloat4(config.overlay.text_color);
 	ImGui::PushStyleColor(ImGuiCol_Text, color);
 	// stats overlay
-	if (config.overlay.fps || config.overlay.drawcalls || config.overlay.cpu_usage || config.overlay.cpu_per_core_usage || config.overlay.ram_usage)
+	const bool anySensorStat = config.overlay.cpu_temperature || config.overlay.gpu_temperature || config.overlay.memory_usage || config.overlay.ddr_temperature;
+	if (anySensorStat)
+		LatteOverlaySensors_start(); // idempotent; sampling runs on its own thread, never here
+	if (config.overlay.fps || config.overlay.drawcalls || config.overlay.cpu_usage || config.overlay.cpu_per_core_usage || config.overlay.ram_usage || anySensorStat || config.overlay.gpu_load)
 	{
 		ImGui::SetNextWindowPos(position, ImGuiCond_Always, pivot);
 		ImGui::SetNextWindowBgAlpha(kBackgroundAlpha);
@@ -91,7 +95,7 @@ void LatteOverlay_renderOverlay(ImVec2& position, ImVec2& pivot, sint32 directio
 				ImGui::Text("Draws/f: %d (fast: %d)", g_state.draw_calls_per_frame, g_state.fast_draw_calls_per_frame);
 
 			if (config.overlay.cpu_usage)
-				ImGui::Text("CPU: %.2lf%%", g_state.cpu_usage);
+				ImGui::Text("CPU: %.2lf%% (AndWellU)", g_state.cpu_usage);
 
 			if (config.overlay.cpu_per_core_usage)
 			{
@@ -101,8 +105,76 @@ void LatteOverlay_renderOverlay(ImVec2& position, ImVec2& pivot, sint32 directio
 				}
 			}
 
+			if (anySensorStat)
+			{
+				const LatteOverlaySensorSnapshot sensors = LatteOverlaySensors_get();
+				if (config.overlay.cpu_temperature)
+				{
+					if (sensors.cpuTemperatureValid)
+						ImGui::Text("CPU: %.1f C", sensors.cpuTemperatureC);
+					else
+						ImGui::Text("CPU: N/A");
+				}
+			}
+
+			// GPU busy approximation: GPU execution time measured with Vulkan timestamp queries
+			// (first/last timestamp per command buffer) over the last ~1s stat cycle.
+			if (config.overlay.gpu_load)
+			{
+				if (performanceMonitor.gpuTimestampsAvailable && performanceMonitor.gpuExecuteSamplesLastCycle > 0 && performanceMonitor.gpuExecuteCycleMs > 0)
+				{
+					const double gpuMs = (double)performanceMonitor.gpuExecuteNsLastCycle / 1e6;
+					const double cycleMs = (double)performanceMonitor.gpuExecuteCycleMs;
+					double busyPercent = 100.0 * gpuMs / cycleMs;
+					if (busyPercent > 100.0)
+						busyPercent = 100.0;
+					const double framesInCycle = g_state.fps * cycleMs / 1000.0;
+					if (framesInCycle > 0.5)
+						ImGui::Text("GPU: %.1f%% (%.2f ms/f)", busyPercent, gpuMs / framesInCycle);
+					else
+						ImGui::Text("GPU: %.1f%%", busyPercent);
+				}
+				else
+					ImGui::Text("GPU: N/A");
+			}
+
+			if (anySensorStat)
+			{
+				const LatteOverlaySensorSnapshot sensors = LatteOverlaySensors_get();
+				if (config.overlay.gpu_temperature)
+				{
+					if (sensors.gpuTemperatureValid)
+						ImGui::Text("GPU: %.1f C", sensors.gpuTemperatureC);
+					else
+						ImGui::Text("GPU: N/A");
+				}
+			}
+
 			if (config.overlay.ram_usage)
 				ImGui::Text("RAM: %dMB", g_state.ram_usage);
+
+			if (config.overlay.memory_usage)
+			{
+				const LatteOverlaySensorSnapshot sensors = LatteOverlaySensors_get();
+				if (sensors.memoryValid)
+				{
+					if (sensors.processRssMB > 0)
+						ImGui::Text("Mem: %.1f%% (AndWellU %uMB)", sensors.memoryUsedPercent, sensors.processRssMB);
+					else
+						ImGui::Text("Mem: %.1f%%", sensors.memoryUsedPercent);
+				}
+				else
+					ImGui::Text("Mem: N/A");
+			}
+
+			if (config.overlay.ddr_temperature)
+			{
+				const LatteOverlaySensorSnapshot sensors = LatteOverlaySensors_get();
+				if (sensors.ddrTemperatureValid)
+					ImGui::Text("DDR: %.1f C", sensors.ddrTemperatureC);
+				else
+					ImGui::Text("DDR: N/A");
+			}
 
 			if(config.overlay.vram_usage && g_state.vramUsage != -1 && g_state.vramTotal != -1)
 				ImGui::Text("VRAM: %dMB / %dMB", g_state.vramUsage, g_state.vramTotal);
@@ -517,7 +589,8 @@ void LatteOverlay_translateScreenPosition(ScreenPosition pos, const Vector2f& wi
 void LatteOverlay_render(bool pad_view)
 {
 	const auto& config = GetConfig();
-	if(config.overlay.position == ScreenPosition::kDisabled && config.notification.position == ScreenPosition::kDisabled)
+	const bool overlayVisible = config.overlay.enabled && config.overlay.position != ScreenPosition::kDisabled;
+	if(!overlayVisible && config.notification.position == ScreenPosition::kDisabled)
 		return;
 
 	sint32 w = 0, h = 0;
@@ -547,7 +620,7 @@ void LatteOverlay_render(bool pad_view)
 	ImVec2 position{}, pivot{};
 	sint32 direction{};
 
-	if (config.overlay.position != ScreenPosition::kDisabled)
+	if (overlayVisible)
 	{
 		LatteOverlay_translateScreenPosition(config.overlay.position, window_size, position, pivot, direction);
 		LatteOverlay_renderOverlay(position, pivot, direction, overlayFontSize, pad_view);
@@ -569,6 +642,11 @@ void LatteOverlay_init()
 
 	g_state.processor_times.resize(g_state.processor_count);
 	g_state.cpu_per_core.resize(g_state.processor_count);
+}
+
+void LatteOverlay_shutdown()
+{
+	LatteOverlaySensors_stop();
 }
 
 static void UpdateStats_CemuCpu()
@@ -599,7 +677,7 @@ static void UpdateStats_CpuPerCore()
 
 void LatteOverlay_updateStats(double fps, sint32 drawcalls, sint32 fastDrawcalls)
 {
-	if (GetConfig().overlay.position == ScreenPosition::kDisabled)
+	if (!GetConfig().overlay.enabled || GetConfig().overlay.position == ScreenPosition::kDisabled)
 		return;
 
 	g_state.fps = fps;

@@ -191,6 +191,10 @@ fun EmulationScreen(
                             viewModel.setOverlayEnabled(it)
                             closeDrawer()
                         },
+                        onSetPerformanceOverlayEnabled = {
+                            viewModel.setPerformanceOverlayEnabled(it)
+                            closeDrawer()
+                        },
                         onEditInputOverlay = {
                             snackbarHostState.showMessage(scope, tr("Edit input positions"))
                             inputOverlayInputMode = EDIT_POSITION
@@ -338,6 +342,7 @@ private fun EmulationSideMenuContent(
     onPadAppearanceChange: (PadAppearance) -> Unit,
     updateState: (SideMenuState) -> Unit,
     onSetInputOverlayEnabled: (Boolean) -> Unit,
+    onSetPerformanceOverlayEnabled: (Boolean) -> Unit,
     onShowControllerSettings: () -> Unit,
     onShowEmulatedUSBDevices: () -> Unit,
     onEditInputOverlay: () -> Unit,
@@ -383,6 +388,13 @@ private fun EmulationSideMenuContent(
         label = tr("Emulated USB Devices"),
         iconRes = R.drawable.ic_usb,
         onClick = onShowEmulatedUSBDevices,
+    )
+
+    CheckboxItem(
+        label = tr("Performance overlay"),
+        iconRes = R.drawable.ic_speed,
+        checked = sideMenuState.isPerformanceOverlayVisible,
+        onCheckedChange = onSetPerformanceOverlayEnabled,
     )
 
     CheckboxItem(

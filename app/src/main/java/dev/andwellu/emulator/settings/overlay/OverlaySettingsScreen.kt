@@ -94,9 +94,30 @@ private fun OverlaySettings() {
     Toggle(
         label = tr("CPU usage"),
         iconRes = R.drawable.ic_memory,
-        description = tr("CPU usage of AndWellU in percent"),
+        description = tr("CPU usage of the AndWellU process in percent"),
         initialCheckedState = NativeSettings::isOverlayCPUUsageEnabled,
         onCheckedChanged = NativeSettings::setOverlayCPUUsageEnabled,
+    )
+    Toggle(
+        label = tr("CPU temperature"),
+        iconRes = R.drawable.ic_timer,
+        description = tr("Temperature of the hottest CPU thermal zone. Shows N/A when the sensor is not readable"),
+        initialCheckedState = NativeSettings::isOverlayCPUTemperatureEnabled,
+        onCheckedChanged = NativeSettings::setOverlayCPUTemperatureEnabled,
+    )
+    Toggle(
+        label = tr("GPU load"),
+        iconRes = R.drawable.ic_graphic_eq,
+        description = tr("Approximate GPU busy time of AndWellU's Vulkan command submissions, measured with timestamp queries. Shows N/A when unsupported"),
+        initialCheckedState = NativeSettings::isOverlayGPULoadEnabled,
+        onCheckedChanged = NativeSettings::setOverlayGPULoadEnabled,
+    )
+    Toggle(
+        label = tr("GPU temperature"),
+        iconRes = R.drawable.ic_bolt,
+        description = tr("Temperature of the GPU thermal zone. Shows N/A when the sensor is not readable"),
+        initialCheckedState = NativeSettings::isOverlayGPUTemperatureEnabled,
+        onCheckedChanged = NativeSettings::setOverlayGPUTemperatureEnabled,
     )
     Toggle(
         label = tr("RAM usage"),
@@ -104,6 +125,20 @@ private fun OverlaySettings() {
         description = tr("AndWellU RAM usage in MB"),
         initialCheckedState = NativeSettings::isOverlayRAMUsageEnabled,
         onCheckedChanged = NativeSettings::setOverlayRAMUsageEnabled,
+    )
+    Toggle(
+        label = tr("Memory usage"),
+        iconRes = R.drawable.ic_analytics,
+        description = tr("Used memory of the whole device in percent, plus AndWellU's resident memory in MB"),
+        initialCheckedState = NativeSettings::isOverlayMemoryUsageEnabled,
+        onCheckedChanged = NativeSettings::setOverlayMemoryUsageEnabled,
+    )
+    Toggle(
+        label = tr("DDR temperature"),
+        iconRes = R.drawable.ic_layers,
+        description = tr("Temperature of the DDR memory thermal zone. Shows N/A when the sensor is not readable"),
+        initialCheckedState = NativeSettings::isOverlayDDRTemperatureEnabled,
+        onCheckedChanged = NativeSettings::setOverlayDDRTemperatureEnabled,
     )
     Toggle(
         label = tr("Debug"),

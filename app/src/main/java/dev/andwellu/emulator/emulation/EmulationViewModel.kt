@@ -24,6 +24,7 @@ import dev.andwellu.emulator.nativeinterface.NativeEmulation
 import dev.andwellu.emulator.nativeinterface.NativeEmulation.PrepareTitleResult
 import dev.andwellu.emulator.nativeinterface.NativeException
 import dev.andwellu.emulator.nativeinterface.NativeInput
+import dev.andwellu.emulator.nativeinterface.NativeSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -41,6 +42,7 @@ data class SideMenuState(
     val isTVReplacedWithPad: Boolean = false,
     val isPadVisible: Boolean = true,
     val isInputOverlayVisible: Boolean = false,
+    val isPerformanceOverlayVisible: Boolean = true,
 )
 
 class ConditionFlags(
@@ -105,7 +107,13 @@ class EmulationViewModel(
 
         viewModelScope.launch {
             val settings = dataStore.data.first()
-            _sideMenuState.update { it.copy(isInputOverlayVisible = settings.inputOverlaySettings.isOverlayEnabled) }
+            _sideMenuState.update {
+                it.copy(
+                    isInputOverlayVisible = settings.inputOverlaySettings.isOverlayEnabled,
+                    isPerformanceOverlayVisible = NativeSettings.isOverlayEnabled() &&
+                        NativeSettings.getOverlayPosition() != NativeSettings.OverlayScreenPosition.DISABLED,
+                )
+            }
             _padAppearance.value = settings.emulationSettings.padAppearances[padAppearanceKey]
                 ?: PadAppearance()
         }
@@ -158,6 +166,18 @@ class EmulationViewModel(
 
     fun updateSideMenuState(sideMenuState: SideMenuState) {
         _sideMenuState.value = sideMenuState
+    }
+
+    // In-game toggle for the stats overlay. The renderer reads the config every frame, so the
+    // change applies immediately. Enabling with no configured position picks the top-left corner;
+    // disabling keeps the configured position untouched.
+    fun setPerformanceOverlayEnabled(enabled: Boolean) {
+        if (enabled && NativeSettings.getOverlayPosition() == NativeSettings.OverlayScreenPosition.DISABLED) {
+            NativeSettings.setOverlayPosition(NativeSettings.OverlayScreenPosition.TOP_LEFT)
+        }
+        NativeSettings.setOverlayEnabled(enabled)
+        NativeSettings.saveSettings()
+        _sideMenuState.update { it.copy(isPerformanceOverlayVisible = enabled) }
     }
 
     // OE329: persist the overlay visibility toggle so it survives process restarts

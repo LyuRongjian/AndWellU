@@ -151,6 +151,14 @@ typedef struct
 	// [17]=WyBindFromSnapshot total [18]=retrieveDataInCache [20]=buffer_bindVertexBuffers (OE347)
 	uint64 dcSubStageNs[25]{};
 	uint64 gpuExecuteNsAccum{}; // OE345b: GPU time from timestamp queries (accumulated per stat cycle)
+	// GPU busy approximation for the overlay: the per-cycle snapshot is taken in
+	// LattePerformanceMonitor_frameEnd() right before gpuExecuteNsAccum is reset, so the
+	// render thread can read a complete cycle instead of a half-accumulated or zeroed value.
+	uint64 gpuExecuteNsLastCycle{}; // GPU execution ns of the last completed ~1s cycle
+	uint32 gpuExecuteCycleMs{};     // wall-clock length of that cycle
+	uint32 gpuExecuteSamplesLastCycle{}; // timestamp results actually read in that cycle
+	uint32 gpuExecuteSamples{};         // results accumulated in the running cycle
+	bool gpuTimestampsAvailable{};  // set by the Vulkan renderer when the timestamp pool exists
 	// OE346: command parse + snapshot upload counters (accumulated per stat cycle)
 	uint64 cmdParseNsAccum{};
 	uint32 cmdParseCount{};

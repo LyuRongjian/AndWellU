@@ -476,6 +476,7 @@ struct CemuConfig
 		ScreenPosition position = ScreenPosition::kDisabled;
 		uint32 text_color = 0xFFFFFFFF;
 		sint32 text_scale = 100;
+		bool enabled = true; // master switch (in-game side menu); overlay renders only when enabled and position != kDisabled
 		bool fps = true;
 		bool drawcalls = false;
 		bool cpu_usage = false;
@@ -483,6 +484,12 @@ struct CemuConfig
 		bool ram_usage = false;
 		bool vram_usage = false;
 		bool debug = false;
+		// Android system sensors (sampled at ~1Hz on a background thread, N/A when unreadable)
+		bool cpu_temperature = true;
+		bool gpu_load = true; // GPU busy approximation from Vulkan timestamp queries
+		bool gpu_temperature = true;
+		bool memory_usage = true; // whole-device used memory % + AndWellU RSS
+		bool ddr_temperature = true;
 	} overlay{};
 
 	struct

@@ -1836,6 +1836,7 @@ void VulkanRenderer::CreateCommandBuffers()
 			cemuLog_log(LogType::Force, "Failed to create GPU timestamp query pool (GPU time stats disabled)");
 			m_gpuTsQueryPool = VK_NULL_HANDLE;
 		}
+		performanceMonitor.gpuTimestampsAvailable = m_gpuTsQueryPool != VK_NULL_HANDLE;
 	}
 
 	for (auto& semItr : m_commandBufferSemaphores)
@@ -2306,6 +2307,7 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 					sizeof(ts), ts, sizeof(uint64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] > ts[0])
 				{
 					performanceMonitor.gpuExecuteNsAccum += (ts[1] - ts[0]) * (uint64)(m_gpuTsPeriodNs + 0.5);
+					performanceMonitor.gpuExecuteSamples++;
 				}
 			}
 			ProcessDestructionQueue();

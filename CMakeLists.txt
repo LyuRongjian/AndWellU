@@ -30,6 +30,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(CEMU_NO_DEBUG_ASSERT "Disable CEMU_DEBUG_ASSERT in Debug builds (release-equivalent asserts)" OFF)
 add_compile_definitions($<$<AND:$<CONFIG:Debug>,$<NOT:$<BOOL:${CEMU_NO_DEBUG_ASSERT}>>>:CEMU_DEBUG_ASSERT>) # if build type is debug, set CEMU_DEBUG_ASSERT
 
+option(ANDWELLU_ENABLE_JIT_PROFILE "Enable the JIT diagnostic instrumentation (branch probes in generated code, jit_profile.txt dump thread). Compile-time only; 1 restores the diagnostic build" OFF)
+add_compile_definitions(ANDWELLU_ENABLE_JIT_PROFILE=$<BOOL:${ANDWELLU_ENABLE_JIT_PROFILE}>)
+
 add_definitions(-DEMULATOR_VERSION_MAJOR=${EMULATOR_VERSION_MAJOR})
 add_definitions(-DEMULATOR_VERSION_MINOR=${EMULATOR_VERSION_MINOR})
 add_definitions(-DEMULATOR_VERSION_PATCH=${EMULATOR_VERSION_PATCH})

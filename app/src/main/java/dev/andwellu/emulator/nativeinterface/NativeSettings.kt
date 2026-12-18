@@ -157,6 +157,43 @@ object NativeSettings {
     @JvmStatic
     external fun setOverlayDebugEnabled(value: Boolean)
 
+    /** Master switch for the stats overlay (toggled from the in-game side menu). */
+    @JvmStatic
+    external fun isOverlayEnabled(): Boolean
+
+    @JvmStatic
+    external fun setOverlayEnabled(value: Boolean)
+
+    @JvmStatic
+    external fun isOverlayCPUTemperatureEnabled(): Boolean
+
+    @JvmStatic
+    external fun setOverlayCPUTemperatureEnabled(value: Boolean)
+
+    @JvmStatic
+    external fun isOverlayGPULoadEnabled(): Boolean
+
+    @JvmStatic
+    external fun setOverlayGPULoadEnabled(value: Boolean)
+
+    @JvmStatic
+    external fun isOverlayGPUTemperatureEnabled(): Boolean
+
+    @JvmStatic
+    external fun setOverlayGPUTemperatureEnabled(value: Boolean)
+
+    @JvmStatic
+    external fun isOverlayMemoryUsageEnabled(): Boolean
+
+    @JvmStatic
+    external fun setOverlayMemoryUsageEnabled(value: Boolean)
+
+    @JvmStatic
+    external fun isOverlayDDRTemperatureEnabled(): Boolean
+
+    @JvmStatic
+    external fun setOverlayDDRTemperatureEnabled(value: Boolean)
+
     @JvmStatic
     external fun getNotificationsPosition(): Int
 

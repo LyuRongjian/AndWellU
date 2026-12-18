@@ -947,6 +947,7 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 	{
 		WReg branchDstReg = gpReg<WReg>(imlInstruction->op_macro.paramReg);
 
+#if ANDWELLU_ENABLE_JIT_PROFILE
 		// M0 JIT profile: count + 1/4096 sample (target in branchDstReg; x26 counter, x25 arg, no guest regs touched)
 		ldr(PROF_CNT.WReg, AdrUimm(PPC_REC_INSTANCE_REG, offsetof(PPCRecompilerInstanceData_t, profBranchCount)));
 		add_imm(PROF_CNT.WReg, PROF_CNT.WReg, 1, PROF_ARG.WReg);
@@ -962,6 +963,7 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 			ldr(x30, AdrPostImm(sp, 16));
 			L(profSkip);
 		}
+#endif // ANDWELLU_ENABLE_JIT_PROFILE
 		// OE349j: guard against branch to invalid guest code address (below 0x02000000 user code
 		// base, e.g. null/truncated function pointer). Emulate a null-call: r3=0 and continue at
 		// the guest return address passed in param2 (instruction after the bcctr). Conditional
@@ -1049,6 +1051,7 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 		str(TEMP_GPR1.WReg, AdrUimm(HCPU_REG, offsetof(PPCInterpreter_t, spr.LR)));
 
 		uint32 newIP = imlInstruction->op_macro.param2;
+#if ANDWELLU_ENABLE_JIT_PROFILE
 		// M0 JIT profile: count + 1/4096 sample (fixed target; x26 counter, x25 arg, no guest regs touched)
 		ldr(PROF_CNT.WReg, AdrUimm(PPC_REC_INSTANCE_REG, offsetof(PPCRecompilerInstanceData_t, profBranchCount)));
 		add_imm(PROF_CNT.WReg, PROF_CNT.WReg, 1, PROF_ARG.WReg);
@@ -1064,6 +1067,7 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 			ldr(x30, AdrPostImm(sp, 16));
 			L(profSkip);
 		}
+#endif // ANDWELLU_ENABLE_JIT_PROFILE
 		uint64 lookupOffset = (uint64)offsetof(PPCRecompilerInstanceData_t, ppcRecompilerDirectJumpTable) + (uint64)newIP * 2ULL;
 		// OE349n: reserve the target's 4MB jump-table block at generation time. Real RPL module
 		// code (MH3G mh3g_cafe.rpl) may live outside every PPCRecompiler_allocateRange window;
@@ -1079,6 +1083,7 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 	else if (imlInstruction->operation == IMLOperation::MACRO_B_FAR)
 	{
 		uint32 newIP = imlInstruction->op_macro.param2;
+#if ANDWELLU_ENABLE_JIT_PROFILE
 		// M0 JIT profile: count + 1/4096 sample (fixed target; x26 counter, x25 arg, no guest regs touched)
 		ldr(PROF_CNT.WReg, AdrUimm(PPC_REC_INSTANCE_REG, offsetof(PPCRecompilerInstanceData_t, profBranchCount)));
 		add_imm(PROF_CNT.WReg, PROF_CNT.WReg, 1, PROF_ARG.WReg);
@@ -1094,6 +1099,7 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 			ldr(x30, AdrPostImm(sp, 16));
 			L(profSkip);
 		}
+#endif // ANDWELLU_ENABLE_JIT_PROFILE
 		uint64 lookupOffset = (uint64)offsetof(PPCRecompilerInstanceData_t, ppcRecompilerDirectJumpTable) + (uint64)newIP * 2ULL;
 		// OE349n: reserve the target's 4MB jump-table block at generation time (idempotent).
 		if (newIP < PPC_REC_CODE_AREA_END)

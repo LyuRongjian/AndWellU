@@ -161,6 +161,12 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 		overlay.ram_usage = overlay_node.get("RAMUsage", false);
 		overlay.vram_usage = overlay_node.get("VRAMUsage", false);
 		overlay.debug = overlay_node.get("Debug", false);
+		overlay.enabled = overlay_node.get("Enabled", true);
+		overlay.cpu_temperature = overlay_node.get("CPUTemperature", true);
+		overlay.gpu_load = overlay_node.get("GPULoad", true);
+		overlay.gpu_temperature = overlay_node.get("GPUTemperature", true);
+		overlay.memory_usage = overlay_node.get("MemoryUsage", true);
+		overlay.ddr_temperature = overlay_node.get("DDRTemperature", true);
 
 		notification.controller_profiles = overlay_node.get("ControllerProfiles", true);
 		notification.controller_battery = overlay_node.get("ControllerBattery", true);
@@ -176,6 +182,12 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 		overlay.cpu_usage = graphic.get("OverlayCPUUsage", false);
 		overlay.cpu_per_core_usage = graphic.get("OverlayCPUPerCoreUsage", false);
 		overlay.ram_usage = graphic.get("OverlayRAMUsage", false);
+		overlay.enabled = graphic.get("OverlayEnabled", true);
+		overlay.cpu_temperature = graphic.get("OverlayCPUTemperature", true);
+		overlay.gpu_load = graphic.get("OverlayGPULoad", true);
+		overlay.gpu_temperature = graphic.get("OverlayGPUTemperature", true);
+		overlay.memory_usage = graphic.get("OverlayMemoryUsage", true);
+		overlay.ddr_temperature = graphic.get("OverlayDDRTemperature", true);
 
 		notification.controller_profiles = graphic.get("OverlayControllerProfiles", true);
 		notification.controller_battery = graphic.get("OverlayControllerBattery", true);
@@ -395,6 +407,12 @@ XMLConfigParser CemuConfig::Save(XMLConfigParser& parser)
 	overlay_node.set("RAMUsage", overlay.ram_usage);
 	overlay_node.set("VRAMUsage", overlay.vram_usage);
 	overlay_node.set("Debug", overlay.debug);
+	overlay_node.set("Enabled", overlay.enabled);
+	overlay_node.set("CPUTemperature", overlay.cpu_temperature);
+	overlay_node.set("GPULoad", overlay.gpu_load);
+	overlay_node.set("GPUTemperature", overlay.gpu_temperature);
+	overlay_node.set("MemoryUsage", overlay.memory_usage);
+	overlay_node.set("DDRTemperature", overlay.ddr_temperature);
 
 	auto notification_node = graphic.set("Notification");
 	notification_node.set("Position", notification.position);

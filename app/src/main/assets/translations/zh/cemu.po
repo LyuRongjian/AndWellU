@@ -965,6 +965,39 @@ msgstr "显示模拟 USB 设备对话框"
 msgid "Show input overlay"
 msgstr "显示虚拟按键"
 
+msgid "Performance overlay"
+msgstr "性能监控 Overlay"
+
+msgid "CPU temperature"
+msgstr "CPU 温度"
+
+msgid "Temperature of the hottest CPU thermal zone. Shows N/A when the sensor is not readable"
+msgstr "最热的 CPU 热区温度，传感器不可读时显示 N/A"
+
+msgid "GPU load"
+msgstr "GPU 负载"
+
+msgid "Approximate GPU busy time of AndWellU's Vulkan command submissions, measured with timestamp queries. Shows N/A when unsupported"
+msgstr "通过时间戳查询估算的 AndWellU Vulkan 命令 GPU 繁忙时间，不支持时显示 N/A"
+
+msgid "GPU temperature"
+msgstr "GPU 温度"
+
+msgid "Temperature of the GPU thermal zone. Shows N/A when the sensor is not readable"
+msgstr "GPU 热区温度，传感器不可读时显示 N/A"
+
+msgid "Memory usage"
+msgstr "内存负载"
+
+msgid "Used memory of the whole device in percent, plus AndWellU's resident memory in MB"
+msgstr "整机已用内存百分比，并附 AndWellU 常驻内存（MB）"
+
+msgid "DDR temperature"
+msgstr "DDR 温度"
+
+msgid "Temperature of the DDR memory thermal zone. Shows N/A when the sensor is not readable"
+msgstr "DDR 内存热区温度，传感器不可读时显示 N/A"
+
 msgid "Show online status"
 msgstr "显示在线状态"
 
