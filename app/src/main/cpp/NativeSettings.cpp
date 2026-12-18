@@ -1,5 +1,6 @@
 #include "JNIUtils.h"
 #include "audio/IAudioAPI.h"
+#include "Cafe/HW/Latte/Core/LatteOverlay.h"
 #include "config/CemuConfig.h"
 #include "config/NetworkSettings.h"
 
@@ -121,6 +122,13 @@ extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
 Java_dev_andwellu_emulator_nativeinterface_NativeSettings_setOverlayEnabled([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz, jboolean enabled)
 {
 	GetConfig().overlay.enabled = enabled;
+}
+
+extern "C" [[maybe_unused]] JNIEXPORT jstring JNICALL
+Java_dev_andwellu_emulator_nativeinterface_NativeSettings_getPerformanceOverlayText(JNIEnv* env, [[maybe_unused]] jclass clazz)
+{
+	const std::string text = LatteOverlay_getStatsText();
+	return env->NewStringUTF(text.c_str());
 }
 
 extern "C" [[maybe_unused]] JNIEXPORT jboolean JNICALL

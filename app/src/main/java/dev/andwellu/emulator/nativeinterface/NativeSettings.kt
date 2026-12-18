@@ -164,6 +164,10 @@ object NativeSettings {
     @JvmStatic
     external fun setOverlayEnabled(value: Boolean)
 
+    /** Formatted performance stats panel text, rendered by the Compose screen-level overlay. */
+    @JvmStatic
+    external fun getPerformanceOverlayText(): String
+
     @JvmStatic
     external fun isOverlayCPUTemperatureEnabled(): Boolean
 

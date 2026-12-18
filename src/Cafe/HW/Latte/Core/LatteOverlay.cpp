@@ -14,7 +14,11 @@
 #include "input/InputManager.h"
 #include "util/SystemInfo/SystemInfo.h"
 
+#include <algorithm>
 #include <cinttypes>
+#include <cstdarg>
+#include <mutex>
+#include <string>
 
 struct OverlayStats
 {
@@ -33,6 +37,8 @@ struct OverlayStats
 
 	int vramUsage{}, vramTotal{}; // vram usage in mb
 } g_state{};
+
+static std::mutex g_overlayStatsMutex;
 
 extern std::atomic_int g_compiled_shaders_total;
 extern std::atomic_int g_compiled_shaders_async;
@@ -627,7 +633,12 @@ void LatteOverlay_render(bool pad_view)
 	if (overlayVisible)
 	{
 		LatteOverlay_translateScreenPosition(config.overlay.position, window_size, position, pivot, direction);
+#ifndef __ANDROID__
+		// On Android the stats panel is rendered by the Compose screen-level overlay instead,
+		// so it stays at the physical screen's top-left corner and never gets baked into the
+		// TV surface (where the blurred backdrop's PixelCopy would capture it).
 		LatteOverlay_renderOverlay(position, pivot, direction, overlayFontSize, pad_view);
+#endif
 	}
 	
 
@@ -642,10 +653,11 @@ void LatteOverlay_render(bool pad_view)
 
 void LatteOverlay_init()
 {
+	std::lock_guard<std::mutex> lock(g_overlayStatsMutex);
 	g_state.processor_count = GetProcessorCount();
 
 	g_state.processor_times.resize(g_state.processor_count);
-	g_state.cpu_per_core.resize(g_state.processor_count);
+	g_state.cpu_per_core.assign(g_state.processor_count, 0.0f);
 }
 
 void LatteOverlay_shutdown()
@@ -670,7 +682,8 @@ static void UpdateStats_CpuPerCore()
 	std::vector<ProcessorTime> now(g_state.processor_count);
 	QueryCoreTimes(g_state.processor_count, now);
 
-	for (int32_t i = 0; i < g_state.processor_count; ++i)
+	const int32_t coreCount = std::min<int32_t>(g_state.processor_count, (int32_t)g_state.processor_times.size());
+	for (int32_t i = 0; i < coreCount; ++i)
 	{
 		double cpu = ProcessorTime::Compare(g_state.processor_times[i], now[i]);
 
@@ -684,15 +697,149 @@ void LatteOverlay_updateStats(double fps, sint32 drawcalls, sint32 fastDrawcalls
 	if (!GetConfig().overlay.enabled || GetConfig().overlay.position == ScreenPosition::kDisabled)
 		return;
 
+	int vramUsage = -1, vramTotal = -1;
+	g_renderer->GetVRAMInfo(vramUsage, vramTotal);
+	const uint32 ramUsage = (QueryRamUsage() / 1000) / 1000;
+
+	std::lock_guard<std::mutex> lock(g_overlayStatsMutex);
+	UpdateStats_CemuCpu();
+	UpdateStats_CpuPerCore();
 	g_state.fps = fps;
 	g_state.draw_calls_per_frame = drawcalls;
 	g_state.fast_draw_calls_per_frame = fastDrawcalls;
-	UpdateStats_CemuCpu();
-	UpdateStats_CpuPerCore();
-
 	// update ram
-	g_state.ram_usage = (QueryRamUsage() / 1000) / 1000;
-
+	g_state.ram_usage = ramUsage;
 	// update vram
-	g_renderer->GetVRAMInfo(g_state.vramUsage, g_state.vramTotal);
+	g_state.vramUsage = vramUsage;
+	g_state.vramTotal = vramTotal;
+}
+
+static void appendStatsLine(std::string& out, const char* fmt, ...)
+{
+	char buffer[256];
+	va_list args;
+	va_start(args, fmt);
+	vsnprintf(buffer, sizeof(buffer), fmt, args);
+	va_end(args);
+	if (!out.empty())
+		out += '\n';
+	out += buffer;
+}
+
+std::string LatteOverlay_getStatsText()
+{
+	const auto& config = GetConfig();
+	if (!config.overlay.enabled || config.overlay.position == ScreenPosition::kDisabled)
+		return {};
+
+	const bool anySensorStat = config.overlay.cpu_temperature || config.overlay.gpu_temperature ||
+		config.overlay.memory_usage || config.overlay.ddr_temperature;
+	if (anySensorStat)
+		LatteOverlaySensors_start(); // idempotent; sampling runs on its own thread
+
+	std::string text;
+	if (config.overlay.fps || config.overlay.drawcalls || config.overlay.cpu_usage ||
+		config.overlay.cpu_per_core_usage || config.overlay.ram_usage || anySensorStat ||
+		config.overlay.gpu_load || config.overlay.vram_usage || config.overlay.debug)
+	{
+		double fps;
+		uint32 drawcalls, fastDrawcalls, ramUsage;
+		float cpuUsage;
+		int processorCount;
+		std::vector<float> cpuPerCore;
+		int vramUsage, vramTotal;
+		{
+			std::lock_guard<std::mutex> lock(g_overlayStatsMutex);
+			fps = g_state.fps;
+			drawcalls = g_state.draw_calls_per_frame;
+			fastDrawcalls = g_state.fast_draw_calls_per_frame;
+			ramUsage = g_state.ram_usage;
+			cpuUsage = g_state.cpu_usage;
+			processorCount = g_state.processor_count;
+			cpuPerCore = g_state.cpu_per_core;
+			vramUsage = g_state.vramUsage;
+			vramTotal = g_state.vramTotal;
+		}
+
+		if (config.overlay.fps)
+			appendStatsLine(text, "FPS: %.2f", fps);
+		if (config.overlay.drawcalls)
+			appendStatsLine(text, "Draws/f: %d (fast: %d)", drawcalls, fastDrawcalls);
+		if (config.overlay.cpu_usage)
+			appendStatsLine(text, "CPU: %.2f%% (AndWellU)", cpuUsage);
+		if (config.overlay.cpu_per_core_usage)
+		{
+			const int cores = std::min<int>(processorCount, (int)cpuPerCore.size());
+			for (int i = 0; i < cores; ++i)
+				appendStatsLine(text, "CPU #%d: %.2f%%", i + 1, cpuPerCore[i]);
+		}
+
+		LatteOverlaySensorSnapshot sensors{};
+		if (anySensorStat)
+			sensors = LatteOverlaySensors_get();
+		if (config.overlay.cpu_temperature)
+		{
+			if (sensors.cpuTemperatureValid)
+				appendStatsLine(text, "CPU: %.1f C", sensors.cpuTemperatureC);
+			else
+				appendStatsLine(text, "CPU: N/A");
+		}
+
+		if (config.overlay.gpu_load)
+		{
+			if (performanceMonitor.gpuTimestampsAvailable && performanceMonitor.gpuExecuteSamplesLastCycle > 0 && performanceMonitor.gpuExecuteCycleMs > 0)
+			{
+				const double gpuMs = (double)performanceMonitor.gpuExecuteNsLastCycle / 1e6;
+				const double cycleMs = (double)performanceMonitor.gpuExecuteCycleMs;
+				double busyPercent = 100.0 * gpuMs / cycleMs;
+				if (busyPercent > 100.0)
+					busyPercent = 100.0;
+				const double framesInCycle = fps * cycleMs / 1000.0;
+				if (framesInCycle > 0.5)
+					appendStatsLine(text, "GPU: %.1f%% (%.2f ms/f)", busyPercent, gpuMs / framesInCycle);
+				else
+					appendStatsLine(text, "GPU: %.1f%%", busyPercent);
+			}
+			else
+				appendStatsLine(text, "GPU: N/A");
+		}
+
+		if (config.overlay.gpu_temperature)
+		{
+			if (sensors.gpuTemperatureValid)
+				appendStatsLine(text, "GPU: %.1f C", sensors.gpuTemperatureC);
+			else
+				appendStatsLine(text, "GPU: N/A");
+		}
+		if (config.overlay.ram_usage)
+			appendStatsLine(text, "RAM: %uMB", (unsigned)ramUsage);
+		if (config.overlay.memory_usage)
+		{
+			if (sensors.memoryValid)
+			{
+				if (sensors.processRssMB > 0)
+					appendStatsLine(text, "Mem: %.1f%% (AndWellU %uMB)", sensors.memoryUsedPercent, (unsigned)sensors.processRssMB);
+				else
+					appendStatsLine(text, "Mem: %.1f%%", sensors.memoryUsedPercent);
+			}
+			else
+				appendStatsLine(text, "Mem: N/A");
+		}
+		if (config.overlay.ddr_temperature)
+		{
+			if (sensors.ddrTemperatureValid)
+				appendStatsLine(text, "DDR: %.1f C", sensors.ddrTemperatureC);
+			else
+				appendStatsLine(text, "DDR: N/A");
+		}
+		if (config.overlay.vram_usage && vramUsage != -1 && vramTotal != -1)
+			appendStatsLine(text, "VRAM: %dMB / %dMB", vramUsage, vramTotal);
+		if (config.overlay.debug)
+		{
+			appendStatsLine(text, "--- Debug info ---");
+			appendStatsLine(text, "IndexUploadPerFrame: %dKB", (int)((performanceMonitor.stats.indexDataUploadPerFrame + 1023) / 1024));
+			appendStatsLine(text, "SHCSets: %d / %d", g_shaderStateCacheSetCount.load(), g_shaderStateCacheSetAuxCount.load());
+		}
+	}
+	return text;
 }

@@ -1,6 +1,10 @@
 package dev.andwellu.emulator.emulation
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.graphics.Paint
+import android.graphics.RadialGradient
+import android.graphics.Shader
 import android.graphics.SurfaceTexture
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -8,7 +12,6 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -31,8 +34,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.wrapContentSize
@@ -67,6 +70,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -77,7 +81,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -96,6 +99,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.viewmodel.MutableCreationExtras
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -115,6 +119,7 @@ import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurfaceView.Inpu
 import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurfaceView.InputMode.EDIT_POSITION
 import dev.andwellu.emulator.emulation.inputoverlay.InputOverlaySurfaceView.InputMode.EDIT_SIZE
 import dev.andwellu.emulator.nativeinterface.NativeEmulation
+import dev.andwellu.emulator.nativeinterface.NativeSettings
 import dev.andwellu.emulator.settings.input.controller.ControllerSettingsOverlay
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -281,6 +286,13 @@ fun EmulationScreen(
                 widthFraction = drawerWidthFraction ?: GAMEPAD_DRAWER_DEFAULT_FRACTION,
                 padHolderCallback = viewModel.padHolderCallback,
             )
+        }
+
+        // Screen-level performance panel: stays pinned to the physical screen's top-left corner
+        // (not the TV window's) and is drawn in the Compose layer, so the blurred backdrop's
+        // TV-surface PixelCopy only sees the game picture and never bakes the panel into the blur.
+        if (sideMenuState.isSettingsLoaded && isEmulationInitialized && sideMenuState.isPerformanceOverlayVisible) {
+            PerformanceOverlay()
         }
 
         if (inputOverlayInputMode != DEFAULT) {
@@ -587,58 +599,125 @@ private fun gamePadCornerToString(corner: GamePadCorner) = when (corner) {
 /**
  * Soft drop shadow around a picture window (TV / GamePad) floating on the backdrop.
  *
- * Drawn as gradients strictly outside the window rectangle: no opaque fill and no hard
- * outline behind the SurfaceView, so the window edge blends into the backdrop instead of
- * showing a black border.
+ * The shadow is rasterized once into a small ARGB bitmap (Android Canvas gradients) and drawn
+ * as an Image. Material/Compose gradient brushes + a graphicsLayer alpha on this Android 10
+ * PowerVR device rendered as a transparent rectangle that cut a bright hole through the side
+ * menu scrim (looked like a second small screen behind the pad), so the shadow no longer uses
+ * Compose brushes or a layer: the Image alpha comes from the draw paint instead.
  */
 @Composable
-private fun WindowShadow(left: Dp, top: Dp, width: Dp, height: Dp, radius: Dp = 20.dp) {
-    Canvas(
+private fun WindowShadow(
+    left: Dp,
+    top: Dp,
+    width: Dp,
+    height: Dp,
+    radius: Dp = 20.dp,
+    alpha: Float = 1f,
+) {
+    val density = LocalDensity.current
+    val fullW = with(density) { (width + radius * 2).toPx() }.roundToInt().coerceAtLeast(2)
+    val fullH = with(density) { (height + radius * 2).toPx() }.roundToInt().coerceAtLeast(2)
+    val rPx = with(density) { radius.toPx() }
+    val shadowBitmap = remember(fullW, fullH, rPx) {
+        val scale = (512f / maxOf(fullW, fullH)).coerceAtMost(1f)
+        val bw = (fullW * scale).roundToInt().coerceAtLeast(2)
+        val bh = (fullH * scale).roundToInt().coerceAtLeast(2)
+        createWindowShadowBitmap(bw, bh, rPx * scale)
+    }
+    // An ImageView (not a Compose Image/graphicsLayer) so the shadow goes through the normal
+    // View canvas: the hardware driver ignores the translucent black inside Compose-drawn
+    // bitmaps/layers here and the rectangle only showed up as a patch cut out of the scrim.
+    AndroidView(
         modifier = Modifier
             .offset(x = left - radius, y = top - radius)
-            .requiredSize(width + radius * 2, height + radius * 2),
-    ) {
-        val r = radius.toPx()
-        val bodyW = width.toPx()
-        val bodyH = height.toPx()
-        val shadow = Color.Black
-        val edge = shadow.copy(alpha = 0.62f)
-        val clear = shadow.copy(alpha = 0f)
+            // wrapContentSize(unbounded) keeps the oversized shadow anchored to the window's
+            // top-left instead of being centered into the parent by requiredSize: the centered
+            // placement plus offset shifted the whole shadow up-left by one radius and made a
+            // faint rectangle peek out around the drawer pad.
+            .wrapContentSize(Alignment.TopStart, unbounded = true)
+            .size(width + radius * 2, height + radius * 2),
+        factory = { context ->
+            android.widget.ImageView(context).apply {
+                scaleType = android.widget.ImageView.ScaleType.FIT_XY
+                setImageBitmap(shadowBitmap)
+                this.alpha = alpha.coerceIn(0f, 1f)
+            }
+        },
+        update = { view ->
+            val current = (view.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
+            if (current !== shadowBitmap) view.setImageBitmap(shadowBitmap)
+            view.alpha = alpha.coerceIn(0f, 1f)
+        },
+    )
+}
 
-        // top / bottom / left / right: fade from the window edge outwards
-        drawRect(
-            brush = Brush.verticalGradient(listOf(clear, edge), startY = 0f, endY = r),
-            topLeft = Offset(r, 0f),
-            size = Size(bodyW, r),
-        )
-        drawRect(
-            brush = Brush.verticalGradient(listOf(edge, clear), startY = r + bodyH, endY = 2f * r + bodyH),
-            topLeft = Offset(r, r + bodyH),
-            size = Size(bodyW, r),
-        )
-        drawRect(
-            brush = Brush.horizontalGradient(listOf(clear, edge), startX = 0f, endX = r),
-            topLeft = Offset(0f, r),
-            size = Size(r, bodyH),
-        )
-        drawRect(
-            brush = Brush.horizontalGradient(listOf(edge, clear), startX = r + bodyW, endX = 2f * r + bodyW),
-            topLeft = Offset(r + bodyW, r),
-            size = Size(r, bodyH),
-        )
+/** Rasterizes the window shadow: transparent in the window body, soft black falloff outside. */
+private fun createWindowShadowBitmap(widthPx: Int, heightPx: Int, radiusPx: Float): Bitmap {
+    val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bitmap)
+    val w = widthPx.toFloat()
+    val h = heightPx.toFloat()
+    val r = radiusPx.coerceIn(0f, minOf(w, h) / 2f)
+    if (r <= 0f) return bitmap
+    val edge = android.graphics.Color.argb(158, 0, 0, 0) // 62% black at the window edge
+    val clear = android.graphics.Color.argb(0, 0, 0, 0)
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-        // corners: radial falloff from the window corner
-        fun corner(px: Float, py: Float, right: Boolean, bottom: Boolean) {
-            drawRect(
-                brush = Brush.radialGradient(listOf(edge, clear), center = Offset(px, py), radius = r),
-                topLeft = Offset(if (right) px else px - r, if (bottom) py else py - r),
-                size = Size(r, r),
+    // top / bottom / left / right bands: fade from the window edge outwards
+    paint.shader = android.graphics.LinearGradient(0f, 0f, 0f, r, clear, edge, Shader.TileMode.CLAMP)
+    canvas.drawRect(r, 0f, w - r, r, paint)
+    paint.shader = android.graphics.LinearGradient(0f, h - r, 0f, h, edge, clear, Shader.TileMode.CLAMP)
+    canvas.drawRect(r, h - r, w - r, h, paint)
+    paint.shader = android.graphics.LinearGradient(0f, 0f, r, 0f, clear, edge, Shader.TileMode.CLAMP)
+    canvas.drawRect(0f, r, r, h - r, paint)
+    paint.shader = android.graphics.LinearGradient(w - r, 0f, w, 0f, edge, clear, Shader.TileMode.CLAMP)
+    canvas.drawRect(w - r, r, w, h - r, paint)
+
+    // corners: radial falloff from the window corner
+    fun corner(cx: Float, cy: Float, l: Float, t: Float, rt: Float, b: Float) {
+        paint.shader = RadialGradient(cx, cy, r, edge, clear, Shader.TileMode.CLAMP)
+        canvas.drawRect(l, t, rt, b, paint)
+    }
+    corner(r, r, 0f, 0f, r, r)
+    corner(w - r, r, w - r, 0f, w, r)
+    corner(r, h - r, 0f, h - r, r, h)
+    corner(w - r, h - r, w - r, h - r, w, h)
+    return bitmap
+}
+
+/**
+ * Screen-level performance panel. Reads the formatted stats from native (same values and
+ * visibility toggles as the ImGui panel) and draws it in the Compose window layer at the
+ * physical screen's top-left corner. It never moves with the TV window and is not part of
+ * the TV surface, so PixelCopy used by [BlurredBackdrop] cannot capture or blur it.
+ */
+@Composable
+private fun PerformanceOverlay() {
+    var statsText by remember { mutableStateOf("") }
+    var textScalePercent by remember { mutableIntStateOf(100) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            statsText = runCatching { NativeSettings.getPerformanceOverlayText() }.getOrDefault("")
+            textScalePercent = runCatching { NativeSettings.getOverlayTextScalePercentage() }.getOrDefault(100)
+            delay(200)
+        }
+    }
+    if (statsText.isNotEmpty()) {
+        val fontSize = 14f * textScalePercent / 100f
+        Box(modifier = Modifier.fillMaxSize()) {
+            Text(
+                text = statsText,
+                color = Color.White,
+                fontFamily = FontFamily.Default,
+                fontSize = fontSize.sp,
+                lineHeight = (fontSize * 1.2f).sp,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 8.dp, top = 8.dp)
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }
-        corner(r, r, right = false, bottom = false)
-        corner(r + bodyW, r, right = true, bottom = false)
-        corner(r, r + bodyH, right = false, bottom = true)
-        corner(r + bodyW, r + bodyH, right = true, bottom = true)
     }
 }
 
@@ -730,23 +809,13 @@ private fun EmulationSurfaces(
         return
     }
 
-    var padHasContent by remember { mutableStateOf(false) }
-    LaunchedEffect(sideMenuState.isPadVisible) {
-        var probeTick = 0
-        while (true) {
-            // The native side samples the real DRC surface on the render thread.
-            // Requesting at 1 Hz is enough to hide/show the floating Pad without
-            // paying a full-surface readback every frame.
-            if (sideMenuState.isPadVisible && probeTick % 2 == 0) {
-                NativeEmulation.requestPadContentProbe()
-            }
-            padHasContent = NativeEmulation.isPadContentActive()
-            probeTick++
-            delay(500)
-        }
-    }
     val layoutMode = sideMenuState.gamePadLayoutMode
-    val showPad = sideMenuState.isPadVisible && padHasContent
+    // OE359: do not gate the pad window on the native DRC pixel probe here. That probe only
+    // validates while the pad has a real swapchain; on devices that render the GamePad into a
+    // TextureView (API <= 30, e.g. Odin) it never validates, so the diagonal split silently
+    // degraded to "TV only, no GamePad". The edge drawer already shows the pad whenever it is
+    // enabled, and this keeps the two layouts consistent.
+    val showPad = sideMenuState.isPadVisible
     // While the side menu is open the diagonal layout previews the pad at the bottom-right,
     // whatever corner the user picked, so the size slider can be seen next to it.
     val corner = if (menuOpen) GamePadCorner.BOTTOM_RIGHT else sideMenuState.gamePadCorner
@@ -977,21 +1046,35 @@ private fun BlurredBackdrop(enabled: Boolean, sourceProvider: () -> View?, modif
         var copyInProgress = false
         while (true) {
             val view = sourceProvider()
-            if (view is SurfaceView && !copyInProgress && view.holder?.surface?.isValid == true) {
-                copyInProgress = true
+            if (view is SurfaceView) {
+                if (!copyInProgress && view.holder?.surface?.isValid == true) {
+                    copyInProgress = true
+                    try {
+                        android.view.PixelCopy.request(
+                            view, bitmap,
+                            { result ->
+                                copyInProgress = false
+                                if (result == android.view.PixelCopy.SUCCESS) {
+                                    imageViewState.value?.setImageBitmap(bitmap)
+                                }
+                            },
+                            mainHandler,
+                        )
+                    } catch (_: Exception) {
+                        copyInProgress = false
+                    }
+                }
+            } else if (view is TextureView && view.isAvailable) {
+                // Odin (API 29) renders the TV into a TextureView; copy its current frame at
+                // the tiny backdrop resolution. The 96x54 bitmap upscaled to full screen is
+                // the blur on API < 31, and it only contains the TV picture (never Compose
+                // overlays such as the performance panel).
                 try {
-                    android.view.PixelCopy.request(
-                        view, bitmap,
-                        { result ->
-                            copyInProgress = false
-                            if (result == android.view.PixelCopy.SUCCESS) {
-                                imageViewState.value?.setImageBitmap(bitmap)
-                            }
-                        },
-                        mainHandler,
-                    )
+                    val copied = view.getBitmap(bitmap)
+                    if (copied != null) {
+                        imageViewState.value?.setImageBitmap(copied)
+                    }
                 } catch (_: Exception) {
-                    copyInProgress = false
                 }
             }
             delay(70)
@@ -1145,38 +1228,78 @@ private fun EdgeDrawerOverlay(
                     }
                 },
         ) {
-            WindowShadow(left = 0.dp, top = 0.dp, width = padWidthUsed, height = padHeight)
+            // Fade the shadow out as the pad parks off-screen; otherwise the 20dp halo that
+            // extends past the closed pad would still peek in at the screen edge.
+            WindowShadow(
+                left = 0.dp,
+                top = 0.dp,
+                width = padWidthUsed,
+                height = padHeight,
+                alpha = (1f - slide).coerceIn(0f, 1f),
+            )
+            // TextureView instead of SurfaceView: the pad slides over the TV every animation
+            // frame, and a subcomposited SurfaceView can leave a stale surface layer behind the
+            // moving window (looks like a second small screen underneath). TextureView moves
+            // atomically with the Compose window; the pad is small so the composition cost is
+            // negligible.
             EmulationSurface(
                 modifier = Modifier.fillMaxSize(),
                 isTV = false,
                 holderCallback = padHolderCallback,
+                forceTextureView = true,
             )
         }
 
         // arrow tab: outside the pad, on the screen edge when closed and on the pad's TV-facing
         // side when open. The arrow points where the pad moves on tap.
+        //
+        // The hit area is deliberately wider than the visible pill and reaches ~20dp into the
+        // screen. On Odin the system's own overlay panel (performance/settings swipe-in) owns
+        // the outermost strip of the right edge, so a pill-only click target there never gets
+        // the touch even though the tab is fully visible; extending the target inwards keeps
+        // the right drawer usable without moving the pill off the edge.
+        val tabHitExtra = 20.dp
+        val tabHitExtraPx = with(density) { tabHitExtra.toPx() }
         Box(
             modifier = Modifier
-                .offset { IntOffset(tabLeftPx.roundToInt(), tabTopPx.roundToInt()) }
-                .size(tabWidth, tabHeight)
-                .background(
-                    Color.White.copy(alpha = 0.55f),
-                    if (onRight) RoundedCornerShape(topStart = 10.dp, bottomStart = 10.dp)
-                    else RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp),
-                )
-                .clickable(enabled = !menuOpen) { userExpanded = !userExpanded },
-            contentAlignment = Alignment.Center,
+                .offset {
+                    IntOffset(
+                        (tabLeftPx - if (onRight) tabHitExtraPx else 0f).roundToInt(),
+                        tabTopPx.roundToInt(),
+                    )
+                }
+                .size(tabWidth + tabHitExtra, tabHeight),
         ) {
-            // closed -> towards the centre, open -> towards the edge
-            val pointsLeft = if (onRight) !expanded else expanded
-            Icon(
-                painter = painterResource(R.drawable.ic_chevron_right),
-                contentDescription = if (expanded) tr("Collapse GamePad") else tr("Expand GamePad"),
-                tint = Color.White,
+            // invisible, wider tap target below the pill (a non-interactive sibling does not
+            // consume the touch, so it reaches this clickable)
+            Box(
                 modifier = Modifier
-                    .size(16.dp)
-                    .rotate(if (pointsLeft) 180f else 0f),
+                    .matchParentSize()
+                    .systemGestureExclusion()
+                    .clickable(enabled = !menuOpen) { userExpanded = !userExpanded },
             )
+            Box(
+                modifier = Modifier
+                    .align(if (onRight) Alignment.CenterEnd else Alignment.CenterStart)
+                    .size(tabWidth, tabHeight)
+                    .background(
+                        Color.White.copy(alpha = 0.55f),
+                        if (onRight) RoundedCornerShape(topStart = 10.dp, bottomStart = 10.dp)
+                        else RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp),
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                // closed -> towards the centre, open -> towards the edge
+                val pointsLeft = if (onRight) !expanded else expanded
+                Icon(
+                    painter = painterResource(R.drawable.ic_chevron_right),
+                    contentDescription = if (expanded) tr("Collapse GamePad") else tr("Expand GamePad"),
+                    tint = Color.White,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .rotate(if (pointsLeft) 180f else 0f),
+                )
+            }
         }
     }
 }
@@ -1189,8 +1312,9 @@ private fun EmulationSurface(
     holderCallback: SurfaceHolder.Callback,
     afterInit: () -> Unit = {},
     onViewCreated: (View) -> Unit = {},
+    forceTextureView: Boolean = false,
 ) {
-    if (android.os.Build.VERSION.SDK_INT <= 30) {
+    if (forceTextureView || android.os.Build.VERSION.SDK_INT <= 30) {
         // OE349odin2f: on AYN Odin (Android 10) no SurfaceView path creates the
         // surface (punch-out / on-top / legacy insets all fail). TextureView
         // avoids punch-out entirely and Surface(SurfaceTexture) is a valid
@@ -1201,6 +1325,9 @@ private fun EmulationSurface(
                 TextureView(context).apply {
                     var firstChange = true
                     var curHolder: TextureSurfaceHolder? = null
+
+                    // Let BlurredBackdrop read this texture (getBitmap) on API <= 30 too.
+                    onViewCreated(this)
 
                     setOnTouchListener(CanvasOnTouchListener(isTV))
 
