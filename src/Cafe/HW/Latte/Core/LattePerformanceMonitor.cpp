@@ -7,8 +7,50 @@
 #include <cstdio>
 #include <chrono>
 #include <ctime>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <time.h>
+#endif
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 performanceMonitor_t performanceMonitor{};
+
+uint64 WyPerf_GetThreadCpuNs()
+{
+#if defined(__linux__) || defined(__ANDROID__)
+	struct timespec ts{};
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+		return (uint64)ts.tv_sec * 1000000000ULL + (uint64)ts.tv_nsec;
+#endif
+	return kWyCpuNsInvalid;
+}
+
+bool WyPerf_WallProfEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.wallprof", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+bool WyPerf_DrawProfEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.drawprof", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
 
 // OE344: per-frame FPS trace - persist per-frame timing breakdown to
 // fps_trace.txt (same dir as log.txt) to diagnose startup stutter.
@@ -118,6 +160,21 @@ static void FPSTrace_RecordFrame()
 	fprintf(f, "[F] %s frame=%llu ft=%.2f idle=%.2f fence=%.2f shd=%.2f async=%.2f dcCpu=%.2f sk=%u skPipe=%u skRast=%u skNoRT=%u kN=%u kV=%llu k1=%u k2=%u sp5=%u sp8=%u frS=%u frF=%u dc=%u vtx=%llu nF=%u ovf=%u\n",
 		tbuf, (unsigned long long)s_frameId, ftMs, idleMs, fenceMs, shdMs, asyncMs, dcCpuMs, skTot, skPipe, skRast, skNoRT,
 		kN, (unsigned long long)kV, k1, k2, sp5, sp8, frs, frf, pfDc, (unsigned long long)pfVx, pfN, pfO);
+	// OE378: full wall-clock frame + swap stage breakdown (gated by debug.andwellu.wallprof=1)
+	if (WyPerf_WallProfEnabled())
+	{
+		const auto wyMs = [](uint64 tsc) { return PPCTimer_tscToMicroseconds(tsc) / 1000.0; };
+		const auto wyCpuMs = [](uint64 ns) -> double { return (ns == kWyCpuNsInvalid) ? -1.0 : (ns / 1000000.0); };
+		fprintf(f, "[W] %s frame=%llu wall=%.2f log=%.2f swp=%.2f sAcq=%.2f sSub=%.2f sFnc=%.2f sWAv=%.2f sPrs=%.2f sPW=%.2f post=%.2f tCpu=%.2f cpCpu=%.2f swpCnt=%u\n",
+			tbuf, (unsigned long long)s_frameId, wyMs(performanceMonitor.wyFramePeriodTsc),
+			wyMs(performanceMonitor.wyFrameLogTsc), wyMs(performanceMonitor.wySwapTotalTsc),
+			wyMs(performanceMonitor.wySwapAcquireTsc), wyMs(performanceMonitor.wySwapSubmitTsc),
+			wyMs(performanceMonitor.wySwapFenceTsc), wyMs(performanceMonitor.wySwapWaitAvailTsc),
+			wyMs(performanceMonitor.wySwapPresentTsc), wyMs(performanceMonitor.wySwapPresentWaitTsc),
+			wyMs(performanceMonitor.wyFramePostTsc),
+			wyCpuMs(performanceMonitor.wyFrameCpuNs), wyCpuMs(performanceMonitor.wyFrameCpCpuNs),
+			performanceMonitor.wySwapCnt);
+	}
 	// OE349o81: per-FBO histogram of the draws that actually executed this frame
 	fprintf(f, "[H] %s frame=%llu n=%u", tbuf, (unsigned long long)s_frameId, pfN);
 	for (uint32 wyI = 0; wyI < pfN; wyI++)
@@ -567,6 +624,47 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wyIdleFrameNs = 0;
 	// OE363: [C] guest CPU 相位归因 + HLE Top（debug.andwellu.cpuprof=1）
 	PPCCpuProf_PrintSecond(f, tbuf);
+	// OE379: draw/stage CPU breakdown (gated by debug.andwellu.drawprof=1)
+	if (WyPerf_DrawProfEnabled())
+	{
+		const auto wyMs = [](uint64 tsc) { return PPCTimer_tscToMicroseconds(tsc) / 1000.0; };
+		const auto wyCpu = [](uint64 ns, uint32 fail, uint32 cnt) -> double { return (fail != 0 || cnt == 0 || ns == 0) ? -1.0 : (ns / 1000000.0); };
+		const uint32 fN = performanceMonitor.wyDpFirstCnt;
+		const uint32 cN = performanceMonitor.wyDpContCnt;
+		const uint32 bN = performanceMonitor.wyDpBeginCnt;
+		const uint32 eN = performanceMonitor.wyDpEndCnt;
+		fprintf(f, "[D] %s bgn=%.2f/%u bCpu=%.2f b0=%.2f b1=%.2f b2=%.2f b3=%.2f end=%.2f/%u eCpu=%.2f f=%.2f/%u fCpu=%.2f fAvg=%.3f fSkip=%u f0=%.2f f1=%.2f f2=%.2f f3=%.2f f4=%.2f f5=%.2f f6=%.2f f7=%.2f f8=%.2f f9=%.2f c=%.2f/%u cCpu=%.2f cAvg=%.3f cSkip=%u c0=%.2f c1=%.2f c2=%.2f c3=%.2f c4=%.2f c5=%.2f c6=%.2f c7=%.2f c8=%.2f c9=%.2f desc=%.2f/%u hit=%u miss=%u alloc=%u cpuFail=%u/%u/%u/%u\n",
+			tbuf, wyMs(performanceMonitor.wyDpBeginNs), bN, wyCpu(performanceMonitor.wyDpBeginCpuNs, performanceMonitor.wyDpBeginCpuFail, bN),
+			wyMs(performanceMonitor.wyDpBeginStageNs[0]), wyMs(performanceMonitor.wyDpBeginStageNs[1]),
+			wyMs(performanceMonitor.wyDpBeginStageNs[2]), wyMs(performanceMonitor.wyDpBeginStageNs[3]),
+			wyMs(performanceMonitor.wyDpEndNs), eN, wyCpu(performanceMonitor.wyDpEndCpuNs, performanceMonitor.wyDpEndCpuFail, eN),
+			wyMs(performanceMonitor.wyDpFirstNs), fN, wyCpu(performanceMonitor.wyDpFirstCpuNs, performanceMonitor.wyDpFirstCpuFail, fN),
+			fN ? (wyMs(performanceMonitor.wyDpFirstNs) / fN) : 0.0, performanceMonitor.wyDpFirstSkip,
+			wyMs(performanceMonitor.wyDpFirstStageNs[0]), wyMs(performanceMonitor.wyDpFirstStageNs[1]),
+			wyMs(performanceMonitor.wyDpFirstStageNs[2]), wyMs(performanceMonitor.wyDpFirstStageNs[3]),
+			wyMs(performanceMonitor.wyDpFirstStageNs[4]), wyMs(performanceMonitor.wyDpFirstStageNs[5]),
+			wyMs(performanceMonitor.wyDpFirstStageNs[6]), wyMs(performanceMonitor.wyDpFirstStageNs[7]),
+			wyMs(performanceMonitor.wyDpFirstStageNs[8]), wyMs(performanceMonitor.wyDpFirstStageNs[9]),
+			wyMs(performanceMonitor.wyDpContNs), cN, wyCpu(performanceMonitor.wyDpContCpuNs, performanceMonitor.wyDpContCpuFail, cN),
+			cN ? (wyMs(performanceMonitor.wyDpContNs) / cN) : 0.0, performanceMonitor.wyDpContSkip,
+			wyMs(performanceMonitor.wyDpContStageNs[0]), wyMs(performanceMonitor.wyDpContStageNs[1]),
+			wyMs(performanceMonitor.wyDpContStageNs[2]), wyMs(performanceMonitor.wyDpContStageNs[3]),
+			wyMs(performanceMonitor.wyDpContStageNs[4]), wyMs(performanceMonitor.wyDpContStageNs[5]),
+			wyMs(performanceMonitor.wyDpContStageNs[6]), wyMs(performanceMonitor.wyDpContStageNs[7]),
+			wyMs(performanceMonitor.wyDpContStageNs[8]), wyMs(performanceMonitor.wyDpContStageNs[9]),
+			wyMs(performanceMonitor.wyDpDescPrepNs), performanceMonitor.wyDpDescPrepN,
+			performanceMonitor.wyDpDescHit, performanceMonitor.wyDpDescMiss, performanceMonitor.wyDpDescAlloc,
+			performanceMonitor.wyDpBeginCpuFail, performanceMonitor.wyDpFirstCpuFail,
+			performanceMonitor.wyDpContCpuFail, performanceMonitor.wyDpEndCpuFail);
+		performanceMonitor.wyDpBeginNs = performanceMonitor.wyDpBeginCpuNs = 0; performanceMonitor.wyDpBeginCnt = 0; performanceMonitor.wyDpBeginCpuFail = 0;
+		performanceMonitor.wyDpEndNs = performanceMonitor.wyDpEndCpuNs = 0; performanceMonitor.wyDpEndCnt = 0; performanceMonitor.wyDpEndCpuFail = 0;
+		performanceMonitor.wyDpFirstNs = performanceMonitor.wyDpFirstCpuNs = 0; performanceMonitor.wyDpFirstCnt = 0; performanceMonitor.wyDpFirstSkip = 0; performanceMonitor.wyDpFirstCpuFail = 0;
+		performanceMonitor.wyDpContNs = performanceMonitor.wyDpContCpuNs = 0; performanceMonitor.wyDpContCnt = 0; performanceMonitor.wyDpContSkip = 0; performanceMonitor.wyDpContCpuFail = 0;
+		for (int i = 0; i < 4; ++i) performanceMonitor.wyDpBeginStageNs[i] = 0;
+		for (int i = 0; i < 10; ++i) { performanceMonitor.wyDpFirstStageNs[i] = 0; performanceMonitor.wyDpContStageNs[i] = 0; }
+		performanceMonitor.wyDpDescPrepNs = 0; performanceMonitor.wyDpDescPrepN = 0;
+		performanceMonitor.wyDpDescHit = 0; performanceMonitor.wyDpDescMiss = 0; performanceMonitor.wyDpDescAlloc = 0;
+	}
 	performanceMonitor.wySkSecTot = 0; performanceMonitor.wySkSecPipe = 0; performanceMonitor.wySkSecRast = 0; performanceMonitor.wySkSecNoRT = 0;
 	performanceMonitor.wyRingUp = 0; performanceMonitor.wyRingFlush = 0; performanceMonitor.wyRingFlushItems = 0; performanceMonitor.wyRingPendHi = 0; performanceMonitor.wyRingSpill = 0; performanceMonitor.wyRingFall = 0; performanceMonitor.wyRingFill = 0; performanceMonitor.wyRingWrap = 0; performanceMonitor.wyRingHop = 0; performanceMonitor.wyRingDecline = 0; performanceMonitor.wyUniMirror = 0; performanceMonitor.wyRingScratchEx = 0; performanceMonitor.wyBchInflight = 0; performanceMonitor.wyBchSame = 0; performanceMonitor.wyClrDRe = 0; performanceMonitor.wyClrDSkip = 0;
 	for (int i = 0; i < 8; ++i) { performanceMonitor.wySpillCall[i] = 0; performanceMonitor.wySpillHit[i] = 0; performanceMonitor.wySpillBreak[i] = 0; }

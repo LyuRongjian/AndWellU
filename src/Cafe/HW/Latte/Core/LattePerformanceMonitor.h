@@ -324,9 +324,54 @@ typedef struct
 	uint32 wyDepRelaxN{};		// OE365b: depth self-dep 但本 draw 不写 depth/stencil 且本 pass 尚未写深度 -> 跳过切分
 	uint32 wySplitDepFlags[4]{}; // OE365c-depth split 细分: 0=不写深度 1=Z_ENABLE only 2=Z_WRITE 3=stencil/其它
 	uint32 wySplitDepTouched{}; // 切分时当前 pass 已写过 depth/stencil 的次数
+	// OE378: full wall-clock frame + swap stage breakdown (raw TSC; printed per frame in [W])
+	uint64 wyFramePeriodTsc{};
+	uint64 wyFrameLogTsc{};
+	uint64 wyFramePostTsc{};
+	uint64 wyFrameCpuNs{};		// CP thread CPU time over the interval between two swap entries
+	uint64 wyFrameCpCpuNs{};		// CP thread CPU time during CP phase (post-swap to next swap entry)
+	uint64 wySwapTotalTsc{};
+	uint64 wySwapAcquireTsc{};
+	uint64 wySwapSubmitTsc{};
+	uint64 wySwapFenceTsc{};
+	uint64 wySwapWaitAvailTsc{};
+	uint64 wySwapPresentTsc{};
+	uint64 wySwapPresentWaitTsc{};
+	uint32 wySwapCnt{};
+	// OE379: per-draw/stage CPU profile (debug.andwellu.drawprof=1)
+	uint64 wyDpBeginNs{};		// draw_beginSequence inclusive wall time
+	uint64 wyDpBeginCpuNs{};	// draw_beginSequence inclusive thread CPU time
+	uint32 wyDpBeginCnt{};
+	uint32 wyDpBeginCpuFail{};	// invalid/unordered thread clock samples in this bucket
+	uint64 wyDpEndNs{};		// draw_endSequence inclusive wall time
+	uint64 wyDpEndCpuNs{};
+	uint32 wyDpEndCnt{};
+	uint32 wyDpEndCpuFail{};
+	uint64 wyDpFirstNs{};		// draw_execute_first inclusive wall time
+	uint64 wyDpFirstCpuNs{};
+	uint32 wyDpFirstCnt{};
+	uint32 wyDpFirstSkip{};
+	uint32 wyDpFirstCpuFail{};
+	uint64 wyDpContNs{};		// draw_execute_continued inclusive wall time
+	uint64 wyDpContCpuNs{};
+	uint32 wyDpContCnt{};
+	uint32 wyDpContSkip{};
+	uint32 wyDpContCpuFail{};
+	uint64 wyDpBeginStageNs[4]{};	// 0=shader update 1=FBO+texture update 2=MRT apply 3=viewport+scissor
+	uint64 wyDpFirstStageNs[10]{};	// 0=uniform 1=index 2=bufsync 3=pipeline+debug 4=descriptor prep 5=dynoffset+orphan 6=setRenderPass 7=pipeline bind 8=descriptor bind 9=draw+record
+	uint64 wyDpContStageNs[10]{};	// same buckets as first (4 is pipeline/DS fallback)
+	uint64 wyDpDescPrepNs{};	// time inside draw_prepareDescriptorSets
+	uint32 wyDpDescPrepN{};
+	uint32 wyDpDescHit{};
+	uint32 wyDpDescMiss{};
+	uint32 wyDpDescAlloc{};
 }performanceMonitor_t;
 
 extern performanceMonitor_t performanceMonitor;
+static constexpr uint64 kWyCpuNsInvalid = ~0ULL;
+uint64 WyPerf_GetThreadCpuNs();
+bool WyPerf_WallProfEnabled();
+bool WyPerf_DrawProfEnabled();
 void WyPerf_AccountSurfaceCopy(uint32 kind, uint32 width, uint32 height);
 void WyPerf_AccountSelfSnap(uint32 width, uint32 height);
 

@@ -3454,7 +3454,13 @@ bool VulkanRenderer::UpdateSwapchainProperties(bool mainWindow)
 
 void VulkanRenderer::SwapBuffer(bool mainWindow)
 {
-	if(!AcquireNextSwapchainImage(mainWindow))
+	// OE378: split acquire / submit / GPU fence / present stages for frame wall accounting (gated by debug.andwellu.wallprof=1)
+	const bool l_wyWallProfile = WyPerf_WallProfEnabled();
+	const uint64 l_wyAcq0 = l_wyWallProfile ? PPCTimer_getRawTsc() : 0;
+	const bool l_wyAcqOk = AcquireNextSwapchainImage(mainWindow);
+	if (l_wyWallProfile)
+		performanceMonitor.wySwapAcquireTsc += PPCTimer_getRawTsc() - l_wyAcq0;
+	if(!l_wyAcqOk)
 		return;
 
 	auto& chainInfo = GetChainInfo(mainWindow);
@@ -3469,7 +3475,10 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 	const size_t currentFrameCmdBufferID = GetCurrentCommandBufferId();
 
 	VkSemaphore presentSemaphore = chainInfo.m_presentSemaphores[chainInfo.swapchainImageIndex];
+	const uint64 l_wySubmit0 = l_wyWallProfile ? PPCTimer_getRawTsc() : 0;
 	SubmitCommandBuffer(presentSemaphore); // submit all command and signal semaphore
+	if (l_wyWallProfile)
+		performanceMonitor.wySwapSubmitTsc += PPCTimer_getRawTsc() - l_wySubmit0;
 
 	cemu_assert_debug(m_numSubmittedCmdBuffers > 0);
 
@@ -3493,7 +3502,10 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 			}
 			m_wyInflightDepth = (uint32)l_inflight; // OE349fix: ring allocator needs the real depth
 			const uint64 l_back = (l_inflight < s_wyFrameSeq) ? l_inflight : s_wyFrameSeq;
+			const uint64 l_wyFence0 = l_wyWallProfile ? PPCTimer_getRawTsc() : 0;
 			WaitCommandBufferFinished(s_wyFrameCmdIds[(s_wyFrameSeq - l_back) & 15]);
+			if (l_wyWallProfile)
+				performanceMonitor.wySwapFenceTsc += PPCTimer_getRawTsc() - l_wyFence0;
 		}
 		// OE349fix: a new frame starts recording right after this point. Snapshot where its ring
 		// uploads will begin and which lap they belong to, so wyRingReserve() can tell which byte
@@ -3505,7 +3517,12 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 		m_commandBufferIDOfPrevFrame = currentFrameCmdBufferID;
 	}
 
-	chainInfo.WaitAvailableFence();
+	{
+		const uint64 l_wyWAv0 = l_wyWallProfile ? PPCTimer_getRawTsc() : 0;
+		chainInfo.WaitAvailableFence();
+		if (l_wyWallProfile)
+			performanceMonitor.wySwapWaitAvailTsc += PPCTimer_getRawTsc() - l_wyWAv0;
+	}
 
 	VkPresentIdKHR presentId = {};
 
@@ -3531,12 +3548,18 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 		if(chainInfo.m_queueDepth >= chainInfo.m_maxQueued)
 		{
 			uint64 waitFrameId = chainInfo.m_presentId - chainInfo.m_queueDepth;
+			const uint64 l_wyPW0 = l_wyWallProfile ? PPCTimer_getRawTsc() : 0;
 			vkWaitForPresentKHR(m_logicalDevice, chainInfo.m_swapchain, waitFrameId, 40'000'000);
+			if (l_wyWallProfile)
+				performanceMonitor.wySwapPresentWaitTsc += PPCTimer_getRawTsc() - l_wyPW0;
 			chainInfo.m_queueDepth--;
 		}
 	}
 
+	const uint64 l_wyPres0 = l_wyWallProfile ? PPCTimer_getRawTsc() : 0;
 	VkResult result = vkQueuePresentKHR(m_presentQueue, &presentInfo);
+	if (l_wyWallProfile)
+		performanceMonitor.wySwapPresentTsc += PPCTimer_getRawTsc() - l_wyPres0;
 	if (result < 0 && result != VK_ERROR_OUT_OF_DATE_KHR
 #if BOOST_PLAT_ANDROID
 		&& result != VK_ERROR_SURFACE_LOST_KHR
@@ -3568,6 +3591,8 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 	chainInfo.hasDefinedSwapchainImage = false;
 
 	chainInfo.swapchainImageIndex = -1;
+	if (l_wyWallProfile)
+		performanceMonitor.wySwapCnt++;
 }
 
 void VulkanRenderer::Flush(bool waitIdle)
@@ -3646,7 +3671,14 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 	if (swapDRC && !IsPadWindowActive())
 		swapDRC = false;
 #endif
-	SubmitCommandBuffer();
+	// OE378: account the pre-present submit separately from SubmitCommandBuffer inside SwapBuffer (gated by debug.andwellu.wallprof=1)
+	{
+		const bool l_wyWallProfile = WyPerf_WallProfEnabled();
+		const uint64 l_wySubmit0 = l_wyWallProfile ? PPCTimer_getRawTsc() : 0;
+		SubmitCommandBuffer();
+		if (l_wyWallProfile)
+			performanceMonitor.wySwapSubmitTsc += PPCTimer_getRawTsc() - l_wySubmit0;
+	}
 
 	if (swapTV && IsSwapchainInfoValid(true))
 		SwapBuffer(true);

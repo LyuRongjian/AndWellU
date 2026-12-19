@@ -729,13 +729,47 @@ void LatteRenderTarget_trackUpdates()
 void LatteRenderTarget_itHLESwapScanBuffer()
 {
 	WyHleTimer wyHleT(3); // OE350b (includes frame end + present)
+	// OE378: full wall-clock frame and CP thread CPU accounting (gated by debug.andwellu.wallprof=1)
+	const bool l_wyWallProf = WyPerf_WallProfEnabled();
+	static uint64 s_wyPrevEntryTsc = 0;
+	static uint64 s_wyPrevEntryCpuNs = 0;
+	static uint64 s_wyFrameBeginCpuNs = 0;
+	const uint64 l_wyEntryTsc = l_wyWallProf ? PPCTimer_getRawTsc() : 0;
+	const uint64 l_wyEntryCpuNs = l_wyWallProf ? WyPerf_GetThreadCpuNs() : 0;
+	if (l_wyWallProf)
+	{
+		// Publish the period ending at this swap entry before [F]/[W] logs it (the stage fields still hold the previous frame's log/swap/post values)
+		if (s_wyPrevEntryTsc != 0)
+		{
+			performanceMonitor.wyFramePeriodTsc = l_wyEntryTsc - s_wyPrevEntryTsc;
+			performanceMonitor.wyFrameCpuNs = (l_wyEntryCpuNs != kWyCpuNsInvalid && s_wyPrevEntryCpuNs != kWyCpuNsInvalid && l_wyEntryCpuNs >= s_wyPrevEntryCpuNs)
+				? (l_wyEntryCpuNs - s_wyPrevEntryCpuNs) : kWyCpuNsInvalid;
+			performanceMonitor.wyFrameCpCpuNs = (l_wyEntryCpuNs != kWyCpuNsInvalid && s_wyFrameBeginCpuNs != kWyCpuNsInvalid && l_wyEntryCpuNs >= s_wyFrameBeginCpuNs)
+				? (l_wyEntryCpuNs - s_wyFrameBeginCpuNs) : kWyCpuNsInvalid;
+		}
+	}
 	performanceMonitor.cycle[performanceMonitor.cycleIndex].frameCounter++;
 	if(LatteGPUState.frameCounter > 5)
 		performanceMonitor.gpuTime_frameTime.endMeasuring();
+	const uint64 l_wyBeforeLogTsc = l_wyWallProf ? PPCTimer_getRawTsc() : 0;
 	LattePerformanceMonitor_frameEnd();
+	const uint64 l_wyAfterLogTsc = l_wyWallProf ? PPCTimer_getRawTsc() : 0;
 	FrameBenchmarkHelper::FrameEnd();
 	LatteGPUState.frameCounter++;
+	if (l_wyWallProf)
+	{
+		performanceMonitor.wySwapTotalTsc = 0;
+		performanceMonitor.wySwapAcquireTsc = 0;
+		performanceMonitor.wySwapSubmitTsc = 0;
+		performanceMonitor.wySwapFenceTsc = 0;
+		performanceMonitor.wySwapWaitAvailTsc = 0;
+		performanceMonitor.wySwapPresentTsc = 0;
+		performanceMonitor.wySwapPresentWaitTsc = 0;
+		performanceMonitor.wySwapCnt = 0;
+	}
+	const uint64 l_wyBeforeSwapTsc = l_wyWallProf ? PPCTimer_getRawTsc() : 0;
 	g_renderer->SwapBuffers(true, true);
+	const uint64 l_wyAfterSwapTsc = l_wyWallProf ? PPCTimer_getRawTsc() : 0;
 
 	catchOpenGLError();
 	performanceMonitor.gpuTime_frameTime.beginMeasuring();
@@ -748,6 +782,17 @@ void LatteRenderTarget_itHLESwapScanBuffer()
 	LatteQuery_CancelActiveGPU7Queries();
 	LatteBufferCache_notifySwapTVScanBuffer();
 	LattePerformanceMonitor_frameBegin();
+	if (l_wyWallProf)
+	{
+		const uint64 l_wyEndTsc = PPCTimer_getRawTsc();
+		const uint64 l_wyEndCpuNs = WyPerf_GetThreadCpuNs();
+		performanceMonitor.wyFrameLogTsc = l_wyAfterLogTsc - l_wyBeforeLogTsc;
+		performanceMonitor.wySwapTotalTsc = l_wyAfterSwapTsc - l_wyBeforeSwapTsc;
+		performanceMonitor.wyFramePostTsc = l_wyEndTsc - l_wyAfterSwapTsc;
+		s_wyPrevEntryTsc = l_wyEntryTsc;
+		s_wyPrevEntryCpuNs = l_wyEntryCpuNs;
+		s_wyFrameBeginCpuNs = l_wyEndCpuNs;
+	}
 }
 
 void LatteRenderTarget_applyTextureColorClear(LatteTexture* texture, uint32 sliceIndex, uint32 mipIndex, float r, float g, float b, float a, uint64 eventCounter)

@@ -873,7 +873,11 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 	auto& ds_cache = pipeline_info->GetDescriptorSetCache(shader->shaderType);
 	const auto it = ds_cache.find(stateHash);
 	if (it != ds_cache.cend())
+	{
+		if (WyPerf_DrawProfEnabled())
+			performanceMonitor.wyDpDescHit++;
 		return it->second;
+	}
 
 	VkDescriptorSetLayout descriptor_set_layout;
 	switch (shader->shaderType)
@@ -922,6 +926,8 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 			performanceMonitor.vk.numDescriptorStorageBuffers.get()
 		).c_str());
 	}
+	if (WyPerf_DrawProfEnabled())
+		performanceMonitor.wyDpDescAlloc++;
 	vkObjDS->descriptorSet = result;
 
 	sint32 textureCount = shader->resourceMapping.getTextureCount();
@@ -1318,6 +1324,8 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 
 	ds_cache[stateHash] = dsInfo;
 
+	if (WyPerf_DrawProfEnabled())
+		performanceMonitor.wyDpDescMiss++;
 	return dsInfo;
 }
 
@@ -1723,6 +1731,8 @@ void VulkanRenderer::sync_RenderPassStoreTextures(CachedFBOVk* fboVk)
 
 void VulkanRenderer::draw_prepareDescriptorSets(PipelineInfo* pipeline_info, VkDescriptorSetInfo*& vertexDS, VkDescriptorSetInfo*& pixelDS, VkDescriptorSetInfo*& geometryDS)
 {
+	const bool l_wyDp = WyPerf_DrawProfEnabled();
+	const uint64 l_wyDpT0 = l_wyDp ? PPCTimer_getRawTsc() : 0;
 	const auto vertexShader = LatteSHRC_GetActiveVertexShader();
 	const auto geometryShader = LatteSHRC_GetActiveGeometryShader();
 	const auto pixelShader = LatteSHRC_GetActivePixelShader();
@@ -1738,6 +1748,11 @@ void VulkanRenderer::draw_prepareDescriptorSets(PipelineInfo* pipeline_info, VkD
 	vertexDS = prepareShaderDescriptors(vertexShader);
 	pixelDS = prepareShaderDescriptors(pixelShader);
 	geometryDS = prepareShaderDescriptors(geometryShader);
+	if (l_wyDp)
+	{
+		performanceMonitor.wyDpDescPrepNs += PPCTimer_getRawTsc() - l_wyDpT0;
+		performanceMonitor.wyDpDescPrepN++;
+	}
 }
 
 void VulkanRenderer::draw_updateVkBlendConstants()
@@ -2205,8 +2220,39 @@ void VulkanRenderer::draw_handleSpecialState5()
 		vpWidth, vpHeight);
 }
 
+// OE379: gated wall + thread CPU scope accounting for draw staging (debug.andwellu.drawprof=1)
+struct WyDpScopeTimer
+{
+	bool on;
+	uint64 t0;
+	uint64 c0;
+	uint64* accNs;
+	uint64* accCpu;
+	uint32* accCnt;
+	uint32* accFail;
+	WyDpScopeTimer(bool enable, uint64* ns, uint64* cpu, uint32* cnt, uint32* fail)
+		: on(enable), t0(enable ? PPCTimer_getRawTsc() : 0),
+		  c0(enable ? WyPerf_GetThreadCpuNs() : 0), accNs(ns), accCpu(cpu), accCnt(cnt), accFail(fail) {}
+	~WyDpScopeTimer()
+	{
+		if (!on)
+			return;
+		const uint64 t1 = PPCTimer_getRawTsc();
+		const uint64 c1 = WyPerf_GetThreadCpuNs();
+		*accNs += t1 - t0;
+		(*accCnt)++;
+		if (c0 != kWyCpuNsInvalid && c1 != kWyCpuNsInvalid && c1 >= c0)
+			*accCpu += c1 - c0;
+		else
+			(*accFail)++;
+	}
+};
+
 void VulkanRenderer::draw_beginSequence()
 {
+	const bool l_wyDp = WyPerf_DrawProfEnabled();
+	WyDpScopeTimer l_wyDpScope(l_wyDp, &performanceMonitor.wyDpBeginNs, &performanceMonitor.wyDpBeginCpuNs, &performanceMonitor.wyDpBeginCnt, &performanceMonitor.wyDpBeginCpuFail);
+	uint64 l_wyDpT = l_wyDp ? PPCTimer_getRawTsc() : 0;
 	m_state.drawSequenceSkip = false;
 	m_state.drawSequenceSkipReason = 0; // OE349o80
 
@@ -2214,6 +2260,12 @@ void VulkanRenderer::draw_beginSequence()
 
 	// update shader state
 	LatteSHRC_UpdateActiveShaders();
+	if (l_wyDp)
+	{
+		const uint64 l_wyNow = PPCTimer_getRawTsc();
+		performanceMonitor.wyDpBeginStageNs[0] += l_wyNow - l_wyDpT;
+		l_wyDpT = l_wyNow;
+	}
 	if (LatteGPUState.activeShaderHasError)
 	{
 		cemuLog_logDebugOnce(LogType::Force, "Skipping drawcalls due to shader error");
@@ -2253,13 +2305,31 @@ void VulkanRenderer::draw_beginSequence()
 		if (!LatteGPUState.repeatTextureInitialization)
 			break;
 	}
+	if (l_wyDp)
+	{
+		const uint64 l_wyNow = PPCTimer_getRawTsc();
+		performanceMonitor.wyDpBeginStageNs[1] += l_wyNow - l_wyDpT;
+		l_wyDpT = l_wyNow;
+	}
 
 	// apply render target
 	LatteMRT::ApplyCurrentState();
+	if (l_wyDp)
+	{
+		const uint64 l_wyNow = PPCTimer_getRawTsc();
+		performanceMonitor.wyDpBeginStageNs[2] += l_wyNow - l_wyDpT;
+		l_wyDpT = l_wyNow;
+	}
 
 	// viewport and scissor box
 	LatteRenderTarget_updateViewport();
 	LatteRenderTarget_updateScissorBox();
+	if (l_wyDp)
+	{
+		const uint64 l_wyNow = PPCTimer_getRawTsc();
+		performanceMonitor.wyDpBeginStageNs[3] += l_wyNow - l_wyDpT;
+		l_wyDpT = l_wyNow;
+	}
 
 	// check for conditions which would turn the drawcalls into no-ops
 	bool rasterizerEnable = LatteGPUState.contextNew.PA_CL_CLIP_CNTL.get_DX_RASTERIZATION_KILL() == false;
@@ -2425,6 +2495,7 @@ static std::string DebugDescribeView(LatteTextureView* v)
 
 void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext)
 {
+	const bool l_wyDp = WyPerf_DrawProfEnabled();
 	if (m_state.drawSequenceSkip)
 	{
 		// OE349o80: count the draws we really drop, split by reason, remember the largest one
@@ -2506,6 +2577,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 
 	const uint64 wyT1 = PPCTimer_getRawTsc();
 	performanceMonitor.dcSubStageNs[0] += wyT1 - wyT0; // OE345 uniform vars
+	if (l_wyDp)
+		performanceMonitor.wyDpFirstStageNs[0] += wyT1 - wyT0;
 	// process index data
 	const LattePrimitiveMode primitiveMode = static_cast<LattePrimitiveMode>(LatteGPUState.contextRegister[mmVGT_PRIMITIVE_TYPE]);
 
@@ -2545,6 +2618,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 
 	const uint64 wyT2 = PPCTimer_getRawTsc();
 	performanceMonitor.dcSubStageNs[1] += wyT2 - wyT1; // OE345 index decode+bind
+	if (l_wyDp)
+		performanceMonitor.wyDpFirstStageNs[1] += wyT2 - wyT1;
 	if (m_useHostMemoryForCache)
 	{
 		// direct memory access (Wii U memory space imported as a Vulkan buffer), update buffer bindings
@@ -2568,6 +2643,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 
 	const uint64 wyT3 = PPCTimer_getRawTsc();
 	performanceMonitor.dcSubStageNs[2] += wyT3 - wyT2; // OE345 vertex/uniform buffer access
+	if (l_wyDp)
+		performanceMonitor.wyDpFirstStageNs[2] += wyT3 - wyT2;
 	PipelineInfo* pipeline_info = draw_getOrCreateGraphicsPipeline(count);
 	m_state.activePipelineInfo = pipeline_info;
 	debug_recordDrawcall();
@@ -2602,6 +2679,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 
 	const uint64 wyT4 = PPCTimer_getRawTsc();
 	performanceMonitor.dcSubStageNs[3] += wyT4 - wyT3; // OE345 pipeline+debug record+pad track
+	if (l_wyDp)
+		performanceMonitor.wyDpFirstStageNs[3] += wyT4 - wyT3;
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
 	if (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE)
 	{
@@ -2650,6 +2729,9 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 				pixelSetOverride = wy_getSelfFeedbackSnapshotDS(pixelDS, selfTex);
 		}
 	}
+	const uint64 l_wyDpT5 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	if (l_wyDp)
+		performanceMonitor.wyDpFirstStageNs[4] += l_wyDpT5 - wyT4;
 
 	// OE349o67c: resolve dynamic offsets BEFORE draw_setRenderPass(). With the ring active a
 	// failing uniform resolve runs wyRingFillUniform() which ends the currently open render
@@ -2679,7 +2761,13 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 
 	// OE375: orphaned vertex binds must be re-resolved before draw_setRenderPass(): resolving may spill
 	buffer_wyPrepareOrphanedRebind();
+	const uint64 l_wyDpT6 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	if (l_wyDp)
+		performanceMonitor.wyDpFirstStageNs[5] += l_wyDpT6 - l_wyDpT5;
 	draw_setRenderPass();
+	const uint64 l_wyDpT7 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	if (l_wyDp)
+		performanceMonitor.wyDpFirstStageNs[6] += l_wyDpT7 - l_wyDpT6;
 
 	if (m_state.currentPipeline != vkObjPipeline->GetPipeline())
 	{
@@ -2698,6 +2786,9 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	// update blend constants
 	if (pipeline_info->usesBlendConstants)
 		draw_updateVkBlendConstants();
+	const uint64 l_wyDpT8 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	if (l_wyDp)
+		performanceMonitor.wyDpFirstStageNs[7] += l_wyDpT8 - l_wyDpT7;
 	// update descriptor sets (offsets prepared above, before draw_setRenderPass)
 	if (vertexDS && pixelDS)
 	{
@@ -2738,6 +2829,9 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		VkDescriptorSet geomSet = (useMirrorG && geometryDS->wyMirrorDS != VK_NULL_HANDLE) ? geometryDS->wyMirrorDS : geometryDS->m_vkObjDescriptorSet->descriptorSet;
 		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 2, 1, &geomSet, numDynOffsetsG, dynamicOffsetsG);
 	}
+	const uint64 l_wyDpT9 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	if (l_wyDp)
+		performanceMonitor.wyDpFirstStageNs[8] += l_wyDpT9 - l_wyDpT8;
 	// draw
 	buffer_wyRebindIfOrphaned(); // AndWellU: repair vertex/index binds orphaned by a mid-draw submit
 	if (hostIndexType != INDEX_TYPE::NONE)
@@ -2751,10 +2845,13 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		pipeline_info->vertexShader ? pipeline_info->vertexShader->baseHash : 0,
 		pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0, m_state.currentScissorRect);
 	performanceMonitor.dcSubStageNs[4] += PPCTimer_getRawTsc() - wyT4; // OE345 descriptor+encode+draw
+	if (l_wyDp)
+		performanceMonitor.wyDpFirstStageNs[9] += PPCTimer_getRawTsc() - l_wyDpT9;
 }
 
 void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext)
 {
+	const bool l_wyDp = WyPerf_DrawProfEnabled();
 	if (m_state.drawSequenceSkip)
 	{
 		// OE349o80: count the draws we really drop, split by reason, remember the largest one
@@ -2820,6 +2917,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	LatteStreamout_PrepareDrawcall(count, instanceCount);
 
 	// update uniform vars
+	uint64 l_wyDpT0 = l_wyDp ? PPCTimer_getRawTsc() : 0;
 	LatteDecompilerShader* vertexShader = LatteSHRC_GetActiveVertexShader();
 	LatteDecompilerShader* pixelShader = LatteSHRC_GetActivePixelShader();
 	LatteDecompilerShader* geometryShader = LatteSHRC_GetActiveGeometryShader();
@@ -2833,6 +2931,9 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 		uniformData_updateUniformVarsIncremental(VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY, geometryShader, stageUniformModifiedMask, s_vkUniformDataGS, false, drawcallContext.gsUniformBufferDirtyMask);
 	// store where the read pointer should go after command buffer execution
 	m_cmdBufferUniformRingbufIndices[m_commandBufferIndex] = m_uniformVarBufferWriteIndex;
+	uint64 l_wyDpT1 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	if (l_wyDp)
+		performanceMonitor.wyDpContStageNs[0] += l_wyDpT1 - l_wyDpT0;
 
 	// process index data
 	const LattePrimitiveMode primitiveMode = static_cast<LattePrimitiveMode>(LatteGPUState.contextRegister[mmVGT_PRIMITIVE_TYPE]);
@@ -2870,6 +2971,9 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 			m_state.wyIndexBindValid = true;
 		}
 	}
+	uint64 l_wyDpT2 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	if (l_wyDp)
+		performanceMonitor.wyDpContStageNs[1] += l_wyDpT2 - l_wyDpT1;
 
 	if (m_useHostMemoryForCache)
 	{
@@ -2890,6 +2994,9 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 		// synchronize vertex and uniform cache and update buffer bindings
 		LatteBufferCache_Sync(indexMax + baseVertex, baseInstance, instanceCount, drawcallContext.vertexBufferDirtyMask, drawcallContext.vsUniformBufferDirtyMask, drawcallContext.psUniformBufferDirtyMask, drawcallContext.gsUniformBufferDirtyMask, stageUniformModifiedMask, true);
 	}
+	uint64 l_wyDpT3 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	if (l_wyDp)
+		performanceMonitor.wyDpContStageNs[2] += l_wyDpT3 - l_wyDpT2;
 
 	m_state.descriptorSetsChanged = false;
 	PipelineInfo* pipeline_info = m_state.activePipelineInfo;
@@ -2917,6 +3024,9 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	}
 
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
+	uint64 l_wyDpT4 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	if (l_wyDp)
+		performanceMonitor.wyDpContStageNs[3] += l_wyDpT4 - l_wyDpT3;
 	if (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE)
 	{
 		// invalid/uninitialized pipeline
@@ -2941,6 +3051,9 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	}
 
 	// OE349o67c: ring-active uniform buffer bindings resolve to a fresh ring slot every draw
+	uint64 l_wyDpT5 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	if (l_wyDp)
+		performanceMonitor.wyDpContStageNs[4] += l_wyDpT5 - l_wyDpT4;
 	// (each re-upload lands in a new slot), so the descriptor bind can no longer be skipped
 	// on unchanged state, and the offsets must be prepared BEFORE draw_setRenderPass() for
 	// the same reason as in draw_execute_first (fills end the currently open pass)
@@ -2987,7 +3100,13 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 
 	// OE375: re-resolve orphaned vertex binds before opening the renderpass (spill may end a pass)
 	buffer_wyPrepareOrphanedRebind();
+	uint64 l_wyDpT6 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	if (l_wyDp)
+		performanceMonitor.wyDpContStageNs[5] += l_wyDpT6 - l_wyDpT5;
 	draw_setRenderPass();
+	uint64 l_wyDpT7 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	if (l_wyDp)
+		performanceMonitor.wyDpContStageNs[6] += l_wyDpT7 - l_wyDpT6;
 
 	if (m_state.currentPipeline != vkObjPipeline->GetPipeline())
 	{
@@ -3008,6 +3127,9 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	if (pipeline_info->usesBlendConstants)
 		draw_updateVkBlendConstants();
 
+	uint64 l_wyDpT8 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	if (l_wyDp)
+		performanceMonitor.wyDpContStageNs[7] += l_wyDpT8 - l_wyDpT7;
 	// update descriptor sets (offsets prepared above, before draw_setRenderPass)
 	if (dsArraySize > 0)
 	{
@@ -3047,6 +3169,9 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 2, 1, &geomSet, numDynOffsetsG, dynamicOffsetsG);
 	}
 
+	uint64 l_wyDpT9 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	if (l_wyDp)
+		performanceMonitor.wyDpContStageNs[8] += l_wyDpT9 - l_wyDpT8;
 	// draw
 	buffer_wyRebindIfOrphaned(); // AndWellU: repair vertex/index binds orphaned by a mid-draw submit
 	if (hostIndexType != INDEX_TYPE::NONE)
@@ -3059,10 +3184,16 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	WyPD_RecordDraw(count, hostIndexType != INDEX_TYPE::NONE ? hostIndexCount : 0, (uint32)primitiveMode,
 		pipeline_info->vertexShader ? pipeline_info->vertexShader->baseHash : 0,
 		pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0, m_state.currentScissorRect);
+	if (l_wyDp)
+		performanceMonitor.wyDpContStageNs[9] += PPCTimer_getRawTsc() - l_wyDpT9;
 }
 
 void VulkanRenderer::draw_execute(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext)
 {
+	const bool l_wyDp = WyPerf_DrawProfEnabled();
+	const uint64 l_wyDpT0 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	const uint64 l_wyDpC0 = l_wyDp ? WyPerf_GetThreadCpuNs() : 0;
+	const bool l_wyDpSkip = l_wyDp && m_state.drawSequenceSkip;
 	// OE345: measure CPU time of the drawcall processing path
 	performanceMonitor.gpuTime_dcSubmitCpu.beginMeasuring();
 	if (drawcallContext.isFirst)
@@ -3078,6 +3209,33 @@ void VulkanRenderer::draw_execute(uint32 baseVertex, uint32 baseInstance, uint32
 	m_state.colorBufferSyncPending = false;
 	LatteGPUState.drawCallCounter++;
 	performanceMonitor.gpuTime_dcSubmitCpu.endMeasuring();
+	if (l_wyDp)
+	{
+		const uint64 l_wyDt = PPCTimer_getRawTsc() - l_wyDpT0;
+		const uint64 l_wyDc1 = WyPerf_GetThreadCpuNs();
+		const bool l_wyCpuOk = l_wyDpC0 != kWyCpuNsInvalid && l_wyDc1 != kWyCpuNsInvalid && l_wyDc1 >= l_wyDpC0;
+		const uint64 l_wyDc = l_wyCpuOk ? (l_wyDc1 - l_wyDpC0) : 0;
+		if (drawcallContext.isFirst)
+		{
+			performanceMonitor.wyDpFirstNs += l_wyDt;
+			performanceMonitor.wyDpFirstCpuNs += l_wyDc;
+			performanceMonitor.wyDpFirstCnt++;
+			if (!l_wyCpuOk)
+				performanceMonitor.wyDpFirstCpuFail++;
+			if (l_wyDpSkip)
+				performanceMonitor.wyDpFirstSkip++;
+		}
+		else
+		{
+			performanceMonitor.wyDpContNs += l_wyDt;
+			performanceMonitor.wyDpContCpuNs += l_wyDc;
+			performanceMonitor.wyDpContCnt++;
+			if (!l_wyCpuOk)
+				performanceMonitor.wyDpContCpuFail++;
+			if (l_wyDpSkip)
+				performanceMonitor.wyDpContSkip++;
+		}
+	}
 }
 
 // used in place of vertex/uniform caching when direct memory access is possible
@@ -3163,6 +3321,9 @@ void VulkanRenderer::debug_recordDrawcall()
 
 void VulkanRenderer::draw_endSequence()
 {
+	const bool l_wyDp = WyPerf_DrawProfEnabled();
+	const uint64 l_wyDpT0 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	const uint64 l_wyDpC0 = l_wyDp ? WyPerf_GetThreadCpuNs() : 0;
 	LatteDecompilerShader* pixelShader = LatteSHRC_GetActivePixelShader();
 	// post-drawcall logic
 	if (pixelShader)
@@ -3173,6 +3334,17 @@ void VulkanRenderer::draw_endSequence()
 	if (m_recordedDrawcalls >= m_submitThreshold || hasReadback)
 	{
 		SubmitCommandBuffer();
+	}
+	if (l_wyDp)
+	{
+		const uint64 l_wyDt = PPCTimer_getRawTsc() - l_wyDpT0;
+		const uint64 l_wyDc1 = WyPerf_GetThreadCpuNs();
+		performanceMonitor.wyDpEndNs += l_wyDt;
+		if (l_wyDpC0 != kWyCpuNsInvalid && l_wyDc1 != kWyCpuNsInvalid && l_wyDc1 >= l_wyDpC0)
+			performanceMonitor.wyDpEndCpuNs += l_wyDc1 - l_wyDpC0;
+		else
+			performanceMonitor.wyDpEndCpuFail++;
+		performanceMonitor.wyDpEndCnt++;
 	}
 }
 

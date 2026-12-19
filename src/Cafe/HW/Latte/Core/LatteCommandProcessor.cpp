@@ -257,6 +257,8 @@ uint32 LatteCP_readU32Deprc()
 		{
 			if (wyProfOn)
 				performanceMonitor.wyIdleNs[5] += PPCTimer_getRawTsc() - wyProfT; // 第二次读命中返回
+			// OE378: close the idle timer before the early return (previously this path leaked the interval)
+			performanceMonitor.gpuTime_idleTime.endMeasuring();
 			return cmdWord;
 		}
 		if (Latte_GetStopSignal())
