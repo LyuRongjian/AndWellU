@@ -299,6 +299,16 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			(performanceMonitor.wyFsPassCnt ? (double)performanceMonitor.wyFsCmdSum / (double)performanceMonitor.wyFsPassCnt : 0.0),
 			performanceMonitor.wyNbSameFbo, performanceMonitor.wyNbForced, performanceMonitor.wyNbSwitch, performanceMonitor.wyFboN, erBuf, upSBuf, upBBuf, g_wyRingOn, performanceMonitor.wyRingUp, performanceMonitor.wyRingSpill, performanceMonitor.wyRingFall, performanceMonitor.wyRingPendHi, performanceMonitor.wyRingFlush, performanceMonitor.wyRingFill, performanceMonitor.wyRingWrap, performanceMonitor.wyRingHop, performanceMonitor.wyRingDecline, performanceMonitor.wyBchInflight, performanceMonitor.wyBchSame,
 		performanceMonitor.wySkSecTot, performanceMonitor.wySkSecPipe, performanceMonitor.wySkSecRast, performanceMonitor.wySkSecNoRT, performanceMonitor.wyUniMirror, performanceMonitor.wyRingScratchEx, performanceMonitor.wyClrDRe, performanceMonitor.wyClrDSkip);
+	// OE377: per-second depth->color copy path mix (transfer vs copy-shader)
+	{
+		static uint32 s_lastDcX = 0, s_lastDcFall = 0;
+		const uint32 curDcX = performanceMonitor.wyDcCopyCnt;
+		const uint32 curDcFall = performanceMonitor.wyDcFallCnt;
+		if (curDcX != s_lastDcX || curDcFall != s_lastDcFall || curCp != s_lastCp)
+			fprintf(f, "[C] %s dcxN=%u dcxTot=%u dcxFall=%u dcxFallTot=%u cpN=%u\n",
+				tbuf, curDcX - s_lastDcX, curDcX, curDcFall - s_lastDcFall, curDcFall, curCp - s_lastCp);
+		s_lastDcX = curDcX; s_lastDcFall = curDcFall;
+	}
 	// OE375b: ring spill caller attribution.  Each slot is call/hit/open-pass-break.
 	// site0=vertex bind, site1=orphan rebind, site2=uniform fill, site3=uniform scratch,
 	// site4=bufferCache_copy, site6=uniform mirror, site7=other.

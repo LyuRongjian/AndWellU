@@ -150,6 +150,21 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
 				cemuLog_log(LogType::Force, "SurfaceCopy#{} -> GPU copy srcPhys={:08x} dstPhys={:08x} formatConv={}", surfaceCopyIndex, sourceTexture->physAddress, destinationTexture->physAddress, sourceView->baseTexture->isDepth != destinationView->baseTexture->isDepth ? 1 : 0);
 			if (sourceView->baseTexture->isDepth != destinationView->baseTexture->isDepth)
 			{
+#ifdef __ANDROID__
+				static const bool s_wyCopyDiag3 = []() {
+					char l_cp[8] = { 0 };
+					return __system_property_get("debug.andwellu.copylog", l_cp) > 0 && l_cp[0] == '1';
+				}();
+				if (s_wyCopyDiag3)
+				{
+					static std::atomic<uint32> s_wyScsLog{0};
+					const uint32 l_n3 = s_wyScsLog.fetch_add(1);
+					if (l_n3 < 24)
+						cemuLog_log(LogType::Force, "OE376c origin=SurfCopy n={} f={} src={:p} dep={} dst={:p} dep={} sp={:08x} dp={:08x} wh={}x{}",
+							l_n3, LatteGPUState.frameCounter, (void*)sourceTexture, (int)sourceTexture->isDepth, (void*)destinationTexture, (int)destinationTexture->isDepth,
+							sourceTexture->physAddress, destinationTexture->physAddress, copyWidth, copyHeight);
+				}
+#endif
 				WyPerf_AccountSurfaceCopy(sourceView->baseTexture->isDepth ? 1 : 2, (uint32)effectiveCopyWidth, (uint32)effectiveCopyHeight); // OE365
 				g_renderer->surfaceCopy_copySurfaceWithFormatConversion(sourceTexture, sourceView->firstMip, sourceView->firstSlice, destinationTexture, destinationView->firstMip, destinationView->firstSlice, copyWidth, copyHeight);
 			}

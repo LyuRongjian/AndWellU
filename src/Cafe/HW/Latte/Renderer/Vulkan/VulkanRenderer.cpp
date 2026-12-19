@@ -965,6 +965,7 @@ VulkanRenderer::~VulkanRenderer()
 	memoryManager->DeleteBuffer(m_xfbRingBuffer, m_xfbRingBufferMemory);
 	memoryManager->DeleteBuffer(m_occlusionQueries.bufferQueryResults, m_occlusionQueries.memoryQueryResults);
 	wyRingShutdown(); // OE349o66
+	wyDcTransferShutdown(); // OE377
 	memoryManager->DeleteBuffer(m_bufferCache, m_bufferCacheMemory);
 
 	m_padSwapchainInfo = nullptr;

@@ -584,6 +584,53 @@ VKRObjectDescriptorSet* VulkanRenderer::surfaceCopy_getOrCreateDescriptorSet(VkC
 
 void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint32 texSrcMip, sint32 texSrcSlice, LatteTextureVk* dstTextureVk, sint32 texDstMip, sint32 texDstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight)
 {
+#ifdef __ANDROID__
+	// OE376c: depth<->color conversion attribution (debug.andwellu.copylog=1, bounded log, zero cost when off)
+	static const bool s_wyScDiag = []() {
+		char l_p[8] = { 0 };
+		return __system_property_get("debug.andwellu.copylog", l_p) > 0 && l_p[0] == '1';
+	}();
+	if (s_wyScDiag)
+	{
+		static std::atomic<uint32> s_wyScLog{0};
+		const uint32 l_n = s_wyScLog.fetch_add(1);
+		if ((l_n & 255u) == 0u && l_n < 16384u)
+		{
+			const LatteTextureSliceMipInfo* l_srcI = srcTextureVk->GetSliceMipArrayEntry(texSrcSlice, texSrcMip);
+			const LatteTextureSliceMipInfo* l_dstI = dstTextureVk->GetSliceMipArrayEntry(texDstSlice, texDstMip);
+			uint32 l_fw = 0, l_fh = 0;
+			uint32 l_srcAct = 0, l_dstAct = 0;
+			if (m_state.activeRenderpassFBO)
+			{
+				const VkExtent2D l_e = m_state.activeRenderpassFBO->GetExtend();
+				l_fw = l_e.width; l_fh = l_e.height;
+				for (int l_i = 0; l_i < 8; ++l_i)
+				{
+					LatteTextureView* l_v = m_state.activeRenderpassFBO->colorBuffer[l_i].texture;
+					if (!l_v) continue;
+					if (l_v->baseTexture == srcTextureVk) l_srcAct |= 1u;
+					if (l_v->baseTexture == dstTextureVk) l_dstAct |= 2u;
+				}
+				if (m_state.activeRenderpassFBO->depthBuffer.texture)
+				{
+					if (m_state.activeRenderpassFBO->depthBuffer.texture->baseTexture == srcTextureVk) l_srcAct |= 1u;
+					if (m_state.activeRenderpassFBO->depthBuffer.texture->baseTexture == dstTextureVk) l_dstAct |= 2u;
+				}
+			}
+			cemuLog_log(LogType::Force, "OE376c copy#{} f={} dc={} pass={} ext={}x{} act={}/{} src={:08x}/{:p} fmt={} dep={} {}x{} m{}s{} ev={}/{}/{} gpu={} acc={} rel={} -> dst={:08x}/{:p} fmt={} dep={} {}x{} m{}s{} ev={}/{}/{} gpu={} acc={} rel={} wh={}x{}",
+				l_n, LatteGPUState.frameCounter, LatteGPUState.drawCallCounter, (int)(m_state.activeRenderpassFBO != nullptr), l_fw, l_fh, l_srcAct, l_dstAct,
+				srcTextureVk->physAddress, (void*)srcTextureVk, (uint32)srcTextureVk->format, (int)srcTextureVk->isDepth,
+				srcTextureVk->width, srcTextureVk->height, texSrcMip, texSrcSlice,
+				(unsigned long long)l_srcI->lastDynamicUpdate, (unsigned long long)srcTextureVk->lastWriteEventCounter, (unsigned long long)srcTextureVk->lastUpdateEventCounter,
+				(int)srcTextureVk->isUpdatedOnGPU, srcTextureVk->lastAccessFrameCount, (int)srcTextureVk->reloadFromDynamicTextures,
+				dstTextureVk->physAddress, (void*)dstTextureVk, (uint32)dstTextureVk->format, (int)dstTextureVk->isDepth,
+				dstTextureVk->width, dstTextureVk->height, texDstMip, texDstSlice,
+				(unsigned long long)l_dstI->lastDynamicUpdate, (unsigned long long)dstTextureVk->lastWriteEventCounter, (unsigned long long)dstTextureVk->lastUpdateEventCounter,
+				(int)dstTextureVk->isUpdatedOnGPU, dstTextureVk->lastAccessFrameCount, (int)dstTextureVk->reloadFromDynamicTextures,
+				effectiveCopyWidth, effectiveCopyHeight);
+		}
+	}
+#endif
 	draw_endRenderPass();
 
 	//debug_printf("surfaceCopy_viaDrawcall Src %04d %04d Dst %04d %04d CopySize %04d %04d\n", srcTextureVk->width, srcTextureVk->height, dstTextureVk->width, dstTextureVk->height, effectiveCopyWidth, effectiveCopyHeight);
@@ -766,6 +813,180 @@ vkComponentDesc_t vkGetFormatDepthBits(VkFormat imageFormat)
 	return vkComponentDesc_t(0, vkComponentDesc_t::TYPE::NONE);
 }
 
+void VulkanRenderer::wyDcTransferShutdown()
+{
+	for (auto& it : m_wyDcTransferSlots)
+	{
+		if (it.buffer != VK_NULL_HANDLE || it.memory != VK_NULL_HANDLE)
+			memoryManager->DeleteBuffer(it.buffer, it.memory);
+		it.everUsed = false;
+		it.lastCommandBufferId = 0;
+	}
+}
+
+bool VulkanRenderer::surfaceCopy_viaDcTransfer(LatteTextureVk* srcTextureVk, sint32 texSrcMip, sint32 texSrcSlice, LatteTextureVk* dstTextureVk, sint32 texDstMip, sint32 texDstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight)
+{
+	if (!srcTextureVk || !dstTextureVk || effectiveCopyWidth <= 0 || effectiveCopyHeight <= 0)
+		return false;
+	if (!srcTextureVk->isDepth || dstTextureVk->isDepth)
+		return false;
+	if (srcTextureVk->GetFormat() != VK_FORMAT_D16_UNORM || dstTextureVk->GetFormat() != VK_FORMAT_R16_UNORM)
+		return false;
+	if (srcTextureVk->Is3DTexture() || dstTextureVk->Is3DTexture())
+		return false;
+
+	sint32 srcW, srcH, dstW, dstH;
+	srcTextureVk->GetEffectiveSize(srcW, srcH, texSrcMip);
+	dstTextureVk->GetEffectiveSize(dstW, dstH, texDstMip);
+	if (effectiveCopyWidth > srcW || effectiveCopyHeight > srcH || effectiveCopyWidth > dstW || effectiveCopyHeight > dstH)
+		return false;
+	// Keep the experiment narrow: overwrite the full destination (same as the copy-shader pass).
+	if (effectiveCopyWidth < dstW || effectiveCopyHeight < dstH)
+		return false;
+
+	const uint64 l_bytes64 = (uint64)effectiveCopyWidth * (uint64)effectiveCopyHeight * 2ull;
+	if (l_bytes64 == 0 || l_bytes64 > (uint64)kWyDcTransferSlotSize)
+		return false;
+	const uint32 l_bytes = (uint32)l_bytes64;
+
+	static bool s_wyFmtChecked = false;
+	static bool s_wyFmtOk = false;
+	if (!s_wyFmtChecked)
+	{
+		s_wyFmtChecked = true;
+		VkFormatProperties srcProps{}, dstProps{};
+		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, VK_FORMAT_D16_UNORM, &srcProps);
+		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, VK_FORMAT_R16_UNORM, &dstProps);
+		s_wyFmtOk = (srcProps.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) != 0 &&
+			(dstProps.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) != 0;
+		cemuLog_log(LogType::Force, "OE377 dctransfer fmtSupport={} d16Optimal=0x{:x} r16Optimal=0x{:x}",
+			s_wyFmtOk ? 1 : 0, (uint32)srcProps.optimalTilingFeatures, (uint32)dstProps.optimalTilingFeatures);
+	}
+	if (!s_wyFmtOk)
+		return false;
+
+	const uint64 l_curCmdId = GetCurrentCommandBufferId();
+	WyDcTransferSlot* l_slot = nullptr;
+	for (auto& it : m_wyDcTransferSlots)
+	{
+		if (it.everUsed && it.lastCommandBufferId == l_curCmdId)
+		{
+			l_slot = &it;
+			break;
+		}
+	}
+	if (!l_slot)
+	{
+		for (auto& it : m_wyDcTransferSlots)
+		{
+			if (!it.everUsed)
+			{
+				l_slot = &it;
+				break;
+			}
+		}
+	}
+	if (!l_slot)
+	{
+		for (auto& it : m_wyDcTransferSlots)
+		{
+			if (HasCommandBufferFinished(it.lastCommandBufferId))
+			{
+				l_slot = &it;
+				break;
+			}
+		}
+	}
+	if (!l_slot)
+	{
+		performanceMonitor.wyDcFallCnt++;
+		return false;
+	}
+	if (l_slot->buffer == VK_NULL_HANDLE)
+	{
+		VkBuffer l_buf = VK_NULL_HANDLE;
+		VkDeviceMemory l_mem = VK_NULL_HANDLE;
+		if (!memoryManager->CreateBuffer(kWyDcTransferSlotSize,
+				VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, l_buf, l_mem))
+		{
+			if (!memoryManager->CreateBuffer(kWyDcTransferSlotSize,
+					VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+					0, l_buf, l_mem))
+			{
+				performanceMonitor.wyDcFallCnt++;
+				return false;
+			}
+		}
+		l_slot->buffer = l_buf;
+		l_slot->memory = l_mem;
+	}
+	l_slot->everUsed = true;
+	l_slot->lastCommandBufferId = l_curCmdId;
+
+	draw_endRenderPass();
+
+	VKRObjectTexture* srcVkObj = srcTextureVk->GetImageObj();
+	VKRObjectTexture* dstVkObj = dstTextureVk->GetImageObj();
+	srcVkObj->flagForCurrentCommandBuffer();
+	dstVkObj->flagForCurrentCommandBuffer();
+
+	VkImageSubresourceLayers srcSub{};
+	srcSub.aspectMask = srcTextureVk->GetImageAspect();
+	srcSub.mipLevel = (uint32)texSrcMip;
+	srcSub.baseArrayLayer = (uint32)texSrcSlice;
+	srcSub.layerCount = 1;
+	VkImageSubresourceLayers dstSub{};
+	dstSub.aspectMask = dstTextureVk->GetImageAspect();
+	dstSub.mipLevel = (uint32)texDstMip;
+	dstSub.baseArrayLayer = (uint32)texDstSlice;
+	dstSub.layerCount = 1;
+
+	VkBufferImageCopy region{};
+	region.bufferOffset = 0;
+	region.bufferRowLength = (uint32)effectiveCopyWidth;
+	region.bufferImageHeight = (uint32)effectiveCopyHeight;
+	region.imageSubresource = srcSub;
+	region.imageOffset = { 0, 0, 0 };
+	region.imageExtent = { (uint32)effectiveCopyWidth, (uint32)effectiveCopyHeight, 1 };
+	VkBufferImageCopy dstRegion = region;
+	dstRegion.imageSubresource = dstSub;
+
+	// Order prior attachment/shader/transfer accesses before the transfer read/write.
+	barrier_image<SYNC_OP::IMAGE_WRITE | SYNC_OP::IMAGE_READ | SYNC_OP::ANY_TRANSFER, SYNC_OP::TRANSFER_READ>(srcTextureVk, srcSub, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	barrier_image<SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER, SYNC_OP::TRANSFER_WRITE>(dstTextureVk, dstSub, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+	// Reused slot: previous buffer->image read (or a prior image->buffer write) must precede the new write.
+	VkBufferMemoryBarrier bufBar{};
+	bufBar.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+	bufBar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	bufBar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	bufBar.buffer = l_slot->buffer;
+	bufBar.offset = 0;
+	bufBar.size = l_bytes;
+	bufBar.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+	bufBar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	vkCmdPipelineBarrier(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &bufBar, 0, nullptr);
+
+	const sint32 l_probe = wyGpuProbeBegin(0xFE000003u);
+	vkCmdCopyImageToBuffer(m_state.currentCommandBuffer, srcVkObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, l_slot->buffer, 1, &region);
+
+	bufBar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	bufBar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	vkCmdPipelineBarrier(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &bufBar, 0, nullptr);
+
+	vkCmdCopyBufferToImage(m_state.currentCommandBuffer, l_slot->buffer, dstVkObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &dstRegion);
+	wyGpuProbeEnd(l_probe);
+
+	// Restore the textures to their default layouts so normal sampling/rendering can resume.
+	barrier_image<SYNC_OP::TRANSFER_READ, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(srcTextureVk, srcSub, srcTextureVk->GetDefaultLayout());
+	barrier_image<SYNC_OP::TRANSFER_WRITE, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(dstTextureVk, dstSub, dstTextureVk->GetDefaultLayout());
+
+	performanceMonitor.wyDcCopyCnt++;
+	LatteTexture_TrackTextureGPUWrite(dstTextureVk, texDstSlice, texDstMip, LatteTexture_getNextUpdateEventCounter());
+	return true;
+}
+
 bool vkIsBitCompatibleColorDepthFormat(VkFormat format1, VkFormat format2)
 {
 	cemu_assert_debug(vkIsDepthFormat(format1) != vkIsDepthFormat(format2));
@@ -846,6 +1067,26 @@ void VulkanRenderer::surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* s
 		{
 			texture_copyImageSubData(sourceTexture, texSrcMip, 0, 0, texSrcSlice, destinationTexture, texDstMip, 0, 0, texDstSlice, effectiveCopyWidth, effectiveCopyHeight, 1);
 			return;
+		}
+	}
+
+	// OE377: opt-in (debug.andwellu.dctransfer=1) narrow D16_UNORM depth -> R16_UNORM color
+	// transfer path: depth -> staging buffer -> color instead of a copy-shader render pass.
+	// Keeps real data synchronization and barriers; falls back to the drawcall path on any mismatch.
+	{
+#ifdef __ANDROID__
+		static const bool s_wyDcTransfer = []() {
+			char p[16] = { 0 };
+			return __system_property_get("debug.andwellu.dctransfer", p) > 0 && p[0] == '1';
+		}();
+#else
+		static const bool s_wyDcTransfer = false;
+#endif
+		if (s_wyDcTransfer && srcTextureVk->isDepth && !dstTextureVk->isDepth &&
+			srcTextureVk->GetFormat() == VK_FORMAT_D16_UNORM && dstTextureVk->GetFormat() == VK_FORMAT_R16_UNORM)
+		{
+			if (surfaceCopy_viaDcTransfer(srcTextureVk, texSrcMip, texSrcSlice, dstTextureVk, texDstMip, texDstSlice, effectiveCopyWidth, effectiveCopyHeight))
+				return;
 		}
 	}
 

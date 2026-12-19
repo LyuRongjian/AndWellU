@@ -246,6 +246,8 @@ typedef struct
 	uint32 wyPassCnt{};		// game render pass begins
 	uint64 wyCopyAttLoadBytes{};	// dst attachment bytes the surfaceCopy passes LOAD
 	uint32 wyCopyCnt{};		// surfaceCopy_viaDrawcall calls
+	uint32 wyDcCopyCnt{};		// OE377: depth->color transfer-path copies
+	uint32 wyDcFallCnt{};		// OE377: transfer-path fallbacks (format/size/slot)
 	uint32 wyClearColorCnt{};	// out-of-pass vkCmdClearColorImage
 	uint32 wyClearDepthCnt{};	// in-pass pending depth clear re-issue
 	// OE367b: texture_copyImageSubData 明细（src/dst 尺寸与格式）

@@ -390,6 +390,21 @@ void LatteTexture_CopySlice(LatteTexture* srcTexture, sint32 srcSlice, sint32 sr
 #endif
 	if (srcTexture->isDepth != dstTexture->isDepth)
 	{
+#ifdef __ANDROID__
+		static const bool s_wyCopyDiag2 = []() {
+			char l_cp[8] = { 0 };
+			return __system_property_get("debug.andwellu.copylog", l_cp) > 0 && l_cp[0] == '1';
+		}();
+		if (s_wyCopyDiag2)
+		{
+			static std::atomic<uint32> s_wyTcsLog{0};
+			const uint32 l_n2 = s_wyTcsLog.fetch_add(1);
+			if (l_n2 < 24)
+				cemuLog_log(LogType::Force, "OE376c origin=TexCopySlice n={} f={} src={:p} dep={} dst={:p} dep={} sp={:08x} dp={:08x} wh={}x{}",
+					l_n2, LatteGPUState.frameCounter, (void*)srcTexture, (int)srcTexture->isDepth, (void*)dstTexture, (int)dstTexture->isDepth,
+					srcTexture->physAddress, dstTexture->physAddress, width, height);
+		}
+#endif
 		WyPerf_AccountSurfaceCopy(srcTexture->isDepth ? 1 : 2, (uint32)std::max(width, 0), (uint32)std::max(height, 0)); // OE365
 		g_renderer->surfaceCopy_copySurfaceWithFormatConversion(srcTexture, srcMip, srcSlice, dstTexture, dstMip, dstSlice, width, height);
 		return;

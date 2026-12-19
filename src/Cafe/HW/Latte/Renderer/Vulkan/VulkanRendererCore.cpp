@@ -2184,6 +2184,21 @@ void VulkanRenderer::draw_handleSpecialState5()
 	sint32 vpWidth, vpHeight;
 	LatteMRT::GetVirtualViewportDimensions(vpWidth, vpHeight);
 
+#ifdef __ANDROID__
+	static const bool s_wyCopyDiag4 = []() {
+		char l_cp[8] = { 0 };
+		return __system_property_get("debug.andwellu.copylog", l_cp) > 0 && l_cp[0] == '1';
+	}();
+	if (s_wyCopyDiag4)
+	{
+		static std::atomic<uint32> s_wySp5Log{0};
+		const uint32 l_n4 = s_wySp5Log.fetch_add(1);
+		if (l_n4 < 24)
+			cemuLog_log(LogType::Force, "OE376c origin=Sp5 n={} f={} src={:p} dep={} dst={:p} dep={} sp={:08x} dp={:08x} vp={}x{}",
+				l_n4, LatteGPUState.frameCounter, (void*)depthBuffer->baseTexture, (int)depthBuffer->baseTexture->isDepth, (void*)colorBuffer->baseTexture, (int)colorBuffer->baseTexture->isDepth,
+				depthBuffer->baseTexture->physAddress, colorBuffer->baseTexture->physAddress, vpWidth, vpHeight);
+	}
+#endif
 	surfaceCopy_copySurfaceWithFormatConversion(
 		depthBuffer->baseTexture, depthBuffer->firstMip, depthBuffer->firstSlice,
 		colorBuffer->baseTexture, colorBuffer->firstMip, colorBuffer->firstSlice,

@@ -363,6 +363,7 @@ public:
 
 	private:
 	void surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint32 texSrcMip, sint32 texSrcSlice, LatteTextureVk* dstTextureVk, sint32 texDstMip, sint32 texDstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight);
+	bool surfaceCopy_viaDcTransfer(LatteTextureVk* srcTextureVk, sint32 texSrcMip, sint32 texSrcSlice, LatteTextureVk* dstTextureVk, sint32 texDstMip, sint32 texDstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight);
 
 	void surfaceCopy_cleanup();
 
@@ -852,6 +853,19 @@ private:
 	VkDeviceMemory m_textureReadbackBufferMemory = VK_NULL_HANDLE;
 	uint8* m_textureReadbackBufferPtr = nullptr;
 	uint32 m_textureReadbackBufferWriteIndex = 0;
+
+	// OE377: opt-in narrow D16 depth -> R16 color transfer path (debug.andwellu.dctransfer=1)
+	struct WyDcTransferSlot
+	{
+		VkBuffer buffer = VK_NULL_HANDLE;
+		VkDeviceMemory memory = VK_NULL_HANDLE;
+		uint64 lastCommandBufferId = 0;
+		bool everUsed = false;
+	};
+	static constexpr uint32 kWyDcTransferSlotCount = 16;
+	static constexpr uint32 kWyDcTransferSlotSize = 2u * 1024u * 1024u;
+	WyDcTransferSlot m_wyDcTransferSlots[kWyDcTransferSlotCount]{};
+	void wyDcTransferShutdown();
 
 	// placeholder objects to simulate NULL buffers and textures
 	struct NullTexture
