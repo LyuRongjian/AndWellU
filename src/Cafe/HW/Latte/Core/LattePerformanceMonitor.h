@@ -271,6 +271,12 @@ typedef struct
 	struct WyRbSrc { uint32 phys; uint32 cnt; uint32 done; uint64 bytes; uint16 w, h; uint8 fmt; uint8 origin; };
 	WyRbSrc wyRbTop[12]{};
 	uint32 wyRbTopN{};
+	// OE361: 每个 render pass 的 GPU 时间归因（按 RT 尺寸分桶，每统计周期清零，[G] 行打印）
+	uint32 wyGpuPassKey[16]{};
+	uint64 wyGpuPassNs[16]{};
+	uint32 wyGpuPassCnt[16]{};
+	uint32 wyGpuPassN{};
+	uint32 wyGpuPassTotal{};	// 本周期计入统计的 pass 个数（含时间戳无效的）
 }performanceMonitor_t;
 
 extern performanceMonitor_t performanceMonitor;

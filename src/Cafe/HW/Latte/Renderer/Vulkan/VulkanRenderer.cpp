@@ -1851,6 +1851,26 @@ void VulkanRenderer::CreateCommandBuffers()
 		}
 		performanceMonitor.gpuTimestampsAvailable = m_gpuTsQueryPool != VK_NULL_HANDLE;
 	}
+	// OE361: 每个 render pass 的 GPU 时间归因（按 RT 尺寸分桶），依赖当前命令缓冲数量
+	{
+		const uint32 l_bufCount = (uint32)m_commandBuffers.size();
+		VkQueryPoolCreateInfo tsInfo{};
+		tsInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+		tsInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+		tsInfo.queryCount = l_bufCount * kWyGpuPassTsMax * 2;
+		if (vkCreateQueryPool(m_logicalDevice, &tsInfo, nullptr, &m_gpuPassTsPool) != VK_SUCCESS)
+		{
+			cemuLog_log(LogType::Force, "Failed to create GPU pass timestamp query pool (pass time stats disabled)");
+			m_gpuPassTsPool = VK_NULL_HANDLE;
+		}
+		if (m_gpuPassTsPool != VK_NULL_HANDLE)
+		{
+			m_gpuPassTsKey = new uint32[l_bufCount * kWyGpuPassTsMax]();
+			m_gpuPassTsNum = new uint32[l_bufCount]();
+			m_gpuPassTsOpen = new sint32[l_bufCount];
+			for (uint32 i = 0; i < l_bufCount; ++i) m_gpuPassTsOpen[i] = -1;
+		}
+	}
 
 	for (auto& semItr : m_commandBufferSemaphores)
 	{
@@ -2298,6 +2318,13 @@ void VulkanRenderer::InitFirstCommandBuffer()
 		vkCmdResetQueryPool(m_state.currentCommandBuffer, m_gpuTsQueryPool, m_commandBufferIndex * 2, 2);
 		vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, m_gpuTsQueryPool, m_commandBufferIndex * 2);
 	}
+	// OE361: 本命令缓冲的 pass 时间戳槽位清零
+	if (m_gpuPassTsPool)
+	{
+		m_gpuPassTsNum[m_commandBufferIndex] = 0;
+		m_gpuPassTsOpen[m_commandBufferIndex] = -1;
+		vkCmdResetQueryPool(m_state.currentCommandBuffer, m_gpuPassTsPool, m_commandBufferIndex * kWyGpuPassTsMax * 2, kWyGpuPassTsMax * 2);
+	}
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
 	vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &m_state.currentScissorRect);
 
@@ -2322,6 +2349,42 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 					performanceMonitor.gpuExecuteNsAccum += (ts[1] - ts[0]) * (uint64)(m_gpuTsPeriodNs + 0.5);
 					performanceMonitor.gpuExecuteSamples++;
 				}
+			}
+			// OE361: 累加每个 render pass 的 GPU 时间，按 RT 尺寸分桶
+			if (m_gpuPassTsPool && m_gpuPassTsNum[m_commandBufferSyncIndex] > 0)
+			{
+				const uint32 l_n = m_gpuPassTsNum[m_commandBufferSyncIndex];
+				uint64 ts[2 * kWyGpuPassTsMax];
+				const VkResult l_qr = vkGetQueryPoolResults(m_logicalDevice, m_gpuPassTsPool,
+					m_commandBufferSyncIndex * kWyGpuPassTsMax * 2, l_n * 2, l_n * 2 * sizeof(uint64), ts, sizeof(uint64), VK_QUERY_RESULT_64_BIT);
+				if (l_qr == VK_SUCCESS)
+				{
+					const double l_period = m_gpuTsPeriodNs;
+					const uint32* l_key = m_gpuPassTsKey + m_commandBufferSyncIndex * kWyGpuPassTsMax;
+					for (uint32 i = 0; i < l_n; ++i)
+					{
+						performanceMonitor.wyGpuPassTotal++;
+						if (ts[i * 2 + 1] <= ts[i * 2])
+							continue;
+						const uint64 l_ns = (uint64)((double)(ts[i * 2 + 1] - ts[i * 2]) * l_period + 0.5);
+						sint32 l_slot = -1;
+						for (uint32 k = 0; k < performanceMonitor.wyGpuPassN; ++k)
+							if (performanceMonitor.wyGpuPassKey[k] == l_key[i]) { l_slot = (sint32)k; break; }
+						if (l_slot < 0 && performanceMonitor.wyGpuPassN < 16)
+						{
+							l_slot = (sint32)performanceMonitor.wyGpuPassN++;
+							performanceMonitor.wyGpuPassKey[l_slot] = l_key[i];
+							performanceMonitor.wyGpuPassNs[l_slot] = 0;
+							performanceMonitor.wyGpuPassCnt[l_slot] = 0;
+						}
+						if (l_slot >= 0)
+						{
+							performanceMonitor.wyGpuPassNs[l_slot] += l_ns;
+							performanceMonitor.wyGpuPassCnt[l_slot]++;
+						}
+					}
+				}
+				m_gpuPassTsNum[m_commandBufferSyncIndex] = 0;
 			}
 			ProcessDestructionQueue();
 			m_uniformVarBufferReadIndex = m_cmdBufferUniformRingbufIndices[m_commandBufferSyncIndex];
@@ -2479,6 +2542,13 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	{
 		vkCmdResetQueryPool(m_state.currentCommandBuffer, m_gpuTsQueryPool, m_commandBufferIndex * 2, 2);
 		vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, m_gpuTsQueryPool, m_commandBufferIndex * 2);
+	}
+	// OE361: 本命令缓冲的 pass 时间戳槽位清零
+	if (m_gpuPassTsPool)
+	{
+		m_gpuPassTsNum[m_commandBufferIndex] = 0;
+		m_gpuPassTsOpen[m_commandBufferIndex] = -1;
+		vkCmdResetQueryPool(m_state.currentCommandBuffer, m_gpuPassTsPool, m_commandBufferIndex * kWyGpuPassTsMax * 2, kWyGpuPassTsMax * 2);
 	}
 	// make sure some states are set for this command buffer
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);

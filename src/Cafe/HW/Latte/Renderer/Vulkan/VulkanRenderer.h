@@ -674,6 +674,12 @@ private:
 	// OE345b: GPU execution time measurement (one begin/end timestamp pair per command buffer)
 	VkQueryPool m_gpuTsQueryPool{ nullptr };
 	double m_gpuTsPeriodNs{ 1.0 };
+	// OE361: 每个 render pass 的 GPU 时间归因：每个命令缓冲预留 kWyGpuPassTsMax 对时间戳（begin 前 / end 后各一个）
+	static constexpr uint32 kWyGpuPassTsMax = 256;
+	VkQueryPool m_gpuPassTsPool{ VK_NULL_HANDLE };
+	uint32* m_gpuPassTsKey = nullptr;	// [cmdBuf * kWyGpuPassTsMax] 每个 pass 的 RT 尺寸 key (w<<16|h)
+	uint32* m_gpuPassTsNum = nullptr;	// [cmdBuf] 已记录 start 时间戳的 pass 数
+	sint32* m_gpuPassTsOpen = nullptr;	// [cmdBuf] 当前打开的 pass 槽位（-1 = 无）
 
 	// buffer to cache uniform vars
 	VkBuffer m_uniformVarBuffer = VK_NULL_HANDLE;

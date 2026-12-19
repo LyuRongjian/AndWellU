@@ -1733,6 +1733,23 @@ void VulkanRenderer::draw_setRenderPass()
 
 	sync_RenderPassLoadTextures(fboVk);
 
+	// OE361: 新 pass 开始前写 GPU begin 时间戳，并记下该 pass 的 RT 尺寸分桶
+	if (m_gpuPassTsPool)
+	{
+		const uint32 l_buf = m_commandBufferIndex;
+		const uint32 l_n = m_gpuPassTsNum[l_buf];
+		if (l_n < kWyGpuPassTsMax)
+		{
+			const VkExtent2D l_ext = fboVk->GetExtend();
+			m_gpuPassTsKey[l_buf * kWyGpuPassTsMax + l_n] = ((uint32)l_ext.width << 16) | (uint32)l_ext.height;
+			vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_gpuPassTsPool, (l_buf * kWyGpuPassTsMax + l_n) * 2);
+			m_gpuPassTsNum[l_buf] = l_n + 1;
+			m_gpuPassTsOpen[l_buf] = (sint32)l_n;
+		}
+		else
+			m_gpuPassTsOpen[l_buf] = -1;
+	}
+
 	if (m_featureControl.deviceExtensions.dynamic_rendering)
 	{
 		vkCmdBeginRenderingKHR(m_state.currentCommandBuffer, fboVk->GetRenderingInfo());
@@ -1894,6 +1911,15 @@ void VulkanRenderer::draw_endRenderPass()
 		vkCmdEndRenderingKHR(m_state.currentCommandBuffer);
 	else
 		vkCmdEndRenderPass(m_state.currentCommandBuffer);
+	// OE361: 该 pass 的 GPU end 时间戳（与 begin 成对，dt 即本 pass 的 GPU 耗时）
+	if (m_gpuPassTsPool)
+	{
+		const uint32 l_buf = m_commandBufferIndex;
+		const sint32 l_slot = m_gpuPassTsOpen[l_buf];
+		if (l_slot >= 0)
+			vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_gpuPassTsPool, (l_buf * kWyGpuPassTsMax + (uint32)l_slot) * 2 + 1);
+		m_gpuPassTsOpen[l_buf] = -1;
+	}
 	sync_RenderPassStoreTextures(m_state.activeRenderpassFBO);
 	m_state.activeRenderpassFBO = nullptr;
 }

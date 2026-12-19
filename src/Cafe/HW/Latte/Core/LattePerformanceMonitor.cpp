@@ -358,6 +358,42 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		for (uint32 i = 0; i < performanceMonitor.wyRbTopN; ++i) { auto& e = performanceMonitor.wyRbTop[i]; e.cnt = 0; e.done = 0; e.bytes = 0; }
 		performanceMonitor.wyRbTopN = 0;
 	}
+	// OE361: 每个 render pass 的 GPU 时间（按 RT 尺寸分桶，来自 vkCmdWriteTimestamp 对）
+	{
+		uint32 tIdx[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+		uint64 tNs[4] = { 0, 0, 0, 0 };
+		uint64 sumNs = 0;
+		for (uint32 i = 0; i < performanceMonitor.wyGpuPassN; ++i)
+		{
+			const uint64 ns = performanceMonitor.wyGpuPassNs[i];
+			sumNs += ns;
+			for (int j = 0; j < 4; ++j)
+			{
+				if (ns > tNs[j])
+				{
+					for (int k = 3; k > j; --k) { tNs[k] = tNs[k - 1]; tIdx[k] = tIdx[k - 1]; }
+					tNs[j] = ns; tIdx[j] = i;
+					break;
+				}
+			}
+		}
+		char gpBuf[160];
+		int pos = 0;
+		gpBuf[0] = 0;
+		for (int j = 0; j < 4; ++j)
+		{
+			if (tIdx[j] == 0xFFFFFFFFu || tNs[j] == 0) break;
+			const uint32 id = tIdx[j];
+			const uint32 k = performanceMonitor.wyGpuPassKey[id];
+			pos += snprintf(gpBuf + pos, sizeof(gpBuf) - pos, "%s%ux%u:%.1fms/%u",
+				(j ? "," : ""), k >> 16, k & 0xFFFF,
+				(double)(performanceMonitor.wyGpuPassNs[id] / 1e6), performanceMonitor.wyGpuPassCnt[id]);
+		}
+		fprintf(f, "[G] %s gpuPassSum=%.2fms gpuN=%u top=%s\n", tbuf, (double)(sumNs / 1e6),
+			performanceMonitor.wyGpuPassTotal, (gpBuf[0] ? gpBuf : "none"));
+		performanceMonitor.wyGpuPassN = 0;
+		performanceMonitor.wyGpuPassTotal = 0;
+	}
 	performanceMonitor.wySkSecTot = 0; performanceMonitor.wySkSecPipe = 0; performanceMonitor.wySkSecRast = 0; performanceMonitor.wySkSecNoRT = 0;
 	performanceMonitor.wyRingUp = 0; performanceMonitor.wyRingFlush = 0; performanceMonitor.wyRingFlushItems = 0; performanceMonitor.wyRingPendHi = 0; performanceMonitor.wyRingSpill = 0; performanceMonitor.wyRingFall = 0; performanceMonitor.wyRingFill = 0; performanceMonitor.wyRingWrap = 0; performanceMonitor.wyRingHop = 0; performanceMonitor.wyRingDecline = 0; performanceMonitor.wyBchInflight = 0; performanceMonitor.wyBchSame = 0; performanceMonitor.wyClrDRe = 0; performanceMonitor.wyClrDSkip = 0;
 	s_lastBc = performanceMonitor.wyBcBytes; s_lastBcN = performanceMonitor.wyBcCnt;
