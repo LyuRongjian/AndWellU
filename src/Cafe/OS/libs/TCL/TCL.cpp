@@ -3,6 +3,10 @@
 #include "HW/Latte/Core/LattePM4.h"
 #include "OS/libs/coreinit/coreinit_Time.h"
 #include "Common/CafeStaticVar.h"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 
 namespace TCL
 {
@@ -72,6 +76,32 @@ namespace TCL
 	std::atomic<uint32> tclRingBufferA[TCL_RING_BUFFER_SIZE];
 	std::atomic<uint32> tclRingBufferA_readIndex{0};
 	std::atomic<uint32> tclRingBufferA_writeIndex{0};
+	// OE364: 每次写入命令环后递增，并唤醒阻塞等待的 Latte CP 线程
+	std::atomic<uint32> s_ringChangeCounter{0};
+	std::mutex s_ringWaitMutex;
+	std::condition_variable s_ringWaitCv;
+
+	uint32 TCLGetRingChangeCounter()
+	{
+		return s_ringChangeCounter.load(std::memory_order_acquire);
+	}
+
+	// 等待命令环出现新写入（或超时）。timeoutUs 决定最长的无命令睡眠时间
+	bool TCLWaitForRingChange(uint32& prevCounter, uint32 timeoutUs)
+	{
+		std::unique_lock<std::mutex> lock(s_ringWaitMutex);
+		if (s_ringChangeCounter.load(std::memory_order_acquire) != prevCounter)
+		{
+			prevCounter = s_ringChangeCounter.load(std::memory_order_acquire);
+			return true;
+		}
+		const bool signaled = s_ringWaitCv.wait_for(lock, std::chrono::microseconds(timeoutUs), [&prevCounter]()
+		{
+			return s_ringChangeCounter.load(std::memory_order_acquire) != prevCounter;
+		});
+		prevCounter = s_ringChangeCounter.load(std::memory_order_acquire);
+		return signaled;
+	}
 
 	// GPU code calls this to grab the next command word
 	bool TCLGPUReadRBWord(uint32& cmdWord)
@@ -115,6 +145,12 @@ namespace TCL
 		}
 
 		tclRingBufferA_writeIndex.store(writeIndex, std::memory_order::release);
+		// OE364: 通知等待中的 Latte CP 线程（条件变量谓词使用计数器，避免丢失唤醒）
+		s_ringChangeCounter.fetch_add(1, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> lock(s_ringWaitMutex);
+		}
+		s_ringWaitCv.notify_all();
 	}
 
 	#define EVENT_TYPE_TS		5

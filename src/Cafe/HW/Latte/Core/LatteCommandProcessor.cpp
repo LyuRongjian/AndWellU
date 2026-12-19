@@ -222,6 +222,8 @@ uint32 LatteCP_readU32Deprc()
 		// OE363: [I] idle 归因（debug.andwellu.cpuprof=1 时启用，分项记入 wyIdleNs[0..5]）
 		const bool wyProfOn = PPCCpuProf_IsEnabled();
 		uint64 wyProfT = wyProfOn ? PPCTimer_getRawTsc() : 0;
+		// OE364: 用命令环写入唤醒 + 有界等待替代每次迭代 std::this_thread::yield()
+		uint32 wyRingSeq = TCL::TCLGetRingChangeCounter();
 		uint32 cmdWord;
 		if ( TCL::TCLGPUReadRBWord(cmdWord) )
 			return cmdWord;
@@ -271,7 +273,12 @@ uint32 LatteCP_readU32Deprc()
 			performanceMonitor.wyIdleNs[3] += now - wyProfT;
 			wyProfT = now;
 		}
-		std::this_thread::yield();
+		// OE364: 睡眠等待下一次命令环写入（最多 500us，以便按时处理 vsync/async/OSScreen）；
+		// 原先这里是 std::this_thread::yield()，实测每秒 ~10 万次，占 idle 时间 55%
+		if (!TCL::TCLWaitForRingChange(wyRingSeq, 500))
+		{
+			// 超时没有新命令，保持原有周期性让出语义（频率从 ~10 万次/秒 降到 ~2000 次/秒）
+		}
 		if (wyProfOn)
 		{
 			const uint64 now = PPCTimer_getRawTsc();

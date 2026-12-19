@@ -21,6 +21,9 @@ namespace TCL
 	// called from Latte code
 	bool TCLGPUReadRBWord(uint32& cmdWord);
 	void TCLGPUNotifyNewRetirementTimestamp();
+	// OE364: 命令环写入计数 + 有界等待（替代 Latte CP idle 循环的 10 万次/秒 yield 空转）
+	uint32 TCLGetRingChangeCounter();
+	bool TCLWaitForRingChange(uint32& prevCounter, uint32 timeoutUs);
 
 	COSModule* GetModule();
 }

@@ -406,7 +406,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			idlePart[i] = PPCTimer_tscToMicroseconds(performanceMonitor.wyIdleNs[i]) / 1000.0;
 			idleSum += idlePart[i];
 		}
-		fprintf(f, "[I] %s idleFrameMs=%.2f idleSumMs=%.2f loops=%u spin=%.2f osScreen=%.2f vsync=%.2f async=%.2f yield=%.2f ret=%.2f\n",
+		fprintf(f, "[I] %s idleFrameMs=%.2f idleSumMs=%.2f loops=%u spin=%.2f osScreen=%.2f vsync=%.2f async=%.2f wait=%.2f ret=%.2f\n",
 			tbuf, idleFrame, idleSum, performanceMonitor.wyIdleLoops,
 			idlePart[0], idlePart[1], idlePart[2], idlePart[3], idlePart[4], idlePart[5]);
 	}
