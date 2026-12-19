@@ -4616,9 +4616,10 @@ void VulkanRenderer::bufferCache_init(const sint32 bufferSize)
 	}
 	*/
 	char l_bcHost[92] = { 0 }; // OE349o68b
-	// OE362: bchost 默认开启（Odin 实测: 消除每帧 ~40 次 bufferCache 上传引起的 render pass 切分，
-	// pass 242->116/帧，15.1->17fps）；分配/映射失败会自动回退。debug.andwellu.bchost=0 可关闭回退到 device-local+ring
-	m_bchost = !(__system_property_get("debug.andwellu.bchost", l_bcHost) > 0 && l_bcHost[0] == '0');
+	// OE362b: 回退为显式 opt-in。Copilot 评审指出：bchost 对 in-flight 帧仍在读的页直接 memcpy 覆盖
+	// (wyBchInflight 非零)，未完成 draw 可能读到被改写的顶点/Uniform 数据；在做出页引用/COW 保护前不默认开启。
+	// Odin 实测收益（需 setprop debug.andwellu.bchost 1）：pass 242->116/帧，15.1->17fps
+	m_bchost = (__system_property_get("debug.andwellu.bchost", l_bcHost) > 0 && l_bcHost[0] == '1');
 	if(!m_useHostMemoryForCache)
 	{
 		bool l_created = false;
