@@ -299,6 +299,20 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			(performanceMonitor.wyFsPassCnt ? (double)performanceMonitor.wyFsCmdSum / (double)performanceMonitor.wyFsPassCnt : 0.0),
 			performanceMonitor.wyNbSameFbo, performanceMonitor.wyNbForced, performanceMonitor.wyNbSwitch, performanceMonitor.wyFboN, erBuf, upSBuf, upBBuf, g_wyRingOn, performanceMonitor.wyRingUp, performanceMonitor.wyRingSpill, performanceMonitor.wyRingFall, performanceMonitor.wyRingPendHi, performanceMonitor.wyRingFlush, performanceMonitor.wyRingFill, performanceMonitor.wyRingWrap, performanceMonitor.wyRingHop, performanceMonitor.wyRingDecline, performanceMonitor.wyBchInflight, performanceMonitor.wyBchSame,
 		performanceMonitor.wySkSecTot, performanceMonitor.wySkSecPipe, performanceMonitor.wySkSecRast, performanceMonitor.wySkSecNoRT, performanceMonitor.wyUniMirror, performanceMonitor.wyRingScratchEx, performanceMonitor.wyClrDRe, performanceMonitor.wyClrDSkip);
+	// OE375b: ring spill caller attribution.  Each slot is call/hit/open-pass-break.
+	// site0=vertex bind, site1=orphan rebind, site2=uniform fill, site3=uniform scratch,
+	// site4=bufferCache_copy, site6=uniform mirror, site7=other.
+	{
+		char spBuf[256];
+		int pos = 0;
+		for (uint32 i = 0; i < 8; ++i)
+			pos += snprintf(spBuf + pos, sizeof(spBuf) - pos, "%ss%u=%u/%u/%u", (i ? " " : ""), i,
+				performanceMonitor.wySpillCall[i], performanceMonitor.wySpillHit[i], performanceMonitor.wySpillBreak[i]);
+		fprintf(f, "[B] %s %s vtx=%u/%u/%u/%u/%u/%lluKB\n", tbuf, spBuf,
+			performanceMonitor.wyVtxSnapTry, performanceMonitor.wyVtxSnapCover,
+			performanceMonitor.wyVtxSnapOk, performanceMonitor.wyVtxSnapHit,
+			performanceMonitor.wyVtxSnapFail, (unsigned long long)(performanceMonitor.wyVtxSnapBytes / 1024));
+	}
 	// OE365: 拷贝/快照/same-FBO 切分归因
 	{
 		char cpBuf[128];
@@ -545,6 +559,8 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	PPCCpuProf_PrintSecond(f, tbuf);
 	performanceMonitor.wySkSecTot = 0; performanceMonitor.wySkSecPipe = 0; performanceMonitor.wySkSecRast = 0; performanceMonitor.wySkSecNoRT = 0;
 	performanceMonitor.wyRingUp = 0; performanceMonitor.wyRingFlush = 0; performanceMonitor.wyRingFlushItems = 0; performanceMonitor.wyRingPendHi = 0; performanceMonitor.wyRingSpill = 0; performanceMonitor.wyRingFall = 0; performanceMonitor.wyRingFill = 0; performanceMonitor.wyRingWrap = 0; performanceMonitor.wyRingHop = 0; performanceMonitor.wyRingDecline = 0; performanceMonitor.wyUniMirror = 0; performanceMonitor.wyRingScratchEx = 0; performanceMonitor.wyBchInflight = 0; performanceMonitor.wyBchSame = 0; performanceMonitor.wyClrDRe = 0; performanceMonitor.wyClrDSkip = 0;
+	for (int i = 0; i < 8; ++i) { performanceMonitor.wySpillCall[i] = 0; performanceMonitor.wySpillHit[i] = 0; performanceMonitor.wySpillBreak[i] = 0; }
+	performanceMonitor.wyVtxSnapTry = 0; performanceMonitor.wyVtxSnapCover = 0; performanceMonitor.wyVtxSnapOk = 0; performanceMonitor.wyVtxSnapHit = 0; performanceMonitor.wyVtxSnapFail = 0; performanceMonitor.wyVtxSnapBytes = 0;
 	s_lastBc = performanceMonitor.wyBcBytes; s_lastBcN = performanceMonitor.wyBcCnt;
 	s_lastAttL = curAttL; s_lastAttS = curAttS; s_lastCpL = curCpL;
 	s_lastPass = curPass; s_lastCp = curCp; s_lastClrC = curClrC; s_lastClrD = curClrD;

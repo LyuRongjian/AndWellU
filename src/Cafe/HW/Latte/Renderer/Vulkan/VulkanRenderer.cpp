@@ -4853,10 +4853,23 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 			}
 			else
 			{
-				// descriptors/binds that cannot read the ring get the ring ranges spilled back
-				wyRingSpillIfNeeded(binding.bindOffset, binding.bindSize);
-				useBuffer = m_bufferCache;
-				useOffset = binding.bindOffset;
+				// OE375c: bindings that span multiple CPU upload records can be assembled into an immutable
+				// ring snapshot on the CPU without ending the render pass. Only do this when every byte is
+				// provably owned by a current-generation ring record; otherwise keep the conservative spill.
+				uint32 l_snapOff = 0;
+				if (wyRingAssembleVertexRange(binding.bindOffset, binding.bindSize, l_snapOff))
+				{
+					useBuffer = m_wyRing;
+					useOffset = l_snapOff;
+					fromMirror = false;
+				}
+				else
+				{
+					// descriptors/binds that cannot read the ring get the ring ranges spilled back
+					wyRingSpillIfNeeded(binding.bindOffset, binding.bindSize, 0); // site0: vertex bind range resolve failed
+					useBuffer = m_bufferCache;
+					useOffset = binding.bindOffset;
+				}
 			}
 		}
 		// AndWellU/OE375: shadow the live binding and its original cache range. A later orphaned
@@ -4922,9 +4935,19 @@ void VulkanRenderer::buffer_wyPrepareOrphanedRebind()
 			}
 			else
 			{
-				wyRingSpillIfNeeded(cacheOff, cacheSize); // safe: caller is before draw_setRenderPass()
-				useBuffer = m_bufferCache;
-				useOffset = cacheOff;
+				uint32 l_snapOff = 0;
+				if (wyRingAssembleVertexRange(cacheOff, cacheSize, l_snapOff))
+				{
+					useBuffer = m_wyRing;
+					useOffset = l_snapOff;
+					fromMirror = false;
+				}
+				else
+				{
+					wyRingSpillIfNeeded(cacheOff, cacheSize, 1); // site1: orphaned vertex rebind resolve failed
+					useBuffer = m_bufferCache;
+					useOffset = cacheOff;
+				}
 			}
 		}
 		m_state.wyVertexBoundBuffer[i] = useBuffer;
@@ -5124,6 +5147,18 @@ void VulkanRenderer::wyRingInit(sint32 bufferSize)
 	}
 	m_wyRingScratchAllocFrame = ~0ull;
 	m_wyRingScratchUsed = 0;
+	m_wyRingVtxSnapCur = 0;
+	m_wyRingInvalidateSeq = 0;
+	for (uint32 i = 0; i < kWyRingVtxSnapCount; ++i)
+	{
+		m_wyRingVtxSnaps[i].cacheOff = 0;
+		m_wyRingVtxSnaps[i].size = 0;
+		m_wyRingVtxSnaps[i].ringOff = 0;
+		m_wyRingVtxSnaps[i].gen = 0xFFFFFFFFu;
+		m_wyRingVtxSnaps[i].builtRecCount = 0;
+		m_wyRingVtxSnaps[i].invSeq = 0;
+		m_wyRingVtxSnaps[i].cpuReadable = 0;
+	}
 	m_wyRingFrameNo = 0;
 	m_wyRingPages = new WyRingPage[m_wyRingPageCount]{};
 	// OE373: 256B 归属表 + 精确上传记录
@@ -5248,6 +5283,7 @@ void VulkanRenderer::wyRingOwnerClear(uint32 cacheOff, uint32 size)
 
 void VulkanRenderer::wyRingClearGenRecords()
 {
+	m_wyRingInvalidateSeq++; // OE375c: invalidate assembled vertex snapshots
 	m_wyRingRecs.clear();
 	m_wyRingPendingRecs.clear();
 	m_wyRingPending.clear();
@@ -5463,6 +5499,194 @@ bool VulkanRenderer::wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBu
 	return true;
 }
 
+// OE375c: build an immutable CPU snapshot for a vertex binding whose range is fully covered by one or
+// more current-generation CPU upload records but does not fit in a single record.  Ring memory is
+// host-visible/coherent, so the copy is a plain memcpy into fresh ring space and does not end the
+// render pass.  Any range byte whose newest authority is not a valid ring record (mirror/GPU writes,
+// partial overlap within a 256B unit, old generation) fails conservatively and keeps the spill path.
+bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uint32& outRingOff)
+{
+	if (!m_wyRingActive || m_wyRingPtr == nullptr || size == 0 || m_wyRingOwner.empty())
+		return false;
+	if ((uint64)cacheOff + (uint64)size > (uint64)m_wyRingCacheSize)
+		return false;
+	performanceMonitor.wyVtxSnapTry++;
+	const uint64 l_end = (uint64)cacheOff + (uint64)size;
+	// Cache hit: exact range, same generation, no drop/invalidate since built, and no newer valid
+	// record overlapping the range. Unrelated uploads elsewhere do not invalidate the snapshot.
+	for (uint32 i = 0; i < kWyRingVtxSnapCount; ++i)
+	{
+		WyRingVertexSnap& snap = m_wyRingVtxSnaps[i];
+		if (snap.gen != m_wyRingGen || snap.cacheOff != cacheOff || snap.size != size ||
+			snap.invSeq != m_wyRingInvalidateSeq || snap.builtRecCount > (uint32)m_wyRingRecs.size())
+			continue;
+		bool touched = false;
+		for (uint32 r = snap.builtRecCount; r < (uint32)m_wyRingRecs.size(); ++r)
+		{
+			const WyRingRec& rec = m_wyRingRecs[r];
+			if (rec.gen == m_wyRingGen && rec.len != 0 &&
+				(uint64)rec.cacheOff < l_end && (uint64)cacheOff < (uint64)rec.cacheOff + rec.len)
+			{
+				touched = true;
+				break;
+			}
+		}
+		if (!touched)
+		{
+			performanceMonitor.wyVtxSnapHit++;
+			outRingOff = snap.ringOff;
+			return true;
+		}
+	}
+	// OE375c5: when the range is rebuilt only because newer upload records overlap it, reuse the
+	// newest same-generation snapshot as the base image. Its ring slot is host-readable and still
+	// immutable for all in-flight frames, so bytes not overwritten by newer records (including any
+	// mirror-sourced gap bytes) are copied CPU-side with no GPU copy and no render pass break.
+	// OE375c9: only CPU-written snapshots may be read back as a CPU base. A snapshot whose gaps were
+	// filled by vkCmdCopyBuffer is still being written / may not have completed on the GPU yet; reading
+	// its ring slot with memcpy is a race even though ring memory is host-visible and coherent.
+	uint32 l_baseIdx = kWyRingVtxSnapCount;
+	uint32 l_baseRecCount = 0;
+	uint32 l_baseRingOff = 0;
+	for (uint32 i = 0; i < kWyRingVtxSnapCount; ++i)
+	{
+		const WyRingVertexSnap& snap = m_wyRingVtxSnaps[i];
+		if (snap.cpuReadable == 0)
+			continue;
+		if (snap.gen != m_wyRingGen || snap.cacheOff != cacheOff || snap.size != size ||
+			snap.invSeq != m_wyRingInvalidateSeq || snap.builtRecCount > (uint32)m_wyRingRecs.size())
+			continue;
+		if (l_baseIdx == kWyRingVtxSnapCount || snap.builtRecCount > l_baseRecCount)
+		{
+			l_baseIdx = i;
+			l_baseRecCount = snap.builtRecCount;
+			l_baseRingOff = snap.ringOff;
+		}
+	}
+	const bool l_hasBase = l_baseIdx < kWyRingVtxSnapCount;
+	// Build newest-first coverage using exact upload records (not the 256B owner table, which cannot
+	// represent several sub-unit uploads in one unit). Any byte not covered by a valid current-gen CPU
+	// upload stays uncovered and forces the conservative mirror spill path.
+	struct SnapPiece { uint32 dstOff; uint32 srcOff; uint32 len; uint32 fromMirror; };
+	struct Gap { uint64 begin; uint64 end; };
+	std::vector<SnapPiece> pieces;
+	pieces.reserve(16);
+	std::vector<Gap> gaps;
+	gaps.push_back({ (uint64)cacheOff, l_end });
+	const sint32 l_scanFloor = l_hasBase ? (sint32)l_baseRecCount : 0;
+	for (sint32 r = (sint32)m_wyRingRecs.size() - 1; r >= l_scanFloor && !gaps.empty(); --r)
+	{
+		const WyRingRec& rec = m_wyRingRecs[r];
+		if (rec.gen != m_wyRingGen || rec.len == 0)
+			continue;
+		const uint64 rBegin = rec.cacheOff;
+		const uint64 rEnd = (uint64)rec.cacheOff + rec.len;
+		if (rEnd <= (uint64)cacheOff || rBegin >= l_end)
+			continue;
+		for (size_t g = 0; g < gaps.size(); )
+		{
+			const uint64 ovBegin = std::max<uint64>(gaps[g].begin, rBegin);
+			const uint64 ovEnd = std::min<uint64>(gaps[g].end, rEnd);
+			if (ovEnd <= ovBegin)
+			{
+				++g;
+				continue;
+			}
+			pieces.push_back({ (uint32)(ovBegin - cacheOff), (uint32)rec.ringOff + (uint32)(ovBegin - rBegin), (uint32)(ovEnd - ovBegin), 0u });
+			if (ovBegin == gaps[g].begin && ovEnd == gaps[g].end)
+			{
+				gaps.erase(gaps.begin() + (ptrdiff_t)g);
+				continue;
+			}
+			if (ovBegin == gaps[g].begin)
+			{
+				gaps[g].begin = ovEnd;
+				++g;
+				continue;
+			}
+			if (ovEnd == gaps[g].end)
+			{
+				gaps[g].end = ovBegin;
+				++g;
+				continue;
+			}
+			const uint64 l_oldEnd = gaps[g].end;
+			gaps[g].end = ovBegin;
+			gaps.insert(gaps.begin() + (ptrdiff_t)g + 1, Gap{ ovEnd, l_oldEnd });
+			++g;
+		}
+	}
+	// OE375c4: a remaining gap without a base snapshot has no valid current-gen CPU upload record,
+	// so the mirror is the authoritative source for those bytes (upload fallback / copy / streamout
+	// superseded any ring slot). Assemble the snapshot exactly as the conservative fallback would
+	// read it: CPU-copy the ring-record pieces and GPU-copy the mirror-only gaps into it once.
+	// With a base snapshot the remaining gap bytes come straight from the old snapshot ring slot.
+	const bool l_hasMirrorPieces = !gaps.empty() && !l_hasBase;
+	if (!gaps.empty())
+	{
+		for (const Gap& g : gaps)
+		{
+			if (g.end <= g.begin)
+				return false;
+			const uint32 l_dstOff = (uint32)(g.begin - cacheOff);
+			const uint32 l_len = (uint32)(g.end - g.begin);
+			if (l_hasBase)
+			{
+				pieces.push_back({ l_dstOff, l_baseRingOff + l_dstOff, l_len, 2u });
+				continue;
+			}
+			if ((g.begin & 3) != 0 || (l_len & 3) != 0 || l_len > 0x7FFFFFFFu)
+				return false;
+			pieces.push_back({ l_dstOff, (uint32)g.begin, l_len, 1u });
+		}
+	}
+	performanceMonitor.wyVtxSnapCover++;
+	const uint64 l_aligned = ((uint64)size + 255ull) & ~255ull;
+	if (l_aligned > kWyRingRegionSize || m_wyRingCur + l_aligned > (uint64)m_wyRingLapLimit)
+	{
+		performanceMonitor.wyVtxSnapFail++;
+		return false;
+	}
+	const uint32 l_ringOff = (uint32)m_wyRingCur;
+	m_wyRingCur += l_aligned;
+	for (const SnapPiece& pc : pieces)
+	{
+		if (pc.fromMirror != 1u)
+			memcpy(m_wyRingPtr + l_ringOff + pc.dstOff, m_wyRingPtr + pc.srcOff, pc.len);
+	}
+	if (l_hasMirrorPieces)
+	{
+		// vkCmdCopyBuffer cannot be recorded inside a render pass; end the pass once for this build
+		// (the legacy spill path ends it on every bind), then copy the mirror-only bytes once.
+		if (m_state.activeRenderpassFBO != nullptr)
+			draw_endRenderPass();
+		wyBarrierRingCopyBegin();
+		for (const SnapPiece& pc : pieces)
+		{
+			if (pc.fromMirror != 1u)
+				continue;
+			VkBufferCopy region{};
+			region.srcOffset = pc.srcOff;
+			region.dstOffset = (VkDeviceSize)l_ringOff + pc.dstOff;
+			region.size = pc.len;
+			vkCmdCopyBuffer(m_state.currentCommandBuffer, m_bufferCache, m_wyRing, 1, &region);
+		}
+		wyBarrierRingCopyDone();
+	}	WyRingVertexSnap& snap = m_wyRingVtxSnaps[m_wyRingVtxSnapCur];
+	m_wyRingVtxSnapCur = (m_wyRingVtxSnapCur + 1) % kWyRingVtxSnapCount;
+	snap.cacheOff = cacheOff;
+	snap.size = size;
+	snap.ringOff = l_ringOff;
+	snap.gen = m_wyRingGen;
+	snap.builtRecCount = (uint32)m_wyRingRecs.size();
+	snap.invSeq = m_wyRingInvalidateSeq;
+	snap.cpuReadable = l_hasMirrorPieces ? 0u : 1u;
+	outRingOff = l_ringOff;
+	performanceMonitor.wyVtxSnapOk++;
+	performanceMonitor.wyVtxSnapBytes += size;
+	return true;
+}
+
 void VulkanRenderer::wyRingMarkFresh(uint32 cacheOff, uint32 size)
 {
 	if (!m_wyRingActive || m_wyRingPages == nullptr || size == 0)
@@ -5479,14 +5703,38 @@ void VulkanRenderer::wyRingDropRecords(uint32 cacheOff, uint32 size)
 {
 	if (!m_wyRingActive || size == 0)
 		return;
-	// OE373: mirror 被 GPU 写入/host copy 更新后，覆盖该区间的 CPU 上传记录全部失效（保守整条作废）
+	// OE375c5: invalidate only the assembled vertex snapshots that actually include this range;
+	// a global sequence invalidation would discard every cached range on every mirror update.
 	const uint64 l_end = (uint64)cacheOff + (uint64)size;
-	for (auto& rec : m_wyRingRecs)
+	for (uint32 i = 0; i < kWyRingVtxSnapCount; ++i)
 	{
+		WyRingVertexSnap& snap = m_wyRingVtxSnaps[i];
+		if (snap.size != 0 && snap.gen == m_wyRingGen &&
+			(uint64)snap.cacheOff < l_end && (uint64)cacheOff < (uint64)snap.cacheOff + snap.size)
+			snap.gen = 0xFFFFFFFFu;
+	}
+	// OE375c9: when a record is invalidated as a whole, also invalidate snapshots built BEFORE that record
+	// whose range overlaps the record's full extent. Otherwise a GPU write to a non-overlapping part of
+	// the record drops the record (hiding its newer upload from snapshot hit checks) while leaving an old
+	// snapshot usable, which would serve stale bytes.
+	for (uint32 r = 0; r < (uint32)m_wyRingRecs.size(); ++r)
+	{
+		WyRingRec& rec = m_wyRingRecs[r];
 		if (rec.len == 0)
 			continue;
-		if ((uint64)rec.cacheOff < l_end && (uint64)cacheOff < (uint64)rec.cacheOff + rec.len)
-			rec.len = 0;
+		const uint64 rBegin = rec.cacheOff;
+		const uint64 rEnd = (uint64)rec.cacheOff + rec.len;
+		if (!(rBegin < l_end && (uint64)cacheOff < rEnd))
+			continue;
+		for (uint32 i = 0; i < kWyRingVtxSnapCount; ++i)
+		{
+			WyRingVertexSnap& snap = m_wyRingVtxSnaps[i];
+			if (snap.size == 0 || snap.gen != m_wyRingGen || snap.builtRecCount > r)
+				continue;
+			if ((uint64)snap.cacheOff < rEnd && rBegin < (uint64)snap.cacheOff + snap.size)
+				snap.gen = 0xFFFFFFFFu;
+		}
+		rec.len = 0;
 	}
 	wyRingOwnerClear(cacheOff, size);
 	if (m_wyRingPages != nullptr)
@@ -5584,7 +5832,7 @@ void VulkanRenderer::wyRingFillUniform(uint32 cacheOff, uint32 size)
 	if (l_aligned > kWyRingRegionSize)
 		return;
 	performanceMonitor.wyRingFill++;
-	wyRingSpillIfNeeded(cacheOff, size); // authoritative bytes into the mirror (may end the pass)
+	wyRingSpillIfNeeded(cacheOff, size, 2); // site2: uniform fill needs authoritative mirror
 	draw_endRenderPass(); // guarded no-op when no pass is open
 	wyBarrierRingCopyBegin(); // order the fill read after any spill write to the mirror
 	if (m_wyRingCur + l_aligned > m_wyRingLapLimit)
@@ -5641,7 +5889,7 @@ uint32 VulkanRenderer::wyRingFillUniformScratch(uint32 cacheOff, uint32 size)
 	const uint32 l_slot = (uint32)(m_wyRingFrameNo % kWyRingScratchSlots) * kWyRingScratchSlotsPerFrame + m_wyRingScratchUsed;
 	m_wyRingScratchUsed++;
 	const uint32 l_ringOff = l_slot * kWyRingScratchSlotSize;
-	wyRingSpillIfNeeded(cacheOff, size);
+	wyRingSpillIfNeeded(cacheOff, size, 3); // site3: uniform scratch fallback
 	draw_endRenderPass();
 	wyBarrierRingCopyBegin();
 	VkBufferCopy region{};
@@ -5657,7 +5905,7 @@ uint32 VulkanRenderer::wyRingFillUniformScratch(uint32 cacheOff, uint32 size)
 // Copy the stale ring ranges for [cacheOff,size) back into the static mirror. This is the only place
 // in the ring design that may still break the pass, and it happens only for consumers that cannot
 // read the ring (uniform descriptors, bufferCache_copy).
-void VulkanRenderer::wyRingSpillIfNeeded(uint32 cacheOff, uint32 size)
+void VulkanRenderer::wyRingSpillIfNeeded(uint32 cacheOff, uint32 size, uint32 site)
 {
 	if (m_wyRingAlias)
 		return; // OE349o68: single backing store, nothing to write back
@@ -5668,6 +5916,8 @@ void VulkanRenderer::wyRingSpillIfNeeded(uint32 cacheOff, uint32 size)
 	// OE373/375: 按上传时间顺序回写与请求区间有交集的所有记录（包括 stale==0）。
 	// 不能跳过 stale==0：旧记录可能只部分 spill 过，较新的重叠记录已整条 spill，跳过它会用旧字节覆盖新字节。
 	const uint64 l_end = (uint64)cacheOff + (uint64)size;
+	const uint32 l_site = site < 8 ? site : 7;
+	performanceMonitor.wySpillCall[l_site]++;
 	bool brokePass = false;
 	struct CopiedRange { uint64 begin; uint64 end; };
 	std::vector<CopiedRange> l_copied;
@@ -5680,8 +5930,11 @@ void VulkanRenderer::wyRingSpillIfNeeded(uint32 cacheOff, uint32 size)
 		const uint64 l_covEnd = std::min<uint64>(l_end, l_recEnd);
 		if (l_covEnd <= l_covBegin)
 			continue;
+		performanceMonitor.wySpillHit[l_site]++;
 		if (!brokePass)
 		{
+			if (m_state.activeRenderpassFBO != nullptr)
+				performanceMonitor.wySpillBreak[l_site]++;
 			draw_endRenderPass();
 			wyBarrierRingCopyBegin();
 			brokePass = true;
@@ -5892,7 +6145,7 @@ void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32
 		return;
 	}
 	cemu_assert_debug(!m_useHostMemoryForCache);
-	wyRingSpillIfNeeded(srcOffset, size); // OE349o66
+	wyRingSpillIfNeeded(srcOffset, size, 4); // site4: bufferCache_copy needs mirror
 	draw_endRenderPass();
 	// OE373: copy 写 dst 前先把更早的 pending 上传按顺序落 mirror
 	if (m_wyRingActive && !m_wyRingPendingRecs.empty())

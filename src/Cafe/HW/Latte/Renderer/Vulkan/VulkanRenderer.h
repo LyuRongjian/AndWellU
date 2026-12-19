@@ -820,7 +820,23 @@ private:
 	bool wyRingTryRotateRegion();                      // OE374: rotate to next safe region
 	uint32 wyRingInflightBegin() const;                 // OE349fix first byte of the live range
 	bool wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff);
-	void wyRingSpillIfNeeded(uint32 cacheOff, uint32 size);
+	// OE375c: assemble a vertex binding spanning multiple CPU upload records into an immutable ring snapshot.
+	bool wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uint32& outRingOff);
+	struct WyRingVertexSnap
+	{
+		uint32 cacheOff = 0;
+		uint32 size = 0;
+		uint32 ringOff = 0;
+		uint32 gen = 0;
+		uint32 builtRecCount = 0; // record count when assembled; later overlapping records invalidate
+		uint64 invSeq = 0;        // drop/invalidate sequence when assembled
+		uint32 cpuReadable = 0;   // OE375c9: 1 only if every byte was written by CPU memcpy (no mirror GPU copy), safe as CPU base
+	};
+	static constexpr uint32 kWyRingVtxSnapCount = 2048;
+	WyRingVertexSnap m_wyRingVtxSnaps[kWyRingVtxSnapCount];
+	uint32 m_wyRingVtxSnapCur = 0;
+	uint64 m_wyRingInvalidateSeq = 0;
+	void wyRingSpillIfNeeded(uint32 cacheOff, uint32 size, uint32 site = 7);
 	void wyRingMarkFresh(uint32 cacheOff, uint32 size);
 	void wyRingDropRecords(uint32 cacheOff, uint32 size);
 	void wyRingFlushPending();

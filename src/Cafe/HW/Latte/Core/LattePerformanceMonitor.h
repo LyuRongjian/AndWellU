@@ -227,6 +227,17 @@ typedef struct
 	// OE349o65 bufferCache upload site histogram (7 real sites, 8 slots)
 	uint32 wyUpSite[8]{};
 	uint32 wyUpBreak[8]{};
+	// OE375b: ring spill caller attribution (call, overlap-hit, actual open-pass break)
+	uint32 wySpillCall[8]{};
+	uint32 wySpillHit[8]{};
+	uint32 wySpillBreak[8]{};
+	// OE375c: CPU-assembled vertex binding snapshots
+	uint32 wyVtxSnapTry{};
+	uint32 wyVtxSnapCover{};
+	uint32 wyVtxSnapOk{};
+	uint32 wyVtxSnapHit{};
+	uint32 wyVtxSnapFail{};
+	uint64 wyVtxSnapBytes{};
 	uint32 wyCurSite{};
 	uint64 wyBcBytes{};
 	uint32 wyBcCnt{};

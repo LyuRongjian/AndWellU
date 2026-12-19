@@ -732,6 +732,19 @@ bool VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderSta
 				}
 				else
 				{
+					// OE375c8: uniform ranges spanning several partial upload records can be assembled
+					// into a ring snapshot CPU-side, avoiding the mirror->ring fill copy (and its render
+					// pass break) that wyRingFillUniform() would need.
+					uint32 l_snapOff = 0;
+					// OE375c9: a snapshot offset goes directly into a dynamic uniform offset; unlike
+					// wyRingResolveUniform this path must also satisfy the device alignment requirement.
+					if (wyRingAssembleVertexRange(l_off, l_size, l_snapOff) &&
+						(((VkDeviceSize)l_snapOff & m_featureControl.limits.calcUniformBufferAlignmentM1) == 0))
+					{
+						l_off = l_snapOff;
+					}
+					else
+					{
 					wyRingFillUniform(l_off, l_size);
 					if (wyRingResolveUniform(l_off, l_size, l_buf, l_ro))
 					{
@@ -751,6 +764,7 @@ bool VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderSta
 							useMirror = true;
 						}
 					}
+					}
 				}
 			}
 			dynamicOffsets[numDynOffsets] = l_off;
@@ -765,7 +779,7 @@ bool VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderSta
 			{
 				const uint32 l_rawOff = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferOffset[itr];
 				const uint32 l_size = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferSize[itr];
-				wyRingSpillIfNeeded(l_rawOff, l_size);
+				wyRingSpillIfNeeded(l_rawOff, l_size, 6); // site6: uniform mirror descriptor fallback
 			}
 			// All uniform bindings in this descriptor set use the same VkBuffer (mirror), so rewrite every offset.
 			numDynOffsets = (sint32)l_baseOffsetIndex;
