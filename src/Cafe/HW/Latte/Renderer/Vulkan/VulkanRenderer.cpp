@@ -4616,7 +4616,9 @@ void VulkanRenderer::bufferCache_init(const sint32 bufferSize)
 	}
 	*/
 	char l_bcHost[92] = { 0 }; // OE349o68b
-	m_bchost = (__system_property_get("debug.andwellu.bchost", l_bcHost) > 0 && l_bcHost[0] == '1');
+	// OE362: bchost 默认开启（Odin 实测: 消除每帧 ~40 次 bufferCache 上传引起的 render pass 切分，
+	// pass 242->116/帧，15.1->17fps）；分配/映射失败会自动回退。debug.andwellu.bchost=0 可关闭回退到 device-local+ring
+	m_bchost = !(__system_property_get("debug.andwellu.bchost", l_bcHost) > 0 && l_bcHost[0] == '0');
 	if(!m_useHostMemoryForCache)
 	{
 		bool l_created = false;
