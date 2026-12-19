@@ -60,6 +60,8 @@ add_library(CemuCafe
   HW/Espresso/Interpreter/PPCInterpreterPS.cpp
   HW/Espresso/Interpreter/PPCInterpreterSPR.hpp
   HW/Espresso/PPCCallback.h
+  HW/Espresso/PPCCpuProf.cpp
+  HW/Espresso/PPCCpuProf.h
   HW/Espresso/PPCScheduler.cpp
   HW/Espresso/PPCSchedulerLLE.cpp
   HW/Espresso/PPCState.h

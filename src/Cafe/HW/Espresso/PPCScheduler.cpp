@@ -5,6 +5,7 @@
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
+#include "Cafe/HW/Espresso/PPCCpuProf.h" // OE363: [C] guest CPU 归因
 #include "Cafe/CafeSystem.h"
 #include "Cemu/Logging/CemuLogging.h" // OE349p
 
@@ -90,6 +91,8 @@ PPCInterpreter_t* PPCCore_executeCallbackInternal(uint32 functionMPTR)
 		}
 		if (hCPU->remainingCycles > 0)
 		{
+			// OE363: callback 内的 JIT/解释器执行也计入对应相位
+			PPCCpuProf_SetPhase(PPC_PROF_PHASE_JIT);
 			// try to enter recompiler immediately
 			PPCRecompiler_attemptEnter(hCPU, hCPU->instructionPointer, hCPU->instructionPointer, 0);
 			// OE349p4b: re-check after attempt - a runaway bctr inside the JIT block may
@@ -101,11 +104,14 @@ PPCInterpreter_t* PPCCore_executeCallbackInternal(uint32 functionMPTR)
 				hCPU->remainingCycles = 0;
 			}
 			else
+			{
+				PPCCpuProf_SetPhase(PPC_PROF_PHASE_INTERP);
 				// execute any remaining instructions in interpreter
 				while ((--hCPU->remainingCycles) >= 0)
 				{
 					PPCInterpreterSlim_executeInstruction(hCPU);
 				};
+			}
 		}
 		if (hCPU->instructionPointer == 0)
 		{

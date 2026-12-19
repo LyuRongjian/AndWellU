@@ -277,6 +277,10 @@ typedef struct
 	uint32 wyGpuPassCnt[16]{};
 	uint32 wyGpuPassN{};
 	uint32 wyGpuPassTotal{};	// 本周期计入统计的 pass 个数（含时间戳无效的）
+	// OE363: [C]/[I] guest CPU 与 Latte CP idle 归因（debug.andwellu.cpuprof=1 时统计）
+	uint64 wyIdleNs[6]{};		// LatteCP_readU32Deprc idle 循环分项 tsc：[0]=首次读空+Notify+忙等 [1]=HandleOSScreen [2]=HandleTimedVsync [3]=LatteAsyncCommands [4]=yield [5]=第二次读命中返回
+	uint32 wyIdleLoops{};		// idle 循环完整迭代次数
+	uint64 wyIdleFrameNs{};		// 本统计周期内各帧 gpuTime_idleTime 之和（与 [F] idle 对照）
 }performanceMonitor_t;
 
 extern performanceMonitor_t performanceMonitor;

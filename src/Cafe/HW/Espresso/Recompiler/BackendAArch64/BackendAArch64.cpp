@@ -10,6 +10,7 @@
 
 #include "../PPCRecompiler.h"
 #include "../PPCRecompilerProfile.h"
+#include "Cafe/HW/Espresso/PPCCpuProf.h" // OE363: [C] HLE 归因
 #include "Common/precompiled.h"
 #include "Common/cpu_features.h"
 #include "HW/Espresso/Interpreter/PPCInterpreterInternal.h"
@@ -912,6 +913,16 @@ void* PPCRecompiler_virtualHLE(PPCInterpreter_t* ppcInterpreter, uint32 hleFuncI
 	{
 		auto hleCall = PPCInterpreter_getHLECall(hleFuncId);
 		cemu_assert(hleCall != nullptr);
+		// OE363: [C] HLE 归因（debug.andwellu.cpuprof=1）：HLE 相位 + 按 funcId 记录单次调用耗时
+		const bool profOn = PPCCpuProf_IsEnabled();
+		uint32 profPrevPhase = 0;
+		uint64 profT0 = 0;
+		if (profOn)
+		{
+			profPrevPhase = PPCCpuProf_GetPhase();
+			PPCCpuProf_SetPhase(PPC_PROF_PHASE_HLE);
+			profT0 = PPCCpuProf_Now();
+		}
 		// OE354: per-HLE call timing. The CG start hitch leaves ~100ms in which the guest
 		// executes almost no recompiled code (per-block probe never sees it), which means
 		// the thread was inside one emulator call. This names it.
@@ -936,6 +947,12 @@ void* PPCRecompiler_virtualHLE(PPCInterpreter_t* ppcInterpreter, uint32 hleFuncI
 		}
 		else
 			hleCall(ppcInterpreter);
+		if (profOn)
+		{
+			const uint64 profT1 = PPCCpuProf_Now();
+			PPCCpuProf_SetPhase(profPrevPhase);
+			PPCCpuProf_RecordHle(hleFuncId, profT1 - profT0);
+		}
 	}
 	ppcInterpreter->rspTemp = prevRSPTemp;
 	return PPCInterpreter_getCurrentInstance();

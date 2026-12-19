@@ -1,6 +1,7 @@
 #include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
 #include "PPCFunctionBoundaryTracker.h"
 #include "PPCRecompiler.h"
+#include "Cafe/HW/Espresso/PPCCpuProf.h" // OE363: [C] guest CPU 归因
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompilerProfile.h"
 #include "PPCRecompilerIml.h"
 #include "util/containers/RangeStore.h"
@@ -128,6 +129,9 @@ void PPCRecompiler_recompileIfUnvisited(uint32 enterAddress)
 
 void PPCRecompiler_enter(PPCInterpreter_t* hCPU, PPCREC_JUMP_ENTRY funcPtr)
 {
+	// OE363: [C] 把重编译代码执行单独归到 JIT 相位；若从 HLE/解释器回调进入，退出后恢复原相位
+	const uint32 profPrevPhase = PPCCpuProf_GetPhase();
+	PPCCpuProf_SetPhase(PPC_PROF_PHASE_JIT);
 #if BOOST_OS_WINDOWS
 	uint32 prevCsr = _mm_getcsr();
 	if (prevCsr & _MM_ROUND_MASK) [[unlikely]]
@@ -147,6 +151,7 @@ void PPCRecompiler_enter(PPCInterpreter_t* hCPU, PPCREC_JUMP_ENTRY funcPtr)
 #else
 	PPCRecompiler_enterRecompilerCode((uint64)funcPtr, (uint64)hCPU);
 #endif
+	PPCCpuProf_SetPhase(profPrevPhase);
 	// after leaving recompiler prematurely attempt to recompile the code at the new location
 	// OE336: dropped the remainingCycles>0 condition. When a JIT block exits because the quantum is
 	// exhausted, the exit IP is exactly the region the interpreter will grind on next; skipping the

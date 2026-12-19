@@ -4,6 +4,7 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Espresso/PPCCallback.h"
+#include "Cafe/HW/Espresso/PPCCpuProf.h" // OE363: [C] guest CPU 归因
 #include "Cafe/OS/RPL/rpl.h"
 #include "Cafe/OS/RPL/rpl_structs.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
@@ -1898,6 +1899,8 @@ static const bool s_oe349o55dIdleAlarm = oe349o55d_QueryIdleAlarm();
 	void __OSThreadSwitchToNext()
 	{
 		cemu_assert_debug(__OSHasSchedulerLock());
+		// OE363: 从这里开始进入调度/切换/等待阶段（idle fiber、信号量等待都算 SCHED）
+		PPCCpuProf_OnSchedulerSwitch();
 
 		// OE349o6: track runtime evolution of the mh3g allocator/FD regions. Per OE349o5
 		// the regions are all zero at link time; crash-time values are runtime-written.
@@ -2040,6 +2043,8 @@ static const bool s_oe349o55dIdleAlarm = oe349o55d_QueryIdleAlarm();
 			}
 			else if (hCPU->remainingCycles > 0)
 			{
+				// OE363: 先按 JIT 计；attemptEnter 未进入 JIT 时下面会切到 INTERP
+				PPCCpuProf_SetPhase(PPC_PROF_PHASE_JIT);
 				// try to enter recompiler immediately
 				PPCRecompiler_attemptEnterWithoutRecompile(hCPU, hCPU->instructionPointer);
 				// OE349p4b: the attempt may have ended with a runaway bctr routed through
@@ -2060,9 +2065,12 @@ static const bool s_oe349o55dIdleAlarm = oe349o55d_QueryIdleAlarm();
 					hCPU->remainingCycles = 0;
 				}
 				else
+				{
+					PPCCpuProf_SetPhase(PPC_PROF_PHASE_INTERP);
 					// keep executing as long as there are cycles left
 					while ((--hCPU->remainingCycles) >= 0)
 						PPCInterpreterSlim_executeInstruction(hCPU);
+				}
 			}
 
 			// reset reservation
@@ -2070,6 +2078,7 @@ static const bool s_oe349o55dIdleAlarm = oe349o55d_QueryIdleAlarm();
 			hCPU->reservedMemValue = 0;
 
 			// reschedule
+			PPCCpuProf_SetPhase(PPC_PROF_PHASE_SCHED);
 			__OSLockScheduler();
 			__OSThreadSwitchToNext();
 			__OSUnlockScheduler();
@@ -2094,6 +2103,10 @@ static const bool s_oe349o55dIdleAlarm = oe349o55d_QueryIdleAlarm();
 	{
 		SetThreadName(fmt::format("OSSched[core={}]", (uintptr_t)_assignedCoreIndex).c_str());
 		t_assignedCoreIndex = (sint32)(uintptr_t)_assignedCoreIndex;
+		// OE363: [C] guest CPU 归因（debug.andwellu.cpuprof=1），绑定本 OSSched 线程的统计桶
+		PPCCpuProf_Init();
+		PPCCpuProf_SetCoreBucket((uint32)t_assignedCoreIndex);
+		PPCCpuProf_SetPhase(PPC_PROF_PHASE_SCHED);
 
 		ConfigureHostFloatingPointEnvironment();
 

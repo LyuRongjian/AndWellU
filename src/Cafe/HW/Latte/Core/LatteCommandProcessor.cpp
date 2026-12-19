@@ -6,6 +6,7 @@
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/Core/LatteAsyncCommands.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
+#include "Cafe/HW/Espresso/PPCCpuProf.h" // OE363: [I] Latte CP idle 归因
 #include "Cafe/HW/Latte/Core/LatteIndices.h"
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/HW/Latte/Core/LattePM4.h"
@@ -218,6 +219,9 @@ uint32 LatteCP_readU32Deprc()
 	// no display list active
 	while (true)
 	{
+		// OE363: [I] idle 归因（debug.andwellu.cpuprof=1 时启用，分项记入 wyIdleNs[0..5]）
+		const bool wyProfOn = PPCCpuProf_IsEnabled();
+		uint64 wyProfT = wyProfOn ? PPCTimer_getRawTsc() : 0;
 		uint32 cmdWord;
 		if ( TCL::TCLGPUReadRBWord(cmdWord) )
 			return cmdWord;
@@ -229,17 +233,51 @@ uint32 LatteCP_readU32Deprc()
 		{
 			_mm_pause();
 		}
+		if (wyProfOn)
+		{
+			const uint64 now = PPCTimer_getRawTsc();
+			performanceMonitor.wyIdleNs[0] += now - wyProfT; // 首次读空 + Notify + 忙等
+			wyProfT = now;
+		}
 		LatteThread_HandleOSScreen(); // check if new frame was presented via OSScreen API
+		if (wyProfOn)
+		{
+			const uint64 now = PPCTimer_getRawTsc();
+			performanceMonitor.wyIdleNs[1] += now - wyProfT;
+			wyProfT = now;
+		}
 
 		if ( TCL::TCLGPUReadRBWord(cmdWord) )
+		{
+			if (wyProfOn)
+				performanceMonitor.wyIdleNs[5] += PPCTimer_getRawTsc() - wyProfT; // 第二次读命中返回
 			return cmdWord;
+		}
 		if (Latte_GetStopSignal())
 			LatteThread_Exit();
 
 		// still no command data available, do some other tasks
 		LatteTiming_HandleTimedVsync();
+		if (wyProfOn)
+		{
+			const uint64 now = PPCTimer_getRawTsc();
+			performanceMonitor.wyIdleNs[2] += now - wyProfT;
+			wyProfT = now;
+		}
 		LatteAsyncCommands_checkAndExecute();
+		if (wyProfOn)
+		{
+			const uint64 now = PPCTimer_getRawTsc();
+			performanceMonitor.wyIdleNs[3] += now - wyProfT;
+			wyProfT = now;
+		}
 		std::this_thread::yield();
+		if (wyProfOn)
+		{
+			const uint64 now = PPCTimer_getRawTsc();
+			performanceMonitor.wyIdleNs[4] += now - wyProfT;
+			performanceMonitor.wyIdleLoops++;
+		}
 		performanceMonitor.gpuTime_idleTime.endMeasuring();
 	}
 	UNREACHABLE;

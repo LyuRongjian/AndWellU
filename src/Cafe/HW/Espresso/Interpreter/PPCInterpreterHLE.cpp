@@ -1,6 +1,7 @@
 #include "../PPCState.h"
 #include "PPCInterpreterInternal.h"
 #include "PPCInterpreterHelper.h"
+#include "Cafe/HW/Espresso/PPCCpuProf.h" // OE363: [C] HLE 归因
 #include "Cafe/OS/common/OSCommon.h"
 
 std::unordered_set<std::string> s_unsupportedHLECalls;
@@ -109,6 +110,22 @@ void PPCInterpreter_virtualHLE(PPCInterpreter_t* hCPU, unsigned int opcode)
 			cemuLog_log(LogType::Force, "HLE {} {}", (uint32)hleFuncId, osLib_getHleName(hleFuncId));
 			s_hleTraceCount++;
 		}
+		// OE363: [C] 解释器路径的 HLE 调用也计入
+		const bool profOn = PPCCpuProf_IsEnabled();
+		uint32 profPrevPhase = 0;
+		uint64 profT0 = 0;
+		if (profOn)
+		{
+			profPrevPhase = PPCCpuProf_GetPhase();
+			PPCCpuProf_SetPhase(PPC_PROF_PHASE_HLE);
+			profT0 = PPCCpuProf_Now();
+		}
 		hleCall(hCPU);
+		if (profOn)
+		{
+			const uint64 profT1 = PPCCpuProf_Now();
+			PPCCpuProf_SetPhase(profPrevPhase);
+			PPCCpuProf_RecordHle(hleFuncId, profT1 - profT0);
+		}
 	}
 }

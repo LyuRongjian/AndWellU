@@ -1,4 +1,5 @@
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
+#include "Cafe/HW/Espresso/PPCCpuProf.h" // OE363: [C]/[I] 归因
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
 #include "WindowSystem.h"
 #include "config/ActiveSettings.h"
@@ -394,6 +395,27 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		performanceMonitor.wyGpuPassN = 0;
 		performanceMonitor.wyGpuPassTotal = 0;
 	}
+	// OE363: [I] Latte 命令处理线程 idle 空等构成（debug.andwellu.cpuprof=1）
+	if (PPCCpuProf_IsEnabled())
+	{
+		const double idleFrame = PPCTimer_tscToMicroseconds(performanceMonitor.wyIdleFrameNs) / 1000.0;
+		double idlePart[6];
+		double idleSum = 0.0;
+		for (int i = 0; i < 6; ++i)
+		{
+			idlePart[i] = PPCTimer_tscToMicroseconds(performanceMonitor.wyIdleNs[i]) / 1000.0;
+			idleSum += idlePart[i];
+		}
+		fprintf(f, "[I] %s idleFrameMs=%.2f idleSumMs=%.2f loops=%u spin=%.2f osScreen=%.2f vsync=%.2f async=%.2f yield=%.2f ret=%.2f\n",
+			tbuf, idleFrame, idleSum, performanceMonitor.wyIdleLoops,
+			idlePart[0], idlePart[1], idlePart[2], idlePart[3], idlePart[4], idlePart[5]);
+	}
+	for (int i = 0; i < 6; ++i)
+		performanceMonitor.wyIdleNs[i] = 0;
+	performanceMonitor.wyIdleLoops = 0;
+	performanceMonitor.wyIdleFrameNs = 0;
+	// OE363: [C] guest CPU 相位归因 + HLE Top（debug.andwellu.cpuprof=1）
+	PPCCpuProf_PrintSecond(f, tbuf);
 	performanceMonitor.wySkSecTot = 0; performanceMonitor.wySkSecPipe = 0; performanceMonitor.wySkSecRast = 0; performanceMonitor.wySkSecNoRT = 0;
 	performanceMonitor.wyRingUp = 0; performanceMonitor.wyRingFlush = 0; performanceMonitor.wyRingFlushItems = 0; performanceMonitor.wyRingPendHi = 0; performanceMonitor.wyRingSpill = 0; performanceMonitor.wyRingFall = 0; performanceMonitor.wyRingFill = 0; performanceMonitor.wyRingWrap = 0; performanceMonitor.wyRingHop = 0; performanceMonitor.wyRingDecline = 0; performanceMonitor.wyBchInflight = 0; performanceMonitor.wyBchSame = 0; performanceMonitor.wyClrDRe = 0; performanceMonitor.wyClrDSkip = 0;
 	s_lastBc = performanceMonitor.wyBcBytes; s_lastBcN = performanceMonitor.wyBcCnt;
@@ -438,6 +460,8 @@ void LattePerformanceMonitor_frameEnd()
 	performanceMonitor.gpuTime_shaderCreate.frameFinished();
 	performanceMonitor.gpuTime_frameTime.frameFinished();
 	performanceMonitor.gpuTime_idleTime.frameFinished();
+	// OE363: 汇总每帧 idle（可在 FPSTrace_RecordSecond 的 [I] 行与 [F] idle 对照）
+	performanceMonitor.wyIdleFrameNs += performanceMonitor.gpuTime_idleTime.getPreviousFrameValue();
 	performanceMonitor.gpuTime_fenceTime.frameFinished();
 
 	performanceMonitor.gpuTime_dcStageTextures.frameFinished();
