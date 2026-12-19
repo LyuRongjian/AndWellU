@@ -247,7 +247,38 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				(double)(performanceMonitor.wyExtBytes[topIdx[j]] / (1024.0 * 1024.0)), performanceMonitor.wyExtCnt[topIdx[j]]);
 			if (pos >= (int)sizeof(rtBuf) - 1) break;
 		}
-		for (int i = 0; i < (int)performanceMonitor.wyExtN; ++i) { performanceMonitor.wyExtBytes[i] = 0; performanceMonitor.wyExtCnt[i] = 0; }
+		// OE366b: 每个 RT 尺寸的 pass 数/恢复次数/字节
+		{
+			uint32 oIdx[10]; uint32 oCnt[10];
+			for (int j = 0; j < 10; ++j) { oIdx[j] = 0xFFFFFFFFu; oCnt[j] = 0; }
+			for (int i = 0; i < (int)performanceMonitor.wyExtN; ++i)
+			{
+				const uint32 c = performanceMonitor.wyExtCnt[i];
+				for (int j = 0; j < 10; ++j)
+				{
+					if (c > oCnt[j])
+					{
+						for (int k = 9; k > j; --k) { oCnt[k] = oCnt[k - 1]; oIdx[k] = oIdx[k - 1]; }
+						oCnt[j] = c; oIdx[j] = (uint32)i;
+						break;
+					}
+				}
+			}
+			char xBuf[512]; xBuf[0] = 0; int xpos = 0;
+			for (int j = 0; j < 10; ++j)
+			{
+				if (oIdx[j] == 0xFFFFFFFFu || oCnt[j] == 0) break;
+				const uint32 id = oIdx[j];
+				const uint32 k = performanceMonitor.wyExtKey[id];
+				xpos += snprintf(xBuf + xpos, sizeof(xBuf) - xpos, "%s%ux%u:%.0fMB/%u/fr%u",
+					(j ? "," : ""), k >> 16, k & 0xFFFF,
+					(double)(performanceMonitor.wyExtBytes[id] / (1024.0 * 1024.0)),
+					performanceMonitor.wyExtCnt[id], performanceMonitor.wyExtFr[id]);
+				if (xpos >= (int)sizeof(xBuf) - 1) break;
+			}
+			fprintf(f, "[X] %s extTop=%s\n", tbuf, (xBuf[0] ? xBuf : "none"));
+		}
+		for (int i = 0; i < (int)performanceMonitor.wyExtN; ++i) { performanceMonitor.wyExtBytes[i] = 0; performanceMonitor.wyExtCnt[i] = 0; performanceMonitor.wyExtFr[i] = 0; }
 		performanceMonitor.wyExtN = 0;
 	}
 	// OE349o56: cumulative-counter snapshots for per-second diffs
@@ -257,7 +288,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	static uint32 s_lastPass = 0, s_lastCp = 0, s_lastClrC = 0, s_lastClrD = 0;
 	const uint64 curAttL = performanceMonitor.wyAttLoadBytes, curAttS = performanceMonitor.wyAttStoreBytes, curCpL = performanceMonitor.wyCopyAttLoadBytes;
 	const uint32 curPass = performanceMonitor.wyPassCnt, curCp = performanceMonitor.wyCopyCnt, curClrC = performanceMonitor.wyClearColorCnt, curClrD = performanceMonitor.wyClearDepthCnt;
-	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f dcA=%.2f dcN=%.2f cmd=%.2f cmdN=%u cmdSet=%.2f cmdIdx=%.2f cmdInd=%.2f cmdFast=%.2f upMB=%.2f upCnt=%u upFull=%u upReuse=%u upRam=%u upEnd=%.2f upAlc=%.2f upMcp=%.2f upFls=%.2f upBr1=%.2f upCpy=%.2f upBr2=%.2f wB=%.2f wR=%.2f wV=%.2f wBM=%u wBC=%u wRC=%u gpu=%.2f pass=%u attL=%.1f attS=%.1f cpN=%u cpL=%.1f clrC=%u clrD=%u rt=%s bcMB=%.1f bcN=%u dyn=%u rz=%u sc=%.3f fpc=%u fpd=%.1f nb=%u fr=%u sw=%u un=%u er=%s upS=%s upB=%s bcOn=%u bcU=%u bcS=%u bcF=%u bcP=%u bcX=%u bcFi=%u bcW=%u sk=%u skP=%u skR=%u skN=%u bcH=%u bcD=%u bcZ=%u bcY=%u clrR=%u clrX=%u\n",
+	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f dcA=%.2f dcN=%.2f cmd=%.2f cmdN=%u cmdSet=%.2f cmdIdx=%.2f cmdInd=%.2f cmdFast=%.2f upMB=%.2f upCnt=%u upFull=%u upReuse=%u upRam=%u upEnd=%.2f upAlc=%.2f upMcp=%.2f upFls=%.2f upBr1=%.2f upCpy=%.2f upBr2=%.2f wB=%.2f wR=%.2f wV=%.2f wBM=%u wBC=%u wRC=%u gpu=%.2f pass=%u attL=%.1f attS=%.1f cpN=%u cpL=%.1f clrC=%u clrD=%u rt=%s bcMB=%.1f bcN=%u dyn=%u rz=%u sc=%.3f fpc=%u fpd=%.1f nb=%u fr=%u sw=%u un=%u er=%s upS=%s upB=%s bcOn=%u bcU=%u bcS=%u bcF=%u bcP=%u bcX=%u bcFi=%u bcW=%u sk=%u skP=%u skR=%u skN=%u uMir=%u scEx=%u bcH=%u bcD=%u bcZ=%u bcY=%u clrR=%u clrX=%u\n",
 		tbuf, fps, dcFrame, rlps, tlps, shdBindsPerFrame, performanceMonitor.dcFirstCount, performanceMonitor.dcContinuedCount, su, si, sb, sp, sd, sq, sh_, su_, sa, sn, cmdMs, performanceMonitor.cmdParseCount, fSet, fIdx, fInd, fFast, upMB, performanceMonitor.wySnapUploadCnt, performanceMonitor.wySnapUploadFullCnt, performanceMonitor.wySnapReuseCnt, performanceMonitor.wySnapRamCnt, upEnd, upAlc, upMcp, upFls, upBr1, upCpy, upBr2, wB, wR, wV, performanceMonitor.wySnapMissCnt, performanceMonitor.wyBindCnt, performanceMonitor.wyRetCnt, gpuMs,
 		// OE349o56: per-second attachment bandwidth account
 		performanceMonitor.wyPassCnt - s_lastPass, (double)((performanceMonitor.wyAttLoadBytes - s_lastAttL) / (1024.0 * 1024.0)),
@@ -267,7 +298,39 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			(double)((performanceMonitor.wyBcBytes - s_lastBc) / (1024.0 * 1024.0)), performanceMonitor.wyBcCnt - s_lastBcN, g_wyDynRender, performanceMonitor.wyResizedPassCnt, (double)performanceMonitor.wyScaleMax, performanceMonitor.wyFsPassCnt,
 			(performanceMonitor.wyFsPassCnt ? (double)performanceMonitor.wyFsCmdSum / (double)performanceMonitor.wyFsPassCnt : 0.0),
 			performanceMonitor.wyNbSameFbo, performanceMonitor.wyNbForced, performanceMonitor.wyNbSwitch, performanceMonitor.wyFboN, erBuf, upSBuf, upBBuf, g_wyRingOn, performanceMonitor.wyRingUp, performanceMonitor.wyRingSpill, performanceMonitor.wyRingFall, performanceMonitor.wyRingPendHi, performanceMonitor.wyRingFlush, performanceMonitor.wyRingFill, performanceMonitor.wyRingWrap, performanceMonitor.wyRingHop, performanceMonitor.wyRingDecline, performanceMonitor.wyBchInflight, performanceMonitor.wyBchSame,
-		performanceMonitor.wySkSecTot, performanceMonitor.wySkSecPipe, performanceMonitor.wySkSecRast, performanceMonitor.wySkSecNoRT, performanceMonitor.wyClrDRe, performanceMonitor.wyClrDSkip);
+		performanceMonitor.wySkSecTot, performanceMonitor.wySkSecPipe, performanceMonitor.wySkSecRast, performanceMonitor.wySkSecNoRT, performanceMonitor.wyUniMirror, performanceMonitor.wyRingScratchEx, performanceMonitor.wyClrDRe, performanceMonitor.wyClrDSkip);
+	// OE365: 拷贝/快照/same-FBO 切分归因
+	{
+		char cpBuf[128];
+		cpBuf[0] = 0;
+		int pos = 0;
+		for (int i = 0; i < 4; ++i)
+		{
+			if (performanceMonitor.wyCpTopCnt[i] == 0) break;
+			const uint32 k = performanceMonitor.wyCpTopKey[i];
+			pos += snprintf(cpBuf + pos, sizeof(cpBuf) - pos, "%s%ux%u:%u/%.1fMB", (i ? "," : ""),
+				k >> 16, k & 0xFFFF, performanceMonitor.wyCpTopCnt[i],
+				(double)(performanceMonitor.wyCpTopPix[i] * 4ULL) / (1024.0 * 1024.0));
+			if (pos >= (int)sizeof(cpBuf) - 1) break;
+		}
+		fprintf(f, "[Y] %s snapN=%u snapPix=%.1fMp cpK=%u/%u/%u/%u cpPix=%.1f/%.1f/%.1f/%.1fMp top=%s spC=%u spD=%u spV=%u spO=%u dRel=%u spDF=%u/%u/%u/%u spDT=%u\n",
+			tbuf, performanceMonitor.wySelfSnapN, (double)performanceMonitor.wySelfSnapPix / 1e6,
+			performanceMonitor.wyCpKindN[0], performanceMonitor.wyCpKindN[1], performanceMonitor.wyCpKindN[2], performanceMonitor.wyCpKindN[3],
+			(double)performanceMonitor.wyCpKindPix[0] / 1e6, (double)performanceMonitor.wyCpKindPix[1] / 1e6,
+			(double)performanceMonitor.wyCpKindPix[2] / 1e6, (double)performanceMonitor.wyCpKindPix[3] / 1e6,
+			(cpBuf[0] ? cpBuf : "none"), performanceMonitor.wySplitCol, performanceMonitor.wySplitDep, performanceMonitor.wySplitVtx, performanceMonitor.wySplitOth, performanceMonitor.wyDepRelaxN,
+			performanceMonitor.wySplitDepFlags[0], performanceMonitor.wySplitDepFlags[1], performanceMonitor.wySplitDepFlags[2], performanceMonitor.wySplitDepFlags[3], performanceMonitor.wySplitDepTouched);
+		for (int i = 0; i < 4; ++i)
+		{
+			performanceMonitor.wyCpKindN[i] = 0; performanceMonitor.wyCpKindPix[i] = 0;
+			performanceMonitor.wyCpTopKey[i] = 0; performanceMonitor.wyCpTopCnt[i] = 0; performanceMonitor.wyCpTopPix[i] = 0;
+		}
+		performanceMonitor.wySelfSnapN = 0; performanceMonitor.wySelfSnapPix = 0;
+		performanceMonitor.wySplitCol = 0; performanceMonitor.wySplitDep = 0; performanceMonitor.wySplitVtx = 0; performanceMonitor.wySplitOth = 0;
+		performanceMonitor.wyDepRelaxN = 0;
+		for (int i = 0; i < 4; ++i) performanceMonitor.wySplitDepFlags[i] = 0;
+		performanceMonitor.wySplitDepTouched = 0;
+	}
 	// OE350b: HLE op-level breakdown this cycle
 	{
 		static const char* wyHleNames[16] = { "clr", "cpySurf", "scanCpy", "swapScan", "waitFlip", "reqSwap", "surfSync", "texUp", "quad", "imgui", "h10", "h11", "h12", "h13", "h14", "h15" };
@@ -394,6 +457,70 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			performanceMonitor.wyGpuPassTotal, (gpBuf[0] ? gpBuf : "none"));
 		performanceMonitor.wyGpuPassN = 0;
 		performanceMonitor.wyGpuPassTotal = 0;
+		// OE366b: 按 FBO 归因 GPU pass 时间 top8
+		{
+			uint32 tIdx[8]; uint64 tNs[8];
+			for (int j = 0; j < 8; ++j) { tIdx[j] = 0xFFFFFFFFu; tNs[j] = 0; }
+			for (uint32 i = 0; i < performanceMonitor.wyGpuFboN; ++i)
+			{
+				const uint64 ns = performanceMonitor.wyGpuFboNs[i];
+				for (int j = 0; j < 8; ++j)
+				{
+					if (ns > tNs[j])
+					{
+						for (int k = 7; k > j; --k) { tNs[k] = tNs[k - 1]; tIdx[k] = tIdx[k - 1]; }
+						tNs[j] = ns; tIdx[j] = i;
+						break;
+					}
+				}
+			}
+			char qBuf[384]; qBuf[0] = 0; int qpos = 0;
+			for (int j = 0; j < 8; ++j)
+			{
+				if (tIdx[j] == 0xFFFFFFFFu || tNs[j] == 0) break;
+				const uint32 id = tIdx[j];
+				const uint64 key = performanceMonitor.wyGpuFboKey[id];
+				const uint32 ext = performanceMonitor.wyGpuFboExt[id];
+				qpos += snprintf(qBuf + qpos, sizeof(qBuf) - qpos, "%s%08x:%ux%u/f%02x%02x:%.1fms/%u",
+					(j ? "," : ""), (uint32)(key & 0xFFFFFFFFu), ext >> 16, ext & 0xFFFF,
+					(uint32)((key >> 32) & 0xFF), (uint32)((key >> 40) & 0xFF),
+					(double)(performanceMonitor.wyGpuFboNs[id] / 1e6), performanceMonitor.wyGpuFboCnt[id]);
+				if (qpos >= (int)sizeof(qBuf) - 1) break;
+			}
+			fprintf(f, "[Q] %s fboTop=%s\n", tbuf, (qBuf[0] ? qBuf : "none"));
+			performanceMonitor.wyGpuFboN = 0;
+			performanceMonitor.wyGpuFboTotal = 0;
+		}
+		// OE367b: vkCmdCopyImage 尺寸/格式构成 top8
+		if (performanceMonitor.wyImgCopyN > 0)
+		{
+			char kBuf[512]; kBuf[0] = 0; int kpos = 0;
+			bool used[24] = {};
+			for (int j = 0; j < 8; ++j)
+			{
+				sint32 best = -1; uint64 bestPix = 0;
+				for (uint32 i = 0; i < performanceMonitor.wyImgCopyN; ++i)
+				{
+					if (!used[i] && performanceMonitor.wyImgCopyPix[i] > bestPix)
+					{
+						bestPix = performanceMonitor.wyImgCopyPix[i];
+						best = (sint32)i;
+					}
+				}
+				if (best < 0) break;
+				used[best] = true;
+				const uint64 k = performanceMonitor.wyImgCopyKey[best];
+				const uint32 sw = (uint32)((k >> 52) & 0xFFF), sh = (uint32)((k >> 40) & 0xFFF);
+				const uint32 dw = (uint32)((k >> 28) & 0xFFF), dh = (uint32)((k >> 16) & 0xFFF);
+				const uint32 sf = (uint32)((k >> 8) & 0xFF), df = (uint32)(k & 0xFF);
+				kpos += snprintf(kBuf + kpos, sizeof(kBuf) - kpos, "%s%ux%u/%02x>%ux%u/%02x:%u",
+					(j ? "," : ""), sw, sh, sf, dw, dh, df, performanceMonitor.wyImgCopyCnt[best]);
+				if (kpos >= (int)sizeof(kBuf) - 1) break;
+			}
+			fprintf(f, "[K] %s imgCopy=%s\n", tbuf, (kBuf[0] ? kBuf : "none"));
+			performanceMonitor.wyImgCopyN = 0;
+			for (uint32 i = 0; i < 24; ++i) { performanceMonitor.wyImgCopyCnt[i] = 0; performanceMonitor.wyImgCopyPix[i] = 0; }
+		}
 	}
 	// OE363: [I] Latte 命令处理线程 idle 空等构成（debug.andwellu.cpuprof=1）
 	if (PPCCpuProf_IsEnabled())
@@ -417,7 +544,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	// OE363: [C] guest CPU 相位归因 + HLE Top（debug.andwellu.cpuprof=1）
 	PPCCpuProf_PrintSecond(f, tbuf);
 	performanceMonitor.wySkSecTot = 0; performanceMonitor.wySkSecPipe = 0; performanceMonitor.wySkSecRast = 0; performanceMonitor.wySkSecNoRT = 0;
-	performanceMonitor.wyRingUp = 0; performanceMonitor.wyRingFlush = 0; performanceMonitor.wyRingFlushItems = 0; performanceMonitor.wyRingPendHi = 0; performanceMonitor.wyRingSpill = 0; performanceMonitor.wyRingFall = 0; performanceMonitor.wyRingFill = 0; performanceMonitor.wyRingWrap = 0; performanceMonitor.wyRingHop = 0; performanceMonitor.wyRingDecline = 0; performanceMonitor.wyBchInflight = 0; performanceMonitor.wyBchSame = 0; performanceMonitor.wyClrDRe = 0; performanceMonitor.wyClrDSkip = 0;
+	performanceMonitor.wyRingUp = 0; performanceMonitor.wyRingFlush = 0; performanceMonitor.wyRingFlushItems = 0; performanceMonitor.wyRingPendHi = 0; performanceMonitor.wyRingSpill = 0; performanceMonitor.wyRingFall = 0; performanceMonitor.wyRingFill = 0; performanceMonitor.wyRingWrap = 0; performanceMonitor.wyRingHop = 0; performanceMonitor.wyRingDecline = 0; performanceMonitor.wyUniMirror = 0; performanceMonitor.wyRingScratchEx = 0; performanceMonitor.wyBchInflight = 0; performanceMonitor.wyBchSame = 0; performanceMonitor.wyClrDRe = 0; performanceMonitor.wyClrDSkip = 0;
 	s_lastBc = performanceMonitor.wyBcBytes; s_lastBcN = performanceMonitor.wyBcCnt;
 	s_lastAttL = curAttL; s_lastAttS = curAttS; s_lastCpL = curCpL;
 	s_lastPass = curPass; s_lastCp = curCp; s_lastClrC = curClrC; s_lastClrD = curClrD;
@@ -589,4 +716,36 @@ void LattePerformanceMonitor_frameBegin()
 {
 	performanceMonitor.vk.numDrawBarriersPerFrame.reset();
 	performanceMonitor.vk.numBeginRenderpassPerFrame.reset();
+}
+
+// OE365: surface copy / self-feedback snapshot 归因记账
+void WyPerf_AccountSurfaceCopy(uint32 kind, uint32 width, uint32 height)
+{
+	if (kind > 3) kind = 3;
+	const uint64 pix = (uint64)width * (uint64)height;
+	performanceMonitor.wyCpKindN[kind]++;
+	performanceMonitor.wyCpKindPix[kind] += pix;
+	const uint32 key = (width << 16) | (height & 0xFFFF);
+	int slot = -1, smallest = 0;
+	for (int i = 0; i < 4; ++i)
+	{
+		if (performanceMonitor.wyCpTopCnt[i] == 0) { slot = i; break; }
+		if (performanceMonitor.wyCpTopKey[i] == key) { slot = i; break; }
+		if (performanceMonitor.wyCpTopPix[i] < performanceMonitor.wyCpTopPix[smallest]) smallest = i;
+	}
+	if (slot < 0)
+	{
+		if (pix <= performanceMonitor.wyCpTopPix[smallest]) return;
+		slot = smallest;
+		performanceMonitor.wyCpTopKey[slot] = key; performanceMonitor.wyCpTopCnt[slot] = 0; performanceMonitor.wyCpTopPix[slot] = 0;
+	}
+	if (performanceMonitor.wyCpTopCnt[slot] == 0) performanceMonitor.wyCpTopKey[slot] = key;
+	performanceMonitor.wyCpTopCnt[slot]++;
+	performanceMonitor.wyCpTopPix[slot] += pix;
+}
+
+void WyPerf_AccountSelfSnap(uint32 width, uint32 height)
+{
+	performanceMonitor.wySelfSnapN++;
+	performanceMonitor.wySelfSnapPix += (uint64)width * (uint64)height;
 }

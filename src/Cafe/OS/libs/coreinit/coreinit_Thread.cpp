@@ -1,5 +1,6 @@
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#include "util/helpers/HostCpuAffinity.h" // OE368
 #endif
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
@@ -2102,6 +2103,9 @@ static const bool s_oe349o55dIdleAlarm = oe349o55d_QueryIdleAlarm();
 	void OSSchedulerCoreEmulationThread(void* _assignedCoreIndex)
 	{
 		SetThreadName(fmt::format("OSSched[core={}]", (uintptr_t)_assignedCoreIndex).c_str());
+#if defined(__ANDROID__)
+		WyHostAffinity::PinCurrentThreadToBigCores((int)(uintptr_t)_assignedCoreIndex); // OE368
+#endif
 		t_assignedCoreIndex = (sint32)(uintptr_t)_assignedCoreIndex;
 		// OE363: [C] guest CPU 归因（debug.andwellu.cpuprof=1），绑定本 OSSched 线程的统计桶
 		PPCCpuProf_Init();

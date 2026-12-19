@@ -218,6 +218,8 @@ typedef struct
 	uint32 wyRingWrap{}; // OE349o67d: gen++ wrap events (slot reuse)
 	uint32 wyRingHop{}; // OE349fix: ring lap restarted while staying inside the free prefix
 	uint32 wyRingDecline{}; // OE349fix: no in-flight-safe ring slot -> legacy staging upload
+	uint32 wyUniMirror{};
+	uint32 wyRingScratchEx{};
 	uint32 wyBchInflight{}; // OE349fix2-diag: cache pages written again while an older frame may read them
 	uint32 wyBchSame{}; // OE349fix2-diag: cache pages written twice inside the same frame
 	uint32 wyClrDRe{}; // OE349fix3-diag: in-pass pending depth clear actually re-issued
@@ -235,10 +237,16 @@ typedef struct
 	uint32 wyCopyCnt{};		// surfaceCopy_viaDrawcall calls
 	uint32 wyClearColorCnt{};	// out-of-pass vkCmdClearColorImage
 	uint32 wyClearDepthCnt{};	// in-pass pending depth clear re-issue
+	// OE367b: texture_copyImageSubData 明细（src/dst 尺寸与格式）
+	uint32 wyImgCopyN{};
+	uint64 wyImgCopyKey[24]{};
+	uint32 wyImgCopyCnt[24]{};
+	uint64 wyImgCopyPix[24]{};
 	// OE349o57: render pass extent histogram, keyed by (width<<16)|height, reset each stat cycle
 	uint32 wyExtKey[32]{};
 	uint64 wyExtBytes[32]{};
 	uint32 wyExtCnt[32]{};
+	uint32 wyExtFr[32]{};		// OE366b: 其中 same-FBO 重开/外部打断后恢复的次数（会触发整面 LOAD）
 	uint32 wyExtN{};
 	// OE349o58: upscale detection + fullscreen pass fragmentation
 	uint32 wyResizedPassCnt{};	// passes whose frag-coord scale != 1
@@ -277,13 +285,37 @@ typedef struct
 	uint32 wyGpuPassCnt[16]{};
 	uint32 wyGpuPassN{};
 	uint32 wyGpuPassTotal{};	// 本周期计入统计的 pass 个数（含时间戳无效的）
+	// OE366b: 按 FBO 指针归因 GPU pass 时间（区分是哪个 render target 贵）
+	uint64 wyGpuFboKey[24]{};	// low32=FBO指针 low, bits32..39=colorFmt bits40..47=depthFmt
+	uint32 wyGpuFboExt[24]{};	// 该 FBO 的 extKey
+	uint64 wyGpuFboNs[24]{};
+	uint32 wyGpuFboCnt[24]{};
+	uint32 wyGpuFboN{};
+	uint32 wyGpuFboTotal{};
 	// OE363: [C]/[I] guest CPU 与 Latte CP idle 归因（debug.andwellu.cpuprof=1 时统计）
 	uint64 wyIdleNs[6]{};		// LatteCP_readU32Deprc idle 循环分项 tsc：[0]=首次读空+Notify+忙等 [1]=HandleOSScreen [2]=HandleTimedVsync [3]=LatteAsyncCommands [4]=yield [5]=第二次读命中返回
 	uint32 wyIdleLoops{};		// idle 循环完整迭代次数
 	uint64 wyIdleFrameNs{};		// 本统计周期内各帧 gpuTime_idleTime 之和（与 [F] idle 对照）
+	// OE365: GPU pass 打断来源归因（表面拷贝种类 / self-feedback 快照 / same-FBO 切分原因）
+	uint32 wyCpKindN[4]{};		// 0=同类型 copyImage 1=depth->color drawcall 2=color->depth drawcall 3=RAM
+	uint64 wyCpKindPix[4]{};
+	uint32 wyCpTopKey[4]{};		// (width<<16)|height
+	uint32 wyCpTopCnt[4]{};
+	uint64 wyCpTopPix[4]{};
+	uint32 wySelfSnapN{};		// wy_getSelfFeedbackSnapshotDS 实际执行 snapshot copy 次数
+	uint64 wySelfSnapPix{};
+	uint32 wySplitCol{};		// same-FBO 重开原因：仅 color self-dep
+	uint32 wySplitDep{};		// 仅 depth/stencil self-dep
+	uint32 wySplitVtx{};		// VS/GS self-dep
+	uint32 wySplitOth{};		// 非 self-dep 的 same-FBO 重开
+	uint32 wyDepRelaxN{};		// OE365b: depth self-dep 但本 draw 不写 depth/stencil 且本 pass 尚未写深度 -> 跳过切分
+	uint32 wySplitDepFlags[4]{}; // OE365c-depth split 细分: 0=不写深度 1=Z_ENABLE only 2=Z_WRITE 3=stencil/其它
+	uint32 wySplitDepTouched{}; // 切分时当前 pass 已写过 depth/stencil 的次数
 }performanceMonitor_t;
 
 extern performanceMonitor_t performanceMonitor;
+void WyPerf_AccountSurfaceCopy(uint32 kind, uint32 width, uint32 height);
+void WyPerf_AccountSelfSnap(uint32 width, uint32 height);
 
 // OE350b: RAII timer for HLE ops inside (nested) command buffers
 struct WyHleTimer

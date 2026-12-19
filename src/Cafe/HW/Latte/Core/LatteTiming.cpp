@@ -235,10 +235,16 @@ void LatteTiming_signalVsync()
 			else
 			{
 				// old code for all other games
-				if (LatteGPUState.flipRequestCount > 0)
+				// OE367: 与 CP 侧的立即 flip 完成共享 flipRequestCount，必须 CAS 领取，避免
+				// 检查与递减之间被 CP 取走后下溢成 UINT32_MAX
+				uint64 l_pending = LatteGPUState.flipRequestCount.load(std::memory_order_acquire);
+				while (l_pending > 0)
 				{
-					LatteGPUState.flipRequestCount.fetch_sub(1);
-					LatteGPUState.sharedArea->flipExecuteCountBE = _swapEndianU32(_swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE) + 1);
+					if (LatteGPUState.flipRequestCount.compare_exchange_weak(l_pending, l_pending - 1, std::memory_order_acq_rel))
+					{
+						LatteGPUState.sharedArea->flipExecuteCountBE = _swapEndianU32(_swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE) + 1);
+						break;
+					}
 				}
 
 			}

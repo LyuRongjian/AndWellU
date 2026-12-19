@@ -5,6 +5,7 @@
 #include "Cafe/HW/Latte/Core/LatteSurfaceCopy.h"
 
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h" // OE365: 拷贝归因计数
 
 /* Surface copies are tricky to handle because we simulate unified memory on top of two separate memory systems: RAM and VRAM
  * Cemu may only have texture data in either RAM or VRAM, or both. And doing transfers to or from CPU can quickly become prohibitively expensive
@@ -148,9 +149,15 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
 			if (logSurfaceCopy)
 				cemuLog_log(LogType::Force, "SurfaceCopy#{} -> GPU copy srcPhys={:08x} dstPhys={:08x} formatConv={}", surfaceCopyIndex, sourceTexture->physAddress, destinationTexture->physAddress, sourceView->baseTexture->isDepth != destinationView->baseTexture->isDepth ? 1 : 0);
 			if (sourceView->baseTexture->isDepth != destinationView->baseTexture->isDepth)
+			{
+				WyPerf_AccountSurfaceCopy(sourceView->baseTexture->isDepth ? 1 : 2, (uint32)effectiveCopyWidth, (uint32)effectiveCopyHeight); // OE365
 				g_renderer->surfaceCopy_copySurfaceWithFormatConversion(sourceTexture, sourceView->firstMip, sourceView->firstSlice, destinationTexture, destinationView->firstMip, destinationView->firstSlice, copyWidth, copyHeight);
+			}
 			else
+			{
+				WyPerf_AccountSurfaceCopy(0, (uint32)effectiveCopyWidth, (uint32)effectiveCopyHeight); // OE365
 				g_renderer->texture_copyImageSubData(sourceTexture, sourceView->firstMip, 0, 0, realSrcSlice, destinationTexture, destinationView->firstMip, 0, 0, destinationView->firstSlice, effectiveCopyWidth, effectiveCopyHeight, 1);
+			}
 			const uint64 eventCounter = LatteTexture_getNextUpdateEventCounter();
 			LatteTexture_MarkDynamicTextureAsChanged(destinationTexture->baseView, destinationView->firstSlice, destinationView->firstMip, eventCounter);
 		}

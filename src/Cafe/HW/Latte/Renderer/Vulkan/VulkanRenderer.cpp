@@ -53,6 +53,8 @@
 #endif
 
 extern std::atomic_int g_compiling_pipelines;
+// OE375: g_wyRingGenSerial is defined in LatteBufferCache.cpp so non-Vulkan builds link.
+extern uint32_t g_wyRingGenSerial;
 
 const  std::vector<const char*> kOptionalDeviceExtensions =
 {
@@ -1852,7 +1854,13 @@ void VulkanRenderer::CreateCommandBuffers()
 		performanceMonitor.gpuTimestampsAvailable = m_gpuTsQueryPool != VK_NULL_HANDLE;
 	}
 	// OE361: 每个 render pass 的 GPU 时间归因（按 RT 尺寸分桶），依赖当前命令缓冲数量
+	// OE369: 每 pass 的 BOTTOM_OF_PIPE 时间戳会强制 GPU 在 pass 边界/每次 clear+copy 前后等待管线排空
+	// （约 10k+ 次/秒），实测明显抬高 GPU/CPU 耗时。诊断归因改为 opt-in：debug.andwellu.gpuprobe=1。
 	{
+		char l_probeVal[92] = { 0 };
+		const bool l_passProbe = (__system_property_get("debug.andwellu.gpuprobe", l_probeVal) > 0 && l_probeVal[0] == '1');
+		if (l_passProbe)
+		{
 		const uint32 l_bufCount = (uint32)m_commandBuffers.size();
 		VkQueryPoolCreateInfo tsInfo{};
 		tsInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
@@ -1866,9 +1874,12 @@ void VulkanRenderer::CreateCommandBuffers()
 		if (m_gpuPassTsPool != VK_NULL_HANDLE)
 		{
 			m_gpuPassTsKey = new uint32[l_bufCount * kWyGpuPassTsMax]();
+			m_gpuPassTsAux = new uint64[l_bufCount * kWyGpuPassTsMax]();
 			m_gpuPassTsNum = new uint32[l_bufCount]();
 			m_gpuPassTsOpen = new sint32[l_bufCount];
 			for (uint32 i = 0; i < l_bufCount; ++i) m_gpuPassTsOpen[i] = -1;
+			cemuLog_log(LogType::Force, "OE369: GPU pass probe enabled (debug.andwellu.gpuprobe=1)");
+		}
 		}
 	}
 
@@ -2361,12 +2372,39 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 				{
 					const double l_period = m_gpuTsPeriodNs;
 					const uint32* l_key = m_gpuPassTsKey + m_commandBufferSyncIndex * kWyGpuPassTsMax;
+					const uint64* l_aux = m_gpuPassTsAux + m_commandBufferSyncIndex * kWyGpuPassTsMax;
+					// OE367b: debug.andwellu.passlog=N 时，转储后续 8 个命令缓冲内按执行顺序的全部 pass/探针
+					bool l_wyPassLog = false;
+					{
+						static bool s_wyPassLogDone = false;
+						static int s_wyPassLogLeft = 0;
+						if (!s_wyPassLogDone && s_wyPassLogLeft == 0)
+						{
+							char l_pl[16] = { 0 };
+							if (__system_property_get("debug.andwellu.passlog", l_pl) > 0)
+							{
+								const int l_thr = std::atoi(l_pl);
+								if (l_thr > 0 && LatteGPUState.frameCounter >= (uint32)l_thr)
+									s_wyPassLogLeft = 8;
+							}
+						}
+						if (s_wyPassLogLeft > 0)
+						{
+							l_wyPassLog = true;
+							if (--s_wyPassLogLeft == 0)
+								s_wyPassLogDone = true;
+						}
+					}
+					if (l_wyPassLog)
+						cemuLog_log(LogType::Force, "O367PB frame={} n={}", LatteGPUState.frameCounter, l_n);
 					for (uint32 i = 0; i < l_n; ++i)
 					{
 						performanceMonitor.wyGpuPassTotal++;
 						if (ts[i * 2 + 1] <= ts[i * 2])
 							continue;
 						const uint64 l_ns = (uint64)((double)(ts[i * 2 + 1] - ts[i * 2]) * l_period + 0.5);
+						if (l_wyPassLog && i < 400)
+							cemuLog_log(LogType::Force, "O367P #{} aux={:08x} ext={:08x} us={}", i, (uint32)l_aux[i], l_key[i], (uint32)(l_ns / 1000));
 						sint32 l_slot = -1;
 						for (uint32 k = 0; k < performanceMonitor.wyGpuPassN; ++k)
 							if (performanceMonitor.wyGpuPassKey[k] == l_key[i]) { l_slot = (sint32)k; break; }
@@ -2381,6 +2419,27 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 						{
 							performanceMonitor.wyGpuPassNs[l_slot] += l_ns;
 							performanceMonitor.wyGpuPassCnt[l_slot]++;
+						}
+						// OE366b: 按 FBO 指针归因
+						performanceMonitor.wyGpuFboTotal++;
+						if (l_aux[i] != 0)
+						{
+							sint32 l_fs = -1;
+							for (uint32 k = 0; k < performanceMonitor.wyGpuFboN; ++k)
+								if (performanceMonitor.wyGpuFboKey[k] == l_aux[i]) { l_fs = (sint32)k; break; }
+							if (l_fs < 0 && performanceMonitor.wyGpuFboN < 24)
+							{
+								l_fs = (sint32)performanceMonitor.wyGpuFboN++;
+								performanceMonitor.wyGpuFboKey[l_fs] = l_aux[i];
+								performanceMonitor.wyGpuFboExt[l_fs] = l_key[i];
+								performanceMonitor.wyGpuFboNs[l_fs] = 0;
+								performanceMonitor.wyGpuFboCnt[l_fs] = 0;
+							}
+							if (l_fs >= 0)
+							{
+								performanceMonitor.wyGpuFboNs[l_fs] += l_ns;
+								performanceMonitor.wyGpuFboCnt[l_fs]++;
+							}
 						}
 					}
 				}
@@ -3415,7 +3474,7 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 
 	// OE349o55e-inflight: upstream waits for the *previous* frame to fully finish on the GPU
 	// before this swap returns, which pins the in-flight depth to 1 and serializes command issue
-	// against GPU execution. debug.andwellu.inflight N (1..8, default 1 = upstream behaviour) lets
+	// against GPU execution. debug.andwellu.inflight N (1..8, default 2 = OE369) lets
 	// the LatteThread run N frames deep so CPU issue and GPU exec overlap.
 	{
 		static uint64 s_wyFrameCmdIds[16];
@@ -3423,7 +3482,7 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 		s_wyFrameCmdIds[s_wyFrameSeq & 15] = currentFrameCmdBufferID;
 		if (s_wyFrameSeq > 0)
 		{
-			uint64 l_inflight = 1;
+			uint64 l_inflight = 1; // OE372: restore upstream default (opt-in via debug.andwellu.inflight)
 			char l_propVal[92];
 			if (__system_property_get("debug.andwellu.inflight", l_propVal) > 0)
 			{
@@ -3611,6 +3670,29 @@ void VulkanRenderer::ClearColorbuffer(bool padView)
 	ClearColorImageRaw(chainInfo.m_swapchainImages[chainInfo.swapchainImageIndex], 0, 0, clearColor, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
 }
 
+sint32 VulkanRenderer::wyGpuProbeBegin(uint32 id)
+{
+	if (!m_gpuPassTsPool)
+		return -1;
+	const uint32 l_buf = m_commandBufferIndex;
+	const uint32 l_n = m_gpuPassTsNum[l_buf];
+	if (l_n >= kWyGpuPassTsMax)
+		return -1;
+	m_gpuPassTsKey[l_buf * kWyGpuPassTsMax + l_n] = 0;
+	m_gpuPassTsAux[l_buf * kWyGpuPassTsMax + l_n] = (uint64)id;
+	vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_gpuPassTsPool, (l_buf * kWyGpuPassTsMax + l_n) * 2);
+	m_gpuPassTsNum[l_buf] = l_n + 1;
+	return (sint32)l_n;
+}
+
+void VulkanRenderer::wyGpuProbeEnd(sint32 slot)
+{
+	if (slot < 0 || !m_gpuPassTsPool)
+		return;
+	const uint32 l_buf = m_commandBufferIndex;
+	vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_gpuPassTsPool, (l_buf * kWyGpuPassTsMax + (uint32)slot) * 2 + 1);
+}
+
 void VulkanRenderer::ClearColorImageRaw(VkImage image, uint32 sliceIndex, uint32 mipIndex, const VkClearColorValue& color, VkImageLayout inputLayout, VkImageLayout outputLayout)
 {
 	draw_endRenderPass();
@@ -3624,7 +3706,10 @@ void VulkanRenderer::ClearColorImageRaw(VkImage image, uint32 sliceIndex, uint32
 
 	barrier_image<SYNC_OP::ANY_TRANSFER | SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE, SYNC_OP::ANY_TRANSFER>(image, subresourceRange, inputLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
+	// OE367b: 单独统计独立 clear 的 GPU 耗时（[Q] 中 id=fe000001）
+	const sint32 l_wyProbe = wyGpuProbeBegin(0xFE000001u);
 	vkCmdClearColorImage(m_state.currentCommandBuffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &subresourceRange);
+	wyGpuProbeEnd(l_wyProbe);
 	performanceMonitor.wyClearColorCnt++; // OE349o56
 
     barrier_image<ANY_TRANSFER, SYNC_OP::ANY_TRANSFER | SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE>(image, subresourceRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, outputLayout);
@@ -4018,14 +4103,225 @@ VkDescriptorSetInfo::~VkDescriptorSetInfo()
 		renderer->wyReleaseDescriptorSetLater(wyShadowDS);
 		wyShadowDS = VK_NULL_HANDLE;
 	}
+	// OE375: release mirror descriptor variants (also deferred until in-flight command buffers finish)
+	if (wyShadowMirrorDS != VK_NULL_HANDLE)
+	{
+		renderer->wyReleaseDescriptorSetLater(wyShadowMirrorDS);
+		wyShadowMirrorDS = VK_NULL_HANDLE;
+	}
+	if (wyMirrorDS != VK_NULL_HANDLE)
+	{
+		renderer->wyReleaseDescriptorSetLater(wyMirrorDS);
+		wyMirrorDS = VK_NULL_HANDLE;
+	}
 	renderer->ReleaseDestructibleObject(m_vkObjDescriptorSet);
 	m_vkObjDescriptorSet = nullptr;
 }
 
+// OE375: build (once) a descriptor set identical to the normal one but with all dynamic uniform-buffer
+// bindings pointing at the authoritative m_bufferCache mirror. The ring path falls back to this when
+// both normal resolve+fill and per-frame scratch slots are exhausted, so uniform reads never use offset 0.
+VkDescriptorSet VulkanRenderer::wyEnsureMirrorDescriptorSet(VkDescriptorSetInfo* dsInfo)
+{
+	if (dsInfo == nullptr || dsInfo->m_vkObjDescriptorSet == nullptr || dsInfo->pipeline_info == nullptr || dsInfo->pipeline_info->m_vkrObjPipeline == nullptr)
+		return VK_NULL_HANDLE;
+	if (dsInfo->wyMirrorDS != VK_NULL_HANDLE)
+		return dsInfo->wyMirrorDS;
+	if (dsInfo->wyMirrorUniformBindings.empty() || dsInfo->wyBindings.empty())
+		return VK_NULL_HANDLE;
+	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+	switch (dsInfo->shaderType)
+	{
+	case LatteConst::ShaderType::Vertex:
+		dsl = dsInfo->pipeline_info->m_vkrObjPipeline->m_vertexDSL;
+		break;
+	case LatteConst::ShaderType::Pixel:
+		dsl = dsInfo->pipeline_info->m_vkrObjPipeline->m_pixelDSL;
+		break;
+	case LatteConst::ShaderType::Geometry:
+		dsl = dsInfo->pipeline_info->m_vkrObjPipeline->m_geometryDSL;
+		break;
+	default:
+		return VK_NULL_HANDLE;
+	}
+	if (dsl == VK_NULL_HANDLE)
+		return VK_NULL_HANDLE;
+	VkDescriptorSetAllocateInfo allocInfo{};
+	allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	allocInfo.descriptorPool = m_descriptorPool;
+	allocInfo.descriptorSetCount = 1;
+	allocInfo.pSetLayouts = &dsl;
+	VkDescriptorSet mirror = VK_NULL_HANDLE;
+	if (vkAllocateDescriptorSets(m_logicalDevice, &allocInfo, &mirror) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	const VkDescriptorSet orig = dsInfo->m_vkObjDescriptorSet->descriptorSet;
+	std::vector<VkCopyDescriptorSet> copies;
+	copies.reserve(dsInfo->wyBindings.size());
+	for (uint32 b : dsInfo->wyBindings)
+	{
+		VkCopyDescriptorSet c{};
+		c.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+		c.srcSet = orig;
+		c.srcBinding = b;
+		c.srcArrayElement = 0;
+		c.dstSet = mirror;
+		c.dstBinding = b;
+		c.dstArrayElement = 0;
+		c.descriptorCount = 1;
+		copies.push_back(c);
+	}
+	if (!copies.empty())
+		vkUpdateDescriptorSets(m_logicalDevice, 0, nullptr, (uint32)copies.size(), copies.data());
+	std::vector<VkDescriptorBufferInfo> infos(dsInfo->wyMirrorUniformBindings.size());
+	std::vector<VkWriteDescriptorSet> writes(dsInfo->wyMirrorUniformBindings.size());
+	for (size_t i = 0; i < dsInfo->wyMirrorUniformBindings.size(); i++)
+	{
+		infos[i].buffer = m_bufferCache;
+		infos[i].offset = 0;
+		infos[i].range = dsInfo->wyMirrorUniformBindings[i].range;
+		writes[i] = {};
+		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[i].dstSet = mirror;
+		writes[i].dstBinding = dsInfo->wyMirrorUniformBindings[i].binding;
+		writes[i].dstArrayElement = 0;
+		writes[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+		writes[i].descriptorCount = 1;
+		writes[i].pBufferInfo = &infos[i];
+	}
+	if (!writes.empty())
+		vkUpdateDescriptorSets(m_logicalDevice, (uint32)writes.size(), writes.data(), 0, nullptr);
+	dsInfo->wyMirrorDS = mirror;
+	return mirror;
+}
+
+// OE371: 延迟 clear 队列（debug.andwellu.deferclear=1 时启用；仅延迟非当前 pass 附件的 clear）
+struct WyPendingClear
+{
+	LatteTextureVk* tex;
+	uint32 slice;
+	uint32 mip;
+	uint8 kind; // 0=color, 1=depth
+	VkClearColorValue color;
+	float depth;
+	uint32 stencil;
+	bool clearDepth;
+	bool clearStencil;
+};
+static std::vector<WyPendingClear> s_wyPendingClears;
+static bool s_wyFlushingClears = false;
+
+static bool WyDeferClearEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.deferclear", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+static bool WyTexIsActiveAttachment(LatteCachedFBO* fbo, LatteTexture* tex)
+{
+	if (!fbo)
+		return false;
+	for (int i = 0; i < 8; ++i)
+		if (fbo->colorBuffer[i].texture && fbo->colorBuffer[i].texture->baseTexture == tex)
+			return true;
+	if (fbo->depthBuffer.texture && fbo->depthBuffer.texture->baseTexture == tex)
+		return true;
+	return false;
+}
+
+void VulkanRenderer::wyFlushDeferredClears()
+{
+	if (s_wyPendingClears.empty() || s_wyFlushingClears)
+		return;
+	s_wyFlushingClears = true;
+	draw_endRenderPass(); // 确保当前没有打开的 pass；draw_endRenderPass 里的再次调用会被 s_wyFlushingClears 挡掉
+	std::vector<WyPendingClear> local;
+	local.swap(s_wyPendingClears);
+	for (auto& c : local)
+	{
+		if (c.kind == 0)
+			ClearColorImage(c.tex, c.slice, c.mip, c.color, c.tex->GetDefaultLayout());
+		else
+			texture_clearDepthSlice(c.tex, c.slice, (sint32)c.mip, c.clearDepth, c.clearStencil, c.depth, c.stencil);
+	}
+	s_wyFlushingClears = false;
+}
+
+bool VulkanRenderer::wyFlushClearsIfSampled()
+{
+	if (s_wyPendingClears.empty() || s_wyFlushingClears || !m_state.activeRenderpassFBO)
+		return false;
+	bool need = false;
+	for (auto& p : s_wyPendingClears)
+	{
+		LatteTexture* tex = p.tex;
+		auto checkDS = [tex](VkDescriptorSetInfo* ds) -> bool {
+			if (!ds)
+				return false;
+			for (auto& tb : ds->wyTexBindings)
+				if ((LatteTexture*)tb.baseTexture == tex)
+					return true;
+			return false;
+		};
+		if (checkDS(m_state.activeVertexDS) || checkDS(m_state.activePixelDS) || checkDS(m_state.activeGeometryDS))
+		{
+			need = true;
+			break;
+		}
+	}
+	if (need)
+		wyFlushDeferredClears();
+	return need;
+}
+
+// OE371: 清屏打断当前 pass 的归因日志（debug.andwellu.clrbreak=1）
+static void WyLogClearBreak(VulkanRenderer* r, CachedFBOVk* fbo, const char* kind, LatteTexture* tex, sint32 sliceIndex, sint32 mipIndex)
+{
+#ifdef __ANDROID__
+	if (!fbo)
+		return;
+	static uint32 s_cnt = 0;
+	if (s_cnt >= 160)
+		return;
+	char p[16] = { 0 };
+	if (__system_property_get("debug.andwellu.clrbreak", p) == 0 || p[0] != '1')
+		return;
+	bool self = false;
+	for (int i = 0; i < 8; ++i)
+		if (fbo->colorBuffer[i].texture && fbo->colorBuffer[i].texture->baseTexture == tex) self = true;
+	if (fbo->depthBuffer.texture && fbo->depthBuffer.texture->baseTexture == tex) self = true;
+	const VkExtent2D e = fbo->GetExtend();
+	s_cnt++;
+	cemuLog_log(LogType::Force, "OE371CLRB f={} kind={} fbo={:08x} ext={}x{} self={} tex={:08x} {}x{} fmt={:04x} sl={} ml={}",
+		LatteGPUState.frameCounter, kind, (uint32)((uintptr_t)fbo & 0xFFFFFFFFu), e.width, e.height, self ? 1 : 0,
+		tex->physAddress, tex->width, tex->height, (uint32)tex->format, sliceIndex, mipIndex);
+#else
+	(void)r; (void)fbo; (void)kind; (void)tex; (void)sliceIndex; (void)mipIndex;
+#endif
+}
+
 void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex)
 {
-	draw_endRenderPass();
 	auto vkTexture = (LatteTextureVk*)hostTexture;
+#ifdef __ANDROID__
+	// OE371: 非当前 FBO 附件的 clear 延迟，避免无谓打断当前 pass
+	if (!s_wyFlushingClears && WyDeferClearEnabled() && m_state.activeRenderpassFBO && !WyTexIsActiveAttachment(m_state.activeRenderpassFBO, hostTexture) && s_wyPendingClears.size() < 64)
+	{
+		WyPendingClear pc{};
+		pc.tex = vkTexture; pc.slice = (uint32)sliceIndex; pc.mip = (uint32)mipIndex;
+		if (vkTexture->isDepth) { pc.kind = 1; pc.depth = 0.0f; pc.stencil = 0; pc.clearDepth = true; pc.clearStencil = vkTexture->hasStencil; }
+		else { pc.kind = 0; pc.color = {}; }
+		s_wyPendingClears.push_back(pc);
+		return;
+	}
+#endif
+	draw_endRenderPass();
 	if (vkTexture->isDepth)
 		texture_clearDepthSlice(hostTexture, sliceIndex, mipIndex, true, vkTexture->hasStencil, 0.0f, 0);
 	else
@@ -4038,6 +4334,17 @@ void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceI
 void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex, float r, float g, float b, float a)
 {
 	auto vkTexture = (LatteTextureVk*)hostTexture;
+	WyLogClearBreak(this, (CachedFBOVk*)m_state.activeRenderpassFBO, "C", hostTexture, sliceIndex, mipIndex); // OE371
+#ifdef __ANDROID__
+	if (!s_wyFlushingClears && !vkTexture->isDepth && WyDeferClearEnabled() && m_state.activeRenderpassFBO && !WyTexIsActiveAttachment(m_state.activeRenderpassFBO, hostTexture) && s_wyPendingClears.size() < 64)
+	{
+		WyPendingClear pc{};
+		pc.tex = vkTexture; pc.slice = (uint32)sliceIndex; pc.mip = (uint32)mipIndex; pc.kind = 0;
+		pc.color.float32[0] = r; pc.color.float32[1] = g; pc.color.float32[2] = b; pc.color.float32[3] = a;
+		s_wyPendingClears.push_back(pc);
+		return;
+	}
+#endif
 	// AndWellU diagnostic (read-only): rate limited log of color clears reaching the backend
 	{
 		static std::atomic<uint32> s_colorClearLogCount{0};
@@ -4056,6 +4363,17 @@ void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 s
 
 void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 sliceIndex, sint32 mipIndex, bool clearDepth, bool clearStencil, float depthValue, uint32 stencilValue)
 {
+	WyLogClearBreak(this, (CachedFBOVk*)m_state.activeRenderpassFBO, "D", hostTexture, (sint32)sliceIndex, mipIndex); // OE371
+#ifdef __ANDROID__
+	if (!s_wyFlushingClears && hostTexture->isDepth && WyDeferClearEnabled() && m_state.activeRenderpassFBO && !WyTexIsActiveAttachment(m_state.activeRenderpassFBO, hostTexture) && s_wyPendingClears.size() < 64)
+	{
+		WyPendingClear pc{};
+		pc.tex = (LatteTextureVk*)hostTexture; pc.slice = sliceIndex; pc.mip = (uint32)mipIndex; pc.kind = 1;
+		pc.depth = depthValue; pc.stencil = stencilValue; pc.clearDepth = clearDepth; pc.clearStencil = clearStencil;
+		s_wyPendingClears.push_back(pc);
+		return;
+	}
+#endif
 	draw_endRenderPass(); // vkCmdClearDepthStencilImage must not be inside renderpass
 
 	auto vkTexture = (LatteTextureVk*)hostTexture;
@@ -4325,6 +4643,61 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 	LatteTextureVk* srcVk = static_cast<LatteTextureVk*>(src);
 	LatteTextureVk* dstVk = static_cast<LatteTextureVk*>(dst);
 
+	// OE367b: 按 (src 尺寸/格式 -> dst 尺寸/格式) 归类统计 vkCmdCopyImage
+	{
+		const uint64 l_key = ((uint64)(uint32)(src->width & 0xFFF) << 52) |
+			((uint64)(uint32)(src->height & 0xFFF) << 40) |
+			((uint64)(uint32)(dst->width & 0xFFF) << 28) |
+			((uint64)(uint32)(dst->height & 0xFFF) << 16) |
+			((uint64)((uint32)src->format & 0xFF) << 8) |
+			((uint64)((uint32)dst->format & 0xFF));
+		sint32 l_slot = -1;
+		for (uint32 l_i = 0; l_i < performanceMonitor.wyImgCopyN; ++l_i)
+			if (performanceMonitor.wyImgCopyKey[l_i] == l_key) { l_slot = (sint32)l_i; break; }
+		if (l_slot < 0 && performanceMonitor.wyImgCopyN < 24)
+		{
+			l_slot = (sint32)performanceMonitor.wyImgCopyN++;
+			performanceMonitor.wyImgCopyKey[l_slot] = l_key;
+			performanceMonitor.wyImgCopyCnt[l_slot] = 0;
+			performanceMonitor.wyImgCopyPix[l_slot] = 0;
+		}
+		if (l_slot >= 0)
+		{
+			performanceMonitor.wyImgCopyCnt[l_slot]++;
+			performanceMonitor.wyImgCopyPix[l_slot] += (uint64)std::max(effectiveCopyWidth, 0) * (uint64)std::max(effectiveCopyHeight, 0);
+		}
+	}
+
+	// OE370/OE372: 实验性诊断（默认关，只读取一次属性，避免热路径属性查询）
+#ifdef __ANDROID__
+	{
+		static const uint32 s_wyDiagMode = []() -> uint32 {
+			char l_p[8] = { 0 };
+			uint32 m = 0;
+			if (__system_property_get("debug.andwellu.aliasskip", l_p) > 0 && l_p[0] == '1') m |= 1;
+			if (__system_property_get("debug.andwellu.copylog", l_p) > 0 && l_p[0] == '1') m |= 2;
+			return m;
+		}();
+		if (s_wyDiagMode != 0 && src->isDepth && !dst->isDepth && src->format == dst->format &&
+			src->physAddress == dst->physAddress)
+		{
+			if ((s_wyDiagMode & 1) && src->width == 640 && src->height == 368 && dst->width == 640 && dst->height == 360)
+				return;
+			if ((s_wyDiagMode & 2) && m_state.activeRenderpassFBO != nullptr)
+			{
+				static std::atomic<uint32> s_wyFboLog{0};
+				if (s_wyFboLog.fetch_add(1) < 60)
+				{
+					const VkExtent2D l_ext = m_state.activeRenderpassFBO->GetExtend();
+					cemuLog_log(LogType::Force, "OE370Fbo f={} fbo={:p} ext={}x{} src={:08x} copy={}x{}",
+						LatteGPUState.frameCounter, (void*)m_state.activeRenderpassFBO, l_ext.width, l_ext.height,
+						src->physAddress, effectiveCopyWidth, effectiveCopyHeight);
+				}
+			}
+		}
+	}
+#endif
+
 	draw_endRenderPass(); // vkCmdCopyImage must be called outside of a renderpass
 
 	VKRObjectTexture* srcVkObj = srcVk->GetImageObj();
@@ -4396,7 +4769,10 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 	// make sure all read and write operations to the dst image have finished
 	barrier_image<SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER, SYNC_OP::ANY_TRANSFER>(dstVk, region.dstSubresource, VK_IMAGE_LAYOUT_GENERAL);
 
+	// OE367b: 统计 vkCmdCopyImage 本身的 GPU 耗时（[Q] 中 id=fe000002）
+	const sint32 l_wyProbe = wyGpuProbeBegin(0xFE000002u);
 	vkCmdCopyImage(m_state.currentCommandBuffer, srcVkObj->m_image, VK_IMAGE_LAYOUT_GENERAL, dstVkObj->m_image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+	wyGpuProbeEnd(l_wyProbe);
 
 	// make sure the transfer is finished before the image is read or written
 	barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(srcVk, region.srcSubresource, srcVk->GetDefaultLayout());
@@ -4466,11 +4842,15 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 		// OE349o66: bind the ring slot when only the ring holds the newest bytes
 		VkBuffer useBuffer = m_bufferCache;
 		uint32 useOffset = binding.bindOffset;
+		bool fromMirror = true;
 		if (m_wyRingActive)
 		{
 			uint32 ringOff = 0;
 			if (wyRingResolve(binding.bindOffset, binding.bindSize, useBuffer, ringOff))
+			{
 				useOffset = ringOff;
+				fromMirror = false;
+			}
 			else
 			{
 				// descriptors/binds that cannot read the ring get the ring ranges spilled back
@@ -4479,6 +4859,16 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 				useOffset = binding.bindOffset;
 			}
 		}
+		// AndWellU/OE375: shadow the live binding and its original cache range. A later orphaned
+		// rebind must re-resolve the cache range against the current ring generation; replaying a
+		// previously resolved ring offset could read overwritten bytes after region rotation.
+		m_state.wyVertexBoundValid[binding.index] = true;
+		m_state.wyVertexBoundCacheOffset[binding.index] = binding.bindOffset;
+		m_state.wyVertexBoundCacheSize[binding.index] = binding.bindSize;
+		m_state.wyVertexBoundOffset[binding.index] = useOffset;
+		m_state.wyVertexBoundBuffer[binding.index] = useBuffer;
+		m_state.wyVertexBoundRingGen[binding.index] = m_wyRingGen;
+		m_state.wyVertexBoundFromMirror[binding.index] = fromMirror ? 1 : 0;
 		if (m_state.currentVertexBinding[binding.index].offset == useOffset && m_state.currentVertexBinding[binding.index].buffer == useBuffer)
 			continue;
 		m_state.currentVertexBinding[binding.index].offset = useOffset;
@@ -4487,32 +4877,68 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 		VkDeviceSize bindOffset = useOffset;
 		vkCmdBindVertexBuffers(m_state.currentCommandBuffer, binding.index, 1, &buffer, &bindOffset);
 	}
-	// AndWellU: shadow-record the live bindings so a mid-draw submit (which begins a new command
-	// buffer and resets the dedup state without re-running this function) can be detected and
-	// repaired by buffer_wyRebindIfOrphaned() right before the draw.
-	// NOTE: a call may only cover a subset of the bindings (continued draws pass a dirty mask).
-	// Do NOT mark the shared generation here; wyVertexBindGen must stay behind whenever any call
-	// happens so the draw path re-emits every valid binding once per command buffer.
-	for (auto& binding : bindings)
+}
+
+// OE375: called before draw_setRenderPass(). If a command buffer reset/submit orphaned the recorded
+// vertex binds (or a ring region rotation changed the generation), re-resolve every shadowed cache
+// range now; wyRingSpillIfNeeded may end an open pass and therefore must not run after setRenderPass.
+void VulkanRenderer::buffer_wyPrepareOrphanedRebind()
+{
+	if (m_useHostMemoryForCache)
+		return;
+	bool needResolve = (m_state.wyVertexBindGen != m_state.wyBindGeneration);
+	if (!needResolve && m_wyRingActive)
 	{
-		m_state.wyVertexBoundValid[binding.index] = true;
-		// OE349o66: shadow the resolved buffer/offset, not the requested cache offset
+		for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS; i++)
 		{
-			VkBuffer sb = m_bufferCache;
-			uint32 so = binding.bindOffset;
-			uint32 ro = 0;
-			if (m_wyRingActive && wyRingResolve(binding.bindOffset, binding.bindSize, sb, ro))
-				so = ro;
-			m_state.wyVertexBoundOffset[binding.index] = so;
-			m_state.wyVertexBoundBuffer[binding.index] = sb;
+			if (!m_state.wyVertexBoundValid[i] || m_state.wyVertexBoundFromMirror[i])
+				continue;
+			if (m_state.wyVertexBoundRingGen[i] != m_wyRingGen)
+			{
+				needResolve = true;
+				m_state.wyVertexBindGen = ~m_state.wyBindGeneration; // force rebind of all shadowed binds
+				break;
+			}
 		}
+	}
+	if (!needResolve)
+		return;
+	for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS; i++)
+	{
+		if (!m_state.wyVertexBoundValid[i])
+			continue;
+		const uint32 cacheOff = m_state.wyVertexBoundCacheOffset[i];
+		const uint32 cacheSize = m_state.wyVertexBoundCacheSize[i];
+		VkBuffer useBuffer = m_bufferCache;
+		uint32 useOffset = cacheOff;
+		bool fromMirror = true;
+		if (m_wyRingActive)
+		{
+			uint32 ringOff = 0;
+			if (wyRingResolve(cacheOff, cacheSize, useBuffer, ringOff))
+			{
+				useOffset = ringOff;
+				fromMirror = false;
+			}
+			else
+			{
+				wyRingSpillIfNeeded(cacheOff, cacheSize); // safe: caller is before draw_setRenderPass()
+				useBuffer = m_bufferCache;
+				useOffset = cacheOff;
+			}
+		}
+		m_state.wyVertexBoundBuffer[i] = useBuffer;
+		m_state.wyVertexBoundOffset[i] = useOffset;
+		m_state.wyVertexBoundRingGen[i] = m_wyRingGen;
+		m_state.wyVertexBoundFromMirror[i] = fromMirror ? 1 : 0;
 	}
 }
 
 // AndWellU: if a command buffer submit happened between the vertex/index binds and the draw,
 // the draw would otherwise execute in a fresh command buffer with no vertex/index buffer
 // bound (undefined behavior; Adreno silently rasterizes nothing). Re-record the shadowed
-// bindings into the current command buffer.
+// bindings into the current command buffer. buffer_wyPrepareOrphanedRebind() must already have
+// refreshed ring-resolved offsets before setRenderPass.
 void VulkanRenderer::buffer_wyRebindIfOrphaned()
 {
 	if (m_useHostMemoryForCache)
@@ -4523,7 +4949,7 @@ void VulkanRenderer::buffer_wyRebindIfOrphaned()
 		{
 			if (!m_state.wyVertexBoundValid[i])
 				continue;
-			VkBuffer buffer = (m_state.wyVertexBoundBuffer[i] != VK_NULL_HANDLE) ? m_state.wyVertexBoundBuffer[i] : m_bufferCache; // OE349o66
+			VkBuffer buffer = (m_state.wyVertexBoundBuffer[i] != VK_NULL_HANDLE) ? m_state.wyVertexBoundBuffer[i] : m_bufferCache;
 			VkDeviceSize offset = m_state.wyVertexBoundOffset[i];
 			vkCmdBindVertexBuffers(m_state.currentCommandBuffer, i, 1, &buffer, &offset);
 			m_state.currentVertexBinding[i].offset = m_state.wyVertexBoundOffset[i];
@@ -4616,9 +5042,8 @@ void VulkanRenderer::bufferCache_init(const sint32 bufferSize)
 	}
 	*/
 	char l_bcHost[92] = { 0 }; // OE349o68b
-	// OE362b: 回退为显式 opt-in。Copilot 评审指出：bchost 对 in-flight 帧仍在读的页直接 memcpy 覆盖
-	// (wyBchInflight 非零)，未完成 draw 可能读到被改写的顶点/Uniform 数据；在做出页引用/COW 保护前不默认开启。
-	// Odin 实测收益（需 setprop debug.andwellu.bchost 1）：pass 242->116/帧，15.1->17fps
+	// OE372: 恢复显式 opt-in。bchost 仍有 in-flight 数据竞争问题（Copilot 审查），
+	// 正确性修复前默认关闭；debug.andwellu.bchost=1 仅用于实验。
 	m_bchost = (__system_property_get("debug.andwellu.bchost", l_bcHost) > 0 && l_bcHost[0] == '1');
 	if(!m_useHostMemoryForCache)
 	{
@@ -4689,13 +5114,30 @@ void VulkanRenderer::wyRingInit(sint32 bufferSize)
 	m_wyRingAlias = l_alias; // OE349o68
 	m_wyRingCacheSize = (uint32)bufferSize; // OE349o66b
 	m_wyRingPageCount = (uint32)(((uint64)bufferSize) / kWyRingPageSize);
-	m_wyRingLapLimit = 0; // OE349fix: first reserve() establishes the lap limit
-	m_wyRingCur = 0;
+	m_wyRingLapLimit = kWyRingScratchSize + kWyRingRegionSize; // OE374: 区域 0 的上限
+	m_wyRingCur = kWyRingScratchSize; // OE373e: 头部留给 uniform 失败兜底 scratch 槽
+	m_wyRingCurRegion = 0;
+	for (uint32 i = 0; i < kWyRingRegionCount; ++i)
+	{
+		m_wyRingRegionLastUse[i] = 0;
+		m_wyRingRegionUsed[i] = false;
+	}
+	m_wyRingScratchAllocFrame = ~0ull;
+	m_wyRingScratchUsed = 0;
 	m_wyRingFrameNo = 0;
 	m_wyRingPages = new WyRingPage[m_wyRingPageCount]{};
+	// OE373: 256B 归属表 + 精确上传记录
+	const uint32 l_ownerCount = (uint32)(((uint64)(uint32)bufferSize + (1u << kWyRingOwnerShift) - 1) >> kWyRingOwnerShift);
+	m_wyRingOwner.assign(l_ownerCount, 0);
+	m_wyRingExact.clear();
+	m_wyRingRecs.clear();
+	m_wyRingPendingRecs.clear();
+	m_wyRingPending.clear();
+	m_wyRingRecs.reserve(16384);
 	m_wyRingActive = true;
 	{ extern uint32_t g_wyRingOn; g_wyRingOn = 1; }
-	cemuLog_log(LogType::Force, "OE349o66: bufferCache ring active (%u pages, %llu MB, %u MB cache)", m_wyRingPageCount, (unsigned long long)(kWyRingSize / (1024 * 1024)), (uint32)(bufferSize / (1024 * 1024)));
+	g_wyRingGenSerial = m_wyRingGen;
+	cemuLog_log(LogType::Force, "OE373: bufferCache ring active (%u owner units, %llu MB, %u MB cache)", l_ownerCount, (unsigned long long)(kWyRingSize / (1024 * 1024)), (uint32)(bufferSize / (1024 * 1024)));
 }
 
 void VulkanRenderer::wyRingShutdown()
@@ -4709,37 +5151,198 @@ void VulkanRenderer::wyRingShutdown()
 	m_wyRingPtr = nullptr;
 	delete[] m_wyRingPages;
 	m_wyRingPages = nullptr;
+	m_wyRingRecs.clear();
+	m_wyRingOwner.clear();
+	m_wyRingExact.clear();
+	m_wyRingPendingRecs.clear();
+	m_wyRingPending.clear();
 	m_wyRingActive = false;
 }
 
-// OE349o66b: bring the static mirror up to date with everything the ring swallowed. Only legal and
-// free while no render pass is open, so it runs at the first closed-pass opportunity.
-void VulkanRenderer::wyRingFlushPending()
+// OE373: 查找完整覆盖 [cacheOff, cacheOff+size) 的最新 CPU 上传记录。
+// 256B 归属表避免同页多次局部上传互相覆盖记录；任何一段被更新上传碰到都保守回退。
+uint32 VulkanRenderer::wyRingFindRecordForRange(uint32 cacheOff, uint32 size) const
 {
-	if (!m_wyRingActive || m_wyRingPending.empty())
-		return;
-	const uint32 l_n = (uint32)m_wyRingPending.size();
-	barrier_sequentializeTransfer();
-	for (auto& p : m_wyRingPending)
+	if (!m_wyRingActive || size == 0)
+		return 0;
+	if ((uint64)cacheOff + (uint64)size > (uint64)m_wyRingCacheSize)
+		return 0;
+	const uint64 l_end = (uint64)cacheOff + (uint64)size;
+	// 快路径：256B 归属表全范围一致
+	if (!m_wyRingOwner.empty())
 	{
-		if (p.len == 0 || p.cacheOff + p.len > m_wyRingCacheSize)
-			continue;
-		VkBufferCopy region{};
-		region.srcOffset = p.ringOff;
-		region.dstOffset = p.cacheOff;
-		region.size = p.len;
-		vkCmdCopyBuffer(m_state.currentCommandBuffer, m_wyRing, m_bufferCache, 1, &region);
-		wyRingMarkFresh(p.cacheOff, p.len);
+		const uint32 l_unitSize = 1u << kWyRingOwnerShift;
+		const uint32 l_u0 = cacheOff >> kWyRingOwnerShift;
+		const uint32 l_u1 = (uint32)((l_end + l_unitSize - 1) >> kWyRingOwnerShift);
+		if (l_u0 < l_u1 && l_u1 <= m_wyRingOwner.size())
+		{
+			const uint32 l_recId = m_wyRingOwner[l_u0];
+			if (l_recId != 0 && l_recId <= (uint32)m_wyRingRecs.size())
+			{
+				bool allSame = true;
+				for (uint32 u = l_u0 + 1; u < l_u1; ++u)
+				{
+					if (m_wyRingOwner[u] != l_recId)
+					{
+						allSame = false;
+						break;
+					}
+				}
+				if (allSame)
+				{
+					const WyRingRec& r = m_wyRingRecs[l_recId - 1];
+					if (r.gen == m_wyRingGen && r.len != 0 && cacheOff >= r.cacheOff && l_end <= (uint64)r.cacheOff + r.len)
+					{
+						// 所有覆盖单元的归属仍指向同一条记录 => 之后没有上传碰过该范围，直接命中
+						return l_recId;
+					}
+				}
+			}
+		}
 	}
-	barrier_sequentializeTransfer();
-	m_wyRingPending.clear();
-	performanceMonitor.wyRingFlush++;
-	performanceMonitor.wyRingFlushItems += l_n;
+	// OE373: 精确 (offset,size) 映射兜底；小 uniform 或同 256B 单元内的非重叠上传不会导致误 spill
+	const uint64 l_key = ((uint64)cacheOff << 32) | (uint64)size;
+	auto it = m_wyRingExact.find(l_key);
+	if (it == m_wyRingExact.end())
+		return 0;
+	const uint32 l_recId = it->second;
+	if (l_recId == 0 || l_recId > (uint32)m_wyRingRecs.size())
+		return 0;
+	const WyRingRec& r = m_wyRingRecs[l_recId - 1];
+	if (r.gen != m_wyRingGen || r.len == 0 || r.cacheOff != cacheOff || r.len != size)
+		return 0;
+	for (size_t i = l_recId; i < m_wyRingRecs.size(); ++i)
+	{
+		const WyRingRec& n = m_wyRingRecs[i];
+		if (n.gen == m_wyRingGen && n.len != 0 && (uint64)n.cacheOff < l_end && (uint64)cacheOff < (uint64)n.cacheOff + n.len)
+			return 0;
+	}
+	return l_recId;
 }
+
+void VulkanRenderer::wyRingOwnerSet(uint32 cacheOff, uint32 size, uint32 recId)
+{
+	if (m_wyRingOwner.empty() || size == 0)
+		return;
+	const uint32 l_unitSize = 1u << kWyRingOwnerShift;
+	const uint32 l_u0 = cacheOff >> kWyRingOwnerShift;
+	const uint32 l_u1 = (uint32)(((uint64)cacheOff + (uint64)size + l_unitSize - 1) >> kWyRingOwnerShift);
+	if (l_u1 > m_wyRingOwner.size())
+		return;
+	for (uint32 u = l_u0; u < l_u1; ++u)
+		m_wyRingOwner[u] = recId;
+}
+
+void VulkanRenderer::wyRingOwnerClear(uint32 cacheOff, uint32 size)
+{
+	if (m_wyRingOwner.empty() || size == 0)
+		return;
+	const uint32 l_unitSize = 1u << kWyRingOwnerShift;
+	const uint32 l_u0 = cacheOff >> kWyRingOwnerShift;
+	const uint32 l_u1 = (uint32)(((uint64)cacheOff + (uint64)size + l_unitSize - 1) >> kWyRingOwnerShift);
+	if (l_u1 > m_wyRingOwner.size())
+		return;
+	for (uint32 u = l_u0; u < l_u1; ++u)
+		m_wyRingOwner[u] = 0;
+}
+
+void VulkanRenderer::wyRingClearGenRecords()
+{
+	m_wyRingRecs.clear();
+	m_wyRingPendingRecs.clear();
+	m_wyRingPending.clear();
+	m_wyRingExact.clear();
+	std::fill(m_wyRingOwner.begin(), m_wyRingOwner.end(), 0);
+}
+
+// OE375: buffer copy synchronization for ring/mirror transfers. The old code only ordered
+// transfer->transfer, which misses:
+//  - earlier vertex/shader reads before a transfer overwrites mirror bytes (WAR),
+//  - overlap ordering between multiple copy commands in one batch (transfer write -> transfer write),
+//  - visibility of the copy result to later vertex/shader reads (RAW).
+void VulkanRenderer::wyBarrierRingCopyBegin()
+{
+	VkMemoryBarrier mb{};
+	mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	mb.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
+		VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+		VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+		VK_ACCESS_HOST_WRITE_BIT;
+	mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+	vkCmdPipelineBarrier(m_state.currentCommandBuffer,
+		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+void VulkanRenderer::wyBarrierRingCopyDone()
+{
+	VkMemoryBarrier mb{};
+	mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
+		VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+		VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	vkCmdPipelineBarrier(m_state.currentCommandBuffer,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+		0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+// OE373b: 按上传时间顺序把 pending 记录全部回写到 m_bufferCache。
+	// 不能跳过 stale==0 的记录：旧记录 A 可能只部分 spill 过（仍 stale），较新的重叠记录 B 已整条 spill（stale==0），
+	// 若只回写 A 会把 B 的新字节覆盖回旧值；按记录顺序完整重放 A、B 才能保证最终 mirror 是最后一次写入。
+	void VulkanRenderer::wyRingFlushPending()
+	{
+		if (!m_wyRingActive || m_wyRingPendingRecs.empty())
+			return;
+		const uint32 l_n = (uint32)m_wyRingPendingRecs.size();
+		struct CopiedRange { uint64 begin; uint64 end; };
+		std::vector<CopiedRange> l_copied;
+		l_copied.reserve(l_n);
+		wyBarrierRingCopyBegin();
+		bool anyCopied = false;
+		for (uint32 recIdx : m_wyRingPendingRecs)
+		{
+			if (recIdx >= (uint32)m_wyRingRecs.size())
+				continue;
+			WyRingRec& rec = m_wyRingRecs[recIdx];
+			if (rec.len == 0 || rec.gen != m_wyRingGen)
+				continue;
+			if ((uint64)rec.cacheOff + rec.len > m_wyRingCacheSize)
+				continue;
+			VkBufferCopy region{};
+			region.srcOffset = rec.ringOff;
+			region.dstOffset = rec.cacheOff;
+			region.size = rec.len;
+			const uint64 l_begin = rec.cacheOff;
+			const uint64 l_end = l_begin + rec.len;
+			bool l_overlaps = false;
+			for (const auto& cr : l_copied)
+			{
+				if (l_begin < cr.end && cr.begin < l_end)
+				{
+					l_overlaps = true;
+					break;
+				}
+			}
+			if (anyCopied && l_overlaps)
+				wyBarrierRingCopyDone(); // order overlapping copy writes
+			vkCmdCopyBuffer(m_state.currentCommandBuffer, m_wyRing, m_bufferCache, 1, &region);
+			l_copied.push_back({ l_begin, l_end });
+			rec.stale = 0;
+			anyCopied = true;
+		}
+		if (anyCopied)
+			wyBarrierRingCopyDone();
+		m_wyRingPendingRecs.clear();
+		performanceMonitor.wyRingFlush++;
+		performanceMonitor.wyRingFlushItems += l_n;
+	}
 
 void VulkanRenderer::wyRingFlushIfPossible()
 {
-	if (!m_wyRingActive || m_wyRingPending.empty())
+	if (!m_wyRingActive || m_wyRingPendingRecs.empty())
 		return;
 	if (m_state.activeRenderpassFBO != nullptr)
 		return;
@@ -4789,75 +5392,74 @@ uint32 VulkanRenderer::wyRingInflightBegin() const
 	return m_wyRingFrameBase[l_idx];
 }
 
+// OE374: 切换到下一个 ring 区域。只在没有 open pass、且目标区域最后一次被使用已经超过
+// inflight 深度时允许，保证已录制（在途帧或当前帧早先 draw）引用的旧槽不会被覆盖。
+bool VulkanRenderer::wyRingTryRotateRegion()
+{
+	if (!m_wyRingActive || m_wyRingPtr == nullptr)
+		return false;
+	if (m_state.activeRenderpassFBO != nullptr)
+		return false; // flush pending 需要 copy command，不能在 pass 内做
+	const uint32 l_next = (m_wyRingCurRegion + 1) % kWyRingRegionCount;
+	// OE375: frame 0 is a valid lastUse, so a separate "used" flag is required.
+	if (m_wyRingRegionUsed[l_next] && m_wyRingFrameNo <= (uint64)m_wyRingRegionLastUse[l_next] + m_wyInflightDepth)
+	{
+		performanceMonitor.wyRingDecline++;
+		return false;
+	}
+	// 当前区域离开前把尚未镜像的记录按顺序回写，保证以后无法解析旧记录时 mirror 是最新的
+	m_wyRingRegionLastUse[m_wyRingCurRegion] = (uint32)m_wyRingFrameNo;
+	m_wyRingRegionUsed[m_wyRingCurRegion] = true;
+	wyRingFlushPending();
+	m_wyRingGen++; // 旧代记录/fill snapshot 全部失效；旧区域内容保留到轮转回来时才复用
+	g_wyRingGenSerial = m_wyRingGen;
+	wyRingClearGenRecords();
+	m_wyRingCurRegion = l_next;
+	m_wyRingCur = (uint64)kWyRingScratchSize + (uint64)l_next * kWyRingRegionSize;
+	m_wyRingLapLimit = (uint32)std::min<uint64>(kWyRingSize, m_wyRingCur + kWyRingRegionSize);
+	performanceMonitor.wyRingWrap++;
+	performanceMonitor.wyRingHop++;
+	return true;
+}
+
 // OE349fix: hand out `aligned` ring bytes for a CPU memcpy without ever overwriting a byte that a
-// submitted-but-unfinished frame may still read. The old code only looked at the end of the ring
-// and reset the cursor to 0 there, so with debug.andwellu.inflight > 1 a memcpy could replace bytes
-// that draws recorded up to `inflight` frames earlier had not consumed: the draw count stays
-// correct, the vertex/uniform data is simply wrong for that one frame. A lap only restarts when
-// the free prefix of the previous lap is known, otherwise the caller falls back to the staging
-// allocator, which is copy-based and therefore queue-ordered.
+// submitted-but-unfinished frame may still read. OE374: 分配限制在当前轮转区域内，区域满时尝试切到
+// 下一个已确认安全的区域；无法轮转时回退 staging allocator（queue-ordered）。
 bool VulkanRenderer::wyRingReserve(uint64 aligned, uint32& outOff)
 {
-	if (!m_wyRingActive || m_wyRingPtr == nullptr || aligned == 0 || aligned > kWyRingSize)
+	if (!m_wyRingActive || m_wyRingPtr == nullptr || aligned == 0 || aligned > kWyRingRegionSize)
 		return false;
 	const uint32 l_need = (uint32)aligned;
-	uint32 l_cur = (uint32)m_wyRingCur;
-	if (l_cur + l_need > m_wyRingLapLimit)
+	for (uint32 l_attempt = 0; l_attempt < kWyRingRegionCount; ++l_attempt)
 	{
-		const uint32 l_live = wyRingInflightBegin();
-		if (l_live == UINT32_MAX || l_live < l_need)
+		// 轮转目标区域从 scratch 之后开始，留出对齐余量后仍要能容纳本次分配
+		if (m_wyRingCur + l_need <= m_wyRingLapLimit)
 		{
-			performanceMonitor.wyRingDecline++;
-			return false; // nothing provably free this lap: use the staging allocator
+			outOff = (uint32)m_wyRingCur;
+			m_wyRingCur += l_need;
+			return true;
 		}
-		if (m_state.activeRenderpassFBO != nullptr)
-			return false; // a lap restart must flush ring->mirror copies, impossible inside a pass
-		wyRingFlushPending(); // never wrap over data the mirror does not have
-		l_cur = 0;
-		m_wyRingGen++;
-		m_wyRingLapLimit = l_live;
-		performanceMonitor.wyRingWrap++;
-		performanceMonitor.wyRingHop++;
-		if (l_need > l_live)
+		if (!wyRingTryRotateRegion())
 		{
 			performanceMonitor.wyRingDecline++;
 			return false;
 		}
 	}
-	outOff = l_cur;
-	m_wyRingCur = (uint64)l_cur + l_need;
-	return true;
+	performanceMonitor.wyRingDecline++;
+	return false;
 }
 
 // A bind can use a ring slot only if the entire range lies inside ONE upload of the current
 // generation whose mirror copy is stale (if the mirror is fresh, binding it is just as good).
 bool VulkanRenderer::wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff)
 {
-	if (!m_wyRingActive || m_wyRingPages == nullptr || size == 0)
+	// OE373: 用精确上传记录+256B 归属表解析完整 binding，避免同页其他上传覆盖元数据后错误 spill
+	const uint32 l_recId = wyRingFindRecordForRange(cacheOff, size);
+	if (l_recId == 0)
 		return false;
-	if (cacheOff + size < cacheOff)
-		return false;
-	const uint32 first = cacheOff / kWyRingPageSize;
-	const uint32 last = (cacheOff + size + kWyRingPageSize - 1) / kWyRingPageSize;
-	if (last > m_wyRingPageCount)
-		return false;
-	const WyRingPage& p = m_wyRingPages[first];
-	if (p.len == 0 || p.gen != m_wyRingGen || p.mirrorStale == 0)
-		return false;
-	if (cacheOff < p.cacheBase)
-		return false;
-	if (cacheOff + size > p.cacheBase + p.len)
-		return false;
-	// OE349o66b: every page in the range must belong to the SAME upload, or a subrange that was
-	// re-uploaded separately would be served from the older slot
-	for (uint32 i = first; i < last; ++i)
-	{
-		const WyRingPage& q = m_wyRingPages[i];
-		if (q.cacheBase != p.cacheBase || q.ringBase != p.ringBase || q.len != p.len || q.gen != p.gen || q.mirrorStale == 0)
-			return false;
-	}
+	const WyRingRec& rec = m_wyRingRecs[l_recId - 1];
 	outBuf = m_wyRing;
-	outOff = p.ringBase + (cacheOff - p.cacheBase);
+	outOff = rec.ringOff + (cacheOff - rec.cacheOff);
 	return true;
 }
 
@@ -4875,12 +5477,25 @@ void VulkanRenderer::wyRingMarkFresh(uint32 cacheOff, uint32 size)
 // result): any ring record for the range is now stale information and must not be bound.
 void VulkanRenderer::wyRingDropRecords(uint32 cacheOff, uint32 size)
 {
-	if (!m_wyRingActive || m_wyRingPages == nullptr || size == 0)
+	if (!m_wyRingActive || size == 0)
 		return;
-	const uint32 first = cacheOff / kWyRingPageSize;
-	const uint32 last = (cacheOff + size + kWyRingPageSize - 1) / kWyRingPageSize;
-	for (uint32 i = first; i < last && i < m_wyRingPageCount; ++i)
-		m_wyRingPages[i].len = 0;
+	// OE373: mirror 被 GPU 写入/host copy 更新后，覆盖该区间的 CPU 上传记录全部失效（保守整条作废）
+	const uint64 l_end = (uint64)cacheOff + (uint64)size;
+	for (auto& rec : m_wyRingRecs)
+	{
+		if (rec.len == 0)
+			continue;
+		if ((uint64)rec.cacheOff < l_end && (uint64)cacheOff < (uint64)rec.cacheOff + rec.len)
+			rec.len = 0;
+	}
+	wyRingOwnerClear(cacheOff, size);
+	if (m_wyRingPages != nullptr)
+	{
+		const uint32 first = cacheOff / kWyRingPageSize;
+		const uint32 last = (cacheOff + size + kWyRingPageSize - 1) / kWyRingPageSize;
+		for (uint32 i = first; i < last && i < m_wyRingPageCount; ++i)
+			m_wyRingPages[i].len = 0;
+	}
 	// OE349o67: the mirror just became the newest copy for this range, so fill snapshots holding
 	// pre-refresh bytes are outdated as well
 	for (auto& fe : m_wyRingFills)
@@ -4892,11 +5507,19 @@ void VulkanRenderer::wyRingDropRecords(uint32 cacheOff, uint32 size)
 // newer than the slots (mirror supersession, see below)
 void VulkanRenderer::wyRingDropPendingForRange(uint32 cacheOff, uint32 size)
 {
-	if (m_wyRingPending.empty())
+	if (m_wyRingPendingRecs.empty())
 		return;
-	m_wyRingPending.erase(std::remove_if(m_wyRingPending.begin(), m_wyRingPending.end(),
-		[&](const WyRingPending& wp) { return wp.cacheOff < cacheOff + size && cacheOff < wp.cacheOff + wp.len; }),
-		m_wyRingPending.end());
+	const uint64 l_end = (uint64)cacheOff + (uint64)size;
+	m_wyRingPendingRecs.erase(std::remove_if(m_wyRingPendingRecs.begin(), m_wyRingPendingRecs.end(),
+		[&](uint32 recIdx)
+		{
+			if (recIdx >= (uint32)m_wyRingRecs.size())
+				return true;
+			const WyRingRec& rec = m_wyRingRecs[recIdx];
+			if (rec.len == 0)
+				return true;
+			return (uint64)rec.cacheOff < l_end && (uint64)cacheOff < (uint64)rec.cacheOff + rec.len;
+		}), m_wyRingPendingRecs.end());
 }
 
 // OE349o67: the mirror just received bytes newer than any ring slot for [cacheOff,size)
@@ -4915,36 +5538,17 @@ void VulkanRenderer::wyRingMirrorSupersedesRange(uint32 cacheOff, uint32 size)
 // (guaranteed by wyRingMirrorSupersedesRange at every point where that would not be true).
 bool VulkanRenderer::wyRingResolveUniform(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff)
 {
-	if (!m_wyRingActive || m_wyRingPages == nullptr || size == 0)
-		return false;
-	if (cacheOff + size < cacheOff)
-		return false;
-	const uint32 first = cacheOff / kWyRingPageSize;
-	const uint32 last = (cacheOff + size + kWyRingPageSize - 1) / kWyRingPageSize;
-	if (last > m_wyRingPageCount)
-		return false;
-	const WyRingPage& p = m_wyRingPages[first];
-	if (p.len != 0 && p.gen == m_wyRingGen && cacheOff >= p.cacheBase && cacheOff + size <= p.cacheBase + p.len)
+	// OE373: 与 vertex 共用精确记录解析，不再依赖每页单条记录
+	const uint32 l_recId = wyRingFindRecordForRange(cacheOff, size);
+	if (l_recId != 0)
 	{
-		bool same = true;
-		for (uint32 i = first; i < last; ++i)
+		const WyRingRec& rec = m_wyRingRecs[l_recId - 1];
+		const uint32 l_off = rec.ringOff + (cacheOff - rec.cacheOff);
+		if (((VkDeviceSize)l_off & m_featureControl.limits.calcUniformBufferAlignmentM1) == 0)
 		{
-			const WyRingPage& q = m_wyRingPages[i];
-			if (q.cacheBase != p.cacheBase || q.ringBase != p.ringBase || q.len != p.len || q.gen != p.gen)
-			{
-				same = false;
-				break;
-			}
-		}
-		if (same)
-		{
-			const uint32 l_off = p.ringBase + (cacheOff - p.cacheBase);
-			if (((VkDeviceSize)l_off & m_featureControl.limits.calcUniformBufferAlignmentM1) == 0)
-			{
-				outBuf = m_wyRing;
-				outOff = l_off;
-				return true;
-			}
+			outBuf = m_wyRing;
+			outOff = l_off;
+			return true;
 		}
 	}
 	// exact-range fill snapshots taken by wyRingFillUniform()
@@ -4977,22 +5581,27 @@ void VulkanRenderer::wyRingFillUniform(uint32 cacheOff, uint32 size)
 	if (cacheOff + size < cacheOff || cacheOff + size > m_wyRingCacheSize)
 		return;
 	const uint32 l_aligned = (size + 255u) & ~255u;
-	if (l_aligned > kWyRingSize)
+	if (l_aligned > kWyRingRegionSize)
 		return;
 	performanceMonitor.wyRingFill++;
 	wyRingSpillIfNeeded(cacheOff, size); // authoritative bytes into the mirror (may end the pass)
 	draw_endRenderPass(); // guarded no-op when no pass is open
-	barrier_sequentializeTransfer(); // order the fill read after any spill write to the mirror
+	wyBarrierRingCopyBegin(); // order the fill read after any spill write to the mirror
 	if (m_wyRingCur + l_aligned > m_wyRingLapLimit)
 	{
-		const uint32 l_liveF = wyRingInflightBegin(); // OE349fix: shared cursor, keep the lap limit honest
-		if (l_liveF == UINT32_MAX || l_liveF < l_aligned || m_state.activeRenderpassFBO != nullptr)
+		bool l_rotated = false;
+		for (uint32 l_attempt = 0; l_attempt < kWyRingRegionCount; ++l_attempt)
+		{
+			if (!wyRingTryRotateRegion())
+				break;
+			if (m_wyRingCur + l_aligned <= m_wyRingLapLimit)
+			{
+				l_rotated = true;
+				break;
+			}
+		}
+		if (!l_rotated)
 			return;
-		wyRingFlushPending(); // OE349o66b: never wrap over data the mirror does not have
-		m_wyRingCur = 0;
-		m_wyRingGen++; // ring slots of older gens become invalid; fill snapshots die with their gen
-		m_wyRingLapLimit = l_liveF; // OE349fix
-		performanceMonitor.wyRingWrap++; // OE349o67d
 	}
 	const uint32 l_ringOff = (uint32)m_wyRingCur;
 	VkBufferCopy region{};
@@ -5000,10 +5609,7 @@ void VulkanRenderer::wyRingFillUniform(uint32 cacheOff, uint32 size)
 	region.dstOffset = l_ringOff;
 	region.size = size;
 	vkCmdCopyBuffer(m_state.currentCommandBuffer, m_bufferCache, m_wyRing, 1, &region);
-	barrier_bufferRange<ANY_TRANSFER, ANY_TRANSFER,
-		BUFFER_SHADER_READ, TRANSFER_WRITE>(
-			m_bufferCache, region.srcOffset, region.size,
-			m_wyRing, region.dstOffset, region.size);
+	wyBarrierRingCopyDone();
 	m_wyRingCur += l_aligned;
 	WyRingFill& fe = m_wyRingFills[m_wyRingFillCur];
 	fe.cacheOff = cacheOff;
@@ -5013,6 +5619,41 @@ void VulkanRenderer::wyRingFillUniform(uint32 cacheOff, uint32 size)
 	m_wyRingFillCur = (m_wyRingFillCur + 1) % kWyRingFillMax;
 }
 
+// OE373e/375: uniform 正常解析/fill 都失败时的兜底。把 mirror 的权威区间复制到当前帧独占的
+// scratch 槽，返回可用的动态 offset。每帧从 0 开始 bump（最多 8 个槽），避免同帧多次 fallback
+// 共享同一个槽互相覆盖；9 个帧槽位轮转，保证不与仍在 GPU 执行的帧冲突。
+uint32 VulkanRenderer::wyRingFillUniformScratch(uint32 cacheOff, uint32 size)
+{
+	if (!m_wyRingActive || m_wyRingPtr == nullptr || size == 0 || size > kWyRingScratchSlotSize)
+		return UINT32_MAX;
+	if ((uint64)cacheOff + (uint64)size > (uint64)m_wyRingCacheSize)
+		return UINT32_MAX;
+	if (m_wyRingScratchAllocFrame != m_wyRingFrameNo)
+	{
+		m_wyRingScratchAllocFrame = m_wyRingFrameNo;
+		m_wyRingScratchUsed = 0;
+	}
+	if (m_wyRingScratchUsed >= kWyRingScratchSlotsPerFrame)
+	{
+		performanceMonitor.wyRingScratchEx++;
+		return UINT32_MAX;
+	}
+	const uint32 l_slot = (uint32)(m_wyRingFrameNo % kWyRingScratchSlots) * kWyRingScratchSlotsPerFrame + m_wyRingScratchUsed;
+	m_wyRingScratchUsed++;
+	const uint32 l_ringOff = l_slot * kWyRingScratchSlotSize;
+	wyRingSpillIfNeeded(cacheOff, size);
+	draw_endRenderPass();
+	wyBarrierRingCopyBegin();
+	VkBufferCopy region{};
+	region.srcOffset = cacheOff;
+	region.dstOffset = l_ringOff;
+	region.size = size;
+	vkCmdCopyBuffer(m_state.currentCommandBuffer, m_bufferCache, m_wyRing, 1, &region);
+	wyBarrierRingCopyDone();
+	performanceMonitor.wyRingFill++;
+	return l_ringOff;
+}
+
 // Copy the stale ring ranges for [cacheOff,size) back into the static mirror. This is the only place
 // in the ring design that may still break the pass, and it happens only for consumers that cannot
 // read the ring (uniform descriptors, bufferCache_copy).
@@ -5020,64 +5661,58 @@ void VulkanRenderer::wyRingSpillIfNeeded(uint32 cacheOff, uint32 size)
 {
 	if (m_wyRingAlias)
 		return; // OE349o68: single backing store, nothing to write back
-	if (!m_wyRingActive || m_wyRingPages == nullptr || size == 0)
+	if (!m_wyRingActive || size == 0)
 		return;
-	if (cacheOff + size < cacheOff)
+	if ((uint64)cacheOff + (uint64)size > (uint64)m_wyRingCacheSize)
 		return;
-	const uint32 first = cacheOff / kWyRingPageSize;
-	const uint32 last = (cacheOff + size + kWyRingPageSize - 1) / kWyRingPageSize;
-	if (last > m_wyRingPageCount)
-		return;
-	uint32 i = first;
-	while (i < last && m_wyRingPages[i].mirrorStale == 0)
-		++i;
-	if (i >= last)
-		return;
+	// OE373/375: 按上传时间顺序回写与请求区间有交集的所有记录（包括 stale==0）。
+	// 不能跳过 stale==0：旧记录可能只部分 spill 过，较新的重叠记录已整条 spill，跳过它会用旧字节覆盖新字节。
+	const uint64 l_end = (uint64)cacheOff + (uint64)size;
 	bool brokePass = false;
-	while (i < last)
+	struct CopiedRange { uint64 begin; uint64 end; };
+	std::vector<CopiedRange> l_copied;
+	for (auto& rec : m_wyRingRecs)
 	{
-		if (m_wyRingPages[i].mirrorStale == 0) { ++i; continue; }
-		const WyRingPage rec = m_wyRingPages[i];
-		uint32 j = i;
-		while (j < last && m_wyRingPages[j].mirrorStale != 0 && m_wyRingPages[j].cacheBase == rec.cacheBase
-			&& m_wyRingPages[j].ringBase == rec.ringBase && m_wyRingPages[j].len == rec.len && m_wyRingPages[j].gen == rec.gen)
-			++j;
-		const uint32 recEnd = rec.cacheBase + rec.len;
-		const uint32 covBegin = (cacheOff > rec.cacheBase) ? cacheOff : rec.cacheBase;
-		const uint32 covEnd = (cacheOff + size < recEnd) ? (cacheOff + size) : recEnd;
-		if (covEnd > covBegin && rec.gen == m_wyRingGen && rec.len != 0)
+		if (rec.len == 0 || rec.gen != m_wyRingGen)
+			continue;
+		const uint64 l_recEnd = (uint64)rec.cacheOff + (uint64)rec.len;
+		const uint64 l_covBegin = std::max<uint64>((uint64)cacheOff, (uint64)rec.cacheOff);
+		const uint64 l_covEnd = std::min<uint64>(l_end, l_recEnd);
+		if (l_covEnd <= l_covBegin)
+			continue;
+		if (!brokePass)
 		{
-			if (!brokePass)
-			{
-				draw_endRenderPass();
-				barrier_sequentializeTransfer();
-				brokePass = true;
-				performanceMonitor.wyRingSpill++;
-			}
-			VkBufferCopy region{};
-			region.srcOffset = rec.ringBase + (covBegin - rec.cacheBase);
-			region.dstOffset = covBegin;
-			region.size = covEnd - covBegin;
-			vkCmdCopyBuffer(m_state.currentCommandBuffer, m_wyRing, m_bufferCache, 1, &region);
-			barrier_bufferRange<ANY_TRANSFER, ANY_TRANSFER,
-				BUFFER_SHADER_READ, TRANSFER_WRITE>(
-					m_wyRing, region.srcOffset, region.size,
-					m_bufferCache, region.dstOffset, region.size);
-			for (uint32 k = i; k < j; ++k)
-				m_wyRingPages[k].mirrorStale = 0;
+			draw_endRenderPass();
+			wyBarrierRingCopyBegin();
+			brokePass = true;
+			performanceMonitor.wyRingSpill++;
 		}
 		else
 		{
-			// record is from an older generation: unrecoverable, best-known data is the mirror
-			performanceMonitor.wyRingFall++;
-			for (uint32 k = i; k < j; ++k)
+			bool l_overlaps = false;
+			for (const auto& cr : l_copied)
 			{
-				m_wyRingPages[k].mirrorStale = 0;
-				m_wyRingPages[k].len = 0;
+				if (l_covBegin < cr.end && cr.begin < l_covEnd)
+				{
+					l_overlaps = true;
+					break;
+				}
 			}
+			if (l_overlaps)
+				wyBarrierRingCopyDone(); // order overlapping copy writes
 		}
-		i = (j > i) ? j : (i + 1);
+		VkBufferCopy region{};
+		region.srcOffset = rec.ringOff + (uint32)(l_covBegin - rec.cacheOff);
+		region.dstOffset = (uint32)l_covBegin;
+		region.size = (uint32)(l_covEnd - l_covBegin);
+		vkCmdCopyBuffer(m_state.currentCommandBuffer, m_wyRing, m_bufferCache, 1, &region);
+		l_copied.push_back({ l_covBegin, l_covEnd });
+		// 只有整条记录都同步到 mirror 才能标 fresh；局部覆盖保留 stale 由后续 spill/flush 补齐
+		if (l_covBegin == (uint64)rec.cacheOff && l_covEnd == l_recEnd)
+			rec.stale = 0;
 	}
+	if (brokePass)
+		wyBarrierRingCopyDone();
 }
 
 void VulkanRenderer::bufferCache_upload(const uint8* buffer, sint32 size, uint32 bufferOffset)
@@ -5142,17 +5777,18 @@ void VulkanRenderer::bufferCache_uploadParts(std::span<const BufferCacheUploadPa
 
 	// OE349o66: land the bytes in a host-visible ring slot instead of issuing a copy command.
 	bool l_ringWrote = false; // OE349o67
-	if (m_wyRingActive && m_wyRingPages != nullptr && size > 0)
+	if (m_wyRingActive && !m_wyRingOwner.empty() && size > 0)
 	{
 		if (m_wyRingAlias) // OE349o68: write straight onto the aliased offset, no command -> no pass break
 		{
 			if (size > 0 && (uint64)bufferOffset + (uint64)size <= m_wyRingCacheSize)
 			{
 				copyParts(m_wyRingPtr + bufferOffset, 0, (uint32)size);
-				const uint32 a_first = bufferOffset / kWyRingPageSize;
-				const uint32 a_last = (bufferOffset + (uint32)size + kWyRingPageSize - 1) / kWyRingPageSize;
-				for (uint32 i = a_first; i < a_last && i < m_wyRingPageCount; ++i)
-					m_wyRingPages[i] = { (uint32)bufferOffset, (uint32)bufferOffset, (uint32)size, 0u, 0u };
+				// OE373: aliased ring 也登记精确记录，vertex/uniform bind 才能解析到 ring
+				const uint32 l_aRecIdx = (uint32)m_wyRingRecs.size();
+				m_wyRingRecs.push_back({ (uint32)bufferOffset, (uint32)size, (uint32)bufferOffset, m_wyRingGen, 1u });
+				wyRingOwnerSet(bufferOffset, (uint32)size, l_aRecIdx + 1);
+				m_wyRingExact[((uint64)(uint32)bufferOffset << 32) | (uint64)(uint32)size] = l_aRecIdx + 1;
 				performanceMonitor.wyRingUp++;
 				for (auto& fe : m_wyRingFills)
 					if (fe.len != 0 && fe.cacheOff < (uint32)bufferOffset + (uint32)size && (uint32)bufferOffset < fe.cacheOff + fe.len)
@@ -5164,31 +5800,33 @@ void VulkanRenderer::bufferCache_uploadParts(std::span<const BufferCacheUploadPa
 		const uint64 l_aligned64 = ((uint64)size + 255ull) & ~255ull;
 		const bool l_passOpen = (m_state.activeRenderpassFBO != nullptr);
 		uint32 l_ringOffFix = 0;
-		if (l_aligned64 <= kWyRingSize && wyRingReserve(l_aligned64, l_ringOffFix))
+		// OE373: 不在 open pass 内执行 flush；pending 过多时走原 copy 路径，由 draw_endRenderPass 正常结束 pass
+		const bool l_pendingFull = l_passOpen && m_wyRingPendingRecs.size() >= 4096;
+		if (!l_pendingFull && l_aligned64 <= kWyRingSize && wyRingReserve(l_aligned64, l_ringOffFix))
 		{
 			const uint32 l_ringOff = l_ringOffFix;
 			copyParts(m_wyRingPtr + l_ringOff, 0, (uint32)size);
 			l_ringWrote = true; // OE349o67
 			performanceMonitor.wyRingUp++;
-			const uint32 l_first = bufferOffset / kWyRingPageSize;
-			const uint32 l_last = (bufferOffset + (uint32)size + kWyRingPageSize - 1) / kWyRingPageSize;
-			for (uint32 i = l_first; i < l_last && i < m_wyRingPageCount; ++i)
-				m_wyRingPages[i] = { bufferOffset, l_ringOff, (uint32)size, m_wyRingGen, 1u };
+			const uint32 l_recIdx = (uint32)m_wyRingRecs.size();
+			m_wyRingRecs.push_back({ bufferOffset, (uint32)size, l_ringOff, m_wyRingGen, l_passOpen ? 1u : 0u });
+			wyRingOwnerSet(bufferOffset, (uint32)size, l_recIdx + 1);
+			m_wyRingExact[((uint64)(uint32)bufferOffset << 32) | (uint64)(uint32)size] = l_recIdx + 1;
 			// OE349o67: uploads supersede fill snapshots overlapping the range
 			for (auto& fe : m_wyRingFills)
 				if (fe.len != 0 && fe.gen == m_wyRingGen && fe.cacheOff < bufferOffset + (uint32)size && bufferOffset < fe.cacheOff + fe.len)
 					fe.len = 0;
 			if (l_passOpen)
 			{
-				// OE349o66b: the mirror is behind for this range until the next closed-pass flush
-				m_wyRingPending.push_back({ bufferOffset, l_ringOff, (uint32)size });
-				if ((uint32)m_wyRingPending.size() > performanceMonitor.wyRingPendHi)
-					performanceMonitor.wyRingPendHi = (uint32)m_wyRingPending.size();
-				if (m_wyRingPending.size() >= 4096)
-					wyRingFlushPending(); // safety valve, same cost as the old path
+				// OE373: 只登记待回写记录，不在 open pass 内调用 copy；自然 pass 结束后统一 flush
+				m_wyRingPendingRecs.push_back(l_recIdx);
+				if ((uint32)m_wyRingPendingRecs.size() > performanceMonitor.wyRingPendHi)
+					performanceMonitor.wyRingPendHi = (uint32)m_wyRingPendingRecs.size();
 				return; // no copy command -> no pass break
 			}
 			// no pass open: the legacy copy below cannot break anything, so also keep the mirror warm
+			const uint32 l_first = bufferOffset / kWyRingPageSize;
+			const uint32 l_last = (bufferOffset + (uint32)size + kWyRingPageSize - 1) / kWyRingPageSize;
 			for (uint32 i = l_first; i < l_last && i < m_wyRingPageCount; ++i)
 				m_wyRingPages[i].mirrorStale = 0;
 		}
@@ -5197,6 +5835,9 @@ void VulkanRenderer::bufferCache_uploadParts(std::span<const BufferCacheUploadPa
 	uint64 wyU0 = PPCTimer_getRawTsc(); // OE347
 	if (m_state.activeRenderpassFBO) performanceMonitor.wyUpBreak[performanceMonitor.wyCurSite < 8 ? performanceMonitor.wyCurSite : 0]++; // OE349o65
 	draw_endRenderPass();
+	// OE373: 新上传写入 mirror 前，先把同一 pass 内更早的 ring 上传按顺序回写，避免旧数据稍后覆盖新数据
+	if (m_wyRingActive && !m_wyRingPendingRecs.empty())
+		wyRingFlushPending();
 	uint64 wyU1 = PPCTimer_getRawTsc();
 
 	VKRSynchronizedRingAllocator& vkMemAllocator = memoryManager->getStagingAllocator();
@@ -5253,6 +5894,9 @@ void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32
 	cemu_assert_debug(!m_useHostMemoryForCache);
 	wyRingSpillIfNeeded(srcOffset, size); // OE349o66
 	draw_endRenderPass();
+	// OE373: copy 写 dst 前先把更早的 pending 上传按顺序落 mirror
+	if (m_wyRingActive && !m_wyRingPendingRecs.empty())
+		wyRingFlushPending();
 
 	barrier_sequentializeTransfer();
 
@@ -5273,6 +5917,9 @@ void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32
 void VulkanRenderer::bufferCache_copyStreamoutToMainBuffer(uint32 srcOffset, uint32 dstOffset, uint32 size)
 {
 	draw_endRenderPass();
+	// OE373: streamout 覆盖 mirror 前先回写所有更早的 pending 上传，保证 GPU 写入顺序正确
+	if (m_wyRingActive && !m_wyRingPendingRecs.empty())
+		wyRingFlushPending();
 
 	VkBuffer dstBuffer;
 	if (m_useHostMemoryForCache)
@@ -5548,7 +6195,7 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 		VkAttachmentDescription entry{};
 		entry.format = attachmentInfo.colorAttachment[i].format;
 		entry.samples = VK_SAMPLE_COUNT_1_BIT;
-		entry.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		entry.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; // OE372: 恢复 LOAD，copy-pass DONT_CARE 会丢 stencil/未写通道
 		entry.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 		entry.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 		entry.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -5576,7 +6223,7 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 		VkAttachmentDescription entry{};
 		entry.format = attachmentInfo.depthAttachment.format;
 		entry.samples = VK_SAMPLE_COUNT_1_BIT;
-		entry.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		entry.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; // OE372: 恢复 LOAD，copy-pass DONT_CARE 会丢 stencil/未写通道
 		entry.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 		if (attachmentInfo.depthAttachment.hasStencil)
 		{

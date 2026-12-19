@@ -1,6 +1,9 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h" // OE349o56
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 struct CopyShaderPushConstantData_t
 {
@@ -237,6 +240,7 @@ VKRObjectRenderPass* VulkanRenderer::copySurface_createRenderpass(VkCopySurfaceS
 		attachmentInfo.colorAttachment[0].format = state.destinationTexture->GetFormat();
 	}
 
+	// OE372: 恢复 LOAD；无条件的 DONT_CARE 会丢弃 stencil 和未写通道
 	VKRObjectRenderPass* vkObjRenderPass = new VKRObjectRenderPass(attachmentInfo, 1);
 
 	return vkObjRenderPass;
@@ -824,6 +828,25 @@ void VulkanRenderer::surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* s
 	{
 		cemuLog_logDebug(LogType::Force, "surfaceCopy_copySurfaceViaDrawcall(): Mismatching BPP");
 		return;
+	}
+
+	// OE366: 位布局完全兼容的 depth<->color 拷贝（如 D16_UNORM -> R16_UNORM）直接走 vkCmdCopyImage，
+	// 跳过每次的全屏 drawcall + render pass 打断/重载。debug.andwellu.rawdc=0 可回退到旧 drawcall 路径。
+	{
+#ifdef __ANDROID__
+		// OE372: 默认关闭，需 debug.andwellu.rawdc=1 显式启用（stencil/格式/别名合法性尚未验证）
+		static const bool s_wyRawDC = []() {
+			char p[16] = { 0 };
+			return __system_property_get("debug.andwellu.rawdc", p) > 0 && p[0] == '1';
+		}();
+#else
+		static const bool s_wyRawDC = false;
+#endif
+		if (s_wyRawDC && vkIsBitCompatibleColorDepthFormat(srcTextureVk->GetFormat(), dstTextureVk->GetFormat()))
+		{
+			texture_copyImageSubData(sourceTexture, texSrcMip, 0, 0, texSrcSlice, destinationTexture, texDstMip, 0, 0, texDstSlice, effectiveCopyWidth, effectiveCopyHeight, 1);
+			return;
+		}
 	}
 
 	surfaceCopy_viaDrawcall(srcTextureVk, texSrcMip, texSrcSlice, dstTextureVk, texDstMip, texDstSlice, effectiveCopyWidth, effectiveCopyHeight);

@@ -13,6 +13,9 @@ void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c); // OE349p9
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "config/ActiveSettings.h"
 #include "util/helpers/ConcurrentQueue.h"
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 namespace GX2
 {
@@ -205,6 +208,15 @@ namespace GX2
 
 	void GX2WaitForVsync()
 	{
+		// OE366c (诊断/实验): debug.andwellu.novsync=1 时跳过 60Hz vsync 对齐等待，用于验证
+		// "GPU/CPU 单帧 50ms 但被 60Hz tick 量化到 66.7ms(15fps)" 的帧步进浪费。默认关闭。
+#ifdef __ANDROID__
+		{
+			char l_p[8] = { 0 };
+			if (__system_property_get("debug.andwellu.novsync", l_p) > 0 && l_p[0] == '1')
+				return;
+		}
+#endif
 		__OSLockScheduler();
 		g_vsyncThreadQueue.GetPtr()->queueAndWait(coreinit::OSGetCurrentThread());
 		__OSUnlockScheduler();

@@ -14,6 +14,9 @@
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
 #include "util/helpers/helpers.h"
+#if defined(__ANDROID__)
+#include "util/helpers/HostCpuAffinity.h" // OE368
+#endif
 
 #include <imgui.h>
 #include "config/ActiveSettings.h"
@@ -127,6 +130,9 @@ void LatteThread_HandleOSScreen()
 int Latte_ThreadEntry()
 {
 	SetThreadName("LatteThread");
+#if defined(__ANDROID__)
+	WyHostAffinity::PinCurrentThreadToBigCores(-1); // OE368: 渲染/CP 线程允许在大核簇内调度
+#endif
 	sint32 w,h;
 	WindowSystem::GetWindowPhysSize(w,h);
 

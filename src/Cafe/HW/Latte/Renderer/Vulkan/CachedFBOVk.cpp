@@ -217,15 +217,54 @@ CachedFBOVk::RendertargetSelfDependencyMask CachedFBOVk::CheckForSelfDependency(
 		vkTex->m_selfDependencyCheckAspectMask = depthBuffer.hasStencil ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT): VK_IMAGE_ASPECT_DEPTH_BIT;
 	}
 
-	auto getSelfDependencyMask = [curColIndex](VkDescriptorSetInfo* ds) -> VkImageAspectFlags
+	// OE365: 只有实际 texel 子资源（mip/slice 范围）与附件 view 重叠才算 self-dependency。
+	// 之前只比较 baseTexture 指针：渲染 depth array 第 N 层同时采样第 0..N-1 层（阴影/级联）会被误判，
+	// 导致每帧 ~32 次 same-FBO render pass 切分。
+	static auto wyViewOverlaps = [](const LatteTextureView* sampled, const LatteTextureView* attachment) -> bool
+	{
+		if (!sampled || !attachment)
+			return true;
+		if (sampled->firstMip >= attachment->firstMip + attachment->numMip ||
+			attachment->firstMip >= sampled->firstMip + sampled->numMip)
+			return false;
+		if (sampled->firstSlice >= attachment->firstSlice + attachment->numSlice ||
+			attachment->firstSlice >= sampled->firstSlice + sampled->numSlice)
+			return false;
+		return true;
+	};
+
+	auto getSelfDependencyMask = [curColIndex, this](VkDescriptorSetInfo* ds) -> VkImageAspectFlags
 	{
 		VkImageAspectFlags aspectMask = 0;
 		if (!ds)
 			return aspectMask;
-		for (auto& itr : ds->list_fboCandidates)
+		for (auto* sampledView : ds->list_referencedViews)
 		{
-			if (itr->m_selfDependencyCheckIndex == curColIndex)
-				aspectMask |= itr->m_selfDependencyCheckAspectMask;
+			if (!sampledView || !sampledView->baseTexture)
+				continue;
+			// 快速过滤：baseTexture 不是当前 FBO 附件
+			if (ds->list_fboCandidates.empty())
+				continue;
+			LatteTextureVk* vkTex = static_cast<LatteTextureVk*>(sampledView->baseTexture);
+			if (vkTex->m_selfDependencyCheckIndex != curColIndex)
+				continue;
+			bool overlap = false;
+			for (auto& ca : colorBuffer)
+			{
+				if (!ca.texture || ca.texture->baseTexture != sampledView->baseTexture)
+					continue;
+				if (wyViewOverlaps(sampledView, ca.texture))
+				{
+					aspectMask |= VK_IMAGE_ASPECT_COLOR_BIT;
+					overlap = true;
+					break;
+				}
+			}
+			if (!overlap && depthBuffer.texture && depthBuffer.texture->baseTexture == sampledView->baseTexture)
+			{
+				if (wyViewOverlaps(sampledView, depthBuffer.texture))
+					aspectMask |= vkTex->m_selfDependencyCheckAspectMask;
+			}
 		}
 		return aspectMask;
 	};

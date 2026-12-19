@@ -8,10 +8,13 @@ struct WyPendingAttribSnapshot
 	uint64 epoch{};
 };
 
+extern uint32_t g_wyRingGenSerial; // OE374: ring 区域轮转后旧上传记录失效，快照需重新上传
+
 struct WyGpuAttribSnapshot
 {
 	WyAttribSnapshot::Ref uploaded;
 	uint32 offset{};
+	uint32 uploadedGen{};
 	bool valid{};
 	std::multimap<uint32, MPTR>::iterator interval;
 };
@@ -398,8 +401,7 @@ bool LatteBufferCache_WyBindFromSnapshot(uint32 index, MPTR address, uint32 look
 		return true;
 	}
 
-	const bool partial = gpu.valid && gpu.offset == offset && gpu.uploaded->size == snapshot->size;
-	if (partial && gpu.uploaded == snapshot)
+	if (gpu.valid && gpu.offset == offset && gpu.uploaded == snapshot && gpu.uploadedGen == g_wyRingGenSerial)
 	{
 		performanceMonitor.wySnapReuseCnt++;
 		*bindOffsetOut = offset;
@@ -407,42 +409,29 @@ bool LatteBufferCache_WyBindFromSnapshot(uint32 index, MPTR address, uint32 look
 		return true;
 	}
 
+	// OE373: 始终把整张快照作为一条连续 ring 上传记录（不写快照之外的字节）。
+	// 旧实现只在页变化时上传变化页，导致 binding 区间横跨“旧完整记录+新局部记录”无法解析，
+	// wyRingResolve 失败进而 spill / 打断 render pass。快照本身已在 CPU 内存，整段重传成本很小。
 	static thread_local std::vector<Renderer::BufferCacheUploadPart> parts;
-	size_t i = 0;
-	while (i < snapshot->pageCount())
+	parts.clear();
+	for (size_t i = 0; i < snapshot->pageCount(); ++i)
 	{
-		if (partial && gpu.uploaded->page(i) == snapshot->page(i))
-		{
-			++i;
-			continue;
-		}
-		const size_t first = i;
-		parts.clear();
-		uint32 bytes = 0;
-		while (i < snapshot->pageCount() && (!partial || gpu.uploaded->page(i) != snapshot->page(i)))
-		{
-			const size_t pageOffset = i * WyAttribSnapshot::PageSize;
-			const uint32 length = (uint32)std::min(WyAttribSnapshot::PageSize, snapshot->size - pageOffset);
-			parts.push_back({snapshot->page(i)->bytes.data(), length});
-			bytes += length;
-			++i;
-		}
-		performanceMonitor.wySnapUploadCnt++;
-		performanceMonitor.wySnapUploadBytes += bytes;
-		if (!partial)
-			performanceMonitor.wySnapUploadFullCnt++;
-		performanceMonitor.wyUpSite[partial ? 4 : 5]++;
-		performanceMonitor.wyCurSite = partial ? 4 : 5;
-		LatteBufferCache_WyInvalidateGpuSnapshotWrites(offset + (uint32)(first * WyAttribSnapshot::PageSize), bytes, address);
-		g_renderer->bufferCache_uploadParts(parts, offset + (uint32)(first * WyAttribSnapshot::PageSize));
+		const size_t pageOffset = i * WyAttribSnapshot::PageSize;
+		const uint32 length = (uint32)std::min(WyAttribSnapshot::PageSize, snapshot->size - pageOffset);
+		parts.push_back({snapshot->page(i)->bytes.data(), length});
 	}
-	if (!partial)
-	{
-		if (gpu.valid)
-			s_wyGpuAttribIntervals.erase(gpu.interval);
-		gpu.interval = s_wyGpuAttribIntervals.emplace(offset, address);
-	}
+	performanceMonitor.wySnapUploadCnt++;
+	performanceMonitor.wySnapUploadBytes += size;
+	performanceMonitor.wySnapUploadFullCnt++;
+	performanceMonitor.wyUpSite[5]++;
+	performanceMonitor.wyCurSite = 5;
+	LatteBufferCache_WyInvalidateGpuSnapshotWrites(offset, size, address);
+	g_renderer->bufferCache_uploadParts(parts, offset);
+	if (gpu.valid)
+		s_wyGpuAttribIntervals.erase(gpu.interval);
+	gpu.interval = s_wyGpuAttribIntervals.emplace(offset, address);
 	gpu.uploaded = snapshot;
+	gpu.uploadedGen = g_wyRingGenSerial;
 	gpu.offset = offset;
 	gpu.valid = true;
 	*bindOffsetOut = offset;

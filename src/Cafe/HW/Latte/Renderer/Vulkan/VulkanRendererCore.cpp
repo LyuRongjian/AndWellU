@@ -35,10 +35,55 @@ static std::atomic<bool> s_padContentVisible{false};
 static std::atomic<uint64> s_padProbeTimeMs{0};
 static std::atomic<uint32> s_padSurfacePhys{0xF4FF1800};
 
+// OE371: 轻量逐 pass 诊断（debug.andwellu.pdrawlog=1 时抓取后续 ~160 个 pass 的 draw 数/顶点/着色器等）
+struct WyPassDrawStat
+{
+	uint32 draws = 0;
+	uint64 verts = 0;
+	uint64 vsHash = 0;
+	uint64 psHash = 0;
+	uint32 prim = 0;
+	uint32 firstCount = 0;
+	uint32 lastCount = 0;
+	uint64 scissorArea = 0;
+	uint64 fullArea = 0;
+	uint32 fullDraws = 0;
+};
+static WyPassDrawStat s_wyPDS;
+static void* s_wyPDSFbo = nullptr;
+static uint32 s_wyPDSExt = 0;
+static uint32 s_wyPDSCF = 0;
+static uint32 s_wyPDSDF = 0;
+static uint32 s_wyPDSLeft = 0;
+static uint32 s_wyPDSCheckTick = 0;
+static uint32 s_wyPDSLogged = 0;
+
 static uint64 PadProbeNowMs()
 {
 	return (uint64)std::chrono::duration_cast<std::chrono::milliseconds>(
 		std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// OE371: 记录一次成功提交的 draw 到当前 pass 统计
+static inline void WyPD_RecordDraw(uint32 count, uint32 hostIndexCount, uint32 prim, uint64 vsHash, uint64 psHash, const VkRect2D& sc)
+{
+	if (s_wyPDSLeft == 0) // OE372: 未开启 pdrawlog 或采集结束时零开销
+		return;
+	WyPassDrawStat& s = s_wyPDS;
+	if (s.draws == 0)
+	{
+		s.vsHash = vsHash;
+		s.psHash = psHash;
+		s.prim = prim;
+		s.firstCount = (hostIndexCount != 0) ? hostIndexCount : count;
+	}
+	s.lastCount = (hostIndexCount != 0) ? hostIndexCount : count;
+	s.draws++;
+	s.verts += (hostIndexCount != 0) ? hostIndexCount : count;
+	const uint64 area = (uint64)sc.extent.width * (uint64)sc.extent.height;
+	s.scissorArea += area;
+	if (s.fullArea != 0 && area >= s.fullArea)
+		s.fullDraws++;
 }
 
 // The DRC draw-count heuristic is not enough: many games clear or cover the
@@ -659,9 +704,10 @@ void VulkanRenderer::uniformData_updateUniformVarsIncremental(uint32 shaderStage
 	}
 }
 
-void VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderStageIndex, uint32* dynamicOffsets, sint32& numDynOffsets, const PipelineInfo* pipeline_info)
+bool VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderStageIndex, uint32* dynamicOffsets, sint32& numDynOffsets, const PipelineInfo* pipeline_info, VkDescriptorSetInfo* dsInfo)
 {
 	numDynOffsets = 0;
+	bool useMirror = false;
 	if (pipeline_info->dynamicOffsetInfo.hasUniformVar[shaderStageIndex])
 	{
 		dynamicOffsets[0] = dynamicOffsetInfo.uniformVarBufferOffset[shaderStageIndex];
@@ -669,6 +715,7 @@ void VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderSta
 	}
 	if (pipeline_info->dynamicOffsetInfo.hasUniformBuffers[shaderStageIndex])
 	{
+		const uint32 l_baseOffsetIndex = (uint32)numDynOffsets;
 		for (auto& itr : pipeline_info->dynamicOffsetInfo.list_uniformBuffers[shaderStageIndex])
 		{
 			uint32 l_off = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferOffset[itr];
@@ -679,18 +726,70 @@ void VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderSta
 				const uint32 l_size = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferSize[itr];
 				VkBuffer l_buf = m_wyRing;
 				uint32 l_ro = 0;
-				if (!wyRingResolveUniform(l_off, l_size, l_buf, l_ro))
+				if (wyRingResolveUniform(l_off, l_size, l_buf, l_ro))
+				{
+					l_off = l_ro;
+				}
+				else
 				{
 					wyRingFillUniform(l_off, l_size);
-					if (!wyRingResolveUniform(l_off, l_size, l_buf, l_ro))
-						l_ro = 0; // pathological: keep the dynamic offset inside the allocation
+					if (wyRingResolveUniform(l_off, l_size, l_buf, l_ro))
+					{
+						l_off = l_ro;
+					}
+					else
+					{
+						// OE373e/375: 正常 fill 失败（ring 满/回绕被拒）时，先把 mirror 的权威区间复制到本帧独占 scratch 槽。
+						const uint32 l_scratchOff = wyRingFillUniformScratch(l_off, l_size);
+						if (l_scratchOff != UINT32_MAX)
+						{
+							l_off = l_scratchOff;
+						}
+						else
+						{
+							// Scratching exhausted: this entire stage must use the mirror descriptor variant with raw cache offsets.
+							useMirror = true;
+						}
+					}
 				}
-				l_off = l_ro;
 			}
 			dynamicOffsets[numDynOffsets] = l_off;
 			numDynOffsets++;
 		}
+		if (useMirror)
+		{
+			// Make the mirror authoritative for every uniform range of this stage; replaying all overlapping
+			// records in upload order guarantees the latest bytes. This may end the current pass, which is fine
+			// because draw_prepareDynamicOffsetsForDescriptorSet() always runs before draw_setRenderPass().
+			for (auto& itr : pipeline_info->dynamicOffsetInfo.list_uniformBuffers[shaderStageIndex])
+			{
+				const uint32 l_rawOff = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferOffset[itr];
+				const uint32 l_size = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferSize[itr];
+				wyRingSpillIfNeeded(l_rawOff, l_size);
+			}
+			// All uniform bindings in this descriptor set use the same VkBuffer (mirror), so rewrite every offset.
+			numDynOffsets = (sint32)l_baseOffsetIndex;
+			for (auto& itr : pipeline_info->dynamicOffsetInfo.list_uniformBuffers[shaderStageIndex])
+			{
+				dynamicOffsets[numDynOffsets] = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferOffset[itr];
+				numDynOffsets++;
+			}
+			if (dsInfo != nullptr && wyEnsureMirrorDescriptorSet(dsInfo) != VK_NULL_HANDLE)
+			{
+				performanceMonitor.wyUniMirror++;
+			}
+			else
+			{
+				static bool s_loggedMirrorFail = false;
+				if (!s_loggedMirrorFail)
+				{
+					s_loggedMirrorFail = true;
+					cemuLog_log(LogType::Force, "OE375: uniform mirror descriptor unavailable (stage=%u ds=%p)", shaderStageIndex, (void*)dsInfo);
+				}
+			}
+		}
 	}
+	return useMirror;
 }
 
 uint64 VulkanRenderer::GetDescriptorSetStateHash(LatteDecompilerShader* shader)
@@ -1156,6 +1255,7 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 		uniformBufferInfo.range = 1024 * 16 * 4; // XCX
 	}
 
+	dsInfo->wyMirrorUniformBindings.clear();
 	for (sint32 i = 0; i < LATTE_NUM_MAX_UNIFORM_BUFFERS; i++)
 	{
 		if (shader->resourceMapping.uniformBuffersBindingPoint[i] >= 0)
@@ -1169,6 +1269,7 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 			write_descriptor.descriptorCount = 1;
 			write_descriptor.pBufferInfo = &uniformBufferInfo;
 			descriptorWrites.emplace_back(write_descriptor);
+			dsInfo->wyMirrorUniformBindings.push_back({ (uint32)shader->resourceMapping.uniformBuffersBindingPoint[i], uniformBufferInfo.range });
 			performanceMonitor.vk.numDescriptorDynUniformBuffers.increment();
 			dsInfo->statsNumDynUniformBuffers++;
 		}
@@ -1336,65 +1437,91 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			wyReleaseDescriptorSetLater(pixelDS->wyShadowDS);
 			pixelDS->wyShadowDS = VK_NULL_HANDLE;
 		}
+		if (pixelDS->wyShadowMirrorDS != VK_NULL_HANDLE)
+		{
+			wyReleaseDescriptorSetLater(pixelDS->wyShadowMirrorDS);
+			pixelDS->wyShadowMirrorDS = VK_NULL_HANDLE;
+			pixelDS->wyShadowMirrorTarget = nullptr;
+		}
 		VkDescriptorSetLayout dsl = pixelDS->pipeline_info->m_vkrObjPipeline->m_pixelDSL;
-		VkDescriptorSetAllocateInfo allocInfo{};
-		allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-		allocInfo.descriptorPool = m_descriptorPool;
-		allocInfo.descriptorSetCount = 1;
-		allocInfo.pSetLayouts = &dsl;
-		VkDescriptorSet shadow = VK_NULL_HANDLE;
-		if (vkAllocateDescriptorSets(m_logicalDevice, &allocInfo, &shadow) != VK_SUCCESS)
-			return VK_NULL_HANDLE;
-		VkDescriptorSet orig = pixelDS->m_vkObjDescriptorSet->descriptorSet;
-		std::vector<VkCopyDescriptorSet> copies;
-		for (uint32 b : pixelDS->wyBindings)
+		auto buildShadowFrom = [&](VkDescriptorSet src) -> VkDescriptorSet
 		{
-			VkCopyDescriptorSet c{};
-			c.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
-			c.srcSet = orig;
-			c.srcBinding = b;
-			c.srcArrayElement = 0;
-			c.dstSet = shadow;
-			c.dstBinding = b;
-			c.dstArrayElement = 0;
-			c.descriptorCount = 1;
-			copies.push_back(c);
-		}
-		vkUpdateDescriptorSets(m_logicalDevice, 0, nullptr, (uint32)copies.size(), copies.data());
-		// override the sampled bindings that point at the self-sampled target
-		std::vector<VkDescriptorImageInfo> overriddenInfos;
-		std::vector<uint32> overriddenBindings;
-		for (auto& tb : pixelDS->wyTexBindings)
-		{
-			if (tb.baseTexture != targetTex)
-				continue;
-			VkDescriptorImageInfo ii = tb.imageInfo;
-			ii.imageView = snap->view;
-			ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-			overriddenInfos.push_back(ii);
-			overriddenBindings.push_back(tb.binding);
-		}
-		if (!overriddenBindings.empty())
-		{
-			std::vector<VkWriteDescriptorSet> writes(overriddenBindings.size());
-			for (size_t i = 0; i < overriddenBindings.size(); i++)
+			VkDescriptorSetAllocateInfo allocInfo{};
+			allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+			allocInfo.descriptorPool = m_descriptorPool;
+			allocInfo.descriptorSetCount = 1;
+			allocInfo.pSetLayouts = &dsl;
+			VkDescriptorSet shadow = VK_NULL_HANDLE;
+			if (vkAllocateDescriptorSets(m_logicalDevice, &allocInfo, &shadow) != VK_SUCCESS)
+				return VK_NULL_HANDLE;
+			std::vector<VkCopyDescriptorSet> copies;
+			copies.reserve(pixelDS->wyBindings.size());
+			for (uint32 b : pixelDS->wyBindings)
 			{
-				writes[i] = {};
-				writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-				writes[i].dstSet = shadow;
-				writes[i].dstBinding = overriddenBindings[i];
-				writes[i].dstArrayElement = 0;
-				writes[i].descriptorCount = 1;
-				writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-				writes[i].pImageInfo = &overriddenInfos[i];
+				VkCopyDescriptorSet c{};
+				c.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+				c.srcSet = src;
+				c.srcBinding = b;
+				c.srcArrayElement = 0;
+				c.dstSet = shadow;
+				c.dstBinding = b;
+				c.dstArrayElement = 0;
+				c.descriptorCount = 1;
+				copies.push_back(c);
 			}
-			vkUpdateDescriptorSets(m_logicalDevice, (uint32)writes.size(), writes.data(), 0, nullptr);
-		}
+			if (!copies.empty())
+				vkUpdateDescriptorSets(m_logicalDevice, 0, nullptr, (uint32)copies.size(), copies.data());
+			// override the sampled bindings that point at the self-sampled target
+			std::vector<VkDescriptorImageInfo> overriddenInfos;
+			std::vector<uint32> overriddenBindings;
+			for (auto& tb : pixelDS->wyTexBindings)
+			{
+				if (tb.baseTexture != targetTex)
+					continue;
+				VkDescriptorImageInfo ii = tb.imageInfo;
+				ii.imageView = snap->view;
+				ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+				overriddenInfos.push_back(ii);
+				overriddenBindings.push_back(tb.binding);
+			}
+			if (!overriddenBindings.empty())
+			{
+				std::vector<VkWriteDescriptorSet> writes(overriddenBindings.size());
+				for (size_t i = 0; i < overriddenBindings.size(); i++)
+				{
+					writes[i] = {};
+					writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+					writes[i].dstSet = shadow;
+					writes[i].dstBinding = overriddenBindings[i];
+					writes[i].dstArrayElement = 0;
+					writes[i].descriptorCount = 1;
+					writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+					writes[i].pImageInfo = &overriddenInfos[i];
+				}
+				vkUpdateDescriptorSets(m_logicalDevice, (uint32)writes.size(), writes.data(), 0, nullptr);
+			}
+			return shadow;
+		};
+		VkDescriptorSet shadow = buildShadowFrom(pixelDS->m_vkObjDescriptorSet->descriptorSet);
+		if (shadow == VK_NULL_HANDLE)
+			return VK_NULL_HANDLE;
 		pixelDS->wyShadowDS = shadow;
 		pixelDS->wyShadowTarget = targetTex;
+		// OE375: also prepare the mirror-uniform variant of the self-feedback shadow when needed
+		VkDescriptorSet mirrorSrc = wyEnsureMirrorDescriptorSet(pixelDS);
+		if (mirrorSrc != VK_NULL_HANDLE)
+		{
+			VkDescriptorSet shadowMirror = buildShadowFrom(mirrorSrc);
+			if (shadowMirror != VK_NULL_HANDLE)
+			{
+				pixelDS->wyShadowMirrorDS = shadowMirror;
+				pixelDS->wyShadowMirrorTarget = targetTex;
+			}
+		}
 	}
 
 	// GPU copy of the current attachment content into the snapshot image (must be outside a renderpass)
+	WyPerf_AccountSelfSnap(targetW, targetH); // OE365
 	draw_endRenderPass();
 	VKRObjectTexture* srcImageObj = targetTex->GetImageObj();
 	srcImageObj->flagForCurrentCommandBuffer();
@@ -1682,9 +1809,29 @@ uint32 WyVkFormatBpp(VkFormat f)
 }
 
 
+// OE365b: 追踪当前 pass 是否写过 depth/stencil 以及是否在 pass 内采样过 depth 纹理
+static bool s_wyPassDepthTouched = false;
+static bool s_wyPassDepthSampled = false;
+static bool wyDepRelaxEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.depskip", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
 void VulkanRenderer::draw_setRenderPass()
 {
 	CachedFBOVk* fboVk = m_state.activeFBO;
+	// OE371: 若本 draw 采样的纹理还有延迟 clear 未执行，先结束当前 pass 并补清，保证语义顺序
+#ifdef __ANDROID__
+	wyFlushClearsIfSampled();
+#endif
 	// note - vertex/geometry self dependency needs renderpass split
 
 	auto& currentSelfDependencyInfo = m_state.m_curRenderpassSelfDependencyInfo;
@@ -1696,10 +1843,21 @@ void VulkanRenderer::draw_setRenderPass()
 	auto vkObjRenderPass = fboVk->GetRenderPassObj();
 	auto vkObjFramebuffer = fboVk->GetFramebufferObj();
 
+	auto& l_dc = LatteGPUState.contextNew.DB_DEPTH_CONTROL;
+	// OE365c: depth self-dep 的 draw 只要不写 depth/stencil（允许 Z_ENABLE 只读测试），且当前 pass 尚未写深度
+	// （内存中的 depth 已是最新），就无需切分。旧逻辑只看"采样了 depth 附件"。
+	const bool wyDepthNotWritten = !l_dc.get_Z_WRITE_ENABLE() && !l_dc.get_STENCIL_ENABLE() && !l_dc.get_BACK_STENCIL_ENABLE();
+	const bool wyDrawWritesDepth = l_dc.get_Z_WRITE_ENABLE() || l_dc.get_STENCIL_ENABLE() || l_dc.get_BACK_STENCIL_ENABLE();
+	const bool wyOnlyDepthDep = currentSelfDependencyInfo.HasSelfDependency() && !currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency() &&
+		(currentSelfDependencyInfo.GetAspectMask() & ~(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) == 0;
+	const bool wyRelaxDepthDep = wyDepRelaxEnabled() && wyOnlyDepthDep && wyDepthNotWritten && !s_wyPassDepthTouched && m_state.activeRenderpassFBO == fboVk;
+	// 若之前放宽过 depth 采样，现在来了一个会写深度的 draw，则先切分保证写后读分离
+	const bool wyForceSplitForWrite = m_state.activeRenderpassFBO == fboVk && s_wyPassDepthSampled && wyDrawWritesDepth;
+
 	bool feedbackLoopHandlesSelfDependency = UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.HasSelfDependency() && !currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency();
-	bool selfDependencyNeedsPassSplit = currentSelfDependencyInfo.HasSelfDependency() && !feedbackLoopHandlesSelfDependency;
+	bool selfDependencyNeedsPassSplit = currentSelfDependencyInfo.HasSelfDependency() && !feedbackLoopHandlesSelfDependency && !wyRelaxDepthDep;
 	// if the current renderpass is already the one we want to use, we dont have to do anything
-	bool overridePassReuse = selfDependencyNeedsPassSplit && (GetConfig().vk_accurate_barriers || m_state.activePipelineInfo->neverSkipAccurateBarrier);
+	bool overridePassReuse = wyForceSplitForWrite || (selfDependencyNeedsPassSplit && (GetConfig().vk_accurate_barriers || m_state.activePipelineInfo->neverSkipAccurateBarrier));
 
 	if (!overridePassReuse && m_state.activeRenderpassFBO == fboVk)
 	{
@@ -1710,16 +1868,45 @@ void VulkanRenderer::draw_setRenderPass()
 			m_state.feedbackLoopImageAspect = currentSelfDependencyInfo.GetAspectMask();
 			vkCmdSetAttachmentFeedbackLoopEnableEXT(m_state.currentCommandBuffer, currentSelfDependencyInfo.GetAspectMask());
 		}
+		if (wyRelaxDepthDep)
+		{
+			performanceMonitor.wyDepRelaxN++; // OE365b
+			s_wyPassDepthSampled = true;
+		}
+		if (wyDrawWritesDepth)
+			s_wyPassDepthTouched = true;
 		return;
 	}
 	CachedFBOVk* o59Prev = m_state.activeRenderpassFBO; // OE349o59 (nullptr if an external op already ended it)
 	void* o59LastEnded = s_o59LastEnded;
+	bool l_wyResumeKind = false; // OE366b: 本次 pass 开始是否是 same-FBO 重开/被外部打断后的恢复
 	draw_endRenderPass();
 	{
 		if (o59Prev == fboVk)
-			{ performanceMonitor.wyNbSameFbo++; performanceMonitor.wyFrSame++; } // OE349o80 per-frame too
+			{
+				l_wyResumeKind = true;
+				performanceMonitor.wyNbSameFbo++; performanceMonitor.wyFrSame++; // OE349o80 per-frame too
+				// OE365: 细分 same-FBO 重开原因（color / depth / VS-GS / 其它）
+				const VkImageAspectFlags l_depMask = currentSelfDependencyInfo.GetAspectMask();
+				if (!currentSelfDependencyInfo.HasSelfDependency())
+					performanceMonitor.wySplitOth++;
+				else if (currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency())
+					performanceMonitor.wySplitVtx++;
+				else if ((l_depMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0)
+					performanceMonitor.wySplitCol++;
+				else
+					performanceMonitor.wySplitDep++;
+				{
+					auto& l_dc2 = LatteGPUState.contextNew.DB_DEPTH_CONTROL;
+					if (l_dc2.get_Z_WRITE_ENABLE()) performanceMonitor.wySplitDepFlags[2]++;
+					else if (l_dc2.get_STENCIL_ENABLE() || l_dc2.get_BACK_STENCIL_ENABLE()) performanceMonitor.wySplitDepFlags[3]++;
+					else if (l_dc2.get_Z_ENABLE()) performanceMonitor.wySplitDepFlags[1]++;
+					else performanceMonitor.wySplitDepFlags[0]++;
+					if (s_wyPassDepthTouched) performanceMonitor.wySplitDepTouched++;
+				}
+			}
 		else if ((void*)fboVk == o59LastEnded)
-			{ performanceMonitor.wyNbForced++; performanceMonitor.wyFrForced++; }
+			{ l_wyResumeKind = true; performanceMonitor.wyNbForced++; performanceMonitor.wyFrForced++; }
 		else
 			performanceMonitor.wyNbSwitch++;
 		bool known = false;
@@ -1742,6 +1929,10 @@ void VulkanRenderer::draw_setRenderPass()
 		{
 			const VkExtent2D l_ext = fboVk->GetExtend();
 			m_gpuPassTsKey[l_buf * kWyGpuPassTsMax + l_n] = ((uint32)l_ext.width << 16) | (uint32)l_ext.height;
+			// OE366b: 记录 FBO 指针低位 + color/depth 格式，用于 [Q] 行按 FBO 归因 GPU 时间
+			m_gpuPassTsAux[l_buf * kWyGpuPassTsMax + l_n] = ((uint64)((uintptr_t)fboVk & 0xFFFFFFFFu)) |
+				((uint64)(uint32)vkObjRenderPass->GetColorFormat(0) << 32) |
+				((uint64)(uint32)vkObjRenderPass->GetDepthFormat() << 40);
 			vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_gpuPassTsPool, (l_buf * kWyGpuPassTsMax + l_n) * 2);
 			m_gpuPassTsNum[l_buf] = l_n + 1;
 			m_gpuPassTsOpen[l_buf] = (sint32)l_n;
@@ -1771,6 +1962,19 @@ void VulkanRenderer::draw_setRenderPass()
 	}
 
 	m_state.activeRenderpassFBO = fboVk;
+	// OE371: 重置逐 pass draw 统计
+	{
+		const VkExtent2D l_ext2 = fboVk->GetExtend();
+		s_wyPDS = WyPassDrawStat();
+		s_wyPDSFbo = (void*)fboVk;
+		s_wyPDSExt = ((uint32)l_ext2.width << 16) | ((uint32)l_ext2.height & 0xFFFF);
+		s_wyPDSCF = (uint32)vkObjRenderPass->GetColorFormat(0);
+		s_wyPDSDF = (uint32)vkObjRenderPass->GetDepthFormat();
+		s_wyPDS.fullArea = (uint64)l_ext2.width * (uint64)l_ext2.height;
+	}
+	// OE365b: 新 pass 开始，重置 depth 读写追踪
+	s_wyPassDepthTouched = wyDrawWritesDepth;
+	s_wyPassDepthSampled = false;
 	// AndWellU fix: vkCmdClearDepthStencilImage issued between renderpasses is not reliably
 	// observed by the next renderpass on Adreno 650 (tiled depth). If the depth texture that
 	// was just bound has a pending GX2 clear, re-issue it as an in-pass attachment clear,
@@ -1802,6 +2006,7 @@ void VulkanRenderer::draw_setRenderPass()
 					vkCmdClearAttachments(m_state.currentCommandBuffer, 1, &clearAttachment, 1, &l_rect);
 				}
 				performanceMonitor.wyClearDepthCnt++; performanceMonitor.wyClrDRe++; // OE349o56 / OE349fix3
+					s_wyPassDepthTouched = true; // OE365b: pass 内清过深度，后续采样前必须 flush
 				static std::atomic<uint32> s_inPassDepthClearCount{0};
 				uint32 logIdx = s_inPassDepthClearCount.fetch_add(1);
 				if (logIdx < 40 || (logIdx % 500) == 0)
@@ -1870,11 +2075,14 @@ void VulkanRenderer::draw_setRenderPass()
 				performanceMonitor.wyExtKey[slot] = extKey;
 				performanceMonitor.wyExtBytes[slot] = 0;
 				performanceMonitor.wyExtCnt[slot] = 0;
+				performanceMonitor.wyExtFr[slot] = 0;
 			}
 			if (slot >= 0)
 			{
 				performanceMonitor.wyExtBytes[slot] += bytes;
 				performanceMonitor.wyExtCnt[slot]++;
+				if (l_wyResumeKind)
+					performanceMonitor.wyExtFr[slot]++;
 			}
 		}
 	}
@@ -1907,6 +2115,27 @@ void VulkanRenderer::draw_endRenderPass()
 		}
 		if (slot >= 0) performanceMonitor.wyEndCnt[slot]++;
 	}
+	// OE371: 逐 pass draw 统计日志
+#ifdef __ANDROID__
+	if (s_wyPDSLeft == 0 && s_wyPDSLogged == 0 && ((++s_wyPDSCheckTick & 31) == 0))
+	{
+		char l_pd[16] = { 0 };
+		if (__system_property_get("debug.andwellu.pdrawlog", l_pd) > 0 && l_pd[0] == '1')
+			s_wyPDSLeft = 200;
+	}
+	if (s_wyPDSLeft > 0)
+	{
+		s_wyPDSLeft--;
+		s_wyPDSLogged++;
+		cemuLog_log(LogType::Force, "OE371PD f={} fbo={:08x} ext={:08x} cf={:02x} df={:02x} draws={} verts={} vs={:016x} ps={:016x} prim={} fc={} lc={} fa={} fd={} sa={}",
+			LatteGPUState.frameCounter, (uint32)((uintptr_t)m_state.activeRenderpassFBO & 0xFFFFFFFFu), s_wyPDSExt,
+			(uint32)s_wyPDSCF, (uint32)s_wyPDSDF, s_wyPDS.draws, (unsigned long long)s_wyPDS.verts,
+			(unsigned long long)s_wyPDS.vsHash, (unsigned long long)s_wyPDS.psHash, s_wyPDS.prim,
+			s_wyPDS.firstCount, s_wyPDS.lastCount, s_wyPDS.fullArea, s_wyPDS.fullDraws, (unsigned long long)s_wyPDS.scissorArea);
+		if (s_wyPDSLeft == 0)
+			cemuLog_log(LogType::Force, "OE371PD end total={}", s_wyPDSLogged);
+	}
+#endif
 	if (m_featureControl.deviceExtensions.dynamic_rendering)
 		vkCmdEndRenderingKHR(m_state.currentCommandBuffer);
 	else
@@ -1922,6 +2151,8 @@ void VulkanRenderer::draw_endRenderPass()
 	}
 	sync_RenderPassStoreTextures(m_state.activeRenderpassFBO);
 	m_state.activeRenderpassFBO = nullptr;
+	// OE371: 当前 pass 结束后，先补执行延迟的 clear，再允许调用方开始下一个 pass / copy
+	wyFlushDeferredClears();
 }
 
 // Defined in the Common renderer
@@ -2400,22 +2631,25 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	sint32 numDynOffsetsVS = 0;
 	sint32 numDynOffsetsPS = 0;
 	sint32 numDynOffsetsG = 0;
+	bool useMirrorVS = false, useMirrorPS = false, useMirrorG = false;
 	if (vertexDS && pixelDS)
 	{
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX, dynamicOffsets, numDynOffsetsVS, pipeline_info);
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, dynamicOffsets + numDynOffsetsVS, numDynOffsetsPS, pipeline_info);
+		useMirrorVS = draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX, dynamicOffsets, numDynOffsetsVS, pipeline_info, vertexDS);
+		useMirrorPS = draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, dynamicOffsets + numDynOffsetsVS, numDynOffsetsPS, pipeline_info, pixelDS);
 	}
 	else if (vertexDS)
 	{
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX, dynamicOffsets, numDynOffsetsVS, pipeline_info);
+		useMirrorVS = draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX, dynamicOffsets, numDynOffsetsVS, pipeline_info, vertexDS);
 	}
 	else if (pixelDS)
 	{
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, dynamicOffsets, numDynOffsetsPS, pipeline_info);
+		useMirrorPS = draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, dynamicOffsets, numDynOffsetsPS, pipeline_info, pixelDS);
 	}
 	if (geometryDS)
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY, dynamicOffsetsG, numDynOffsetsG, pipeline_info);
+		useMirrorG = draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY, dynamicOffsetsG, numDynOffsetsG, pipeline_info, geometryDS);
 
+	// OE375: orphaned vertex binds must be re-resolved before draw_setRenderPass(): resolving may spill
+	buffer_wyPrepareOrphanedRebind();
 	draw_setRenderPass();
 
 	if (m_state.currentPipeline != vkObjPipeline->GetPipeline())
@@ -2438,25 +2672,42 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	// update descriptor sets (offsets prepared above, before draw_setRenderPass)
 	if (vertexDS && pixelDS)
 	{
+		VkDescriptorSet vertexSet = (useMirrorVS && vertexDS->wyMirrorDS != VK_NULL_HANDLE) ? vertexDS->wyMirrorDS : vertexDS->m_vkObjDescriptorSet->descriptorSet;
 		VkDescriptorSet pixelSet = pixelSetOverride != VK_NULL_HANDLE ? pixelSetOverride : pixelDS->m_vkObjDescriptorSet->descriptorSet;
+		if (useMirrorPS)
+		{
+			if (pixelSetOverride != VK_NULL_HANDLE && pixelDS->wyShadowMirrorDS != VK_NULL_HANDLE)
+				pixelSet = pixelDS->wyShadowMirrorDS;
+			else if (pixelDS->wyMirrorDS != VK_NULL_HANDLE)
+				pixelSet = pixelDS->wyMirrorDS;
+		}
 		VkDescriptorSet dsArray[2];
-		dsArray[0] = vertexDS->m_vkObjDescriptorSet->descriptorSet;
+		dsArray[0] = vertexSet;
 		dsArray[1] = pixelSet;
 
 		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 0, 2, dsArray, numDynOffsetsVS + numDynOffsetsPS, dynamicOffsets);
 	}
 	else if (vertexDS)
 	{
-		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 0, 1, &vertexDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsetsVS, dynamicOffsets);
+		VkDescriptorSet vertexSet = (useMirrorVS && vertexDS->wyMirrorDS != VK_NULL_HANDLE) ? vertexDS->wyMirrorDS : vertexDS->m_vkObjDescriptorSet->descriptorSet;
+		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 0, 1, &vertexSet, numDynOffsetsVS, dynamicOffsets);
 	}
 	else if (pixelDS)
 	{
 		VkDescriptorSet pixelSet = pixelSetOverride != VK_NULL_HANDLE ? pixelSetOverride : pixelDS->m_vkObjDescriptorSet->descriptorSet;
+		if (useMirrorPS)
+		{
+			if (pixelSetOverride != VK_NULL_HANDLE && pixelDS->wyShadowMirrorDS != VK_NULL_HANDLE)
+				pixelSet = pixelDS->wyShadowMirrorDS;
+			else if (pixelDS->wyMirrorDS != VK_NULL_HANDLE)
+				pixelSet = pixelDS->wyMirrorDS;
+		}
 		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 1, 1, &pixelSet, numDynOffsetsPS, dynamicOffsets);
 	}
 	if (geometryDS)
 	{
-		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 2, 1, &geometryDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsetsG, dynamicOffsetsG);
+		VkDescriptorSet geomSet = (useMirrorG && geometryDS->wyMirrorDS != VK_NULL_HANDLE) ? geometryDS->wyMirrorDS : geometryDS->m_vkObjDescriptorSet->descriptorSet;
+		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 2, 1, &geomSet, numDynOffsetsG, dynamicOffsetsG);
 	}
 	// draw
 	buffer_wyRebindIfOrphaned(); // AndWellU: repair vertex/index binds orphaned by a mid-draw submit
@@ -2466,6 +2717,10 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		vkCmdDraw(m_state.currentCommandBuffer, count, instanceCount, baseVertex, baseInstance);
 
 	LatteStreamout_FinishDrawcall(m_useHostMemoryForCache);
+	// OE371: 逐 pass 诊断统计
+	WyPD_RecordDraw(count, hostIndexType != INDEX_TYPE::NONE ? hostIndexCount : 0, (uint32)primitiveMode,
+		pipeline_info->vertexShader ? pipeline_info->vertexShader->baseHash : 0,
+		pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0, m_state.currentScissorRect);
 	performanceMonitor.dcSubStageNs[4] += PPCTimer_getRawTsc() - wyT4; // OE345 descriptor+encode+draw
 }
 
@@ -2669,11 +2924,14 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	sint32 dsArraySize = 0;
 	sint32 dsArrayBase = 0;
 	sint32 numDynOffsets = 0;
+	bool useMirrorVS = false, useMirrorPS = false, useMirrorG = false;
 	if (vertexDS && ((stageUniformModifiedMask&(1<<VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX)) || wyRingForceVS))
 	{
 		sint32 tmpNumDynOffsets = 0;
 		dsArray[0] = vertexDS->m_vkObjDescriptorSet->descriptorSet;
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX, dynamicOffsets, tmpNumDynOffsets, pipeline_info);
+		useMirrorVS = draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX, dynamicOffsets, tmpNumDynOffsets, pipeline_info, vertexDS);
+		if (useMirrorVS && vertexDS->wyMirrorDS != VK_NULL_HANDLE)
+			dsArray[0] = vertexDS->wyMirrorDS;
 		dsArraySize = 1;
 		numDynOffsets += tmpNumDynOffsets;
 	}
@@ -2682,14 +2940,24 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 		sint32 tmpNumDynOffsets = 0;
 		dsArrayBase = 1 - dsArraySize;
 		dsArray[dsArraySize] = pixelDS->m_vkObjDescriptorSet->descriptorSet;
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, dynamicOffsets + numDynOffsets, tmpNumDynOffsets, pipeline_info);
+		useMirrorPS = draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, dynamicOffsets + numDynOffsets, tmpNumDynOffsets, pipeline_info, pixelDS);
+		if (useMirrorPS && pixelDS->wyMirrorDS != VK_NULL_HANDLE)
+			dsArray[dsArraySize] = pixelDS->wyMirrorDS;
 		dsArraySize++;
 		numDynOffsets += tmpNumDynOffsets;
 	}
 	sint32 numDynOffsetsG = 0;
 	if (geometryDS)
-		draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY, dynamicOffsetsG, numDynOffsetsG, pipeline_info);
+	{
+		useMirrorG = draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY, dynamicOffsetsG, numDynOffsetsG, pipeline_info, geometryDS);
+		if (useMirrorG && geometryDS->wyMirrorDS != VK_NULL_HANDLE)
+		{
+			// geometry descriptor is bound after the combined vertex+pixel bind below
+		}
+	}
 
+	// OE375: re-resolve orphaned vertex binds before opening the renderpass (spill may end a pass)
+	buffer_wyPrepareOrphanedRebind();
 	draw_setRenderPass();
 
 	if (m_state.currentPipeline != vkObjPipeline->GetPipeline())
@@ -2746,7 +3014,8 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	if (geometryDS)
 	{
 		// OE349o67c: offsets already prepared before draw_setRenderPass()
-		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 2, 1, &geometryDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsetsG, dynamicOffsetsG);
+		VkDescriptorSet geomSet = (useMirrorG && geometryDS->wyMirrorDS != VK_NULL_HANDLE) ? geometryDS->wyMirrorDS : geometryDS->m_vkObjDescriptorSet->descriptorSet;
+		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 2, 1, &geomSet, numDynOffsetsG, dynamicOffsetsG);
 	}
 
 	// draw
@@ -2757,6 +3026,10 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 		vkCmdDraw(m_state.currentCommandBuffer, count, instanceCount, baseVertex, baseInstance);
 
 	LatteStreamout_FinishDrawcall(m_useHostMemoryForCache);
+	// OE371: 逐 pass 诊断统计
+	WyPD_RecordDraw(count, hostIndexType != INDEX_TYPE::NONE ? hostIndexCount : 0, (uint32)primitiveMode,
+		pipeline_info->vertexShader ? pipeline_info->vertexShader->baseHash : 0,
+		pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0, m_state.currentScissorRect);
 }
 
 void VulkanRenderer::draw_execute(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext)

@@ -17,6 +17,10 @@
 
 #include "Cafe/CafeSystem.h"
 
+#ifdef __ANDROID__
+#include <sys/system_properties.h> // OE367: debug.andwellu.flipnow 开关
+#endif
+
 
 void LatteCP_DebugPrintCmdBuffer(uint32be* bufferPtr, uint32 size);
 
@@ -1068,6 +1072,38 @@ LatteCMDPtr LatteCP_itHLESwapScanBuffer(LatteCMDPtr cmd, uint32 nWords)
 	cemu_assert_debug(nWords == 1);
 	MPTR reserved1 = LatteReadCMD(); // reserved
 	LatteRenderTarget_itHLESwapScanBuffer();
+	// OE367: 帧交换命令在 GPU/CP 侧真正执行完毕后立即完成一次 flip，
+	// 不再等待下一个 60Hz vsync tick。原来 flipExecuteCount 只由 LatteTiming 的 60Hz
+	// 定时器更新，而 REQUEST_SWAP 又要等 CPU 发完整帧命令、CP 解析到 swap 才递增，
+	// 导致每帧额外多等 0~16.7ms（实测 ~19ms/帧，15fps 被量化在 66.7ms）。
+	// 用 flipRequestCount 的 CAS 与 vsync 线程双向互斥，保证每个请求恰好完成一次。
+	// debug.andwellu.flipnow=0 可回退到旧行为。
+	{
+		bool l_flipNow = false;
+#ifdef __ANDROID__
+		// OE372: 默认关闭，需 debug.andwellu.flipnow=1 显式开启（改变 guest flip 时序，待统一事件语义）
+		static const bool s_flipNow = []() {
+			char l_p[8] = { 0 };
+			return __system_property_get("debug.andwellu.flipnow", l_p) > 0 && l_p[0] == '1';
+		}();
+		l_flipNow = s_flipNow;
+#endif
+		if (l_flipNow)
+		{
+			uint64 l_pending = LatteGPUState.flipRequestCount.load(std::memory_order_acquire);
+			while (l_pending > 0)
+			{
+				if (LatteGPUState.flipRequestCount.compare_exchange_weak(l_pending, l_pending - 1, std::memory_order_acq_rel))
+				{
+					if (LatteGPUState.sharedArea)
+						LatteGPUState.sharedArea->flipExecuteCountBE = _swapEndianU32(_swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE) + 1);
+					LatteGPUState.flipCounter++;
+					GX2::__GX2NotifyEvent(GX2::GX2CallbackEventType::FLIP);
+					break;
+				}
+			}
+		}
+	}
 	return cmd;
 }
 

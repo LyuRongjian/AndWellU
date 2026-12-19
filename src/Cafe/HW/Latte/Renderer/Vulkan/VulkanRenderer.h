@@ -57,6 +57,13 @@ struct VkDescriptorSetInfo
 	std::vector<uint32> wyBindings;
 	VkDescriptorSet wyShadowDS{ VK_NULL_HANDLE };
 	LatteTextureVk* wyShadowTarget{};
+	// OE375: lazy descriptor variant whose dynamic uniform-buffer bindings point at the
+	// authoritative m_bufferCache mirror. Used only when the ring cannot provide a slot.
+	struct WyMirrorUniformBinding { uint32 binding; VkDeviceSize range; };
+	std::vector<WyMirrorUniformBinding> wyMirrorUniformBindings;
+	VkDescriptorSet wyMirrorDS{ VK_NULL_HANDLE };
+	VkDescriptorSet wyShadowMirrorDS{ VK_NULL_HANDLE };
+	LatteTextureVk* wyShadowMirrorTarget{};
 };
 
 class VkException : public std::runtime_error
@@ -307,6 +314,9 @@ public:
 	void ClearColorbuffer(bool padView) override;
 	void ClearColorImageRaw(VkImage image, uint32 sliceIndex, uint32 mipIndex, const VkClearColorValue& color, VkImageLayout inputLayout, VkImageLayout outputLayout);
 	void ClearColorImage(LatteTextureVk* vkTexture, uint32 sliceIndex, uint32 mipIndex, const VkClearColorValue& color, VkImageLayout outputLayout);
+	// OE371: 把“非当前 FBO 附件”的 clear 延迟到当前 pass 自然结束/被采样前，避免打断 HDR pass
+	void wyFlushDeferredClears();
+	bool wyFlushClearsIfSampled();
 
 	void DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter, sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight, bool padView, bool clearBackground, sint32 sourceVisibleWidth = 0, sint32 sourceVisibleHeight = 0) override;
 	void CreateDescriptorPool();
@@ -376,6 +386,7 @@ public:
 	void bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size) override;
 
 	void buffer_bindVertexBuffers(std::span<BindBufferParam> bindings) override;
+	void buffer_wyPrepareOrphanedRebind(); // OE375: resolve orphaned binds BEFORE draw_setRenderPass (spill may end a pass)
 	void buffer_wyRebindIfOrphaned(); // AndWellU: re-record vertex/index binds orphaned by a mid-draw submit
 	void buffer_bindVertexStrideWorkaroundBuffer(VkBuffer fixedBuffer, uint32 offset, uint32 bufferIndex, uint32 size);
 	std::pair<VkBuffer, uint32> buffer_genStrideWorkaroundVertexBuffer(MPTR buffer, uint32 size, uint32 oldStride);
@@ -447,6 +458,12 @@ private:
 		bool wyVertexBoundValid[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
 		uint32 wyVertexBoundOffset[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
 		VkBuffer wyVertexBoundBuffer[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{}; // OE349o66
+		// OE375: keep the original cache binding so an orphaned rebind re-resolves against the
+		// current ring generation instead of replaying a potentially stale ring offset.
+		uint32 wyVertexBoundCacheOffset[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
+		uint32 wyVertexBoundCacheSize[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
+		uint32 wyVertexBoundRingGen[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
+		uint8 wyVertexBoundFromMirror[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
 		uint64 wyIndexBindGen{ 0 };
 		bool wyIndexBindValid{ false };
 		VkBuffer wyIndexBoundBuffer{ VK_NULL_HANDLE };
@@ -613,7 +630,8 @@ private:
 	void draw_updateVertexBuffersDirectAccess();
 	void draw_updateUniformBuffersDirectAccess(LatteDecompilerShader* shader, const uint32 uniformBufferRegOffset, LatteConst::ShaderType shaderType);
 
-	void draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderStageIndex, uint32* dynamicOffsets, sint32& numDynOffsets, const PipelineInfo* pipeline_info);
+	bool draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderStageIndex, uint32* dynamicOffsets, sint32& numDynOffsets, const PipelineInfo* pipeline_info, VkDescriptorSetInfo* dsInfo);
+	VkDescriptorSet wyEnsureMirrorDescriptorSet(VkDescriptorSetInfo* dsInfo); // OE375
 	VkDescriptorSetInfo* draw_getOrCreateDescriptorSet(PipelineInfo* pipeline_info, LatteDecompilerShader* shader);
 	VkDescriptorSet wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex);
 	void draw_prepareDescriptorSets(PipelineInfo* pipeline_info, VkDescriptorSetInfo*& vertexDS, VkDescriptorSetInfo*& pixelDS, VkDescriptorSetInfo*& geometryDS);
@@ -675,11 +693,15 @@ private:
 	VkQueryPool m_gpuTsQueryPool{ nullptr };
 	double m_gpuTsPeriodNs{ 1.0 };
 	// OE361: 每个 render pass 的 GPU 时间归因：每个命令缓冲预留 kWyGpuPassTsMax 对时间戳（begin 前 / end 后各一个）
-	static constexpr uint32 kWyGpuPassTsMax = 256;
+	static constexpr uint32 kWyGpuPassTsMax = 512;
 	VkQueryPool m_gpuPassTsPool{ VK_NULL_HANDLE };
 	uint32* m_gpuPassTsKey = nullptr;	// [cmdBuf * kWyGpuPassTsMax] 每个 pass 的 RT 尺寸 key (w<<16|h)
 	uint32* m_gpuPassTsNum = nullptr;	// [cmdBuf] 已记录 start 时间戳的 pass 数
 	sint32* m_gpuPassTsOpen = nullptr;	// [cmdBuf] 当前打开的 pass 槽位（-1 = 无）
+	uint64* m_gpuPassTsAux = nullptr;	// OE366b: [cmdBuf * kWyGpuPassTsMax] FBO/格式归因 pack
+	// OE367b: 非 render pass 操作（独立 clear / copyImage）的 GPU 时间探针，结果显示在 [Q]
+	sint32 wyGpuProbeBegin(uint32 id);
+	void wyGpuProbeEnd(sint32 slot);
 
 	// buffer to cache uniform vars
 	VkBuffer m_uniformVarBuffer = VK_NULL_HANDLE;
@@ -701,6 +723,18 @@ private:
 	static constexpr uint32 kWyRingPageSize = 0x400; // == CACHE_PAGE_SIZE in LatteBufferCache
 	static constexpr uint64 kWyRingSize = 64ull * 1024 * 1024; // OE349o67d: was 8MB -- wrapped every ~3-6 frames (uploads+fills), inside the 3-frame in-flight window; in-flight draws bound to old slots read overwritten bytes. 64MB wraps every ~25-45 frames
 	static constexpr uint64 kWyRingSlack = 65536; // OE349o67: descriptor fixed 64KB range must stay in-bounds for end-of-ring slots
+	// OE373e: uniform 解析失败的兜底区。descriptor 的 range 固定 64KB，动态 offset 必须落在合法对齐位置，
+	// 旧代码失败时回退 offset 0 会读到 ring 起始处的任意字节。ring 头部预留 9 个 64KB scratch 槽，
+	// 按 frameNo % 9 轮转（inflight 最大 8，同槽上一使用者必已完成），失败时把 mirror 的权威字节复制进去。
+	static constexpr uint32 kWyRingScratchSlotSize = 64u * 1024u;
+	static constexpr uint32 kWyRingScratchSlotsPerFrame = 8; // OE375: per-frame bump slots (same-frame collisions fixed)
+	static constexpr uint32 kWyRingScratchSlots = 9; // frames in flight (max 8) + current frame
+	static constexpr uint32 kWyRingScratchSize = kWyRingScratchSlotSize * kWyRingScratchSlotsPerFrame * kWyRingScratchSlots;
+	// OE374: ring 分成 4 个轮转区域。旧 wrap 在单圈内直接回到头部，跨帧复用的旧记录
+	// （例如长期不变化的顶点快照）仍可能被已录制 draw 引用，覆盖会读坏数据。改为区域轮转：
+	// 只有离开足够多帧、确定没有在途/当前帧 draw 再引用该区域的槽时才复用它。
+	static constexpr uint32 kWyRingRegionCount = 4;
+	static constexpr uint64 kWyRingRegionSize = ((kWyRingSize - kWyRingScratchSize) / kWyRingRegionCount) & ~255ull;
 	struct WyRingPage
 	{
 		uint32 cacheBase;	// cache offset of the upload that owns this page
@@ -720,9 +754,16 @@ private:
 	// the byte range that draws submitted up to m_wyInflightDepth frames ago may still read.
 	uint32 m_wyRingFrameBase[16] = {};
 	uint64 m_wyRingFrameNo = 0;
-	uint32 m_wyInflightDepth = 1;
+	uint32 m_wyInflightDepth = 1; // OE372: restore upstream default
 	uint32 m_wyRingFrameLap[16] = {};
-	uint32 m_wyRingLapLimit = 0; // OE349fix: bytes of the current lap that may be written
+	uint32 m_wyRingLapLimit = 0; // 当前轮转区域的可写上限（OE374: 区域末尾）
+	uint32 m_wyRingCurRegion = 0;
+	uint32 m_wyRingRegionLastUse[kWyRingRegionCount] = {}; // 离开该区域时的 frameNo
+	bool m_wyRingRegionUsed[kWyRingRegionCount] = {}; // OE375: separate valid flag (0 is a valid frameNo)
+	uint64 m_wyRingScratchAllocFrame = ~0ull; // OE375: per-frame bump state for uniform scratch slots
+	uint32 m_wyRingScratchUsed = 0;
+	void wyBarrierRingCopyBegin(); // OE375: wait prior shader/transfer accesses before overwriting ring/mirror bytes
+	void wyBarrierRingCopyDone();  // OE375: publish transfer writes to later copies and shader/vertex reads
 	// OE349fix2-diag: last frame whose CPU write landed in each host-visible cache page, so the
 	// in-place memcpy fast path can report writes into bytes an unfinished frame may still read.
 	uint16* m_bchPageFrame = nullptr;
@@ -742,7 +783,27 @@ private:
 		uint32 ringOff;
 		uint32 len;
 	};
-	std::vector<WyRingPending> m_wyRingPending; // OE349o66b: ring-only uploads not yet mirrored
+	std::vector<WyRingPending> m_wyRingPending; // OE349o66b: 旧统计字段保留，不再参与数据路径
+	// OE373: 每次 ring 上传保留独立记录，按 256B 粒度追踪最新数据归属。
+	// 旧实现每 4KB 页只保存一条记录，同页多次局部上传会互相覆盖，导致本可命中
+	// ring 的 vertex/uniform bind 解析失败并 spill，每个 draw 都被迫切 pass。
+	struct WyRingRec
+	{
+		uint32 cacheOff;
+		uint32 len;
+		uint32 ringOff;
+		uint32 gen;
+		uint32 stale;	// 1 = mirror 尚未同步这条记录
+	};
+	static constexpr uint32 kWyRingOwnerShift = 8; // 256B
+	std::vector<WyRingRec> m_wyRingRecs;
+	std::vector<uint32> m_wyRingOwner; // record index + 1，0 表示当前代无 CPU 上传覆盖
+	std::unordered_map<uint64, uint32> m_wyRingExact; // OE373: (cacheOff<<32)|size -> record index+1，小范围/同单元碰撞兜底
+	std::vector<uint32> m_wyRingPendingRecs; // 按上传顺序记录待回写的 record index
+	uint32 wyRingFindRecordForRange(uint32 cacheOff, uint32 size) const;
+	void wyRingOwnerSet(uint32 cacheOff, uint32 size, uint32 recId);
+	void wyRingOwnerClear(uint32 cacheOff, uint32 size);
+	void wyRingClearGenRecords();
 	struct WyRingFill // OE349o67: mirror->ring snapshots for binds no single upload record covers
 	{
 		uint32 cacheOff;
@@ -756,6 +817,7 @@ private:
 	void wyRingInit(sint32 bufferSize);
 	void wyRingShutdown();
 	bool wyRingReserve(uint64 aligned, uint32& outOff); // OE349fix in-flight aware cursor advance
+	bool wyRingTryRotateRegion();                      // OE374: rotate to next safe region
 	uint32 wyRingInflightBegin() const;                 // OE349fix first byte of the live range
 	bool wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff);
 	void wyRingSpillIfNeeded(uint32 cacheOff, uint32 size);
@@ -765,6 +827,7 @@ private:
 	void wyRingFlushIfPossible(); // OE349o66b
 	bool wyRingResolveUniform(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff); // OE349o67
 	void wyRingFillUniform(uint32 cacheOff, uint32 size); // OE349o67
+	uint32 wyRingFillUniformScratch(uint32 cacheOff, uint32 size); // OE373e: return scratch ring offset or UINT32_MAX
 	void wyRingDropPendingForRange(uint32 cacheOff, uint32 size); // OE349o67
 	void wyRingMirrorSupersedesRange(uint32 cacheOff, uint32 size); // OE349o67
 
@@ -1064,14 +1127,16 @@ private:
 		memBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 		memBarrier.pNext = nullptr;
 
-		VkPipelineStageFlags srcStages = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		// OE375: the old source stage was TRANSFER_BIT only, which does not order earlier
+		// vertex/shader reads before a transfer that overwrites the same buffer.
+		VkPipelineStageFlags srcStages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 		VkPipelineStageFlags dstStages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 
-		memBarrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-		memBarrier.dstAccessMask = 0;
+		memBarrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+			VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 
-		memBarrier.srcAccessMask |= (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-		memBarrier.dstAccessMask |= (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+		memBarrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
+			VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 
 		vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStages, dstStages, 0, 1, &memBarrier, 0, nullptr, 0, nullptr);
 	}

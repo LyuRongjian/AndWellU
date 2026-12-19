@@ -17,6 +17,7 @@
 #define CACHE_PAGE_SIZE_M1	(CACHE_PAGE_SIZE-1)
 
 uint32 g_currentCacheChronon = 0;
+uint32_t g_wyRingGenSerial = 0; // OE374/375: ring 区域轮转代数（放在始终编译的文件，避免非 Vulkan 构建缺符号）
 void LatteBufferCache_WyInvalidateGpuSnapshotWrites(uint32 offset, uint32 size, MPTR exceptAddress);
 
 template<typename TRangeType, typename TNodeObject>

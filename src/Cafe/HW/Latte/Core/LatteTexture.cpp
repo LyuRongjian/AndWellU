@@ -360,8 +360,37 @@ bool LatteTexture_DoesWidthHeightMatch(Latte::E_GX2SURFFMT format1, uint32 width
 
 void LatteTexture_CopySlice(LatteTexture* srcTexture, sint32 srcSlice, sint32 srcMip, LatteTexture* dstTexture, sint32 dstSlice, sint32 dstMip, sint32 srcX, sint32 srcY, sint32 dstX, sint32 dstY, sint32 width, sint32 height)
 {
+	// OE370/OE372: D16->R16 同址高频拷贝诊断（debug.andwellu.copylog=1，需重启；默认零开销）
+#ifdef __ANDROID__
+	static const bool s_wyCopyDiag = []() {
+		char l_cp[8] = { 0 };
+		return __system_property_get("debug.andwellu.copylog", l_cp) > 0 && l_cp[0] == '1';
+	}();
+	if (s_wyCopyDiag && srcTexture->isDepth && !dstTexture->isDepth && srcTexture->format == dstTexture->format && width >= 640 && height >= 360)
+	{
+		{
+			static std::atomic<uint32> s_wyDupLog{0};
+			if (s_wyDupLog.fetch_add(1) < 160)
+			{
+				const LatteTextureSliceMipInfo* l_srcI = srcTexture->GetSliceMipArrayEntry(srcSlice, srcMip);
+				const LatteTextureSliceMipInfo* l_dstI = dstTexture->GetSliceMipArrayEntry(dstSlice, dstMip);
+				cemuLog_log(LogType::Force, "OE370Dup#{} f={} srcObj={:p} dstObj={:p} src={:08x}({}x{} sl={} ml={} tm={}) dst={:08x}({}x{} sl={} ml={} tm={}) sldu={} dldu={} sUpd={} dUpd={} sGPU={} dGPU={} dReload={} dRTSw={} sAcc={} dAcc={} rel={}",
+					(uint32)s_wyDupLog.load(), LatteGPUState.frameCounter,
+					(void*)srcTexture, (void*)dstTexture,
+					srcTexture->physAddress, srcTexture->width, srcTexture->height, srcTexture->depth, srcTexture->mipLevels, (int)srcTexture->tileMode,
+					dstTexture->physAddress, dstTexture->width, dstTexture->height, dstTexture->depth, dstTexture->mipLevels, (int)dstTexture->tileMode,
+					(unsigned long long)l_srcI->lastDynamicUpdate, (unsigned long long)l_dstI->lastDynamicUpdate,
+					(unsigned long long)srcTexture->lastUpdateEventCounter, (unsigned long long)dstTexture->lastUpdateEventCounter,
+					(int)srcTexture->isUpdatedOnGPU, (int)dstTexture->isUpdatedOnGPU, (int)dstTexture->reloadFromDynamicTextures,
+					dstTexture->lastRenderTargetSwizzle, srcTexture->lastAccessFrameCount, dstTexture->lastAccessFrameCount,
+					(uint32)srcTexture->list_compatibleRelations.size());
+			}
+		}
+	}
+#endif
 	if (srcTexture->isDepth != dstTexture->isDepth)
 	{
+		WyPerf_AccountSurfaceCopy(srcTexture->isDepth ? 1 : 2, (uint32)std::max(width, 0), (uint32)std::max(height, 0)); // OE365
 		g_renderer->surfaceCopy_copySurfaceWithFormatConversion(srcTexture, srcMip, srcSlice, dstTexture, dstMip, dstSlice, width, height);
 		return;
 	}
@@ -399,6 +428,7 @@ void LatteTexture_CopySlice(LatteTexture* srcTexture, sint32 srcSlice, sint32 sr
 		return;
 	}
 	// todo - store 'lastUpdated' value per slice/mip and copy it's value when copying the slice data
+	WyPerf_AccountSurfaceCopy(0, (uint32)std::max(effectiveCopyWidth, 0), (uint32)std::max(effectiveCopyHeight, 0)); // OE365
 	g_renderer->texture_copyImageSubData(srcTexture, srcMip, effectiveSrcX, effectiveSrcY, srcSlice, dstTexture, dstMip, effectiveDstX, effectiveDstY, dstSlice, effectiveCopyWidth, effectiveCopyHeight, 1);
 }
 
