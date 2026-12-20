@@ -6,16 +6,22 @@
 uint64 PPCTimer_getRawTsc();
 uint64 PPCTimer_tscToMicroseconds(uint64 us);
 
+// OE381z: opt-in unconditional stage timestamp collection (debug.andwellu.stageprof=1, default off)
+bool WyPerf_StageTimingEnabled();
+
 class LattePerfStatTimer
 {
 public:
 	void beginMeasuring()
 	{
-		timerStart = PPCTimer_getRawTsc();
+		if (WyPerf_StageTimingEnabled())
+			timerStart = PPCTimer_getRawTsc();
 	}
 
 	void endMeasuring()
 	{
+		if (!WyPerf_StageTimingEnabled())
+			return;
 		uint64 dif = PPCTimer_getRawTsc() - timerStart;
 		currentSum += dif;
 	}
@@ -70,6 +76,27 @@ public:
 private:
 	std::atomic_uint32_t m_value{};
 };
+
+// OE381v: per-FBO render-pass break attribution categories (opt-in, debug.andwellu.fbobreakprof=1)
+enum WyFboBreakReason : uint8
+{
+	WyFboBrkOther = 0,
+	WyFboBrkSetSame = 1,     // draw_setRenderPass closed the same FBO to reopen it (self-dependency split)
+	WyFboBrkSetSwitch = 2,   // draw_setRenderPass closed a different FBO
+	WyFboBrkClear = 3,
+	WyFboBrkCopy = 4,
+	WyFboBrkReadback = 5,
+	WyFboBrkQuery = 6,
+	WyFboBrkVtxSnapVertex = 7, // vertex attribute snapshot forced the open pass to end
+	WyFboBrkVtxSnapUniform = 8, // uniform snapshot forced the open pass to end
+	WyFboBrkSelfSnap = 9,       // attachment self-snapshot GPU copy forced the open pass to end
+	WyFboBrkSubmit = 10,
+	WyFboBrkReasonCount = 11
+};
+static constexpr uint32 kWyFboBrkMax = 64; // OE381v: max distinct FBOs tracked per second by fbobreakprof
+static constexpr uint32 kWyVtxMixMax = 8; // OE381x: max distinct mixed-gap vertex keys tracked per second by vtxmixdiag
+static constexpr uint32 kWyVtxWinCfgN = 2; // OE381y2: 1KB/2KB and 2KB/4KB shadow window configs (actual mixed-copy only)
+static constexpr uint32 kWyVtxWinFboTopN = 8;
 
 typedef struct
 {
@@ -334,6 +361,70 @@ typedef struct
 	int64_t wyEndRa[24]{};
 	uint32 wyEndCnt[24]{};
 	uint32 wyEndN{};
+	// OE381v: opt-in per-FBO render-pass break attribution by caller category (debug.andwellu.fbobreakprof=1)
+	uint32 wyFboBrkTot{};
+	uint32 wyFboBrkOverflow{};
+	uint32 wyFboBrkCat[WyFboBrkReasonCount]{}; // indexed by WyFboBreakReason
+	uint32 wyFboBrkN{};
+	uint32 wyFboBrkFbo[kWyFboBrkMax]{};
+	uint32 wyFboBrkExt[kWyFboBrkMax]{};
+	uint32 wyFboBrkFmt[kWyFboBrkMax]{}; // low byte = color format, high byte = depth format
+	uint32 wyFboBrkTotE[kWyFboBrkMax]{};
+	uint32 wyFboBrkCatE[kWyFboBrkMax][WyFboBrkReasonCount]{};
+	// OE381w: same-FBO draw_setRenderPass split events, all conditions measured on the same event (debug diagnostics, low cost)
+	uint32 wySameSplitTot{};
+	uint32 wySameSplitDepthOnly{};      // wyOnlyDepthDep
+	uint32 wySameSplitReadOnly{};       // wyDepthNotWritten (Z_WRITE/STENCIL_ENABLE/BACK_STENCIL_ENABLE all off)
+	uint32 wySameSplitPassTouched{};    // s_wyPassDepthTouched
+	uint32 wySameSplitNoNonPixelDep{};  // !HasVertexOrGeometrySelfDependency
+	uint32 wySameSplitRelaxWouldHit{};  // wyOnlyDepthDep && readOnly && !touched (ignores deprelax switch)
+	uint32 wySameSplitActualRelax{};    // wyRelaxDepthDep actually used
+	uint32 wySameSplitSelfDep{};        // selfDependencyNeedsPassSplit
+	uint32 wySameSplitForceWrite{};     // wyForceSplitForWrite
+	uint32 wySameSplitBarrierAvoid{};   // relax rejected only to avoid an ordinary barrier inside the open pass
+	uint32 wySameSplitNonPixelDep{};
+	uint32 wySameSplitVertexDep{};      // HasVertexOrGeometrySelfDependency with only depth aspect (rare, diagnostic)
+	uint32 wySameSplitColorOrMixed{};
+	// OE381x: opt-in mixed-gap vertex snapshot build diagnostics (debug.andwellu.vtxmixdiag=1)
+	uint32 wyVtxMixTot{};
+	uint32 wyVtxMixOpen{};
+	uint32 wyVtxMixNoBase{};
+	uint32 wyVtxMixN{};
+	uint32 wyVtxMixOff[kWyVtxMixMax]{};
+	uint32 wyVtxMixSize[kWyVtxMixMax]{};
+	uint32 wyVtxMixCnt[kWyVtxMixMax]{};
+	uint32 wyVtxMixPieces[kWyVtxMixMax]{};
+	uint32 wyVtxMixGaps[kWyVtxMixMax]{};
+	uint64 wyVtxMixGapBytes[kWyVtxMixMax]{};
+	uint32 wyVtxMixBaseCnt[kWyVtxMixMax]{};
+	uint32 wyVtxMixOpenCnt[kWyVtxMixMax]{};
+	uint32 wyVtxMixRecSum[kWyVtxMixMax]{};
+	uint32 wyVtxMixFbo[kWyVtxMixMax]{};
+	uint32 wyVtxMixFboExt[kWyVtxMixMax]{};
+	uint32 wyVtxMixFboFmt[kWyVtxMixMax]{};
+	uint32 wyVtxMixUni{}; // uniform-path mixed builds, excluded from [T] top (vertex-only table)
+	// OE381y: vertex-only window cache shadow diagnostics (debug.andwellu.vtxwindiag=1)
+	uint32 wyVtxWinReq[kWyVtxWinCfgN]{};
+	uint32 wyVtxWinBf[kWyVtxWinCfgN]{};
+	uint32 wyVtxWinBfAlloc[kWyVtxWinCfgN]{};
+	uint32 wyVtxWinBfMax[kWyVtxWinCfgN]{};
+	uint32 wyVtxWinBfCap[kWyVtxWinCfgN]{};
+	uint32 wyVtxWinBfExpand[kWyVtxWinCfgN]{};
+	uint32 wyVtxWinAllocChg[kWyVtxWinCfgN]{};
+	uint32 wyVtxWinBuild[kWyVtxWinCfgN]{};
+	uint32 wyVtxWinBuildOpen[kWyVtxWinCfgN]{};
+	uint32 wyVtxWinConf[kWyVtxWinCfgN]{};
+	uint32 wyVtxWinConfOpen[kWyVtxWinCfgN]{};
+	uint32 wyVtxWinHit[kWyVtxWinCfgN]{};
+	uint32 wyVtxWinHitOpen[kWyVtxWinCfgN]{};
+	uint64 wyVtxWinBuildWinBytes[kWyVtxWinCfgN]{};
+	uint64 wyVtxWinHitGapBytes[kWyVtxWinCfgN]{};
+	uint64 wyVtxWinHitReqBytes[kWyVtxWinCfgN]{};
+	uint32 wyVtxWinFboKey[kWyVtxWinCfgN][kWyVtxWinFboTopN]{};
+	uint32 wyVtxWinFboExt[kWyVtxWinCfgN][kWyVtxWinFboTopN]{};
+	uint32 wyVtxWinFboFmt[kWyVtxWinCfgN][kWyVtxWinFboTopN]{};
+	uint32 wyVtxWinFboOpenHit[kWyVtxWinCfgN][kWyVtxWinFboTopN]{};
+	uint32 wyVtxWinFboOpenBuild[kWyVtxWinCfgN][kWyVtxWinFboTopN]{};
 	// OE360: texture readback attribution (reset every stat cycle, printed on the [R] line)
 	uint32 wyRbInit{};		// Initiate: new queue entries
 	uint32 wyRbRequeue{};	// Initiate: already queued (dedup hit)
@@ -464,6 +555,11 @@ bool WyPerf_FastPassTimerEnabled(); // OE381q: opt-in fast-pass per-command timi
 bool WyPerf_DrawFirstTimerEnabled(); // OE381r: opt-in draw_execute_first dcSubStage[0..4] timing (default off)
 bool WySnapCmpDiagEnabled(); // OE381s: opt-in WyTryRecordedSnapshot memcmp diagnostics (default off)
 bool WySnapRunCompareEnabled(); // OE381t: opt-in merged contiguous-page exact snapshot compare (default off)
+
+// OE381v: per-FBO render-pass break attribution (opt-in, debug.andwellu.fbobreakprof=1)
+bool WyPerf_FboBreakProfEnabled();
+bool WyPerf_VtxWinDiagEnabled(); // OE381y: opt-in vertex window shadow diagnostics (default off)
+void WyPerf_RecordFboBreak(uint8 reason, const void* fbo, uint32 ext, uint32 fmt);
 void WyPerf_AccountSurfaceCopy(uint32 kind, uint32 width, uint32 height);
 void WyPerf_AccountSelfSnap(uint32 width, uint32 height);
 
@@ -472,10 +568,16 @@ struct WyHleTimer
 {
 	uint64 t0;
 	uint32 idx;
-	WyHleTimer(uint32 i) : t0(PPCTimer_getRawTsc()), idx(i) {}
+	bool on;
+	WyHleTimer(uint32 i) : t0(0), idx(i), on(WyPerf_StageTimingEnabled())
+	{
+		if (on)
+			t0 = PPCTimer_getRawTsc();
+	}
 	~WyHleTimer()
 	{
-		performanceMonitor.wyHleNs[idx & 15] += PPCTimer_getRawTsc() - t0;
+		if (on)
+			performanceMonitor.wyHleNs[idx & 15] += PPCTimer_getRawTsc() - t0;
 		performanceMonitor.wyHleN[idx & 15]++;
 	}
 };

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <deque>
 #include <map>
+#include <span>
 #include "Cafe/HW/Latte/Core/WyAttribSnapshot.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
@@ -915,6 +916,7 @@ private:
 std::unique_ptr<VHeap> g_gpuBufferHeap = nullptr;
 std::vector<uint8> s_pageUploadBuffer;
 std::vector<class BufferCacheNode*> s_allCacheNodes;
+static uint64 g_wyCacheAllocSerial = 0;
 
 void LatteBufferCache_removeSingleNodeFromTree(BufferCacheNode* node);
 
@@ -944,6 +946,8 @@ public:
 		cemu_assert_debug(m_hasCacheAlloc == false);
 		cemu_assert_debug(m_rangeEnd > m_rangeBegin);
 		m_hasCacheAlloc = g_gpuBufferHeap->allocOffset(m_rangeEnd - m_rangeBegin, CACHE_PAGE_SIZE, m_cacheOffset);
+		if (m_hasCacheAlloc)
+			m_wyCacheAllocSerial = ++g_wyCacheAllocSerial;
 		return m_hasCacheAlloc;
 	}
 
@@ -963,6 +967,20 @@ public:
 		cemu_assert_debug(physAddr < m_rangeEnd);
 		uint32 relOffset = physAddr - m_rangeBegin;
 		return m_cacheOffset + relOffset;
+	}
+
+	bool getCacheAllocationSpan(uint32& outOffset, uint32& outSize) const
+	{
+		if (!m_hasCacheAlloc || m_rangeEnd <= m_rangeBegin)
+			return false;
+		outOffset = m_cacheOffset;
+		outSize = (uint32)(m_rangeEnd - m_rangeBegin);
+		return true;
+	}
+
+	uint64 getCacheAllocationSerial() const
+	{
+		return m_wyCacheAllocSerial;
 	}
 
 	void writeStreamout(MPTR rangeBegin, MPTR rangeEnd)
@@ -1014,7 +1032,8 @@ public:
 		uint8* pagePtr = memory_getPointerFromPhysicalOffset(rangeBegin);
 		sint32 uploadPageBegin = -1;
 		CachePageInfo* pageInfo = m_pageInfo.data() + basePageIndex;
-		uint64 wyH0 = PPCTimer_getRawTsc(); // OE345
+		const bool l_wyStageTiming = WyPerf_StageTimingEnabled();
+		uint64 wyH0 = l_wyStageTiming ? PPCTimer_getRawTsc() : 0; // OE345
 		for (sint32 i = 0; i < numPages; i++)
 		{
 			if (pageInfo->hasStreamoutData)
@@ -1062,7 +1081,8 @@ public:
 			}
 			pageInfo++;
 		}
-		performanceMonitor.dcSubStageNs[6] += PPCTimer_getRawTsc() - wyH0; // OE345 hash scan (incl uploadPages)
+		if (l_wyStageTiming)
+			performanceMonitor.dcSubStageNs[6] += PPCTimer_getRawTsc() - wyH0; // OE345 hash scan (incl uploadPages)
 		if (uploadPageBegin != -1)
 		{
 			if (uploadData)
@@ -1182,6 +1202,7 @@ private:
 	MPTR m_rangeEnd; // (exclusive)
 	bool m_hasCacheAlloc{ false };
 	uint32 m_cacheOffset{ 0 };
+	uint64 m_wyCacheAllocSerial{ 0 };
 	// usage
 	uint32 m_lastDrawcall;
 	uint32 m_lastFrame;
@@ -1271,7 +1292,8 @@ performanceMonitor.wyUpSite[0]++; performanceMonitor.wyCurSite = 0; // OE349o65
 
 	void uploadPages(uint32 firstPage, uint32 lastPagePlusOne)
 	{
-		uint64 wyU0 = PPCTimer_getRawTsc(); // OE345
+		const bool l_wyStageTiming = WyPerf_StageTimingEnabled();
+		uint64 wyU0 = l_wyStageTiming ? PPCTimer_getRawTsc() : 0; // OE345
 		cemu_assert_debug(lastPagePlusOne > firstPage);
 		uint32 uploadRangeBegin = m_rangeBegin + firstPage * CACHE_PAGE_SIZE;
 		uint32 uploadRangeEnd = m_rangeBegin + lastPagePlusOne * CACHE_PAGE_SIZE;
@@ -1289,7 +1311,8 @@ performanceMonitor.wyUpSite[0]++; performanceMonitor.wyCurSite = 0; // OE349o65
 performanceMonitor.wyUpSite[1]++; performanceMonitor.wyCurSite = 1; // OE349o65
 		LatteBufferCache_WyInvalidateGpuSnapshotWrites(getBufferOffset(uploadRangeBegin), uploadRangeEnd - uploadRangeBegin, MPTR_NULL);
 		g_renderer->bufferCache_upload(s_pageUploadBuffer.data(), uploadRangeEnd - uploadRangeBegin, getBufferOffset(uploadRangeBegin));
-		performanceMonitor.dcSubStageNs[7] += PPCTimer_getRawTsc() - wyU0; // OE345 uploadPages total
+		if (l_wyStageTiming)
+			performanceMonitor.dcSubStageNs[7] += PPCTimer_getRawTsc() - wyU0; // OE345 uploadPages total
 	}
 
 	// upload only non-streamout data of a single page
@@ -1684,6 +1707,30 @@ void LatteBufferCache_UnloadAll()
 void LatteBufferCache_getStats(uint32& heapSize, uint32& allocationSize, uint32& allocNum)
 {
 	g_gpuBufferHeap->getStats(heapSize, allocationSize, allocNum);
+}
+
+bool LatteBufferCache_WyGetCacheAllocationIdentity(uint32 cacheOffset, uint32 size, uint64& outIdentity)
+{
+	if (size == 0)
+		return false;
+	const uint64 l_begin = cacheOffset;
+	const uint64 l_end = l_begin + size;
+	for (BufferCacheNode* node : s_allCacheNodes)
+	{
+		if (!node)
+			continue;
+		uint32 l_off = 0, l_size = 0;
+		if (!node->getCacheAllocationSpan(l_off, l_size))
+			continue;
+		const uint64 l_a = l_off;
+		const uint64 l_b = l_a + l_size;
+		if (l_begin >= l_a && l_end <= l_b)
+		{
+			outIdentity = node->getCacheAllocationSerial();
+			return outIdentity != 0;
+		}
+	}
+	return false;
 }
 
 class SparseBitset

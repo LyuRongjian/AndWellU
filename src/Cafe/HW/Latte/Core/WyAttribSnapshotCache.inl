@@ -382,14 +382,15 @@ void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, M
 			}
 			const size_t offset = i * WyAttribSnapshot::PageSize;
 			const size_t length = std::min(runEnd * WyAttribSnapshot::PageSize, l_wyData->size) - offset;
-			const WyAttribSnapshot::Page* l_wyPage = l_wyData->page(i);
 			if (l_wyDiag)
 			{
 				performanceMonitor.wySnapCmpPages += (uint32)(runEnd - i);
 				performanceMonitor.wySnapCmpBytes += length;
 			}
-			// OE381t: same-owner contiguous Page[] run -> legal unsigned-char object-representation view, tail truncated
-			if (std::memcmp(reinterpret_cast<const uint8_t*>(l_wyPage), ram + offset, length) != 0)
+			// OE381v: explicit byte view over the validated same-owner contiguous Page[] subrange; tail truncated to length
+			const std::span<const WyAttribSnapshot::Page> l_wyPages(l_wyData->page(i), runEnd - i);
+			const std::span<const std::byte> l_wyPageBytes = std::as_bytes(l_wyPages);
+			if (std::memcmp(l_wyPageBytes.data(), ram + offset, length) != 0)
 			{
 				if (l_wyDiag)
 				{
@@ -486,7 +487,8 @@ void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, M
 
 bool LatteBufferCache_WyBindFromSnapshot(uint32 index, MPTR address, uint32 lookupRangeSize, uint32* bindOffsetOut)
 {
-	const uint64 start = PPCTimer_getRawTsc();
+	const bool l_wyStageTiming = WyPerf_StageTimingEnabled();
+	const uint64 start = l_wyStageTiming ? PPCTimer_getRawTsc() : 0;
 	if (index >= s_wyBoundAttribSnapshots.size() || s_wyBoundAttribSnapshots[index].address != address ||
 		!s_wyBoundAttribSnapshots[index].data)
 	{
@@ -494,7 +496,8 @@ bool LatteBufferCache_WyBindFromSnapshot(uint32 index, MPTR address, uint32 look
 		if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed))
 			cemuLog_log(LogType::Force, "WySnap: attribute has no matching command snapshot; falling back to RAM");
 		performanceMonitor.wySnapMissCnt++;
-		performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - start;
+		if (l_wyStageTiming)
+			performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - start;
 		return false;
 	}
 	const auto& snapshot = s_wyBoundAttribSnapshots[index].data;
@@ -526,7 +529,8 @@ bool LatteBufferCache_WyBindFromSnapshot(uint32 index, MPTR address, uint32 look
 			s_wyGpuAttribIntervals.erase(gpu.interval);
 		gpu.valid = false;
 		*bindOffsetOut = offset;
-		performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - start;
+		if (l_wyStageTiming)
+			performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - start;
 		return true;
 	}
 
@@ -534,7 +538,8 @@ bool LatteBufferCache_WyBindFromSnapshot(uint32 index, MPTR address, uint32 look
 	{
 		performanceMonitor.wySnapReuseCnt++;
 		*bindOffsetOut = offset;
-		performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - start;
+		if (l_wyStageTiming)
+			performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - start;
 		return true;
 	}
 
@@ -564,6 +569,7 @@ bool LatteBufferCache_WyBindFromSnapshot(uint32 index, MPTR address, uint32 look
 	gpu.offset = offset;
 	gpu.valid = true;
 	*bindOffsetOut = offset;
-	performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - start;
+	if (l_wyStageTiming)
+		performanceMonitor.dcSubStageNs[17] += PPCTimer_getRawTsc() - start;
 	return true;
 }

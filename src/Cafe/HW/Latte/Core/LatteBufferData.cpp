@@ -230,6 +230,7 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 	LatteFetchShader* parsedFetchShader = LatteSHRC_GetActiveFetchShader();
 	cemu_assert_debug(parsedFetchShader);
 	uint32 maxInstance = baseInstance + instanceCount - 1;
+	const bool l_wyStageTiming = WyPerf_StageTimingEnabled();
 
 	// todo - vertex attribute offsets may eventually be allowed to change between incremental draws, we should set the attrib dirty bits in that case
 	if (isIncremental)
@@ -255,16 +256,17 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 	}
 	else
 	{
-		uint64 wyQ0 = PPCTimer_getRawTsc();
+		uint64 wyQ0 = l_wyStageTiming ? PPCTimer_getRawTsc() : 0;
 		LatteBufferCache_ProcessQueues();
-		performanceMonitor.dcSubStageNs[5] += PPCTimer_getRawTsc() - wyQ0;
+		if (l_wyStageTiming)
+			performanceMonitor.dcSubStageNs[5] += PPCTimer_getRawTsc() - wyQ0;
 		s_vtxStateMaxIndex = maxVtxIndex;
 		s_vtxStateMaxInstance = maxInstance;
 	}
 	attribBufferDirtyMask &= parsedFetchShader->attributeBufferMask;
 
 	// sync and bind dirty vertex buffers
-	uint64 wyA0 = PPCTimer_getRawTsc(); // OE346
+	uint64 wyA0 = l_wyStageTiming ? PPCTimer_getRawTsc() : 0; // OE346
 	if (attribBufferDirtyMask != 0)
 	{
 		uint32* __restrict bufferRegStartPtr = LatteGPUState.contextRegister + mmSQ_VTX_ATTRIBUTE_BLOCK_START;
@@ -324,12 +326,12 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 			// buffer may already have been overwritten by the game's arena reuse before consumption
 			// OE345: uploads deduped per frame inside the snapshot bind path
 			uint32 bindOffset;
-			uint64 wyR0 = PPCTimer_getRawTsc(); // OE347
 			if (!LatteBufferCache_WyBindFromSnapshot(bufferIndex, bufferAddress, lookupRangeSize, &bindOffset))
 			{
-				uint64 wyR1 = PPCTimer_getRawTsc(); // OE347
+				uint64 wyR1 = l_wyStageTiming ? PPCTimer_getRawTsc() : 0; // OE347
 				bindOffset = LatteBufferCache_retrieveDataInCache(bufferAddress, lookupRangeSize);
-				performanceMonitor.dcSubStageNs[18] += PPCTimer_getRawTsc() - wyR1; // OE347 retrieve
+				if (l_wyStageTiming)
+					performanceMonitor.dcSubStageNs[18] += PPCTimer_getRawTsc() - wyR1; // OE347 retrieve
 				performanceMonitor.wyRetCnt++; // OE347
 			}
 			else
@@ -343,12 +345,14 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 			bindBufferArraySize++;
 		}
 		// update vertex buffer bindings
-		uint64 wyV0 = PPCTimer_getRawTsc(); // OE347
+		uint64 wyV0 = l_wyStageTiming ? PPCTimer_getRawTsc() : 0; // OE347
 		g_renderer->buffer_bindVertexBuffers({bindBufferArray, bindBufferArraySize});
-		performanceMonitor.dcSubStageNs[20] += PPCTimer_getRawTsc() - wyV0; // OE347 bindVertexBuffers
+		if (l_wyStageTiming)
+			performanceMonitor.dcSubStageNs[20] += PPCTimer_getRawTsc() - wyV0; // OE347 bindVertexBuffers
 	}
-	performanceMonitor.dcSubStageNs[8] += PPCTimer_getRawTsc() - wyA0; // OE346 attrib bind stage
-	uint64 wyN0 = PPCTimer_getRawTsc(); // OE346
+	if (l_wyStageTiming)
+		performanceMonitor.dcSubStageNs[8] += PPCTimer_getRawTsc() - wyA0; // OE346 attrib bind stage
+	uint64 wyN0 = l_wyStageTiming ? PPCTimer_getRawTsc() : 0; // OE346
 	// sync uniform buffers
 	LatteDecompilerShader* vertexShader = LatteSHRC_GetActiveVertexShader();
 	LatteDecompilerShader* geometryShader = LatteSHRC_GetActiveGeometryShader();
@@ -369,5 +373,6 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 		if ( LatteBufferCache_syncGPUUniformBuffers(geometryShader, mmSQ_GS_UNIFORM_BLOCK_START, LatteConst::ShaderType::Geometry, gsUniformBufferDirtyMask) )
 			stageUniformModifiedMask |= (1<<VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY);
 	}
-	performanceMonitor.dcSubStageNs[9] += PPCTimer_getRawTsc() - wyN0; // OE346 uniform stage
+	if (l_wyStageTiming)
+		performanceMonitor.dcSubStageNs[9] += PPCTimer_getRawTsc() - wyN0; // OE346 uniform stage
 }

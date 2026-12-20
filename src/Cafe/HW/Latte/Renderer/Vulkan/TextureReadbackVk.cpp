@@ -1,6 +1,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanTextureReadback.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 
 LatteTextureReadbackInfoVk::LatteTextureReadbackInfoVk(VkDevice device, LatteTextureView* textureView)
 	: LatteTextureReadbackInfo(textureView, textureView->firstMip), m_device(device)
@@ -54,7 +55,7 @@ void LatteTextureReadbackInfoVk::StartTransfer()
 	}
 
 	const auto renderer = VulkanRenderer::GetInstance();
-	renderer->draw_endRenderPass();
+	renderer->draw_endRenderPass(WyFboBrkReadback); // OE381v
 
 	renderer->barrier_image<VulkanRenderer::ANY_TRANSFER | VulkanRenderer::IMAGE_WRITE, VulkanRenderer::TRANSFER_READ>(baseTexture, region.imageSubresource, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 

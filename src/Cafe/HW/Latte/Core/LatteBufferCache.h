@@ -32,4 +32,6 @@ void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, M
 void LatteBufferCache_WyInvalidateGpuSnapshotWrites(uint32 offset, uint32 size, MPTR exceptAddress = MPTR_NULL);
 bool LatteBufferCache_WyBindFromSnapshot(uint32 index, MPTR physAddress, uint32 lookupRangeSize, uint32* bindOffsetOut);
 uint32 LatteBufferCache_WyUploadSnapshot(MPTR physAddress, uint32 size, const void* snapshotData);
+// OE381y: verify a Vulkan buffer-cache byte range lies inside one live BufferCacheNode allocation.
+bool LatteBufferCache_WyGetCacheAllocationIdentity(uint32 cacheOffset, uint32 size, uint64& outIdentity);
 

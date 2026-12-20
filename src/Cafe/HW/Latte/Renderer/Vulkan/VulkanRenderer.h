@@ -622,7 +622,7 @@ private:
 	void draw_updateDepthBias(bool forceUpdate);
 
 	void draw_setRenderPass();
-	void draw_endRenderPass();
+	void draw_endRenderPass(uint8 wyReason = 0); // OE381v: optional caller category for fbobreakprof (0=unknown/other)
 
 	void draw_beginSequence() override;
 	void draw_execute(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext) override;
@@ -845,6 +845,17 @@ private:
 	WyRingVertexSnap m_wyRingVtxSnaps[kWyRingVtxSnapCount];
 	std::unordered_map<uint64, uint32> m_wyRingVtxSnapMap; // OE381: (cacheOff<<32)|size -> newest live slot
 	std::unordered_map<uint64, uint32> m_wyRingVtxSnapCpuMap; // OE381b: (cacheOff<<32)|size -> newest CPU-readable slot
+	// OE381y: diagnostic shadow state for vertex window cache simulation (see debug.andwellu.vtxwindiag)
+	struct WyVtxWinShadow
+	{
+		uint32 gen = 0;
+		uint32 builtRecCount = 0;
+		uint32 validatedRecCount = 0;
+		uint64 invSeq = 0;
+		uint64 allocId = 0;
+	};
+	std::unordered_map<uint64, WyVtxWinShadow> m_wyVtxWinShadow[2];
+	void wyVtxWinShadowDropRecords(uint32 cacheOff, uint32 size);
 	struct WyRingVtxSnapPending { uint32 slot; uint32 serial; };
 	std::vector<WyRingVtxSnapPending> m_wyRingVtxSnapPending; // OE381c: FIFO of GPU-copy snapshots awaiting fence window
 	size_t m_wyRingVtxSnapPendingHead = 0;

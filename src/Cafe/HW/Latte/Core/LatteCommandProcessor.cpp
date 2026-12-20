@@ -1691,13 +1691,21 @@ namespace wyCmdParse
 	{
 		uint64 t0;
 		uint32 op; // OE350: opcode bucket (255 = non-type3 header)
-		Timer(uint32 _op) : t0(PPCTimer_getRawTsc()), op(_op & 0xFF) {}
+		bool on;
+		Timer(uint32 _op) : t0(0), op(_op & 0xFF), on(WyPerf_StageTimingEnabled())
+		{
+			if (on)
+				t0 = PPCTimer_getRawTsc();
+		}
 		~Timer()
 		{
-			uint64 dt = PPCTimer_getRawTsc() - t0;
-			performanceMonitor.cmdParseNsAccum += dt;
+			if (on)
+			{
+				uint64 dt = PPCTimer_getRawTsc() - t0;
+				performanceMonitor.cmdParseNsAccum += dt;
+				performanceMonitor.cmdParseOpNs[op] += dt;
+			}
 			performanceMonitor.cmdParseCount++;
-			performanceMonitor.cmdParseOpNs[op] += dt;
 			performanceMonitor.cmdParseOpN[op]++;
 		}
 	};

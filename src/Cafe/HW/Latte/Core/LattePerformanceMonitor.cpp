@@ -66,6 +66,19 @@ bool WyPerf_VtxSnapFastEnabled()
 #endif
 }
 
+bool WyPerf_VtxWinDiagEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.vtxwindiag", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
 bool WyPerf_VtxSnapMirrorSkipEnabled()
 {
 #ifdef __ANDROID__
@@ -147,6 +160,20 @@ bool WyPerf_DrawFirstTimerEnabled()
 #endif
 }
 
+// OE381z: opt-in unconditional stage timestamp collection (debug.andwellu.stageprof=1, default off)
+bool WyPerf_StageTimingEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.stageprof", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
 // OE381s: opt-in WyTryRecordedSnapshot memcmp diagnostics (debug.andwellu.snapcmpdiag=1, default off)
 bool WySnapCmpDiagEnabled()
 {
@@ -173,6 +200,59 @@ bool WySnapRunCompareEnabled()
 #else
 	return false;
 #endif
+}
+
+// OE381v: opt-in per-FBO render-pass break attribution (debug.andwellu.fbobreakprof=1, default off)
+bool WyPerf_FboBreakProfEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.fbobreakprof", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+void WyPerf_RecordFboBreak(uint8 reason, const void* fbo, uint32 ext, uint32 fmt)
+{
+	if (!WyPerf_FboBreakProfEnabled())
+		return;
+	if (reason >= WyFboBrkReasonCount)
+		reason = WyFboBrkOther;
+	performanceMonitor.wyFboBrkTot++;
+	performanceMonitor.wyFboBrkCat[reason]++;
+	const uint32 l_fbo = (uint32)((uintptr_t)fbo & 0xFFFFFFFFu);
+	sint32 l_slot = -1;
+	for (uint32 i = 0; i < performanceMonitor.wyFboBrkN; ++i)
+	{
+		if (performanceMonitor.wyFboBrkFbo[i] == l_fbo &&
+			performanceMonitor.wyFboBrkExt[i] == ext &&
+			performanceMonitor.wyFboBrkFmt[i] == fmt)
+		{
+			l_slot = (sint32)i;
+			break;
+		}
+	}
+	if (l_slot < 0)
+	{
+		if (performanceMonitor.wyFboBrkN >= kWyFboBrkMax)
+		{
+			performanceMonitor.wyFboBrkOverflow++;
+			return;
+		}
+		l_slot = (sint32)performanceMonitor.wyFboBrkN++;
+		performanceMonitor.wyFboBrkFbo[l_slot] = l_fbo;
+		performanceMonitor.wyFboBrkExt[l_slot] = ext;
+		performanceMonitor.wyFboBrkFmt[l_slot] = fmt;
+		performanceMonitor.wyFboBrkTotE[l_slot] = 0;
+		for (uint32 k = 0; k < WyFboBrkReasonCount; ++k)
+			performanceMonitor.wyFboBrkCatE[l_slot][k] = 0;
+	}
+	performanceMonitor.wyFboBrkTotE[l_slot]++;
+	performanceMonitor.wyFboBrkCatE[l_slot][reason]++;
 }
 
 // OE344: per-frame FPS trace - persist per-frame timing breakdown to
@@ -584,6 +664,175 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			performanceMonitor.wyUniMirrorFailAlign, performanceMonitor.wyUniMirrorFailRange,
 			performanceMonitor.wyUniMirrorFailRec, performanceMonitor.wyUniMirrorFailDs);
 	}
+	// OE381v: per-FBO render-pass break attribution by caller category (opt-in debug.andwellu.fbobreakprof=1)
+	if (performanceMonitor.wyFboBrkTot != 0)
+	{
+		// Print the 10 FBO entries with the most breaks (sorted by total), keeping overflow visible in the header.
+		uint32 topIdx[10];
+		for (uint32 j = 0; j < 10; ++j) topIdx[j] = 0xFFFFFFFFu;
+		for (uint32 i = 0; i < performanceMonitor.wyFboBrkN; ++i)
+		{
+			const uint32 l_tot = performanceMonitor.wyFboBrkTotE[i];
+			for (uint32 j = 0; j < 10; ++j)
+			{
+				if (topIdx[j] == 0xFFFFFFFFu || l_tot > performanceMonitor.wyFboBrkTotE[topIdx[j]])
+				{
+					for (int k = 9; k > (int)j; --k) topIdx[k] = topIdx[k - 1];
+					topIdx[j] = i;
+					break;
+				}
+			}
+		}
+		char kbBuf[1792];
+		kbBuf[0] = 0;
+		int kbPos = 0;
+		for (uint32 j = 0; j < 10; ++j)
+		{
+			if (topIdx[j] == 0xFFFFFFFFu) break;
+			const uint32 i = topIdx[j];
+			const uint32 l_ext = performanceMonitor.wyFboBrkExt[i];
+			const uint32 l_fmt = performanceMonitor.wyFboBrkFmt[i];
+			kbPos += snprintf(kbBuf + kbPos, sizeof(kbBuf) - kbPos, "%s%08x:%ux%u/f%02x%02x:%u[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u]",
+				(j ? "," : ""), performanceMonitor.wyFboBrkFbo[i], l_ext >> 16, l_ext & 0xFFFF,
+				l_fmt & 0xFF, (l_fmt >> 8) & 0xFF, performanceMonitor.wyFboBrkTotE[i],
+				performanceMonitor.wyFboBrkCatE[i][0], performanceMonitor.wyFboBrkCatE[i][1],
+				performanceMonitor.wyFboBrkCatE[i][2], performanceMonitor.wyFboBrkCatE[i][3],
+				performanceMonitor.wyFboBrkCatE[i][4], performanceMonitor.wyFboBrkCatE[i][5],
+				performanceMonitor.wyFboBrkCatE[i][6], performanceMonitor.wyFboBrkCatE[i][7],
+				performanceMonitor.wyFboBrkCatE[i][8], performanceMonitor.wyFboBrkCatE[i][9],
+				performanceMonitor.wyFboBrkCatE[i][10]);
+			if (kbPos >= (int)sizeof(kbBuf) - 1) break;
+		}
+		fprintf(f, "[N] %s tot=%u ovf=%u cat[oth,same,sw,clr,cpy,rb,qry,vtxv,vtxu,self,sub]=%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u top=%s\n",
+			tbuf, performanceMonitor.wyFboBrkTot, performanceMonitor.wyFboBrkOverflow,
+			performanceMonitor.wyFboBrkCat[0], performanceMonitor.wyFboBrkCat[1],
+			performanceMonitor.wyFboBrkCat[2], performanceMonitor.wyFboBrkCat[3],
+			performanceMonitor.wyFboBrkCat[4], performanceMonitor.wyFboBrkCat[5],
+			performanceMonitor.wyFboBrkCat[6], performanceMonitor.wyFboBrkCat[7],
+			performanceMonitor.wyFboBrkCat[8], performanceMonitor.wyFboBrkCat[9],
+			performanceMonitor.wyFboBrkCat[10], (kbBuf[0] ? kbBuf : "none"));
+		// OE381w: same-FBO split condition diagnostics (same event predicates; independent of deprelax switch)
+		if (performanceMonitor.wySameSplitTot != 0)
+		{
+			fprintf(f, "[M] %s tot=%u depthOnly=%u readOnly=%u touched=%u noNonPixel=%u wouldHit=%u selfDep=%u forceWrite=%u barrierAvoid=%u nonPixel=%u vertexDepthDep=%u colorOrMixed=%u actualRelax=%u\n",
+				tbuf, performanceMonitor.wySameSplitTot,
+				performanceMonitor.wySameSplitDepthOnly, performanceMonitor.wySameSplitReadOnly,
+				performanceMonitor.wySameSplitPassTouched, performanceMonitor.wySameSplitNoNonPixelDep,
+				performanceMonitor.wySameSplitRelaxWouldHit, performanceMonitor.wySameSplitSelfDep,
+				performanceMonitor.wySameSplitForceWrite, performanceMonitor.wySameSplitBarrierAvoid,
+				performanceMonitor.wySameSplitNonPixelDep, performanceMonitor.wySameSplitVertexDep,
+				performanceMonitor.wySameSplitColorOrMixed, performanceMonitor.wySameSplitActualRelax);
+		}
+	}
+	// OE381x: opt-in mixed-gap vertex snapshot diagnostics (debug.andwellu.vtxmixdiag=1)
+	if (performanceMonitor.wyVtxMixTot != 0)
+	{
+		uint32 mxOrder[kWyVtxMixMax];
+		uint32 mxOrderN = 0;
+		for (uint32 i = 0; i < performanceMonitor.wyVtxMixN; ++i)
+		{
+			uint32 l_pos = mxOrderN;
+			for (uint32 j = 0; j < mxOrderN; ++j)
+			{
+				if (performanceMonitor.wyVtxMixCnt[i] > performanceMonitor.wyVtxMixCnt[mxOrder[j]])
+				{
+					l_pos = j;
+					break;
+				}
+			}
+			if (l_pos >= kWyVtxMixMax) continue;
+			const uint32 l_newN = std::min<uint32>(mxOrderN + 1, kWyVtxMixMax);
+			for (uint32 j = l_newN; j > l_pos + 1; --j) mxOrder[j - 1] = mxOrder[j - 2];
+			mxOrder[l_pos] = i;
+			mxOrderN = l_newN;
+		}
+		char mxBuf[1200];
+		mxBuf[0] = 0;
+		int mxPos = 0;
+		for (uint32 j = 0; j < mxOrderN; ++j)
+		{
+			const uint32 i = mxOrder[j];
+			const uint32 l_cnt = performanceMonitor.wyVtxMixCnt[i];
+			if (l_cnt == 0) continue;
+			const uint32 l_ext = performanceMonitor.wyVtxMixFboExt[i];
+			const uint32 l_fmt = performanceMonitor.wyVtxMixFboFmt[i];
+			mxPos += snprintf(mxBuf + mxPos, sizeof(mxBuf) - mxPos, "%s%08x+%x:cnt%u/p%.1f/g%.1f/gB%llu/base%u/open%u/rec%.0f/f%08x:%ux%u/f%02x%02x",
+				(j ? "," : ""), performanceMonitor.wyVtxMixOff[i], performanceMonitor.wyVtxMixSize[i], l_cnt,
+				(double)performanceMonitor.wyVtxMixPieces[i] / l_cnt,
+				(double)performanceMonitor.wyVtxMixGaps[i] / l_cnt,
+				(unsigned long long)(performanceMonitor.wyVtxMixGapBytes[i] / l_cnt),
+				performanceMonitor.wyVtxMixBaseCnt[i], performanceMonitor.wyVtxMixOpenCnt[i],
+				(double)performanceMonitor.wyVtxMixRecSum[i] / l_cnt,
+				performanceMonitor.wyVtxMixFbo[i], l_ext >> 16, l_ext & 0xFFFF, l_fmt & 0xFF, (l_fmt >> 8) & 0xFF);
+			if (mxPos >= (int)sizeof(mxBuf) - 1) break;
+		}
+		fprintf(f, "[T] %s vtx=%u uni=%u open=%u noBase=%u topFirst=%s\n", tbuf,
+			performanceMonitor.wyVtxMixTot, performanceMonitor.wyVtxMixUni, performanceMonitor.wyVtxMixOpen,
+			performanceMonitor.wyVtxMixNoBase, (mxBuf[0] ? mxBuf : "none"));
+	}
+		// OE381y2: vertex-only window-cache shadow stats, only real mixed GPU-copy requests
+				{
+					bool l_vwAny = false;
+					for (uint32 c = 0; c < kWyVtxWinCfgN; ++c)
+						l_vwAny = l_vwAny || performanceMonitor.wyVtxWinReq[c] != 0;
+					if (l_vwAny)
+					{
+						char vwBuf[3072];
+						int vwPos = 0;
+						static const char* kWyVwName[kWyVtxWinCfgN] = { "1K/2K", "2K/4K" };
+						for (uint32 c = 0; c < kWyVtxWinCfgN; ++c)
+						{
+							vwPos += snprintf(vwBuf + vwPos, sizeof(vwBuf) - vwPos,
+								"%s[%s]req=%u,bf=%u(A%u/M%u/C%u/E%u),ac=%u,build=%u(o%u),conf=%u(o%u),hit=%u(o%u),bKB=%llu,gapKB=%llu,reqKB=%llu,fbo=",
+								(c ? " " : ""), kWyVwName[c],
+								performanceMonitor.wyVtxWinReq[c], performanceMonitor.wyVtxWinBf[c],
+								performanceMonitor.wyVtxWinBfAlloc[c], performanceMonitor.wyVtxWinBfMax[c],
+								performanceMonitor.wyVtxWinBfCap[c], performanceMonitor.wyVtxWinBfExpand[c],
+								performanceMonitor.wyVtxWinAllocChg[c],
+								performanceMonitor.wyVtxWinBuild[c], performanceMonitor.wyVtxWinBuildOpen[c],
+								performanceMonitor.wyVtxWinConf[c], performanceMonitor.wyVtxWinConfOpen[c],
+								performanceMonitor.wyVtxWinHit[c], performanceMonitor.wyVtxWinHitOpen[c],
+								(unsigned long long)(performanceMonitor.wyVtxWinBuildWinBytes[c] / 1024ull),
+								(unsigned long long)(performanceMonitor.wyVtxWinHitGapBytes[c] / 1024ull),
+								(unsigned long long)(performanceMonitor.wyVtxWinHitReqBytes[c] / 1024ull));
+							if (vwPos >= (int)sizeof(vwBuf) - 1) break;
+							bool l_fboAny = false;
+							bool l_used[kWyVtxWinFboTopN] = {};
+							for (uint32 rank = 0; rank < 4; ++rank)
+							{
+								sint32 l_best = -1;
+								for (uint32 i = 0; i < kWyVtxWinFboTopN; ++i)
+								{
+									if (l_used[i] || performanceMonitor.wyVtxWinFboKey[c][i] == 0)
+										continue;
+									if (l_best < 0 ||
+										performanceMonitor.wyVtxWinFboOpenHit[c][i] > performanceMonitor.wyVtxWinFboOpenHit[c][l_best] ||
+										(performanceMonitor.wyVtxWinFboOpenHit[c][i] == performanceMonitor.wyVtxWinFboOpenHit[c][l_best] &&
+										 performanceMonitor.wyVtxWinFboOpenBuild[c][i] > performanceMonitor.wyVtxWinFboOpenBuild[c][l_best]))
+										l_best = (sint32)i;
+								}
+								if (l_best < 0) break;
+								l_used[l_best] = true;
+								const uint32 l_ext = performanceMonitor.wyVtxWinFboExt[c][l_best];
+								const uint32 l_fmt = performanceMonitor.wyVtxWinFboFmt[c][l_best];
+								vwPos += snprintf(vwBuf + vwPos, sizeof(vwBuf) - vwPos,
+									"%s%08x:%ux%u/f%02x%02x/h%u/b%u",
+									(l_fboAny ? "," : ""), performanceMonitor.wyVtxWinFboKey[c][l_best],
+									l_ext >> 16, l_ext & 0xFFFFu, l_fmt & 0xFFu, (l_fmt >> 8) & 0xFFu,
+									performanceMonitor.wyVtxWinFboOpenHit[c][l_best],
+									performanceMonitor.wyVtxWinFboOpenBuild[c][l_best]);
+								l_fboAny = true;
+								if (vwPos >= (int)sizeof(vwBuf) - 1) break;
+							}
+							if (!l_fboAny)
+							{
+								vwPos += snprintf(vwBuf + vwPos, sizeof(vwBuf) - vwPos, "none");
+								if (vwPos >= (int)sizeof(vwBuf) - 1) break;
+							}
+						}
+						fprintf(f, "[VW] %s %s\n", tbuf, vwBuf);
+					}
+				}
 	// OE365: 拷贝/快照/same-FBO 切分归因
 	{
 		char cpBuf[128];
@@ -923,6 +1172,45 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wySnapCmpPages = 0; performanceMonitor.wySnapCmpBytes = 0;
 	performanceMonitor.wySnapCmpMatchPages = 0; performanceMonitor.wySnapCmpMatchRuns = 0;
 	performanceMonitor.wySnapCmpRecheckUnknown = 0;
+	performanceMonitor.wyFboBrkTot = 0; performanceMonitor.wyFboBrkOverflow = 0; performanceMonitor.wyFboBrkN = 0;
+	for (int i = 0; i < WyFboBrkReasonCount; ++i) performanceMonitor.wyFboBrkCat[i] = 0;
+	performanceMonitor.wySameSplitTot = 0; performanceMonitor.wySameSplitDepthOnly = 0; performanceMonitor.wySameSplitReadOnly = 0;
+	performanceMonitor.wySameSplitPassTouched = 0; performanceMonitor.wySameSplitNoNonPixelDep = 0;
+	performanceMonitor.wySameSplitRelaxWouldHit = 0; performanceMonitor.wySameSplitActualRelax = 0;
+	performanceMonitor.wySameSplitSelfDep = 0; performanceMonitor.wySameSplitForceWrite = 0; performanceMonitor.wySameSplitBarrierAvoid = 0;
+	performanceMonitor.wySameSplitNonPixelDep = 0; performanceMonitor.wySameSplitVertexDep = 0; performanceMonitor.wySameSplitColorOrMixed = 0;
+	performanceMonitor.wyVtxMixTot = 0; performanceMonitor.wyVtxMixOpen = 0; performanceMonitor.wyVtxMixNoBase = 0; performanceMonitor.wyVtxMixN = 0; performanceMonitor.wyVtxMixUni = 0;
+	for (uint32 i = 0; i < kWyVtxMixMax; ++i)
+	{
+		performanceMonitor.wyVtxMixOff[i] = 0; performanceMonitor.wyVtxMixSize[i] = 0; performanceMonitor.wyVtxMixCnt[i] = 0;
+		performanceMonitor.wyVtxMixPieces[i] = 0; performanceMonitor.wyVtxMixGaps[i] = 0; performanceMonitor.wyVtxMixGapBytes[i] = 0;
+		performanceMonitor.wyVtxMixBaseCnt[i] = 0; performanceMonitor.wyVtxMixOpenCnt[i] = 0; performanceMonitor.wyVtxMixRecSum[i] = 0;
+		performanceMonitor.wyVtxMixFbo[i] = 0; performanceMonitor.wyVtxMixFboExt[i] = 0; performanceMonitor.wyVtxMixFboFmt[i] = 0;
+	}
+	for (uint32 c = 0; c < kWyVtxWinCfgN; ++c)
+	{
+		performanceMonitor.wyVtxWinReq[c] = 0; performanceMonitor.wyVtxWinBf[c] = 0;
+		performanceMonitor.wyVtxWinBfAlloc[c] = 0; performanceMonitor.wyVtxWinBfMax[c] = 0;
+		performanceMonitor.wyVtxWinBfCap[c] = 0; performanceMonitor.wyVtxWinBfExpand[c] = 0;
+		performanceMonitor.wyVtxWinAllocChg[c] = 0;
+		performanceMonitor.wyVtxWinBuild[c] = 0; performanceMonitor.wyVtxWinBuildOpen[c] = 0;
+		performanceMonitor.wyVtxWinConf[c] = 0; performanceMonitor.wyVtxWinConfOpen[c] = 0;
+		performanceMonitor.wyVtxWinHit[c] = 0; performanceMonitor.wyVtxWinHitOpen[c] = 0;
+		performanceMonitor.wyVtxWinBuildWinBytes[c] = 0;
+		performanceMonitor.wyVtxWinHitGapBytes[c] = 0; performanceMonitor.wyVtxWinHitReqBytes[c] = 0;
+		for (uint32 i = 0; i < kWyVtxWinFboTopN; ++i)
+		{
+			performanceMonitor.wyVtxWinFboKey[c][i] = 0; performanceMonitor.wyVtxWinFboExt[c][i] = 0;
+			performanceMonitor.wyVtxWinFboFmt[c][i] = 0; performanceMonitor.wyVtxWinFboOpenHit[c][i] = 0;
+			performanceMonitor.wyVtxWinFboOpenBuild[c][i] = 0;
+		}
+	}
+	for (int i = 0; i < (int)kWyFboBrkMax; ++i)
+	{
+		performanceMonitor.wyFboBrkFbo[i] = 0; performanceMonitor.wyFboBrkExt[i] = 0; performanceMonitor.wyFboBrkFmt[i] = 0;
+		performanceMonitor.wyFboBrkTotE[i] = 0;
+		for (int k = 0; k < WyFboBrkReasonCount; ++k) performanceMonitor.wyFboBrkCatE[i][k] = 0;
+	}
 	for (int i = 0; i < 5; ++i)
 	{
 		performanceMonitor.wySnapCmpSzBkt[i][0] = 0; performanceMonitor.wySnapCmpSzBkt[i][1] = 0;

@@ -1649,7 +1649,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 
 	// GPU copy of the current attachment content into the snapshot image (must be outside a renderpass)
 	WyPerf_AccountSelfSnap(targetW, targetH); // OE365
-	draw_endRenderPass();
+	draw_endRenderPass(WyFboBrkSelfSnap); // OE381v
 	VKRObjectTexture* srcImageObj = targetTex->GetImageObj();
 	srcImageObj->flagForCurrentCommandBuffer();
 	VkCommandBuffer cmdBuf = m_state.currentCommandBuffer;
@@ -1984,14 +1984,37 @@ void VulkanRenderer::draw_setRenderPass()
 	const bool wyDrawWritesDepth = l_dc.get_Z_WRITE_ENABLE() || l_dc.get_STENCIL_ENABLE() || l_dc.get_BACK_STENCIL_ENABLE();
 	const bool wyOnlyDepthDep = currentSelfDependencyInfo.HasSelfDependency() && !currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency() &&
 		(currentSelfDependencyInfo.GetAspectMask() & ~(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) == 0;
-	const bool wyRelaxDepthDep = wyDepRelaxEnabled() && wyOnlyDepthDep && wyDepthNotWritten && !s_wyPassDepthTouched && m_state.activeRenderpassFBO == fboVk;
+	// OE381w: audit sync_inputTexturesChanged(false) when relaxing depth: if any sampled FBO candidate was written in this
+	// same flush, sync would emit a non-BY_REGION memory barrier inside the open render pass (invalid Vulkan). In that
+	// case reject the relax so the normal split ends the pass first and the barrier runs outside a render pass.
+	const auto l_wyInputWriteFlushRequired = [&]() -> bool
+	{
+		const VkDescriptorSetInfo* l_dsList[3] = { m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS };
+		for (const VkDescriptorSetInfo* l_ds : l_dsList)
+		{
+			if (!l_ds) continue;
+			for (const auto& l_tex : l_ds->list_fboCandidates)
+			{
+				if (l_tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
+					return true;
+			}
+		}
+		return false;
+	};
+	const bool wyRelaxDepthPre = wyOnlyDepthDep && wyDepthNotWritten && !s_wyPassDepthTouched && m_state.activeRenderpassFBO == fboVk;
+	// OE381w: audit potential in-pass barrier independent of the deprelax switch. If any sampled FBO candidate was
+	// written in this same flush, sync_inputTexturesChanged would emit a non-BY_REGION memory barrier inside the
+	// open render pass (invalid Vulkan); rejecting the relax forces the normal split and moves the barrier after endRenderPass.
+	const bool wyDepthRelaxBarrierBlocked = wyRelaxDepthPre && m_state.descriptorSetsChanged && l_wyInputWriteFlushRequired();
+	const bool wyRelaxDepthDep = wyDepRelaxEnabled() && wyRelaxDepthPre && !wyDepthRelaxBarrierBlocked;
+	const bool wyRelaxNeedsInPassBarrier = wyRelaxDepthPre && wyDepthRelaxBarrierBlocked;
 	// 若之前放宽过 depth 采样，现在来了一个会写深度的 draw，则先切分保证写后读分离
 	const bool wyForceSplitForWrite = m_state.activeRenderpassFBO == fboVk && s_wyPassDepthSampled && wyDrawWritesDepth;
 
 	bool feedbackLoopHandlesSelfDependency = UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.HasSelfDependency() && !currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency();
 	bool selfDependencyNeedsPassSplit = currentSelfDependencyInfo.HasSelfDependency() && !feedbackLoopHandlesSelfDependency && !wyRelaxDepthDep;
 	// if the current renderpass is already the one we want to use, we dont have to do anything
-	bool overridePassReuse = wyForceSplitForWrite || (selfDependencyNeedsPassSplit && (GetConfig().vk_accurate_barriers || m_state.activePipelineInfo->neverSkipAccurateBarrier));
+	bool overridePassReuse = wyForceSplitForWrite || wyRelaxNeedsInPassBarrier || (selfDependencyNeedsPassSplit && (GetConfig().vk_accurate_barriers || m_state.activePipelineInfo->neverSkipAccurateBarrier));
 
 	if (!overridePassReuse && m_state.activeRenderpassFBO == fboVk)
 	{
@@ -2005,6 +2028,7 @@ void VulkanRenderer::draw_setRenderPass()
 		if (wyRelaxDepthDep)
 		{
 			performanceMonitor.wyDepRelaxN++; // OE365b
+			performanceMonitor.wySameSplitActualRelax++; // OE381w: actual early-return reuses due to deprelax
 			s_wyPassDepthSampled = true;
 		}
 		if (wyDrawWritesDepth)
@@ -2014,12 +2038,28 @@ void VulkanRenderer::draw_setRenderPass()
 	CachedFBOVk* o59Prev = m_state.activeRenderpassFBO; // OE349o59 (nullptr if an external op already ended it)
 	void* o59LastEnded = s_o59LastEnded;
 	bool l_wyResumeKind = false; // OE366b: 本次 pass 开始是否是 same-FBO 重开/被外部打断后的恢复
-	draw_endRenderPass();
+	draw_endRenderPass((o59Prev == fboVk) ? WyFboBrkSetSame : WyFboBrkSetSwitch); // OE381v
 	{
 		if (o59Prev == fboVk)
 			{
 				l_wyResumeKind = true;
 				performanceMonitor.wyNbSameFbo++; performanceMonitor.wyFrSame++; // OE349o80 per-frame too
+				// OE381w: same-event condition accounting for same-FBO splits (all predicates evaluated on this event)
+				{
+					auto& l_pm = performanceMonitor;
+					l_pm.wySameSplitTot++;
+					if (wyOnlyDepthDep) l_pm.wySameSplitDepthOnly++;
+					if (wyDepthNotWritten) l_pm.wySameSplitReadOnly++;
+					if (s_wyPassDepthTouched) l_pm.wySameSplitPassTouched++;
+					if (!currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency()) l_pm.wySameSplitNoNonPixelDep++;
+					if (wyOnlyDepthDep && wyDepthNotWritten && !s_wyPassDepthTouched) l_pm.wySameSplitRelaxWouldHit++;
+					if (wyRelaxNeedsInPassBarrier) l_pm.wySameSplitBarrierAvoid++;
+					if (selfDependencyNeedsPassSplit) l_pm.wySameSplitSelfDep++;
+					if (wyForceSplitForWrite) l_pm.wySameSplitForceWrite++;
+					if (currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency()) l_pm.wySameSplitNonPixelDep++;
+					if (currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency() && wyOnlyDepthDep) l_pm.wySameSplitVertexDep++;
+					if (currentSelfDependencyInfo.HasSelfDependency() && !wyOnlyDepthDep) l_pm.wySameSplitColorOrMixed++;
+				}
 				// OE365: 细分 same-FBO 重开原因（color / depth / VS-GS / 其它）
 				const VkImageAspectFlags l_depMask = currentSelfDependencyInfo.GetAspectMask();
 				if (!currentSelfDependencyInfo.HasSelfDependency())
@@ -2117,7 +2157,10 @@ void VulkanRenderer::draw_setRenderPass()
 	}
 	// OE365b: 新 pass 开始，重置 depth 读写追踪
 	s_wyPassDepthTouched = wyDrawWritesDepth;
-	s_wyPassDepthSampled = false;
+	// OE381w: the first draw of this new pass may already sample the depth attachment as a texture.
+	// Track that so a later depth-writing draw in the same pass is forced to split instead of assuming
+	// the pass has not sampled depth yet.
+	s_wyPassDepthSampled = (currentSelfDependencyInfo.GetAspectMask() & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
 	// AndWellU fix: vkCmdClearDepthStencilImage issued between renderpasses is not reliably
 	// observed by the next renderpass on Adreno 650 (tiled depth). If the depth texture that
 	// was just bound has a pending GX2 clear, re-issue it as an in-pass attachment clear,
@@ -2231,7 +2274,7 @@ void VulkanRenderer::draw_setRenderPass()
 	}
 }
 
-void VulkanRenderer::draw_endRenderPass()
+void VulkanRenderer::draw_endRenderPass(uint8 wyReason)
 {
 	if (s_o58FsOpen)
 	{
@@ -2241,6 +2284,13 @@ void VulkanRenderer::draw_endRenderPass()
 	}
 	if (!m_state.activeRenderpassFBO)
 		return;
+	// OE381v: opt-in per-FBO / per-caller-category render-pass break accounting
+	{
+		const bool l_pdsMatch = (s_wyPDSFbo == (const void*)m_state.activeRenderpassFBO);
+		const uint32 l_ext = l_pdsMatch ? s_wyPDSExt : 0;
+		const uint32 l_fmt = l_pdsMatch ? ((s_wyPDSCF & 0xFFu) | ((s_wyPDSDF & 0xFFu) << 8)) : 0;
+		WyPerf_RecordFboBreak(wyReason, m_state.activeRenderpassFBO, l_ext, l_fmt);
+	}
 	if (performanceMonitor.wyVtxSnapBrkPendingValid != 0)
 	{
 		performanceMonitor.wyVtxSnapBrkOther++;

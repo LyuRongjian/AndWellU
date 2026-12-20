@@ -673,7 +673,7 @@ void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint3
 		}
 	}
 #endif
-	draw_endRenderPass();
+	draw_endRenderPass(WyFboBrkCopy); // OE381v
 
 	//debug_printf("surfaceCopy_viaDrawcall Src %04d %04d Dst %04d %04d CopySize %04d %04d\n", srcTextureVk->width, srcTextureVk->height, dstTextureVk->width, dstTextureVk->height, effectiveCopyWidth, effectiveCopyHeight);
 
@@ -966,7 +966,7 @@ bool VulkanRenderer::surfaceCopy_viaDcTransfer(LatteTextureVk* srcTextureVk, sin
 	l_slot->everUsed = true;
 	l_slot->lastCommandBufferId = l_curCmdId;
 
-	draw_endRenderPass();
+	draw_endRenderPass(WyFboBrkCopy); // OE381v
 
 	VKRObjectTexture* srcVkObj = srcTextureVk->GetImageObj();
 	VKRObjectTexture* dstVkObj = dstTextureVk->GetImageObj();
