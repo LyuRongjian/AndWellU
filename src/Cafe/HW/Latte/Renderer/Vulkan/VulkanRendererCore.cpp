@@ -2967,7 +2967,7 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason)
 		{
 			// draw_endRenderPass() was a no-op in the original path; after deferring a clear
 			// the shadow pass may still be open, so this call would reintroduce a break.
-			WyPerf_ClrProfNoopDrawEnd(l_wyClrCmdId);
+			WyPerf_ClrProfNoopDrawEnd(l_wyClrCmdId, wyReason);
 		}
 	}
 	if (!m_state.activeRenderpassFBO)

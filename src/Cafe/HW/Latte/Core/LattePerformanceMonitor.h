@@ -627,7 +627,7 @@ enum WyClrProfEvent : uint8
 uint32 WyPerf_ClrProfBeginCall(uint32 fbo, bool isDepth, bool isSelf, uint32 texPhys, uint32 texW, uint32 texH, uint32 texFmt, sint32 sliceIndex, sint32 mipIndex, uint8 aliasClass, uint32 rangeStart, uint32 rangeEnd);
 void WyPerf_ClrProfEndCall(uint32 callId);
 void WyPerf_ClrProfRecordBreak(uint32 fbo, bool isTarget, bool isClrReason, uint64 cmdBufId);
-void WyPerf_ClrProfNoopDrawEnd(uint64 cmdBufId);
+void WyPerf_ClrProfNoopDrawEnd(uint64 cmdBufId, uint8 wyReason);
 void WyPerf_ClrProfSetPassRequestFbo(uint32 fbo);
 void WyPerf_ClrProfPassBegin(uint32 fbo, bool isTarget, uint64 cmdBufId);
 void WyPerf_ClrProfOnDrawBegin(uint64 cmdBufId);

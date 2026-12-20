@@ -140,6 +140,7 @@ struct WyClrProfFboSlot
 	uint32 nzMip{}, nzSlice{};
 	uint32 matchedClr{}, unmatchedClr{}, noBrk{}, unknown{};
 	uint32 actualBreaks{}, deferredClr{};
+	uint32 shNormal{}, shFlush{}, shNoopForce{}, shNoopClear{}, shNoopUnk{}, shSameSkip{}, shSkipNoOpen{};
 	uint32 aliasOv{}, aliasNo{}, aliasUnk{};
 	uint32 evRes[WYCLR_EV_COUNT]{};
 	uint32 evBrk[WYCLR_EV_COUNT]{};
@@ -202,6 +203,9 @@ uint32 s_wyShadowBreaks = 0;
 uint32 s_wyShadowNormal = 0;
 uint32 s_wyShadowFlush = 0;
 uint32 s_wyShadowNoop = 0;
+uint32 s_wyShadowNoopForce = 0;
+uint32 s_wyShadowNoopClear = 0;
+uint32 s_wyShadowNoopUnk = 0;
 uint32 s_wyShadowNoopCalls = 0;
 uint32 s_wyShadowNoopSame = 0;
 uint32 s_wyShadowSkippedClr = 0;
@@ -368,10 +372,13 @@ void WyClrProfResolveTrack(WyClrTrack& t, uint8 event, uint64 cmdBufId, bool unk
 	bool l_brk = false;
 	if (s_wyShadowOpen)
 	{
+		const uint32 l_sf = s_wyShadowFbo;
 		s_wyShadowOpen = false;
 		s_wyShadowFbo = 0;
 		s_wyShadowBreaks++;
 		s_wyShadowFlush++;
+		if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
+			l_ss->shFlush++;
 		l_brk = true;
 		if (s_wyActualTargetOpen)
 			s_wyShadowNeedsReopen = true;
@@ -539,6 +546,9 @@ void WyClrProfResetInterval()
 	s_wyShadowNormal = 0;
 	s_wyShadowFlush = 0;
 	s_wyShadowNoop = 0;
+	s_wyShadowNoopForce = 0;
+	s_wyShadowNoopClear = 0;
+	s_wyShadowNoopUnk = 0;
 	s_wyShadowNoopCalls = 0;
 	s_wyShadowNoopSame = 0;
 	s_wyShadowSkippedClr = 0;
@@ -624,7 +634,11 @@ void WyPerf_ClrProfRecordBreak(uint32 fbo, bool isTarget, bool isClrReason, uint
 				l_slot->deferredClr++;
 			s_wyShadowSkippedClr++;
 			if (!s_wyShadowOpen)
+			{
 				s_wyShadowSkipNoOpen++;
+				if (l_slot)
+					l_slot->shSkipNoOpen++;
+			}
 		}
 	}
 	if (!l_matched && isTarget && isClrReason && l_slot)
@@ -633,10 +647,13 @@ void WyPerf_ClrProfRecordBreak(uint32 fbo, bool isTarget, bool isClrReason, uint
 	{
 		if (s_wyShadowOpen)
 		{
+			const uint32 l_sf = s_wyShadowFbo;
 			s_wyShadowOpen = false;
 			s_wyShadowFbo = 0;
 			s_wyShadowBreaks++;
 			s_wyShadowNormal++;
+			if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
+				l_ss->shNormal++;
 		}
 	}
 	s_wyActualTargetOpen = false;
@@ -644,7 +661,7 @@ void WyPerf_ClrProfRecordBreak(uint32 fbo, bool isTarget, bool isClrReason, uint
 	(void)cmdBufId;
 }
 
-void WyPerf_ClrProfNoopDrawEnd(uint64 cmdBufId)
+void WyPerf_ClrProfNoopDrawEnd(uint64 cmdBufId, uint8 wyReason)
 {
 	if (!WyPerf_ClrBreakProfEnabled())
 		return;
@@ -658,13 +675,55 @@ void WyPerf_ClrProfNoopDrawEnd(uint64 cmdBufId)
 		// target pass belongs to. Under deferred clears the pass would still be active and
 		// draw_setRenderPass() would reuse it without calling draw_endRenderPass.
 		s_wyShadowNoopSame++;
+		if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(s_wyShadowFbo))
+			l_ss->shSameSkip++;
 		return;
 	}
+	// OE383c: classify why a real no-op draw_endRenderPass() would become a required break.
+	// 0=forced switch/copy/submit/readback/query/snapshot, 1=clear (may itself be deferrable),
+	// 2=unknown/other. Unknown is counted as potential gain in the upper bound.
+	uint8 l_kind = 2;
+	switch (wyReason)
+	{
+	case WyFboBrkSetSame:
+	case WyFboBrkSetSwitch:
+	case WyFboBrkCopy:
+	case WyFboBrkReadback:
+	case WyFboBrkQuery:
+	case WyFboBrkVtxSnapVertex:
+	case WyFboBrkVtxSnapUniform:
+	case WyFboBrkSelfSnap:
+	case WyFboBrkSubmit:
+		l_kind = 0;
+		break;
+	case WyFboBrkClear:
+		l_kind = 1;
+		break;
+	default:
+		l_kind = 2;
+		break;
+	}
+	const uint32 l_sf = s_wyShadowFbo;
 	s_wyShadowNoopCalls++;
 	s_wyShadowOpen = false;
 	s_wyShadowFbo = 0;
 	s_wyShadowBreaks++;
 	s_wyShadowNoop++;
+	if (l_kind == 0)
+		s_wyShadowNoopForce++;
+	else if (l_kind == 1)
+		s_wyShadowNoopClear++;
+	else
+		s_wyShadowNoopUnk++;
+	if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
+	{
+		if (l_kind == 0)
+			l_ss->shNoopForce++;
+		else if (l_kind == 1)
+			l_ss->shNoopClear++;
+		else
+			l_ss->shNoopUnk++;
+	}
 	s_wyShadowNeedsReopen = false;
 }
 
@@ -689,8 +748,11 @@ void WyPerf_ClrProfPassBegin(uint32 fbo, bool isTarget, uint64 cmdBufId)
 		}
 		else if (s_wyShadowFbo != fbo)
 		{
+			const uint32 l_sf = s_wyShadowFbo;
 			s_wyShadowBreaks++;
 			s_wyShadowNormal++;
+			if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
+				l_ss->shNormal++;
 			s_wyShadowFbo = fbo;
 		}
 		s_wyShadowNeedsReopen = false;
@@ -700,10 +762,13 @@ void WyPerf_ClrProfPassBegin(uint32 fbo, bool isTarget, uint64 cmdBufId)
 		s_wyActualTargetOpen = false;
 		if (s_wyShadowOpen)
 		{
+			const uint32 l_sf = s_wyShadowFbo;
 			s_wyShadowOpen = false;
 			s_wyShadowFbo = 0;
 			s_wyShadowBreaks++;
 			s_wyShadowNormal++;
+			if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
+				l_ss->shNormal++;
 		}
 		s_wyShadowNeedsReopen = false;
 	}
@@ -729,10 +794,13 @@ void WyPerf_ClrProfOnSubmit(uint64 cmdBufId)
 	WyClrProfResolveAllPending(WYCLR_EV_SUBMIT, cmdBufId ? cmdBufId : s_wyClrLastCmd);
 	if (s_wyShadowOpen)
 	{
+		const uint32 l_sf = s_wyShadowFbo;
 		s_wyShadowOpen = false;
 		s_wyShadowFbo = 0;
 		s_wyShadowBreaks++;
 		s_wyShadowFlush++;
+		if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
+			l_ss->shFlush++;
 	}
 	s_wyActualTargetOpen = false;
 	s_wyShadowNeedsReopen = false;
@@ -1449,13 +1517,18 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 							break;
 					}
 					const uint32 l_pendCallSlot = (s_wyClrActive.active && s_wyClrActive.fbo == l_slot.fbo) ? 1u : 0u;
-					fprintf(f, "[CB] %s fbo=%08x calls=%u col=%u dep=%u self=%u other=%u nzMip=%u nzSl=%u match=%u unmat=%u noBrk=%u unk=%u ovf=%u actualBrk=%u defer=%u alias=%u/%u/%u ev=%s top=%s\n",
+					const uint32 l_shFixed = l_slot.shNormal + l_slot.shFlush + l_slot.shNoopForce;
+					const uint32 l_shBrk = l_shFixed + l_slot.shNoopClear + l_slot.shNoopUnk;
+					const uint32 l_shUpper = l_slot.actualBreaks > l_shFixed ? (l_slot.actualBreaks - l_shFixed) : 0u;
+					fprintf(f, "[CB] %s fbo=%08x calls=%u col=%u dep=%u self=%u other=%u nzMip=%u nzSl=%u match=%u unmat=%u noBrk=%u unk=%u ovf=%u actualBrk=%u defer=%u alias=%u/%u/%u ev=%s shBrk=%u shNorm=%u shFlush=%u shNF=%u shNC=%u shNU=%u shSame=%u shSNO=%u shUp=%u top=%s\n",
 						tbuf, l_slot.fbo, l_slot.calls, l_slot.colCalls, l_slot.depCalls,
 						l_slot.selfCalls, l_slot.otherCalls, l_slot.nzMip, l_slot.nzSlice,
 						l_slot.matchedClr, l_slot.unmatchedClr, l_slot.noBrk, l_slot.unknown,
 						l_slot.topOvf, l_slot.actualBreaks, l_slot.deferredClr,
 						l_slot.aliasOv, l_slot.aliasNo, l_slot.aliasUnk,
-						evBuf[0] ? evBuf : "none", cbBuf);
+						evBuf[0] ? evBuf : "none", l_shBrk, l_slot.shNormal, l_slot.shFlush,
+						l_slot.shNoopForce, l_slot.shNoopClear, l_slot.shNoopUnk,
+						l_slot.shSameSkip, l_slot.shSkipNoOpen, l_shUpper, cbBuf);
 					if (l_pendCallSlot && s_wyClrActive.state == 0)
 					{
 						// active call is intentionally not included until it exits; preserved across intervals
@@ -1464,10 +1537,11 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				if (s_wyClrProfFboOvf != 0)
 					fprintf(f, "[CB] %s fboOvf=%u\n", tbuf, s_wyClrProfFboOvf);
 			}
-			fprintf(f, "[CS] %s shadowOpen=%u shadowFbo=%08x actualOpen=%u needReop=%u shadowBrk=%u normal=%u flush=%u noop=%u noopCalls=%u noopSame=%u noopTot=%u skipClr=%u skipNoOpen=%u pendTrack=%u pendCalls=%u trackOvf=%u activeCall=%u activeState=%u lastCmd=%llu\n",
+			fprintf(f, "[CS] %s shadowOpen=%u shadowFbo=%08x actualOpen=%u needReop=%u shadowBrk=%u normal=%u flush=%u noop=%u noopForce=%u noopClear=%u noopUnk=%u noopCalls=%u noopSame=%u noopTot=%u skipClr=%u skipNoOpen=%u pendTrack=%u pendCalls=%u trackOvf=%u activeCall=%u activeState=%u lastCmd=%llu\n",
 				tbuf, s_wyShadowOpen ? 1u : 0u, s_wyShadowFbo, s_wyActualTargetOpen ? 1u : 0u,
 				s_wyShadowNeedsReopen ? 1u : 0u, s_wyShadowBreaks, s_wyShadowNormal, s_wyShadowFlush,
-				s_wyShadowNoop, s_wyShadowNoopCalls, s_wyShadowNoopSame, s_wyShadowNoopCallsTotal,
+				s_wyShadowNoop, s_wyShadowNoopForce, s_wyShadowNoopClear, s_wyShadowNoopUnk,
+				s_wyShadowNoopCalls, s_wyShadowNoopSame, s_wyShadowNoopCallsTotal,
 				s_wyShadowSkippedClr, s_wyShadowSkipNoOpen,
 				l_anyPend, l_pendCalls, s_wyClrTrackOvf, s_wyClrActive.active ? 1u : 0u, s_wyClrActive.state,
 				(unsigned long long)s_wyClrLastCmd);
