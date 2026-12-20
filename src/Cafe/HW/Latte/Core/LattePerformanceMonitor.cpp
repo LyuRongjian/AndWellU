@@ -4161,8 +4161,30 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	{
 		char asSrc[3][384];
 		char asMix[3][1024];
+		char asPub[3][640];
 		for (uint32 s = 0; s < 3; ++s)
 		{
+			uint32 l_eqRdy = performanceMonitor.wyAsmProfPubBucket[s][1][0][0] + performanceMonitor.wyAsmProfPubBucket[s][1][0][1] +
+				performanceMonitor.wyAsmProfPubBucket[s][1][0][2] + performanceMonitor.wyAsmProfPubBucket[s][1][0][3];
+			uint32 l_eqGpu = performanceMonitor.wyAsmProfPubBucket[s][1][1][0] + performanceMonitor.wyAsmProfPubBucket[s][1][1][1] +
+				performanceMonitor.wyAsmProfPubBucket[s][1][1][2] + performanceMonitor.wyAsmProfPubBucket[s][1][1][3];
+			uint32 l_neRdy = performanceMonitor.wyAsmProfPubBucket[s][0][0][0] + performanceMonitor.wyAsmProfPubBucket[s][0][0][1] +
+				performanceMonitor.wyAsmProfPubBucket[s][0][0][2] + performanceMonitor.wyAsmProfPubBucket[s][0][0][3];
+			uint32 l_neGpu = performanceMonitor.wyAsmProfPubBucket[s][0][1][0] + performanceMonitor.wyAsmProfPubBucket[s][0][1][1] +
+				performanceMonitor.wyAsmProfPubBucket[s][0][1][2] + performanceMonitor.wyAsmProfPubBucket[s][0][1][3];
+			snprintf(asPub[s], sizeof(asPub[s]),
+				"pub=%u/emptyRdy=%u/emptyGpu=%u/nf=%u/eqRdy=%u/eqGpu=%u/neRdy=%u/neGpu=%u/eqRdyPtr=%u/%u/%u/%u/eqGpuPtr=%u/%u/%u/%u/neRdyPtr=%u/%u/%u/%u/neGpuPtr=%u/%u/%u/%u",
+				performanceMonitor.wyAsmProfPubSrc[s],
+				performanceMonitor.wyAsmProfPubOldEmpty[s][0], performanceMonitor.wyAsmProfPubOldEmpty[s][1],
+				performanceMonitor.wyAsmProfPubNoFast[s], l_eqRdy, l_eqGpu, l_neRdy, l_neGpu,
+				performanceMonitor.wyAsmProfPubBucket[s][1][0][0], performanceMonitor.wyAsmProfPubBucket[s][1][0][1],
+				performanceMonitor.wyAsmProfPubBucket[s][1][0][2], performanceMonitor.wyAsmProfPubBucket[s][1][0][3],
+				performanceMonitor.wyAsmProfPubBucket[s][1][1][0], performanceMonitor.wyAsmProfPubBucket[s][1][1][1],
+				performanceMonitor.wyAsmProfPubBucket[s][1][1][2], performanceMonitor.wyAsmProfPubBucket[s][1][1][3],
+				performanceMonitor.wyAsmProfPubBucket[s][0][0][0], performanceMonitor.wyAsmProfPubBucket[s][0][0][1],
+				performanceMonitor.wyAsmProfPubBucket[s][0][0][2], performanceMonitor.wyAsmProfPubBucket[s][0][0][3],
+				performanceMonitor.wyAsmProfPubBucket[s][0][1][0], performanceMonitor.wyAsmProfPubBucket[s][0][1][1],
+				performanceMonitor.wyAsmProfPubBucket[s][0][1][2], performanceMonitor.wyAsmProfPubBucket[s][0][1][3]);
 			asSrc[s][0] = 0;
 			asMix[s][0] = 0;
 			int p = 0;
@@ -4205,6 +4227,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		fprintf(f, "[A] %s try=%u inv=%u v:%s o:%s u:%s\n", tbuf, l_trySum, performanceMonitor.wyAsmProfInvalid,
 			asSrc[0], asSrc[1], asSrc[2]);
 		fprintf(f, "[AM] %s v:%s o:%s u:%s\n", tbuf, asMix[0], asMix[1], asMix[2]);
+			fprintf(f, "[AP] %s v:%s o:%s u:%s\n", tbuf, asPub[0], asPub[1], asPub[2]);
 	}
 	// OE383b: targeted clear-break attribution + alias + post-clear event order + shadow pass (opt-in clrprof=1)
 	if (WyPerf_ClrBreakProfEnabled())
@@ -4884,6 +4907,10 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	{
 		performanceMonitor.wyAsmProfSrcTry[s] = 0;
 		performanceMonitor.wyAsmProfSrcCalls[s] = 0;
+		performanceMonitor.wyAsmProfPubSrc[s] = 0;
+		performanceMonitor.wyAsmProfPubOldEmpty[s][0] = 0;
+		performanceMonitor.wyAsmProfPubOldEmpty[s][1] = 0;
+		performanceMonitor.wyAsmProfPubNoFast[s] = 0;
 		for (uint32 o = 0; o < 5; ++o)
 		{
 			performanceMonitor.wyAsmProfOut[s][o] = 0;
@@ -4900,6 +4927,10 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			performanceMonitor.wyAsmProfMixCpuCopyBytes[s][m] = 0;
 			performanceMonitor.wyAsmProfMixGpuCopyBytes[s][m] = 0;
 		}
+		for (uint32 k = 0; k < 2; ++k)
+			for (uint32 g = 0; g < 2; ++g)
+				for (uint32 m = 0; m < 4; ++m)
+					performanceMonitor.wyAsmProfPubBucket[s][k][g][m] = 0;
 	}
 	WyCopyAttrPrintAndReset(f, tbuf);
 	WyPerf_CopyShadowPrintAndResetInterval(f, tbuf);

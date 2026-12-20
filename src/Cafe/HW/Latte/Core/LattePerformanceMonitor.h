@@ -380,6 +380,13 @@ typedef struct
 	uint32 wyAsmProfMixCpuCopyCalls[3][8]{};
 	uint64 wyAsmProfMixCpuCopyBytes[3][8]{};
 	uint64 wyAsmProfMixGpuCopyBytes[3][8]{};
+	// OE384b: publication old-slot buckets under vtxasmprof (default off).
+	// [src][oldKeyEq(0/1)][needsGpuCopy(0=immediately readable,1=GPU copy)][ptrMask]
+	// ptrMask bit0=old latest-map entry points at the reused slot; bit1=old CPU-map entry points at it.
+	uint32 wyAsmProfPubSrc[3]{};
+	uint32 wyAsmProfPubOldEmpty[3][2]{};	// reused slot had no previous key (no old-key map lookups)
+	uint32 wyAsmProfPubNoFast[3]{};		// old slot populated but l_fast=false (no old-key map lookups)
+	uint32 wyAsmProfPubBucket[3][2][2][4]{};
 	// OE383: opt-in clear-break attribution for 1280x720 color-only FBO is kept as file-static state in LattePerformanceMonitor.cpp
 	// OE381j: snapshot pass-break attribution by active FBO (top8) and reopen outcome
 	uint32 wyVtxSnapBrkFbo[8]{};
