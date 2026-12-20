@@ -317,8 +317,15 @@ void LatteBufferCache_WyCopyRecordedSnapshots(const void* source, const void* de
 
 void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, MPTR address, uint32 size, uint32 stride)
 {
+	const bool l_wyDiag = WySnapCmpDiagEnabled(); // OE381s: opt-in stats, no extra comparisons/timers
+	if (l_wyDiag)
+		performanceMonitor.wySnapCmpCall++;
 	if (index >= s_wyBoundAttribSnapshots.size())
+	{
+		if (l_wyDiag)
+			performanceMonitor.wySnapCmpNoSnap++;
 		return;
+	}
 	WyPendingAttribSnapshot snapshot{};
 	s_wyAttribSnapshotLock.lock();
 	auto it = s_wyRecordedAttribSnapshots.find((uintptr_t)command);
@@ -326,9 +333,15 @@ void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, M
 		snapshot = it->second;
 	s_wyAttribSnapshotLock.unlock();
 	if (!snapshot.data)
+	{
+		if (l_wyDiag)
+			performanceMonitor.wySnapCmpNoSnap++;
 		return;
+	}
 	if (snapshot.index != index || snapshot.address != address || snapshot.data->size != size || snapshot.stride != stride)
 	{
+		if (l_wyDiag)
+			performanceMonitor.wySnapCmpMeta++;
 		static std::atomic<bool> logged{false};
 		if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed))
 			cemuLog_log(LogType::Force, "WySnap: recorded command changed; falling back to RAM");
@@ -336,21 +349,137 @@ void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, M
 	}
 	if (!memory_isAddressRangeAccessible(memory_physicalToVirtual(address), size))
 	{
+		if (l_wyDiag)
+			performanceMonitor.wySnapCmpInacc++;
 		cemuLog_log(LogType::Force, "WySnap: recorded attribute memory is inaccessible");
 		return;
 	}
 	const auto* ram = memory_getPointerFromPhysicalOffset(address);
-	for (size_t i = 0; i < snapshot.data->pageCount(); ++i)
+	const int l_wySzBkt = (size <= 4096) ? 0 : (size <= 16384) ? 1 : (size <= 65536) ? 2 : (size <= 262144) ? 3 : 4;
+	const size_t l_wyPageCount = snapshot.data->pageCount();
+	const WyAttribSnapshot::Data* l_wyData = snapshot.data.get();
+	if (WySnapRunCompareEnabled()) // OE381t: opt-in merged contiguous-page exact compare
+	{
+		uint32 l_wyRuns = 0;
+		size_t i = 0;
+		while (i < l_wyPageCount)
+		{
+			size_t runEnd = i + 1;
+			if (l_wyData->singlePage == nullptr)
+			{
+				while (runEnd < l_wyPageCount)
+				{
+					const uintptr_t prevAddr = (uintptr_t)l_wyData->page(runEnd - 1);
+					const uintptr_t curAddr = (uintptr_t)l_wyData->page(runEnd);
+					if (curAddr != prevAddr + sizeof(WyAttribSnapshot::Page))
+						break;
+					const auto& spCur = l_wyData->pages[runEnd];
+					const auto& spPrev = l_wyData->pages[runEnd - 1];
+					if (spCur.owner_before(spPrev) || spPrev.owner_before(spCur))
+						break;
+					++runEnd;
+				}
+			}
+			const size_t offset = i * WyAttribSnapshot::PageSize;
+			const size_t length = std::min(runEnd * WyAttribSnapshot::PageSize, l_wyData->size) - offset;
+			const WyAttribSnapshot::Page* l_wyPage = l_wyData->page(i);
+			if (l_wyDiag)
+			{
+				performanceMonitor.wySnapCmpPages += (uint32)(runEnd - i);
+				performanceMonitor.wySnapCmpBytes += length;
+			}
+			// OE381t: same-owner contiguous Page[] run -> legal unsigned-char object-representation view, tail truncated
+			if (std::memcmp(reinterpret_cast<const uint8_t*>(l_wyPage), ram + offset, length) != 0)
+			{
+				if (l_wyDiag)
+				{
+					size_t firstMis = SIZE_MAX;
+					for (size_t k = i; k < runEnd; ++k)
+					{
+						const size_t kOffset = k * WyAttribSnapshot::PageSize;
+						const size_t kLength = std::min(WyAttribSnapshot::PageSize, l_wyData->size - kOffset);
+						if (std::memcmp(l_wyData->page(k)->bytes.data(), ram + kOffset, kLength) != 0)
+						{
+							firstMis = k;
+							break;
+						}
+					}
+					performanceMonitor.wySnapCmpMismatch++;
+					performanceMonitor.wySnapCmpSzBkt[l_wySzBkt][1]++;
+					if (firstMis != SIZE_MAX)
+					{
+						performanceMonitor.wySnapCmpFirstBkt[firstMis < 4 ? firstMis : 4]++;
+						performanceMonitor.wySnapCmpFirstPageSum += firstMis;
+					}
+					else
+					{
+						// OE381t: merged compare failed but per-page recheck did not reproduce; never accept as match, keep out of firstP buckets
+						performanceMonitor.wySnapCmpRecheckUnknown++;
+					}
+				}
+				static std::atomic<bool> logged{false};
+				if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed))
+					cemuLog_log(LogType::Force, "WySnap: recorded snapshot changed in RAM; falling back to RAM");
+				return;
+			}
+			if (l_wyDiag)
+				l_wyRuns++;
+			i = runEnd;
+		}
+		if (l_wyDiag)
+		{
+			performanceMonitor.wySnapCmpMatch++;
+			performanceMonitor.wySnapCmpMatchPages += (uint32)l_wyPageCount;
+			performanceMonitor.wySnapCmpMatchRuns += l_wyRuns;
+			performanceMonitor.wySnapCmpSzBkt[l_wySzBkt][0]++;
+		}
+		s_wyBoundAttribSnapshots[index] = std::move(snapshot);
+		return;
+	}
+	uint32 l_wyRuns = 0;
+	uintptr_t l_wyPrev = 0;
+	for (size_t i = 0; i < l_wyPageCount; ++i)
 	{
 		const size_t offset = i * WyAttribSnapshot::PageSize;
-		const size_t length = std::min(WyAttribSnapshot::PageSize, snapshot.data->size - offset);
-		if (std::memcmp(snapshot.data->page(i)->bytes.data(), ram + offset, length) != 0)
+		const size_t length = std::min(WyAttribSnapshot::PageSize, l_wyData->size - offset);
+		const WyAttribSnapshot::Page* l_wyPage = l_wyData->page(i);
+		if (l_wyDiag)
 		{
+			performanceMonitor.wySnapCmpPages++;
+			performanceMonitor.wySnapCmpBytes += length;
+			const uintptr_t l_wyPageAddr = (uintptr_t)l_wyPage;
+			bool l_wySameOwner = false;
+			if (i > 0 && l_wyData->singlePage == nullptr)
+			{
+				const auto& l_wySp = l_wyData->pages[i];
+				const auto& l_wyPrevSp = l_wyData->pages[i - 1];
+				l_wySameOwner = !l_wySp.owner_before(l_wyPrevSp) && !l_wyPrevSp.owner_before(l_wySp);
+			}
+			if (i == 0 || l_wyPageAddr != l_wyPrev + sizeof(WyAttribSnapshot::Page) || !l_wySameOwner)
+				l_wyRuns++;
+			l_wyPrev = l_wyPageAddr;
+		}
+		if (std::memcmp(l_wyPage->bytes.data(), ram + offset, length) != 0)
+		{
+			if (l_wyDiag)
+			{
+				performanceMonitor.wySnapCmpMismatch++;
+				performanceMonitor.wySnapCmpSzBkt[l_wySzBkt][1]++;
+				performanceMonitor.wySnapCmpFirstBkt[i < 4 ? i : 4]++;
+				performanceMonitor.wySnapCmpFirstPageSum += i;
+			}
 			static std::atomic<bool> logged{false};
 			if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed))
 				cemuLog_log(LogType::Force, "WySnap: recorded snapshot changed in RAM; falling back to RAM");
 			return;
 		}
+	}
+	if (l_wyDiag)
+	{
+		performanceMonitor.wySnapCmpMatch++;
+		performanceMonitor.wySnapCmpMatchPages += (uint32)l_wyPageCount;
+		performanceMonitor.wySnapCmpMatchRuns += l_wyRuns;
+		performanceMonitor.wySnapCmpSzBkt[l_wySzBkt][0]++;
 	}
 	s_wyBoundAttribSnapshots[index] = std::move(snapshot);
 }

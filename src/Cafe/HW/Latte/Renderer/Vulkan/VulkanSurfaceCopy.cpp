@@ -585,6 +585,48 @@ VKRObjectDescriptorSet* VulkanRenderer::surfaceCopy_getOrCreateDescriptorSet(VkC
 void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint32 texSrcMip, sint32 texSrcSlice, LatteTextureVk* dstTextureVk, sint32 texDstMip, sint32 texDstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight)
 {
 #ifdef __ANDROID__
+	// OE381L: bounded per-frame copy sampling for both surface copy paths (debug.andwellu.copysample=1)
+	if (WyPerf_CopySampleEnabled())
+	{
+		static uint32 s_frame = 0xFFFFFFFFu;
+		static uint32 s_cnt = 0;
+		const uint32 l_frame = LatteGPUState.frameCounter;
+		if (l_frame != s_frame) { s_frame = l_frame; s_cnt = 0; }
+		if (l_frame >= 4500u && (l_frame % 16u) == 0u && s_cnt < 6u)
+		{
+			s_cnt++;
+			const LatteTextureSliceMipInfo* l_srcI = srcTextureVk->GetSliceMipArrayEntry(texSrcSlice, texSrcMip);
+			const LatteTextureSliceMipInfo* l_dstI = dstTextureVk->GetSliceMipArrayEntry(texDstSlice, texDstMip);
+			uint32 l_fw = 0, l_fh = 0, l_act = 0;
+			if (m_state.activeRenderpassFBO)
+			{
+				const VkExtent2D l_e = m_state.activeRenderpassFBO->GetExtend();
+				l_fw = l_e.width; l_fh = l_e.height;
+				for (int l_i = 0; l_i < 8; ++l_i)
+				{
+					LatteTextureView* l_v = m_state.activeRenderpassFBO->colorBuffer[l_i].texture;
+					if (!l_v) continue;
+					if (l_v->baseTexture == srcTextureVk) l_act |= 1u;
+					if (l_v->baseTexture == dstTextureVk) l_act |= 2u;
+				}
+				if (m_state.activeRenderpassFBO->depthBuffer.texture)
+				{
+					if (m_state.activeRenderpassFBO->depthBuffer.texture->baseTexture == srcTextureVk) l_act |= 1u;
+					if (m_state.activeRenderpassFBO->depthBuffer.texture->baseTexture == dstTextureVk) l_act |= 2u;
+				}
+			}
+			cemuLog_log(LogType::Force, "OE381L origin=SurfDraw f={} dc={} fbo={}x{} act={} src={:08x}/{:p} fmt={} dep={} {}x{} m{}s{} ev={}/{}/{} gpu={} -> dst={:08x}/{:p} fmt={} dep={} {}x{} m{}s{} ev={}/{}/{} gpu={} wh={}x{}",
+				l_frame, LatteGPUState.drawCallCounter, l_fw, l_fh, l_act,
+				srcTextureVk->physAddress, (void*)srcTextureVk, (uint32)srcTextureVk->format, (int)srcTextureVk->isDepth,
+				srcTextureVk->width, srcTextureVk->height, texSrcMip, texSrcSlice,
+				(unsigned long long)l_srcI->lastDynamicUpdate, (unsigned long long)srcTextureVk->lastWriteEventCounter, (unsigned long long)srcTextureVk->lastUpdateEventCounter,
+				(int)srcTextureVk->isUpdatedOnGPU,
+				dstTextureVk->physAddress, (void*)dstTextureVk, (uint32)dstTextureVk->format, (int)dstTextureVk->isDepth,
+				dstTextureVk->width, dstTextureVk->height, texDstMip, texDstSlice,
+				(unsigned long long)l_dstI->lastDynamicUpdate, (unsigned long long)dstTextureVk->lastWriteEventCounter, (unsigned long long)dstTextureVk->lastUpdateEventCounter,
+				(int)dstTextureVk->isUpdatedOnGPU, effectiveCopyWidth, effectiveCopyHeight);
+		}
+	}
 	// OE376c: depth<->color conversion attribution (debug.andwellu.copylog=1, bounded log, zero cost when off)
 	static const bool s_wyScDiag = []() {
 		char l_p[8] = { 0 };

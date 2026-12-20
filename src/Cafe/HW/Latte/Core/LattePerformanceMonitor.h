@@ -177,6 +177,16 @@ typedef struct
 	uint32 wySnapReuseCnt{};
 	uint32 wySnapRamCnt{};
 	uint32 wySnapMissCnt{}; // OE347: snapshot map miss -> retrieve fallback
+	// OE381s: opt-in WyTryRecordedSnapshot memcmp diagnostics (debug.andwellu.snapcmpdiag=1)
+	uint32 wySnapCmpCall{}, wySnapCmpNoSnap{}, wySnapCmpMeta{}, wySnapCmpInacc{};
+	uint32 wySnapCmpMatch{}, wySnapCmpMismatch{};
+	uint32 wySnapCmpPages{};
+	uint64 wySnapCmpBytes{};
+	uint32 wySnapCmpMatchPages{}, wySnapCmpMatchRuns{}; // OE381s2: matched pages / contiguous runs (same allocation + consecutive)
+	uint32 wySnapCmpRecheckUnknown{}; // OE381t: merged compare mismatch but per-page recheck did not reproduce
+	uint32 wySnapCmpSzBkt[5][2]{}; // [size bucket][0=match,1=mismatch]
+	uint32 wySnapCmpFirstBkt[5]{}; // mismatch first page: 0,1,2,3,>=4
+	uint64 wySnapCmpFirstPageSum{};
 	uint32 wyBindCnt{}; // OE347: snapshot bind success count
 	uint32 wyRetCnt{}; // OE347: retrieve fallback count
 	// OE349o56: attachment bandwidth accounting (cumulative, diffed per stat cycle)
@@ -251,6 +261,41 @@ typedef struct
 	uint32 wyVtxSnapPassBreak{};	// OE381g: builds that ended an active render pass for a GPU copy
 	uint64 wyVtxSnapCopyBytes{};	// OE381g: bytes copied from mirror by vkCmdCopyBuffer during snapshot builds
 	uint32 wyVtxSnapMirrorSkip{};	// OE381h: pure-mirror vertex ranges returned to cache bind before build/copy (opt-in)
+	// OE381j: snapshot pass-break attribution by active FBO (top8) and reopen outcome
+	uint32 wyVtxSnapBrkFbo[8]{};
+	uint32 wyVtxSnapBrkExt[8]{};
+	uint32 wyVtxSnapBrkFmt[8]{};
+	uint32 wyVtxSnapBrkCnt[8]{};
+	uint32 wyVtxSnapBrkMixed[8]{};
+	uint32 wyVtxSnapBrkPure[8]{};
+	uint32 wyVtxSnapBrkVert[8]{};
+	uint32 wyVtxSnapBrkUni[8]{};
+	uint32 wyVtxSnapBrkMV[8]{};
+	uint32 wyVtxSnapBrkPU[8]{};
+	uint32 wyVtxSnapBrkOverflow{};
+	uint32 wyVtxSnapLastMirrorOnly{};
+	uint32 wyVtxSnapUniPureEvents{};
+	uint32 wyVtxSnapUniStageAligned{};
+	uint32 wyVtxSnapUniStageRange{};
+	uint32 wyVtxSnapUniStageNoRec{};
+	uint32 wyVtxSnapUniStageCand{};
+	uint32 wyUniMirrorDirect{};		// OE381k: pure-uniform stage bound mirror descriptor without snapshot/fill
+	uint32 wyUniMirrorDirectOpen{};	// ... of which an active render pass was open (a break avoided)
+	uint32 wyUniMirrorFailAlign{};
+	uint32 wyUniMirrorFailRange{};
+	uint32 wyUniMirrorFailRec{};
+	uint32 wyUniMirrorFailDs{};
+	// OE381m: D16 640x368 depth -> R16 640x360 color alias sync source-update attribution
+	uint32 wyAliasSyncN{};
+	uint32 wyAliasEvReadOnly{}, wyAliasEvWrite{}, wyAliasEvOther{}, wyAliasEvUnknown{};
+	uint32 wyAliasBktAllReadOnly{}, wyAliasBktWrite{}, wyAliasBktOther{}, wyAliasBktNone{};
+	uint32 wyAliasLastReadOnly{}, wyAliasLastWrite{}, wyAliasLastOther{}, wyAliasLastUnknown{}, wyAliasLastNone{};
+	uint32 wyAliasSkipN{}; // OE381n: read-only depth draws whose alias invalidation mark was skipped
+	uint32 wyVtxSnapBrkReopenSame{};
+	uint32 wyVtxSnapBrkReopenDiff{};
+	uint32 wyVtxSnapBrkOther{};
+	uint32 wyVtxSnapBrkPendingFbo{};
+	uint32 wyVtxSnapBrkPendingValid{};
 	uint32 wyCurSite{};
 	uint64 wyBcBytes{};
 	uint32 wyBcCnt{};
@@ -412,6 +457,13 @@ bool WyPerf_WallProfEnabled();
 bool WyPerf_DrawProfEnabled();
 bool WyPerf_VtxSnapFastEnabled();
 bool WyPerf_VtxSnapMirrorSkipEnabled();
+bool WyPerf_VtxSnapMirrorUniEnabled(); // OE381k: opt-in pure-uniform stage direct mirror descriptor
+bool WyPerf_CopySampleEnabled(); // OE381L: bounded per-frame copy sampling log
+bool WyPerf_DepthWrSkipEnabled(); // OE381n: opt-in skip depth/stencil update mark for read-only draws
+bool WyPerf_FastPassTimerEnabled(); // OE381q: opt-in fast-pass per-command timing (default off)
+bool WyPerf_DrawFirstTimerEnabled(); // OE381r: opt-in draw_execute_first dcSubStage[0..4] timing (default off)
+bool WySnapCmpDiagEnabled(); // OE381s: opt-in WyTryRecordedSnapshot memcmp diagnostics (default off)
+bool WySnapRunCompareEnabled(); // OE381t: opt-in merged contiguous-page exact snapshot compare (default off)
 void WyPerf_AccountSurfaceCopy(uint32 kind, uint32 width, uint32 height);
 void WyPerf_AccountSelfSnap(uint32 width, uint32 height);
 

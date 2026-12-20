@@ -33,6 +33,8 @@ static std::atomic<bool> s_padProbeRequested{false};
 static std::atomic<bool> s_padProbeValid{false};
 static std::atomic<bool> s_padContentVisible{false};
 static std::atomic<uint64> s_padProbeTimeMs{0};
+// OE381k: true when the current first-draw uses a pixel self-feedback override descriptor set
+static bool s_wyPixelOverrideThisDraw = false;
 static std::atomic<uint32> s_padSurfacePhys{0xF4FF1800};
 
 // OE371: 轻量逐 pass 诊断（debug.andwellu.pdrawlog=1 时抓取后续 ~160 个 pass 的 draw 数/顶点/着色器等）
@@ -716,6 +718,75 @@ bool VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderSta
 	if (pipeline_info->dynamicOffsetInfo.hasUniformBuffers[shaderStageIndex])
 	{
 		const uint32 l_baseOffsetIndex = (uint32)numDynOffsets;
+		// OE381k: opt-in pure-uniform direct mirror descriptor path. If the whole stage has no live
+		// ring upload records overlapping its uniform ranges, mirror bytes are authoritative and the
+		// stage can bind the existing mirror descriptor directly, avoiding snapshot/fill and pass breaks.
+		if (WyPerf_VtxSnapMirrorUniEnabled() && !m_wyRingAlias && m_wyRingActive &&
+			m_wyRingPtr != nullptr && m_wyRingPages != nullptr && dsInfo != nullptr &&
+			!(shaderStageIndex == VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT &&
+				s_wyPixelOverrideThisDraw && dsInfo->wyShadowMirrorDS == VK_NULL_HANDLE))
+		{
+			const auto& l_ubList = pipeline_info->dynamicOffsetInfo.list_uniformBuffers[shaderStageIndex];
+			if (!l_ubList.empty() && dsInfo->wyMirrorUniformBindings.size() == l_ubList.size())
+			{
+				bool l_alignOk = true;
+				bool l_rangeOk = true;
+				bool l_recHit = false;
+				uint64 l_maxRange = 0;
+				for (const auto& l_mb : dsInfo->wyMirrorUniformBindings)
+					if (l_mb.range != VK_WHOLE_SIZE && l_mb.range > l_maxRange)
+						l_maxRange = l_mb.range;
+				for (auto& l_ubIdx : l_ubList)
+				{
+					const uint32 l_raw = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferOffset[l_ubIdx];
+					const uint32 l_sz = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferSize[l_ubIdx];
+					if (((VkDeviceSize)l_raw & m_featureControl.limits.calcUniformBufferAlignmentM1) != 0)
+					{
+						l_alignOk = false;
+						break;
+					}
+					if ((uint64)l_raw + (uint64)l_sz > (uint64)m_wyRingCacheSize ||
+						(l_maxRange != 0 && (uint64)l_raw + l_maxRange > (uint64)m_wyRingCacheSize))
+					{
+						l_rangeOk = false;
+						break;
+					}
+					for (const auto& l_rec : m_wyRingRecs)
+					{
+						if (l_rec.len != 0 && l_rec.gen == m_wyRingGen &&
+							(uint64)l_rec.cacheOff < (uint64)l_raw + l_sz &&
+							(uint64)l_raw < (uint64)l_rec.cacheOff + l_rec.len)
+						{
+							l_recHit = true;
+							break;
+						}
+					}
+					if (l_recHit)
+						break;
+				}
+				if (!l_alignOk)
+					performanceMonitor.wyUniMirrorFailAlign++;
+				else if (!l_rangeOk)
+					performanceMonitor.wyUniMirrorFailRange++;
+				else if (l_recHit)
+					performanceMonitor.wyUniMirrorFailRec++;
+				else if (wyEnsureMirrorDescriptorSet(dsInfo) == VK_NULL_HANDLE)
+					performanceMonitor.wyUniMirrorFailDs++;
+				else
+				{
+					for (auto& l_ubIdx : l_ubList)
+						dynamicOffsets[numDynOffsets++] = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferOffset[l_ubIdx];
+					performanceMonitor.wyUniMirrorDirect++;
+					if (m_state.activeRenderpassFBO != nullptr)
+						performanceMonitor.wyUniMirrorDirectOpen++;
+					return true;
+				}
+			}
+			else if (dsInfo != nullptr)
+			{
+				performanceMonitor.wyUniMirrorFailDs++;
+			}
+		}
 		for (auto& itr : pipeline_info->dynamicOffsetInfo.list_uniformBuffers[shaderStageIndex])
 		{
 			uint32 l_off = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferOffset[itr];
@@ -738,7 +809,41 @@ bool VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderSta
 					uint32 l_snapOff = 0;
 					// OE375c9: a snapshot offset goes directly into a dynamic uniform offset; unlike
 					// wyRingResolveUniform this path must also satisfy the device alignment requirement.
-					if (wyRingAssembleVertexRange(l_off, l_size, l_snapOff) &&
+					const bool l_asmOkU = wyRingAssembleVertexRange(l_off, l_size, l_snapOff);
+					if (WyPerf_DrawProfEnabled() && performanceMonitor.wyVtxSnapLastMirrorOnly != 0)
+					{
+						// OE381j: pure-mirror uniform event reached the assembler. Estimate whether this whole
+						// stage could bind the mirror descriptor instead of building a snapshot/breaking the pass.
+						performanceMonitor.wyVtxSnapUniPureEvents++;
+						bool l_alignedAll = true;
+						bool l_rangeAll = true;
+						bool l_noRecAll = true;
+						for (auto& l_ubIdx : pipeline_info->dynamicOffsetInfo.list_uniformBuffers[shaderStageIndex])
+						{
+							const uint32 l_raw = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferOffset[l_ubIdx];
+							const uint32 l_sz = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferSize[l_ubIdx];
+							if (((VkDeviceSize)l_raw & m_featureControl.limits.calcUniformBufferAlignmentM1) != 0)
+								l_alignedAll = false;
+							if ((uint64)l_raw + 65536ull > (uint64)m_wyRingCacheSize)
+								l_rangeAll = false;
+							for (const auto& l_rec : m_wyRingRecs)
+							{
+								if (l_rec.len != 0 && l_rec.gen == m_wyRingGen &&
+									(uint64)l_rec.cacheOff < (uint64)l_raw + l_sz &&
+									(uint64)l_raw < (uint64)l_rec.cacheOff + l_rec.len)
+								{
+									l_noRecAll = false;
+									break;
+								}
+							}
+						}
+						if (l_alignedAll) performanceMonitor.wyVtxSnapUniStageAligned++;
+						if (l_rangeAll) performanceMonitor.wyVtxSnapUniStageRange++;
+						if (l_noRecAll) performanceMonitor.wyVtxSnapUniStageNoRec++;
+						if (l_alignedAll && l_rangeAll && l_noRecAll)
+							performanceMonitor.wyVtxSnapUniStageCand++;
+					}
+					if (l_asmOkU &&
 						(((VkDeviceSize)l_snapOff & m_featureControl.limits.calcUniformBufferAlignmentM1) == 0))
 					{
 						l_off = l_snapOff;
@@ -1991,6 +2096,15 @@ void VulkanRenderer::draw_setRenderPass()
 	}
 
 	m_state.activeRenderpassFBO = fboVk;
+	// OE381j: attribute whether the first pass reopened after a snapshot break is the same FBO
+	if (performanceMonitor.wyVtxSnapBrkPendingValid != 0)
+	{
+		if (performanceMonitor.wyVtxSnapBrkPendingFbo == (uint32)((uintptr_t)fboVk & 0xFFFFFFFFu))
+			performanceMonitor.wyVtxSnapBrkReopenSame++;
+		else
+			performanceMonitor.wyVtxSnapBrkReopenDiff++;
+		performanceMonitor.wyVtxSnapBrkPendingValid = 0;
+	}
 	// OE371: 重置逐 pass draw 统计
 	{
 		const VkExtent2D l_ext2 = fboVk->GetExtend();
@@ -2127,6 +2241,11 @@ void VulkanRenderer::draw_endRenderPass()
 	}
 	if (!m_state.activeRenderpassFBO)
 		return;
+	if (performanceMonitor.wyVtxSnapBrkPendingValid != 0)
+	{
+		performanceMonitor.wyVtxSnapBrkOther++;
+		performanceMonitor.wyVtxSnapBrkPendingValid = 0;
+	}
 	s_o59LastEnded = m_state.activeRenderpassFBO; // OE349o59
 	// OE349o60: bucket this break by caller
 	{
@@ -2496,6 +2615,7 @@ static std::string DebugDescribeView(LatteTextureView* v)
 void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext)
 {
 	const bool l_wyDp = WyPerf_DrawProfEnabled();
+	const bool l_wyFirstT = WyPerf_DrawFirstTimerEnabled() || l_wyDp; // OE381r: gate draw_execute_first dcSubStage[0..4] timers
 	if (m_state.drawSequenceSkip)
 	{
 		// OE349o80: count the draws we really drop, split by reason, remember the largest one
@@ -2559,7 +2679,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	// prepare streamout
 	m_streamoutState.verticesPerInstance = count;
 	LatteStreamout_PrepareDrawcall(count, instanceCount);
-	const uint64 wyT0 = PPCTimer_getRawTsc(); // OE345
+	const uint64 wyT0 = l_wyFirstT ? PPCTimer_getRawTsc() : 0; // OE345 / OE381r
 
 	// update uniform vars
 	LatteDecompilerShader* vertexShader = LatteSHRC_GetActiveVertexShader();
@@ -2575,7 +2695,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	// store where the read pointer should go after command buffer execution
 	m_cmdBufferUniformRingbufIndices[m_commandBufferIndex] = m_uniformVarBufferWriteIndex;
 
-	const uint64 wyT1 = PPCTimer_getRawTsc();
+	const uint64 wyT1 = l_wyFirstT ? PPCTimer_getRawTsc() : 0;
 	performanceMonitor.dcSubStageNs[0] += wyT1 - wyT0; // OE345 uniform vars
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[0] += wyT1 - wyT0;
@@ -2616,7 +2736,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		}
 	}
 
-	const uint64 wyT2 = PPCTimer_getRawTsc();
+	const uint64 wyT2 = l_wyFirstT ? PPCTimer_getRawTsc() : 0;
 	performanceMonitor.dcSubStageNs[1] += wyT2 - wyT1; // OE345 index decode+bind
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[1] += wyT2 - wyT1;
@@ -2641,7 +2761,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		LatteBufferCache_Sync(indexMax + baseVertex, baseInstance, instanceCount, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, stageUniformModifiedMask);
 	}
 
-	const uint64 wyT3 = PPCTimer_getRawTsc();
+	const uint64 wyT3 = l_wyFirstT ? PPCTimer_getRawTsc() : 0;
 	performanceMonitor.dcSubStageNs[2] += wyT3 - wyT2; // OE345 vertex/uniform buffer access
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[2] += wyT3 - wyT2;
@@ -2677,7 +2797,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		rec.primitiveMode = (uint32)primitiveMode;
 	}
 
-	const uint64 wyT4 = PPCTimer_getRawTsc();
+	const uint64 wyT4 = l_wyFirstT ? PPCTimer_getRawTsc() : 0;
 	performanceMonitor.dcSubStageNs[3] += wyT4 - wyT3; // OE345 pipeline+debug record+pad track
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[3] += wyT4 - wyT3;
@@ -2743,6 +2863,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	sint32 numDynOffsetsPS = 0;
 	sint32 numDynOffsetsG = 0;
 	bool useMirrorVS = false, useMirrorPS = false, useMirrorG = false;
+	s_wyPixelOverrideThisDraw = (pixelSetOverride != VK_NULL_HANDLE);
 	if (vertexDS && pixelDS)
 	{
 		useMirrorVS = draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX, dynamicOffsets, numDynOffsetsVS, pipeline_info, vertexDS);
@@ -2844,7 +2965,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	WyPD_RecordDraw(count, hostIndexType != INDEX_TYPE::NONE ? hostIndexCount : 0, (uint32)primitiveMode,
 		pipeline_info->vertexShader ? pipeline_info->vertexShader->baseHash : 0,
 		pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0, m_state.currentScissorRect);
-	performanceMonitor.dcSubStageNs[4] += PPCTimer_getRawTsc() - wyT4; // OE345 descriptor+encode+draw
+	if (l_wyFirstT)
+		performanceMonitor.dcSubStageNs[4] += PPCTimer_getRawTsc() - wyT4; // OE345 descriptor+encode+draw
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[9] += PPCTimer_getRawTsc() - l_wyDpT9;
 }
@@ -3067,6 +3189,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	sint32 dsArrayBase = 0;
 	sint32 numDynOffsets = 0;
 	bool useMirrorVS = false, useMirrorPS = false, useMirrorG = false;
+	s_wyPixelOverrideThisDraw = false;
 	if (vertexDS && ((stageUniformModifiedMask&(1<<VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX)) || wyRingForceVS))
 	{
 		sint32 tmpNumDynOffsets = 0;

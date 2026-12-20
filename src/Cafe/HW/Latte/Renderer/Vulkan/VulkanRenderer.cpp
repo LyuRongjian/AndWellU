@@ -4677,6 +4677,49 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 	LatteTextureVk* srcVk = static_cast<LatteTextureVk*>(src);
 	LatteTextureVk* dstVk = static_cast<LatteTextureVk*>(dst);
 
+	// OE381L: bounded per-frame copy sampling for both surface copy paths (debug.andwellu.copysample=1)
+	if (WyPerf_CopySampleEnabled())
+	{
+		static uint32 s_frame = 0xFFFFFFFFu;
+		static uint32 s_cnt = 0;
+		const uint32 l_frame = LatteGPUState.frameCounter;
+		if (l_frame != s_frame) { s_frame = l_frame; s_cnt = 0; }
+		if (l_frame >= 4500u && (l_frame % 16u) == 0u && s_cnt < 6u)
+		{
+			s_cnt++;
+			const LatteTextureSliceMipInfo* l_srcI = srcVk->GetSliceMipArrayEntry(srcSlice, srcMip);
+			const LatteTextureSliceMipInfo* l_dstI = dstVk->GetSliceMipArrayEntry(dstSlice, dstMip);
+			uint32 l_fw = 0, l_fh = 0, l_act = 0;
+			if (m_state.activeRenderpassFBO)
+			{
+				const VkExtent2D l_e = m_state.activeRenderpassFBO->GetExtend();
+				l_fw = l_e.width; l_fh = l_e.height;
+				for (int l_i = 0; l_i < 8; ++l_i)
+				{
+					LatteTextureView* l_v = m_state.activeRenderpassFBO->colorBuffer[l_i].texture;
+					if (!l_v) continue;
+					if (l_v->baseTexture == srcVk) l_act |= 1u;
+					if (l_v->baseTexture == dstVk) l_act |= 2u;
+				}
+				if (m_state.activeRenderpassFBO->depthBuffer.texture)
+				{
+					if (m_state.activeRenderpassFBO->depthBuffer.texture->baseTexture == srcVk) l_act |= 1u;
+					if (m_state.activeRenderpassFBO->depthBuffer.texture->baseTexture == dstVk) l_act |= 2u;
+				}
+			}
+			cemuLog_log(LogType::Force, "OE381L origin=ImgCopy f={} dc={} fbo={}x{} act={} src={:08x}/{:p} fmt={} dep={} {}x{} m{}s{} ev={}/{}/{} gpu={} -> dst={:08x}/{:p} fmt={} dep={} {}x{} m{}s{} ev={}/{}/{} gpu={} xy={},{}->{},{} wh={}x{}",
+				l_frame, LatteGPUState.drawCallCounter, l_fw, l_fh, l_act,
+				srcVk->physAddress, (void*)srcVk, (uint32)srcVk->format, (int)srcVk->isDepth,
+				srcVk->width, srcVk->height, srcMip, srcSlice,
+				(unsigned long long)l_srcI->lastDynamicUpdate, (unsigned long long)srcVk->lastWriteEventCounter, (unsigned long long)srcVk->lastUpdateEventCounter,
+				(int)srcVk->isUpdatedOnGPU,
+				dstVk->physAddress, (void*)dstVk, (uint32)dstVk->format, (int)dstVk->isDepth,
+				dstVk->width, dstVk->height, dstMip, dstSlice,
+				(unsigned long long)l_dstI->lastDynamicUpdate, (unsigned long long)dstVk->lastWriteEventCounter, (unsigned long long)dstVk->lastUpdateEventCounter,
+				(int)dstVk->isUpdatedOnGPU,
+				effectiveSrcX, effectiveSrcY, effectiveDstX, effectiveDstY, effectiveCopyWidth, effectiveCopyHeight);
+		}
+	}
 	// OE367b: 按 (src 尺寸/格式 -> dst 尺寸/格式) 归类统计 vkCmdCopyImage
 	{
 		const uint64 l_key = ((uint64)(uint32)(src->width & 0xFFF) << 52) |
@@ -5673,6 +5716,7 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 {
 	const bool l_prof = WyPerf_DrawProfEnabled();
 	const bool l_fast = WyPerf_VtxSnapFastEnabled();
+	performanceMonitor.wyVtxSnapLastMirrorOnly = 0;
 	// OE381g: index-off mode keeps the original 2048-slot scan window and performs no map maintenance,
 	// so debug.andwellu.vtxsnapfast=0 is again a meaningful A/B baseline.
 	const uint32 l_snapCap = l_fast ? kWyRingVtxSnapCount : 2048u;
@@ -5971,10 +6015,14 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 	// nothing to assemble. Returning false lets the caller spill (no-op) and bind m_bufferCache
 	// directly instead of allocating a snapshot slot, ending the render pass, and copying
 	// mirror->ring only to bind those identical bytes. Opt-in and vertex-bind only.
-	if (allowMirrorOnlySkip && !m_wyRingAlias && l_fast && WyPerf_VtxSnapMirrorSkipEnabled() && l_hasMirrorPieces && !l_hadRecordPieces)
+	if (l_hasMirrorPieces && !l_hadRecordPieces)
 	{
-		performanceMonitor.wyVtxSnapMirrorSkip++;
-		return finish(false);
+		performanceMonitor.wyVtxSnapLastMirrorOnly = 1;
+		if (allowMirrorOnlySkip && !m_wyRingAlias && l_fast && WyPerf_VtxSnapMirrorSkipEnabled())
+		{
+			performanceMonitor.wyVtxSnapMirrorSkip++;
+			return finish(false);
+		}
 	}
 	performanceMonitor.wyVtxSnapCover++;
 	const uint64 l_aligned = ((uint64)size + 255ull) & ~255ull;
@@ -6002,7 +6050,49 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 		if (m_state.activeRenderpassFBO != nullptr)
 		{
 			performanceMonitor.wyVtxSnapPassBreak++;
+			const uint32 l_brkFbo = (uint32)((uintptr_t)m_state.activeRenderpassFBO & 0xFFFFFFFFu);
+			const VkExtent2D l_brkExt = m_state.activeRenderpassFBO->GetExtend();
+			const uint32 l_brkExtKey = ((uint32)l_brkExt.width << 16) | (uint32)l_brkExt.height;
+			VKRObjectRenderPass* l_brkRp = m_state.activeRenderpassFBO->GetRenderPassObj();
+			const uint32 l_brkFmt = ((uint32)(l_brkRp ? l_brkRp->GetColorFormat(0) : 0)) |
+				(((uint32)(l_brkRp ? l_brkRp->GetDepthFormat() : 0)) << 8);
+			sint32 l_bkSlot = -1;
+			for (uint32 l_i = 0; l_i < 8; ++l_i)
+			{
+				if (performanceMonitor.wyVtxSnapBrkCnt[l_i] == 0 || performanceMonitor.wyVtxSnapBrkFbo[l_i] == l_brkFbo)
+				{
+					l_bkSlot = (sint32)l_i;
+					break;
+				}
+			}
+			if (l_bkSlot < 0)
+			{
+				performanceMonitor.wyVtxSnapBrkOverflow++;
+			}
+			else
+			{
+				performanceMonitor.wyVtxSnapBrkFbo[l_bkSlot] = l_brkFbo;
+				performanceMonitor.wyVtxSnapBrkExt[l_bkSlot] = l_brkExtKey;
+				performanceMonitor.wyVtxSnapBrkFmt[l_bkSlot] = l_brkFmt;
+				performanceMonitor.wyVtxSnapBrkCnt[l_bkSlot]++;
+				if (l_hadRecordPieces)
+				{
+					performanceMonitor.wyVtxSnapBrkMixed[l_bkSlot]++;
+					if (allowMirrorOnlySkip) performanceMonitor.wyVtxSnapBrkMV[l_bkSlot]++;
+				}
+				else
+				{
+					performanceMonitor.wyVtxSnapBrkPure[l_bkSlot]++;
+					if (!allowMirrorOnlySkip) performanceMonitor.wyVtxSnapBrkPU[l_bkSlot]++;
+				}
+				if (allowMirrorOnlySkip)
+					performanceMonitor.wyVtxSnapBrkVert[l_bkSlot]++;
+				else
+					performanceMonitor.wyVtxSnapBrkUni[l_bkSlot]++;
+			}
 			draw_endRenderPass();
+			performanceMonitor.wyVtxSnapBrkPendingFbo = l_brkFbo;
+			performanceMonitor.wyVtxSnapBrkPendingValid = 1;
 		}
 		wyBarrierRingCopyBegin();
 		for (const SnapPiece& pc : pieces)

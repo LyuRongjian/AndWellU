@@ -474,7 +474,7 @@ bool LatteTexture_GetSubtextureSliceAndMip(LatteTexture* baseTexture, LatteTextu
 }
 
 // if a texture shares memory with another texture then flag those textures as invalidated (on next use, synchronize data)
-void LatteTexture_MarkDynamicTextureAsChanged(LatteTextureView* textureView, sint32 sliceIndex, sint32 mipIndex, uint64 eventCounter)
+void LatteTexture_MarkDynamicTextureAsChanged(LatteTextureView* textureView, sint32 sliceIndex, sint32 mipIndex, uint64 eventCounter, uint8 wyKind)
 {
 	LatteTexture* baseTexture = textureView->baseTexture;
 	baseTexture->lastWriteEventCounter = eventCounter;
@@ -494,6 +494,16 @@ void LatteTexture_MarkDynamicTextureAsChanged(LatteTextureView* textureView, sin
 	sint32 aMipIndex = textureView->firstMip + mipIndex;
 	LatteTextureSliceMipInfo* baseSliceMipInfo = baseTexture->sliceMipInfo + baseTexture->GetSliceMipArrayIndex(aSliceIndex, aMipIndex);
 	baseSliceMipInfo->lastDynamicUpdate = eventCounter;
+	// OE381m: attribute source-side updates between depth->color alias syncs (diagnostic only, no behavior change)
+	if (baseTexture->isDepth && aSliceIndex == 0 && aMipIndex == 0 &&
+		baseTexture->width == 640 && baseTexture->height == 368 &&
+		Latte::GetHWFormat(baseTexture->format) == Latte::E_HWFMT::HWFMT_16)
+	{
+		if (wyKind > 3)
+			wyKind = 3;
+		baseTexture->wyAliasUpdEv[wyKind]++;
+		baseTexture->wyAliasLastKind = wyKind;
+	}
 
 	LatteTexture_MarkConnectedTexturesForReloadFromDynamicTextures(textureView->baseTexture);
 }
@@ -575,6 +585,46 @@ void LatteTexture_SyncSlice(LatteTexture* srcTexture, sint32 srcSliceIndex, sint
 
 	sint32 copyWidth = std::min(srcWidth, dstWidth);
 	sint32 copyHeight = std::min(srcHeight, dstHeight);
+
+	// OE381m: account source-side updates since the previous sync for the D16 640x368 -> R16 640x360 alias pair
+	if (srcTexture->isDepth && !dstTexture->isDepth &&
+		srcTexture->width == 640 && srcTexture->height == 368 &&
+		dstTexture->width == 640 && dstTexture->height == 360 &&
+		srcTexture->physAddress == dstTexture->physAddress &&
+		srcSliceIndex == 0 && srcMipIndex == 0 && dstSliceIndex == 0 && dstMipIndex == 0)
+	{
+		const uint32 evRO = srcTexture->wyAliasUpdEv[0];
+		const uint32 evWR = srcTexture->wyAliasUpdEv[1];
+		const uint32 evOT = srcTexture->wyAliasUpdEv[2];
+		const uint32 evUN = srcTexture->wyAliasUpdEv[3];
+		const uint32 evTotal = evRO + evWR + evOT + evUN;
+		performanceMonitor.wyAliasSyncN++;
+		performanceMonitor.wyAliasEvReadOnly += evRO;
+		performanceMonitor.wyAliasEvWrite += evWR;
+		performanceMonitor.wyAliasEvOther += evOT;
+		performanceMonitor.wyAliasEvUnknown += evUN;
+		if (evTotal == 0)
+			performanceMonitor.wyAliasBktNone++;
+		else if (evOT != 0 || evUN != 0)
+			performanceMonitor.wyAliasBktOther++;
+		else if (evWR != 0)
+			performanceMonitor.wyAliasBktWrite++;
+		else
+			performanceMonitor.wyAliasBktAllReadOnly++;
+		switch (srcTexture->wyAliasLastKind)
+		{
+		case 0: performanceMonitor.wyAliasLastReadOnly++; break;
+		case 1: performanceMonitor.wyAliasLastWrite++; break;
+		case 2: performanceMonitor.wyAliasLastOther++; break;
+		case 3: performanceMonitor.wyAliasLastUnknown++; break;
+		default: performanceMonitor.wyAliasLastNone++; break;
+		}
+		srcTexture->wyAliasUpdEv[0] = 0;
+		srcTexture->wyAliasUpdEv[1] = 0;
+		srcTexture->wyAliasUpdEv[2] = 0;
+		srcTexture->wyAliasUpdEv[3] = 0;
+		srcTexture->wyAliasLastKind = 4;
+	}
 
 	LatteTexture_CopySlice(srcTexture, srcSliceIndex, srcMipIndex, dstTexture, dstSliceIndex, dstMipIndex, 0, 0, 0, 0, copyWidth, copyHeight);
 
@@ -1533,9 +1583,9 @@ void LatteTexture_MarkConnectedTexturesForReloadFromDynamicTextures(LatteTexture
 	}
 }
 
-void LatteTexture_TrackTextureGPUWrite(LatteTexture* texture, uint32 slice, uint32 mip, uint64 eventCounter)
+void LatteTexture_TrackTextureGPUWrite(LatteTexture* texture, uint32 slice, uint32 mip, uint64 eventCounter, uint8 wyKind)
 {
-	LatteTexture_MarkDynamicTextureAsChanged(texture->baseView, slice, mip, eventCounter);
+	LatteTexture_MarkDynamicTextureAsChanged(texture->baseView, slice, mip, eventCounter, wyKind);
 	LatteTC_FlagSliceAsGPUUpdated(texture, slice, mip);
 	texture->lastUnflushedRTDrawcallIndex = LatteGPUState.drawCallCounter;
 }

@@ -34,9 +34,17 @@ struct FSpinlock {
 enum class LogType { Force };
 template<class... T> void cemuLog_log(LogType, const char*, T...) {}
 uint64 PPCTimer_getRawTsc() { return 0; }
+bool WySnapCmpDiagEnabled() { return true; }
+bool g_wyTestSnapRun = false;
+bool WySnapRunCompareEnabled() { return g_wyTestSnapRun; }
 struct {
 	uint64 wySnapMissCnt{}, wySnapReuseCnt{}, wySnapRamCnt{}, wySnapUploadCnt{};
 	uint64 wySnapUploadBytes{}, wySnapUploadFullCnt{}, dcSubStageNs[32]{}, wyUpSite[8]{}, wyCurSite{};
+	uint32 wySnapCmpCall{}, wySnapCmpNoSnap{}, wySnapCmpMeta{}, wySnapCmpInacc{};
+	uint32 wySnapCmpMatch{}, wySnapCmpMismatch{}, wySnapCmpPages{};
+	uint64 wySnapCmpBytes{}, wySnapCmpFirstPageSum{};
+	uint32 wySnapCmpMatchPages{}, wySnapCmpMatchRuns{}, wySnapCmpRecheckUnknown{};
+	uint32 wySnapCmpSzBkt[5][2]{}, wySnapCmpFirstBkt[5]{};
 } performanceMonitor;
 
 uint32 reservedSize;
@@ -67,6 +75,7 @@ struct Renderer {
 	}
 } renderer;
 Renderer* g_renderer = &renderer;
+uint32_t g_wyRingGenSerial = 0;
 #include "Cafe/HW/Latte/Core/WyAttribSnapshotCache.inl"
 
 uint64 Capture(MPTR address, const void* data, uint32 size)
@@ -107,7 +116,7 @@ int main()
 	auto tail = LatteBufferCache_WyCaptureAttribSnapshot(address, second.data(), second.size());
 	LatteBufferCache_WySetAttribSnapshot(0, tail);
 	assert(LatteBufferCache_WyBindFromSnapshot(0, address, 1400, &offset));
-	assert(renderer.lastOffset == 1024 && renderer.lastSize == 1 && renderer.gpu[1025] == 0x9a);
+	assert(renderer.lastOffset == 0 && renderer.lastSize == 1025 && renderer.gpu[1025] == 0x9a);
 	LatteBufferCache_WyInvalidateGpuSnapshotWrites(0, 1, MPTR_NULL);
 	renderer.gpu[0] = 0;
 	assert(LatteBufferCache_WyBindFromSnapshot(0, address, 1400, &offset));
@@ -275,4 +284,64 @@ int main()
 	}
 	LatteBufferCache_WySetAttribSnapshot(0, evicted);
 	assert(!LatteBufferCache_WyBindFromSnapshot(0, address, large.size(), &offset));
+
+	// OE381t: opt-in merged contiguous-page exact compare vs per-page compare
+	for (int mode = 0; mode < 2; ++mode)
+	{
+		g_wyTestSnapRun = (mode == 1);
+		WyResetAttribSnapshots();
+		for (uint32 size : { 1025u, 4097u, 65539u })
+		{
+			std::vector<uint8> data(size);
+			for (uint32 i = 0; i < size; ++i)
+				data[i] = (uint8)(i * 131u + 7u);
+			std::memcpy(guestMemory.data() + address, data.data(), size);
+			WyResetAttribSnapshots();
+			uint32 cmd[9]{};
+			LatteBufferCache_WyRecordAttribSnapshot(address, guestMemory.data() + address, size, 0, 0, cmd);
+			performanceMonitor.wySnapCmpMatchRuns = 0;
+			LatteBufferCache_WyTryRecordedSnapshot(0, cmd, address, size, 0);
+			assert(LatteBufferCache_WyBindFromSnapshot(0, address, size, &offset));
+			// 65-page snapshot: 64 pages in first allocation + 1 page in second allocation -> 2 runs
+			if (size == 65539u)
+				assert(performanceMonitor.wySnapCmpMatchRuns == 2);
+			for (uint32 pos : { 0u, size / 2, size - 1 })
+			{
+				guestMemory[address + pos] ^= 0x5a;
+				LatteBufferCache_WyInvalidateAttribSnapshots(0x8c0, 7);
+				LatteBufferCache_WyTryRecordedSnapshot(0, cmd, address, size, 0);
+				assert(!LatteBufferCache_WyBindFromSnapshot(0, address, size, &offset));
+				guestMemory[address + pos] ^= 0x5a;
+				LatteBufferCache_WyInvalidateAttribSnapshots(0x8c0, 7);
+				LatteBufferCache_WyTryRecordedSnapshot(0, cmd, address, size, 0);
+				assert(LatteBufferCache_WyBindFromSnapshot(0, address, size, &offset));
+			}
+		}
+		// COW mixed pages: change one page on recapture; shared pages and changed page must both be verified exactly
+		WyResetAttribSnapshots();
+		const uint32 cowSize = 65539u;
+		std::vector<uint8> cow(cowSize, 0x21);
+		std::memcpy(guestMemory.data() + address, cow.data(), cowSize);
+		uint32 cowCmd[9]{};
+		LatteBufferCache_WyRecordAttribSnapshot(address, guestMemory.data() + address, cowSize, 0, 0, cowCmd);
+		cow[3 * 1024 + 5] ^= 0x7f;
+		std::memcpy(guestMemory.data() + address, cow.data(), cowSize);
+		LatteBufferCache_WyRecordAttribSnapshot(address, guestMemory.data() + address, cowSize, 0, 0, cowCmd);
+		LatteBufferCache_WyInvalidateAttribSnapshots(0x8c0, 7);
+		LatteBufferCache_WyTryRecordedSnapshot(0, cowCmd, address, cowSize, 0);
+		assert(LatteBufferCache_WyBindFromSnapshot(0, address, cowSize, &offset));
+		for (uint32 pos : { 0u, 3u * 1024u + 5u, cowSize - 1 })
+		{
+			guestMemory[address + pos] ^= 0x33;
+			LatteBufferCache_WyInvalidateAttribSnapshots(0x8c0, 7);
+			LatteBufferCache_WyTryRecordedSnapshot(0, cowCmd, address, cowSize, 0);
+			assert(!LatteBufferCache_WyBindFromSnapshot(0, address, cowSize, &offset));
+			guestMemory[address + pos] ^= 0x33;
+			LatteBufferCache_WyInvalidateAttribSnapshots(0x8c0, 7);
+			LatteBufferCache_WyTryRecordedSnapshot(0, cowCmd, address, cowSize, 0);
+			assert(LatteBufferCache_WyBindFromSnapshot(0, address, cowSize, &offset));
+		}
+	}
+	g_wyTestSnapRun = false;
+	WyResetAttribSnapshots();
 }

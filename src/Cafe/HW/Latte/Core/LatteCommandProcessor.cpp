@@ -1167,16 +1167,18 @@ void LatteCP_dumpCommandBufferError(LatteCMDPtr cmdStart, LatteCMDPtr cmdEnd, La
 
 // any drawcalls issued without changing textures, framebuffers, shader or other complex states can be done quickly without having to reinitialize the entire pipeline state
 // we implement this optimization by having a specialized version of LatteCP_processCommandBuffer, called right after drawcalls, which only implements commands that dont interfere with fast drawing. Other commands will cause this function to return to the complex and generic parser
-struct wyCaseTimer // OE349a
+struct wyCaseTimer // OE349a / OE381q: gated by debug.andwellu.fastpassprof (or drawprof)
 {
 	uint64 t0;
 	uint64& acc;
-	explicit wyCaseTimer(uint64& a) : t0(PPCTimer_getRawTsc()), acc(a) {}
-	~wyCaseTimer() { acc += PPCTimer_getRawTsc() - t0; }
+	bool on;
+	explicit wyCaseTimer(uint64& a, bool enable) : t0(enable ? PPCTimer_getRawTsc() : 0), acc(a), on(enable) {}
+	~wyCaseTimer() { if (on) acc += PPCTimer_getRawTsc() - t0; }
 };
 
 void LatteCP_processCommandBuffer_continuousDrawPass_impl(DrawPassContext& drawPassCtx, uint64& wyTSet, uint64& wyTDraw, uint64& wyTIdx, uint64& wyTInd) // OE349a
 {
+	const bool l_wyFastTiming = WyPerf_FastPassTimerEnabled() || WyPerf_DrawProfEnabled(); // OE381q
 	cemu_assert_debug(drawPassCtx.isWithinDrawPass());
 	// quit early if there are parameters set which are generally incompatible with fast drawing
 	if (LatteGPUState.contextRegister[mmVGT_STRMOUT_EN] != 0)
@@ -1210,7 +1212,7 @@ void LatteCP_processCommandBuffer_continuousDrawPass_impl(DrawPassContext& drawP
 				{
 				case IT_SET_RESOURCE: // attribute buffers, uniform buffers or texture units
 				{
-					wyCaseTimer wyCT(wyTSet); // OE349a
+					wyCaseTimer wyCT(wyTSet, l_wyFastTiming); // OE349a
 					LatteBufferCache_WyInvalidateAttribSnapshots((uint32)cmdData[0], nWords - 1);
 					LatteCP_itSetRegistersGeneric2<LATTE_REG_BASE_RESOURCE>(cmdData, nWords, [&drawPassCtx](uint32 registerStart, uint32 registerEnd, bool regValuesChanged)
 						{
@@ -1275,7 +1277,7 @@ void LatteCP_processCommandBuffer_continuousDrawPass_impl(DrawPassContext& drawP
 				}
 				case IT_SET_ALU_CONST: // uniform register
 				{
-					wyCaseTimer wyCT(wyTSet); // OE349a
+					wyCaseTimer wyCT(wyTSet, l_wyFastTiming); // OE349a
 					LatteCP_itSetRegistersGeneric2<LATTE_REG_BASE_ALU_CONST>(cmdData, nWords, [&drawPassCtx](uint32 registerStart, uint32 registerEnd, bool regValuesChanged) {
 						if (!regValuesChanged)
 							return;
@@ -1289,37 +1291,37 @@ void LatteCP_processCommandBuffer_continuousDrawPass_impl(DrawPassContext& drawP
 				}
 				case IT_SET_CTL_CONST:
 				{
-					wyCaseTimer wyCT(wyTSet); // OE349a
+					wyCaseTimer wyCT(wyTSet, l_wyFastTiming); // OE349a
 					LatteCP_itSetRegistersGeneric<mmSQ_VTX_BASE_VTX_LOC>(cmdData, nWords);
 					break;
 				}
 				case IT_SET_CONFIG_REG:
 				{
-					wyCaseTimer wyCT(wyTSet); // OE349a
+					wyCaseTimer wyCT(wyTSet, l_wyFastTiming); // OE349a
 					LatteCP_itSetRegistersGeneric<LATTE_REG_BASE_CONFIG>(cmdData, nWords);
 					break;
 				}
 				case IT_INDEX_TYPE:
 				{
-					wyCaseTimer wyCT(wyTIdx); // OE349a
+					wyCaseTimer wyCT(wyTIdx, l_wyFastTiming); // OE349a
 					LatteCP_itIndexType(cmdData, nWords);
 					break;
 				}
 				case IT_NUM_INSTANCES:
 				{
-					wyCaseTimer wyCT(wyTIdx); // OE349a
+					wyCaseTimer wyCT(wyTIdx, l_wyFastTiming); // OE349a
 					LatteCP_itNumInstances(cmdData, nWords);
 					break;
 				}
 				case IT_DRAW_INDEX_2:
 				{
-					wyCaseTimer wyCT(wyTDraw); // OE349a
+					wyCaseTimer wyCT(wyTDraw, l_wyFastTiming); // OE349a
 					LatteCP_itDrawIndex2(cmdData, nWords, drawPassCtx);
 					break;
 				}
 				case IT_SET_CONTEXT_REG:
 				{
-					wyCaseTimer wyCT(wyTSet); // OE349a
+					wyCaseTimer wyCT(wyTSet, l_wyFastTiming); // OE349a
 					bool hasChanged = LatteCP_itSetRegistersGeneric2<LATTE_REG_BASE_CONTEXT>(cmdData, nWords, [](uint32 registerStart, uint32 registerEnd, bool regValuesChanged){});
 					if (hasChanged)
 					{
@@ -1331,7 +1333,7 @@ void LatteCP_processCommandBuffer_continuousDrawPass_impl(DrawPassContext& drawP
 				}
 				case IT_INDIRECT_BUFFER_PRIV:
 				{
-					wyCaseTimer wyCT(wyTInd); // OE349a
+					wyCaseTimer wyCT(wyTInd, l_wyFastTiming); // OE349a
 					drawPassCtx.PushCurrentCommandQueuePos(cmd, cmdStart, cmdEnd);
 					LatteCP_itIndirectBuffer(cmdData, nWords, drawPassCtx);
 					if (!drawPassCtx.PopCurrentCommandQueuePos(cmd, cmdStart, cmdEnd)) // switch to sub buffer
@@ -1340,7 +1342,7 @@ void LatteCP_processCommandBuffer_continuousDrawPass_impl(DrawPassContext& drawP
 				}
 				case IT_SET_SAMPLER:
 				{
-					wyCaseTimer wyCT(wyTSet); // OE349a
+					wyCaseTimer wyCT(wyTSet, l_wyFastTiming); // OE349a
 					bool hasChanged = LatteCP_itSetRegistersGeneric2<LATTE_REG_BASE_SAMPLER>(cmdData, nWords, [](uint32 registerStart, uint32 registerEnd, bool regValuesChanged){});
 					if (hasChanged)
 					{
@@ -1359,12 +1361,12 @@ void LatteCP_processCommandBuffer_continuousDrawPass_impl(DrawPassContext& drawP
 			}
 			else if (itHeaderType == 2)
 			{
-				wyCaseTimer wyCT(wyTInd); // OE349a
+				wyCaseTimer wyCT(wyTInd, l_wyFastTiming); // OE349a
 				// filler packet
 			}
 			else
 			{
-				wyCaseTimer wyCT(wyTInd); // OE349a
+				wyCaseTimer wyCT(wyTInd, l_wyFastTiming); // OE349a
 				// unallowed command for fast draw
 				drawPassCtx.endDrawPass();
 				drawPassCtx.PushCurrentCommandQueuePos(cmdBeforeCommand, cmdStart, cmdEnd);
@@ -1379,6 +1381,13 @@ void LatteCP_processCommandBuffer_continuousDrawPass_impl(DrawPassContext& drawP
 // OE349a: wrapper accumulates fast-pass substage timings
 void LatteCP_processCommandBuffer_continuousDrawPass(DrawPassContext& drawPassCtx)
 {
+	const bool l_wyFastTiming = WyPerf_FastPassTimerEnabled() || WyPerf_DrawProfEnabled(); // OE381q: skip per-draw/command timer calls when disabled
+	if (!l_wyFastTiming)
+	{
+		uint64 l_wyUnused = 0;
+		LatteCP_processCommandBuffer_continuousDrawPass_impl(drawPassCtx, l_wyUnused, l_wyUnused, l_wyUnused, l_wyUnused);
+		return;
+	}
 	uint64 wyF0 = PPCTimer_getRawTsc();
 	uint64 wyTSet = 0, wyTDraw = 0, wyTIdx = 0, wyTInd = 0;
 	LatteCP_processCommandBuffer_continuousDrawPass_impl(drawPassCtx, wyTSet, wyTDraw, wyTIdx, wyTInd);

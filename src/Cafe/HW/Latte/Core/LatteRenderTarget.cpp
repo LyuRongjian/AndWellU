@@ -713,11 +713,37 @@ void LatteRenderTarget_trackUpdates()
 {
 	// after the drawcall, mark the render target textures as dynamically updated
 	uint64 eventCounter = LatteTexture_getNextUpdateEventCounter();
+	auto& l_wyDc = LatteGPUState.contextNew.DB_DEPTH_CONTROL;
+	const uint8 l_wyDynKind = (l_wyDc.get_Z_WRITE_ENABLE() || l_wyDc.get_STENCIL_ENABLE() || l_wyDc.get_BACK_STENCIL_ENABLE()) ? 1 : 0;
+	const bool l_wyDepthWrSkip = WyPerf_DepthWrSkipEnabled();
+	const bool l_wyIsVulkan = g_renderer->GetType() == RendererAPI::Vulkan;
 	for (sint32 i = 0; i < sLatteRenderTargetState.rtUpdateListCount; i++)
 	{
 		LatteTextureView* texView = sLatteRenderTargetState.rtUpdateList[i];
 		LatteTexture* baseTexture = texView->baseTexture;
-		LatteTexture_TrackTextureGPUWrite(baseTexture, texView->firstSlice, texView->firstMip, eventCounter);
+		bool l_wySkipDepthUpdate = false;
+		if (l_wyDepthWrSkip && l_wyIsVulkan && baseTexture->isDepth && l_wyDynKind == 0 &&
+			baseTexture->width == 640 && baseTexture->height == 368 &&
+			baseTexture->format == Latte::E_GX2SURFFMT::D16_UNORM &&
+			texView->firstSlice == 0 && texView->firstMip == 0 &&
+			!baseTexture->enableReadback &&
+			LatteGPUState.contextNew.GetSpecialStateValues()[8] == 0 &&
+			LatteGPUState.contextNew.GetSpecialStateValues()[5] == 0)
+		{
+			// OE381n (opt-in): read-only depth draw must not invalidate same-phys color alias
+			l_wySkipDepthUpdate = true;
+			performanceMonitor.wyAliasSkipN++;
+		}
+		if (l_wySkipDepthUpdate)
+		{
+			// keep the original GPU-updated/cache/barrier bookkeeping, only suppress alias-invalidation timestamp
+			LatteTC_FlagSliceAsGPUUpdated(baseTexture, texView->firstSlice, texView->firstMip);
+			baseTexture->lastUnflushedRTDrawcallIndex = LatteGPUState.drawCallCounter;
+		}
+		else
+		{
+			LatteTexture_TrackTextureGPUWrite(baseTexture, texView->firstSlice, texView->firstMip, eventCounter, baseTexture->isDepth ? l_wyDynKind : (uint8)2);
+		}
 		// texture readback
 		if (baseTexture->enableReadback)
 		{

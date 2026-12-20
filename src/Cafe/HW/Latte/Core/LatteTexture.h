@@ -153,6 +153,9 @@ public:
 	bool isUpdatedOnGPU{ false }; // set if any GPU-side operation modified this texture and strict one-way RAM->VRAM memory mirroring no longer applies
 	bool enableReadback{ false }; // if true, texture will be mirrored back to CPU RAM under specific circumstances
 	bool wyDynSynced{ false }; // AndWellU: set when content was populated via relation-sync from a GPU-written same-phys counterpart; RAM copy is stale by design and must not be reloaded over it
+	// OE381m: source-side update attribution between successive depth->color alias syncs (0=readonly draw,1=depth-write draw,2=other write,3=unknown)
+	uint32 wyAliasUpdEv[4]{};
+	uint8 wyAliasLastKind{ 4 };
 	// invalidation
 	bool forceInvalidate{};
 	// cache control
@@ -343,7 +346,7 @@ uint64 LatteTexture_getNextUpdateEventCounter();
 
 void LatteTexture_UpdateCacheFromDynamicTextures(LatteTexture* texture);
 void LatteTexture_MarkConnectedTexturesForReloadFromDynamicTextures(LatteTexture* texture);
-void LatteTexture_TrackTextureGPUWrite(LatteTexture* texture, uint32 slice, uint32 mip, uint64 eventCounter);
+void LatteTexture_TrackTextureGPUWrite(LatteTexture* texture, uint32 slice, uint32 mip, uint64 eventCounter, uint8 wyKind = 2);
 
 void LatteTexture_InitSliceAndMipInfo(LatteTexture* texture);
 void LatteTexture_RegisterTextureMemoryOccupancy(LatteTexture* texture);
@@ -361,7 +364,7 @@ void LatteTC_LookupTexturesByPhysAddr(MPTR physAddr, std::vector<LatteTexture*>&
 
 LatteTextureView* LatteTC_GetTextureSliceViewOrTryCreate(MPTR srcImagePtr, MPTR srcMipPtr, Latte::E_GX2SURFFMT srcFormat, Latte::E_HWTILEMODE srcTileMode, uint32 srcWidth, uint32 srcHeight, uint32 srcDepth, uint32 srcPitch, uint32 srcSwizzle, uint32 srcSlice, uint32 srcMip, const bool requireExactResolution = false);
 
-void LatteTexture_MarkDynamicTextureAsChanged(LatteTextureView* textureView, sint32 sliceIndex, sint32 mipIndex, uint64 eventCounter);
+void LatteTexture_MarkDynamicTextureAsChanged(LatteTextureView* textureView, sint32 sliceIndex, sint32 mipIndex, uint64 eventCounter, uint8 wyKind = 2);
 void LatteTexture_UpdateTextureFromDynamicChanges(LatteTexture* texture);
 
 void LatteTexture_UpdateDataToLatest(LatteTexture* texture);
