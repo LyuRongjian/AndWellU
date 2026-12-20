@@ -5,6 +5,8 @@
 #include <sys/system_properties.h>
 #endif
 
+static uint64 s_wyCopyShadowRawPassKey = 0; // OE383i: diagnostic key for raw surface-copy render pass
+
 struct CopyShaderPushConstantData_t
 {
 	float vertexOffsets[4 * 2];
@@ -679,8 +681,19 @@ void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint3
 		}
 	}
 #endif
-	draw_endRenderPass(WyFboBrkCopy); // OE381v
-
+	{
+		const WyCopyBreakAttr* l_wyCopyAttr = nullptr;
+		WyCopyBreakAttr l_wyCopyAttrStorage;
+		if (WyPerf_CopyAttrEnabled())
+		{
+			WyFillCopyBreakImageAttr(WyCopyEntrySurfDraw, l_wyCopyAttrStorage, m_state.activeRenderpassFBO,
+				srcTextureVk, texSrcMip, texSrcSlice, 0, 0,
+				dstTextureVk, texDstMip, texDstSlice, 0, 0,
+				effectiveCopyWidth, effectiveCopyHeight, 1);
+			l_wyCopyAttr = &l_wyCopyAttrStorage;
+		}
+		draw_endRenderPass(WyFboBrkCopy, l_wyCopyAttr); // OE381v
+	}
 	// OE382: the full-screen copy draw writes the destination texture directly, bypassing
 	// draw_setRenderPass; track it as a depth-surface write for the 720p feasibility counters.
 	if (WyPerf_Depth720TrackEnabled() && dstTextureVk && dstTextureVk->isDepth && dstTextureVk->width == 1280 && dstTextureVk->height == 720)
@@ -794,6 +807,11 @@ void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint3
 	barrier_image<SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_WRITE>(dstTextureVk, dstImageSubresource, dstTextureVk->GetDefaultLayout()); // wait for any operations on destination image to complete
 
 	
+	if (WyPerf_CopyShadowEnabled())
+	{
+		s_wyCopyShadowRawPassKey = 0x8000000000000000ULL | (uint64)(uintptr_t)vkObjFramebuffer;
+		WyPerf_CopyShadowOnActualPassBegin(s_wyCopyShadowRawPassKey, GetCurrentCommandBufferId());
+	}
 	vkCmdBeginRenderPass(m_state.currentCommandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 
 	vkCmdBindPipeline(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, copySurfacePipelineInfo->vkObjPipeline->GetPipeline());
@@ -807,6 +825,8 @@ void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint3
 
 	vkCmdDraw(m_state.currentCommandBuffer, 6, 1, 0, 0);
 
+	if (WyPerf_CopyShadowEnabled())
+		WyPerf_CopyShadowOnPassEnd(s_wyCopyShadowRawPassKey, WyFboBrkSetSwitch, nullptr, false, GetCurrentCommandBufferId());
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
 	barrier_image<SYNC_OP::IMAGE_READ, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(srcTextureVk, srcImageSubresource, srcTextureVk->GetDefaultLayout()); // wait for drawcall to complete before any other operations on the source image
@@ -988,7 +1008,19 @@ bool VulkanRenderer::surfaceCopy_viaDcTransfer(LatteTextureVk* srcTextureVk, sin
 	l_slot->everUsed = true;
 	l_slot->lastCommandBufferId = l_curCmdId;
 
-	draw_endRenderPass(WyFboBrkCopy); // OE381v
+	{
+		const WyCopyBreakAttr* l_wyCopyAttr = nullptr;
+		WyCopyBreakAttr l_wyCopyAttrStorage;
+		if (WyPerf_CopyAttrEnabled())
+		{
+			WyFillCopyBreakImageAttr(WyCopyEntryDcTransfer, l_wyCopyAttrStorage, m_state.activeRenderpassFBO,
+				srcTextureVk, texSrcMip, texSrcSlice, 0, 0,
+				dstTextureVk, texDstMip, texDstSlice, 0, 0,
+				effectiveCopyWidth, effectiveCopyHeight, 1);
+			l_wyCopyAttr = &l_wyCopyAttrStorage;
+		}
+		draw_endRenderPass(WyFboBrkCopy, l_wyCopyAttr); // OE381v
+	}
 
 	VKRObjectTexture* srcVkObj = srcTextureVk->GetImageObj();
 	VKRObjectTexture* dstVkObj = dstTextureVk->GetImageObj();

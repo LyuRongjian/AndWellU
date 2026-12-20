@@ -14,6 +14,10 @@
 #include "util/containers/flat_hash_map.hpp"
 #include "util/containers/robin_hood.h"
 
+// OE383i: copy-shadow diagnostic hooks called from barrier templates (defined in LattePerformanceMonitor.cpp)
+bool WyPerf_CopyShadowEnabled();
+void WyPerf_CopyShadowOnBarrier(uint64 cmdBufId);
+
 struct WyD720SnapshotResource;
 
 struct VkSupportedFormatInfo_t
@@ -644,7 +648,7 @@ private:
 	void draw_updateDepthBias(bool forceUpdate);
 
 	void draw_setRenderPass();
-	void draw_endRenderPass(uint8 wyReason = 0); // OE381v: optional caller category for fbobreakprof (0=unknown/other)
+	void draw_endRenderPass(uint8 wyReason = 0, const struct WyCopyBreakAttr* wyCopyAttr = nullptr); // OE381v/OE383g: optional caller category + copy attribution
 
 	void draw_beginSequence() override;
 	void draw_execute(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext) override;
@@ -1228,6 +1232,8 @@ private:
 		VkPipelineStageFlags srcStages = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
 		VkPipelineStageFlags dstStages = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
 
+		if (WyPerf_CopyShadowEnabled())
+			WyPerf_CopyShadowOnBarrier(0);
 		vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStages, dstStages, 0, 0, nullptr, 0, nullptr, 0, nullptr);
 	}
 
@@ -1250,6 +1256,8 @@ private:
 		imageMemBarrier.oldLayout = oldLayout;
 		imageMemBarrier.newLayout = newLayout;
 
+		if (WyPerf_CopyShadowEnabled())
+			WyPerf_CopyShadowOnBarrier(0);
 		vkCmdPipelineBarrier(m_state.currentCommandBuffer,
 							 srcStages, dstStages,
 							 0,

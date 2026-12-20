@@ -1,5 +1,8 @@
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
+#include "Cafe/HW/Latte/Core/WyClrShadowState.h"
+#include "Cafe/HW/Latte/Core/WyCopyShadowState.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include "Cafe/HW/Espresso/PPCCpuProf.h" // OE363: [C]/[I] 归因
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
 #include "WindowSystem.h"
@@ -108,6 +111,20 @@ bool WyPerf_VtxBaseDiagEnabled()
 #endif
 }
 
+// OE383f: opt-in multi-piece contiguous ring direct-bind shadow diagnostic (debug.andwellu.vtxmultidiag=1, default off)
+bool WyPerf_VtxMultiDiagEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[32] = { 0 };
+		return __system_property_get("debug.andwellu.vtxmultidiag", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
 // OE383: opt-in targeted clear-break attribution for the 1280x720 color-only FBO (default off)
 bool WyPerf_ClrBreakProfEnabled()
 {
@@ -131,7 +148,7 @@ bool WyPerf_ClrBreakProfEnabled()
 namespace {
 constexpr uint32 kWyClrProfMaxFbo = 4;
 constexpr uint32 kWyClrProfTopN = 6;
-constexpr uint32 kWyClrTrackN = 16;
+constexpr uint32 kWyClrTrackN = 64;
 
 struct WyClrProfFboSlot
 {
@@ -140,7 +157,8 @@ struct WyClrProfFboSlot
 	uint32 nzMip{}, nzSlice{};
 	uint32 matchedClr{}, unmatchedClr{}, noBrk{}, unknown{};
 	uint32 actualBreaks{}, deferredClr{};
-	uint32 shNormal{}, shFlush{}, shNoopForce{}, shNoopClear{}, shNoopUnk{}, shSameSkip{}, shSkipNoOpen{};
+	uint32 shNormal{}, shFlush{}, shNoopForce{}, shNoopClearForce{}, shNoopUnk{}, shNoopRaw{};
+	uint32 shContClr{}, shDup{}, shSameSkip{}, shSkipNoOpen{};
 	uint32 aliasOv{}, aliasNo{}, aliasUnk{};
 	uint32 evRes[WYCLR_EV_COUNT]{};
 	uint32 evBrk[WYCLR_EV_COUNT]{};
@@ -172,13 +190,11 @@ struct WyClrActiveCall
 
 struct WyClrTrack
 {
-	bool used{};
-	bool pending{};
 	uint32 fbo{};
 	uint32 texPhys{}, texExt{}, texFmt{};
 	sint32 slice{}, mip{};
 	uint32 rangeStart{}, rangeEnd{};
-	uint32 clearCalls{}, pendingCalls{}, resolvedCalls{};
+	uint32 clearCalls{}, resolvedCalls{};
 	uint32 aliasOv{}, aliasNo{}, aliasUnk{};
 	uint32 evRes[WYCLR_EV_COUNT]{};
 	uint32 evBrk[WYCLR_EV_COUNT]{};
@@ -193,19 +209,22 @@ uint32 s_wyClrProfFboOvf = 0;
 WyClrActiveCall s_wyClrActive;
 uint32 s_wyClrNextCallId = 0;
 WyClrTrack s_wyClrTracks[kWyClrTrackN];
-uint32 s_wyClrTrackOvf = 0;
-bool s_wyShadowOpen = false;
-uint32 s_wyShadowFbo = 0;
-uint32 s_wyLastTargetFbo = 0;
-bool s_wyActualTargetOpen = false;
-bool s_wyShadowNeedsReopen = false;
+WyClrShadow::TrackTable<kWyClrTrackN> s_wyClrTrackTable;
+uint64 s_wyClrTrackTick = 0;
+uint32 s_wyClrEvictedTracks = 0;
+uint32 s_wyClrEvictedCalls = 0;
+uint32 s_wyClrEvictedUnk = 0;
+WyClrShadow::State s_wyShadow;
 uint32 s_wyShadowBreaks = 0;
 uint32 s_wyShadowNormal = 0;
 uint32 s_wyShadowFlush = 0;
 uint32 s_wyShadowNoop = 0;
 uint32 s_wyShadowNoopForce = 0;
-uint32 s_wyShadowNoopClear = 0;
+uint32 s_wyShadowNoopClearForce = 0;
 uint32 s_wyShadowNoopUnk = 0;
+uint32 s_wyShadowNoopRaw = 0;
+uint32 s_wyShadowContClr = 0;
+uint32 s_wyShadowNoopDup = 0;
 uint32 s_wyShadowNoopCalls = 0;
 uint32 s_wyShadowNoopSame = 0;
 uint32 s_wyShadowSkippedClr = 0;
@@ -213,6 +232,8 @@ uint32 s_wyShadowNoopCallsTotal = 0;
 uint32 s_wyShadowSkipNoOpen = 0;
 uint32 s_wyPassReqFbo = 0;
 uint64 s_wyClrLastCmd = 0;
+
+WyClrShadow::ClearScope s_wyShClearCtx;
 
 WyClrProfFboSlot* WyClrProfFindOrAdd(uint32 fbo)
 {
@@ -306,58 +327,63 @@ void WyClrProfSettleActive()
 	}
 }
 
-WyClrTrack* WyClrProfFindTrack(const WyClrActiveCall& c)
-{
-	for (uint32 i = 0; i < kWyClrTrackN; ++i)
-	{
-		WyClrTrack& t = s_wyClrTracks[i];
-		if (!t.used)
-			continue;
-		if (t.fbo == c.fbo && t.texPhys == c.texPhys && t.texExt == c.texExt && t.texFmt == c.texFmt &&
-			t.slice == c.slice && t.mip == c.mip)
-			return &t;
-	}
-	for (uint32 i = 0; i < kWyClrTrackN; ++i)
-	{
-		if (!s_wyClrTracks[i].used)
-		{
-			WyClrTrack& t = s_wyClrTracks[i];
-			memset(&t, 0, sizeof(t));
-			t.used = true;
-			t.firstEv = 0xFF;
-			t.lastEv = 0xFF;
-			t.fbo = c.fbo;
-			t.texPhys = c.texPhys;
-			t.texExt = c.texExt;
-			t.texFmt = c.texFmt;
-			t.slice = c.slice;
-			t.mip = c.mip;
-			t.rangeStart = c.rangeStart;
-			t.rangeEnd = c.rangeEnd;
-			return &t;
-		}
-	}
-	s_wyClrTrackOvf++;
-	return nullptr;
-}
-
 bool WyClrProfQueueDeferred(const WyClrActiveCall& c)
 {
-	WyClrTrack* l_track = WyClrProfFindTrack(c);
-	if (!l_track)
+	if (!s_wyShadow.CapacityOk())
 		return false;
-	if (l_track->rangeEnd <= l_track->rangeStart && c.rangeEnd > c.rangeStart)
+	WyClrShadow::TrackKey l_key{};
+	l_key.fbo = c.fbo;
+	l_key.texPhys = c.texPhys;
+	l_key.texExt = c.texExt;
+	l_key.texFmt = c.texFmt;
+	l_key.slice = c.slice;
+	l_key.mip = c.mip;
+	uint32 l_evicted = WyClrShadow::TrackTable<kWyClrTrackN>::kNoEvict;
+	const int32_t l_idx = s_wyClrTrackTable.FindOrAlloc(l_key, ++s_wyClrTrackTick, l_evicted);
+	if (l_idx < 0)
+		return false;
+	if (l_evicted != WyClrShadow::TrackTable<kWyClrTrackN>::kNoEvict)
 	{
-		l_track->rangeStart = c.rangeStart;
-		l_track->rangeEnd = c.rangeEnd;
+		WyClrTrack& l_old = s_wyClrTracks[l_evicted];
+		s_wyClrEvictedTracks++;
+		s_wyClrEvictedCalls += l_old.clearCalls;
+		s_wyClrEvictedUnk += l_old.unkConfl;
+		memset(&l_old, 0, sizeof(l_old));
+		l_old.firstEv = 0xFF;
+		l_old.lastEv = 0xFF;
 	}
-	l_track->clearCalls++;
-	l_track->pending = true;
-	l_track->pendingCalls++;
-	if (c.aliasClass == 2) l_track->aliasOv++;
-	else if (c.aliasClass == 1) l_track->aliasNo++;
-	else l_track->aliasUnk++;
+	if (!s_wyShadow.Enqueue(1))
+		return false;
+	WyClrTrack& l_track = s_wyClrTracks[l_idx];
+	if (l_track.clearCalls == 0)
+	{
+		l_track.fbo = c.fbo;
+		l_track.texPhys = c.texPhys;
+		l_track.texExt = c.texExt;
+		l_track.texFmt = c.texFmt;
+		l_track.slice = c.slice;
+		l_track.mip = c.mip;
+		l_track.rangeStart = c.rangeStart;
+		l_track.rangeEnd = c.rangeEnd;
+	}
+	if (l_track.rangeEnd <= l_track.rangeStart && c.rangeEnd > c.rangeStart)
+	{
+		l_track.rangeStart = c.rangeStart;
+		l_track.rangeEnd = c.rangeEnd;
+	}
+	l_track.clearCalls++;
+	s_wyClrTrackTable.MarkPending(l_idx, 1);
+	if (c.aliasClass == 2) l_track.aliasOv++;
+	else if (c.aliasClass == 1) l_track.aliasNo++;
+	else l_track.aliasUnk++;
 	return true;
+}
+
+static inline uint32 WyClrProfCloseShadowRaw()
+{
+	if (!s_wyShadow.open)
+		return 0;
+	return s_wyShadow.Close();
 }
 
 static inline bool WyClrRangeOverlap(uint32 a0, uint32 a1, uint32 b0, uint32 b1)
@@ -365,27 +391,30 @@ static inline bool WyClrRangeOverlap(uint32 a0, uint32 a1, uint32 b0, uint32 b1)
 	return a0 < b1 && b0 < a1;
 }
 
-void WyClrProfResolveTrack(WyClrTrack& t, uint8 event, uint64 cmdBufId, bool unknown)
+void WyClrProfResolveTrack(uint32 trackIdx, uint8 event, uint64 cmdBufId, bool unknown)
 {
-	if (!t.pending)
+	WyClrShadow::TrackSlot& l_slotMeta = s_wyClrTrackTable.slots[trackIdx];
+	if (!l_slotMeta.used || !l_slotMeta.pending)
 		return;
+	WyClrTrack& t = s_wyClrTracks[trackIdx];
+	const uint32 l_n = l_slotMeta.pendingCalls ? l_slotMeta.pendingCalls : 1;
 	bool l_brk = false;
-	if (s_wyShadowOpen)
+	if (s_wyShadow.open)
 	{
-		const uint32 l_sf = s_wyShadowFbo;
-		s_wyShadowOpen = false;
-		s_wyShadowFbo = 0;
+		const uint32 l_sf = WyClrProfCloseShadowRaw();
 		s_wyShadowBreaks++;
 		s_wyShadowFlush++;
 		if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
 			l_ss->shFlush++;
 		l_brk = true;
-		if (s_wyActualTargetOpen)
-			s_wyShadowNeedsReopen = true;
+		if (s_wyShadow.actualTargetOpen)
+			s_wyShadow.needsReopen = true;
 	}
-	const uint32 l_n = t.pendingCalls ? t.pendingCalls : 1;
-	t.pending = false;
-	t.pendingCalls = 0;
+	else
+	{
+		s_wyShadow.Dequeue(l_n);
+	}
+	s_wyClrTrackTable.Settle(trackIdx, ++s_wyClrTrackTick);
 	t.resolvedCalls += l_n;
 	t.evRes[event] += l_n;
 	if (l_brk)
@@ -531,8 +560,8 @@ bool WyClrProfTrackOverlapsTextureAll(const WyClrTrack& t, LatteTexture* tex, bo
 void WyClrProfResolveAllPending(uint8 event, uint64 cmdBufId)
 {
 	for (uint32 i = 0; i < kWyClrTrackN; ++i)
-		if (s_wyClrTracks[i].used && s_wyClrTracks[i].pending)
-			WyClrProfResolveTrack(s_wyClrTracks[i], event, cmdBufId, false);
+		if (s_wyClrTrackTable.slots[i].used && s_wyClrTrackTable.slots[i].pending)
+			WyClrProfResolveTrack(i, event, cmdBufId, false);
 }
 
 void WyClrProfResetInterval()
@@ -547,8 +576,11 @@ void WyClrProfResetInterval()
 	s_wyShadowFlush = 0;
 	s_wyShadowNoop = 0;
 	s_wyShadowNoopForce = 0;
-	s_wyShadowNoopClear = 0;
+	s_wyShadowNoopClearForce = 0;
 	s_wyShadowNoopUnk = 0;
+	s_wyShadowNoopRaw = 0;
+	s_wyShadowContClr = 0;
+	s_wyShadowNoopDup = 0;
 	s_wyShadowNoopCalls = 0;
 	s_wyShadowNoopSame = 0;
 	s_wyShadowSkippedClr = 0;
@@ -625,15 +657,17 @@ void WyPerf_ClrProfRecordBreak(uint32 fbo, bool isTarget, bool isClrReason, uint
 		}
 	}
 	bool l_deferred = false;
-	if (l_matched && isTarget && isClrReason)
+	const bool l_shClearOk = (s_wyShClearCtx.active && s_wyShClearCtx.depth != 0 && s_wyShClearCtx.mode == 1);
+	if (l_matched && isTarget && isClrReason && l_shClearOk)
 	{
 		if (WyClrProfQueueDeferred(s_wyClrActive))
 		{
 			l_deferred = true;
+			s_wyShClearCtx.queued = true;
 			if (l_slot)
 				l_slot->deferredClr++;
 			s_wyShadowSkippedClr++;
-			if (!s_wyShadowOpen)
+			if (!s_wyShadow.open)
 			{
 				s_wyShadowSkipNoOpen++;
 				if (l_slot)
@@ -645,19 +679,18 @@ void WyPerf_ClrProfRecordBreak(uint32 fbo, bool isTarget, bool isClrReason, uint
 		l_slot->unmatchedClr++;
 	if (!l_deferred)
 	{
-		if (s_wyShadowOpen)
+		if (s_wyShadow.open)
 		{
-			const uint32 l_sf = s_wyShadowFbo;
-			s_wyShadowOpen = false;
-			s_wyShadowFbo = 0;
+			const uint32 l_sf = WyClrProfCloseShadowRaw();
 			s_wyShadowBreaks++;
 			s_wyShadowNormal++;
 			if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
 				l_ss->shNormal++;
+			WyClrProfResolveAllPending(WYCLR_EV_OTHER, cmdBufId);
 		}
 	}
-	s_wyActualTargetOpen = false;
-	s_wyShadowNeedsReopen = false;
+	s_wyShadow.actualTargetOpen = false;
+	s_wyShadow.needsReopen = false;
 	(void)cmdBufId;
 }
 
@@ -667,21 +700,108 @@ void WyPerf_ClrProfNoopDrawEnd(uint64 cmdBufId, uint8 wyReason)
 		return;
 	(void)cmdBufId;
 	s_wyShadowNoopCallsTotal++;
-	if (!s_wyShadowOpen)
+	if (!s_wyShadow.open)
 		return;
-	if (s_wyPassReqFbo != 0 && s_wyPassReqFbo == s_wyShadowFbo)
+	if (s_wyPassReqFbo != 0 && s_wyPassReqFbo == s_wyShadow.fbo)
 	{
 		// This no-op end call came from draw_setRenderPass() for the same FBO that our shadow
 		// target pass belongs to. Under deferred clears the pass would still be active and
 		// draw_setRenderPass() would reuse it without calling draw_endRenderPass.
 		s_wyShadowNoopSame++;
-		if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(s_wyShadowFbo))
+		if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(s_wyShadow.fbo))
 			l_ss->shSameSkip++;
 		return;
 	}
-	// OE383c: classify why a real no-op draw_endRenderPass() would become a required break.
-	// 0=forced switch/copy/submit/readback/query/snapshot, 1=clear (may itself be deferrable),
-	// 2=unknown/other. Unknown is counted as potential gain in the upper bound.
+	const uint32 l_sf = s_wyShadow.fbo;
+	if (wyReason == WyFboBrkClear)
+	{
+		if (s_wyShClearCtx.active && s_wyShClearCtx.depth != 0)
+		{
+			if (s_wyShClearCtx.seenNoop)
+			{
+				// Same logical clear call issuing a second draw_endRenderPass() no-op.
+				s_wyShadowNoopDup++;
+				if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
+					l_ss->shDup++;
+				return;
+			}
+			s_wyShClearCtx.seenNoop = true;
+			if (s_wyShClearCtx.mode == 1)
+			{
+				// With the shadow pass still open, this clear sees an active FBO and qualifies
+				// to be deferred as well. Queue one pending track for this logical clear call
+				// (if the actual break path did not already queue it) so later touches can
+				// resolve its conflict instead of only bumping a counter.
+				if (!s_wyShClearCtx.queued)
+				{
+					WyClrActiveCall l_call{};
+					l_call.fbo = s_wyShClearCtx.fbo;
+					l_call.texPhys = s_wyShClearCtx.texPhys;
+					l_call.texExt = s_wyShClearCtx.texExt;
+					l_call.texFmt = s_wyShClearCtx.texFmt;
+					l_call.slice = s_wyShClearCtx.slice;
+					l_call.mip = s_wyShClearCtx.mip;
+					l_call.rangeStart = s_wyShClearCtx.rangeStart;
+					l_call.rangeEnd = s_wyShClearCtx.rangeEnd;
+					l_call.aliasClass = s_wyShClearCtx.aliasClass;
+					if (!WyClrProfQueueDeferred(l_call))
+					{
+						s_wyShadowNoopCalls++;
+						WyClrProfCloseShadowRaw();
+						s_wyShadowBreaks++;
+						s_wyShadowNoop++;
+						s_wyShadowNoopClearForce++;
+						s_wyShadow.needsReopen = false;
+						if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
+							l_ss->shNoopClearForce++;
+						WyClrProfResolveAllPending(WYCLR_EV_OTHER, cmdBufId);
+						return;
+					}
+					s_wyShClearCtx.queued = true;
+				}
+				s_wyShadowContClr++;
+				if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
+					l_ss->shContClr++;
+				return;
+			}
+			s_wyShadowNoopCalls++;
+			WyClrProfCloseShadowRaw();
+			s_wyShadowBreaks++;
+			s_wyShadowNoop++;
+			s_wyShadow.needsReopen = false;
+			if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
+			{
+				if (s_wyShClearCtx.mode == 2)
+				{
+					s_wyShadowNoopUnk++;
+					l_ss->shNoopUnk++;
+				}
+				else
+				{
+					s_wyShadowNoopClearForce++;
+					l_ss->shNoopClearForce++;
+				}
+			}
+			else if (s_wyShClearCtx.mode == 2)
+				s_wyShadowNoopUnk++;
+			else
+				s_wyShadowNoopClearForce++;
+			WyClrProfResolveAllPending(WYCLR_EV_OTHER, cmdBufId);
+			return;
+		}
+		// Clear that did not enter a tracked clear wrapper (raw/swapchain/other path).
+		s_wyShadowNoopCalls++;
+		WyClrProfCloseShadowRaw();
+		s_wyShadowBreaks++;
+		s_wyShadowNoop++;
+		s_wyShadowNoopRaw++;
+		s_wyShadow.needsReopen = false;
+		if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
+			l_ss->shNoopRaw++;
+		WyClrProfResolveAllPending(WYCLR_EV_OTHER, cmdBufId);
+		return;
+	}
+	// Non-clear no-op: forced switch/copy/submit/etc or unknown/other.
 	uint8 l_kind = 2;
 	switch (wyReason)
 	{
@@ -696,35 +816,27 @@ void WyPerf_ClrProfNoopDrawEnd(uint64 cmdBufId, uint8 wyReason)
 	case WyFboBrkSubmit:
 		l_kind = 0;
 		break;
-	case WyFboBrkClear:
-		l_kind = 1;
-		break;
 	default:
 		l_kind = 2;
 		break;
 	}
-	const uint32 l_sf = s_wyShadowFbo;
 	s_wyShadowNoopCalls++;
-	s_wyShadowOpen = false;
-	s_wyShadowFbo = 0;
+	WyClrProfCloseShadowRaw();
 	s_wyShadowBreaks++;
 	s_wyShadowNoop++;
 	if (l_kind == 0)
 		s_wyShadowNoopForce++;
-	else if (l_kind == 1)
-		s_wyShadowNoopClear++;
 	else
 		s_wyShadowNoopUnk++;
 	if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
 	{
 		if (l_kind == 0)
 			l_ss->shNoopForce++;
-		else if (l_kind == 1)
-			l_ss->shNoopClear++;
 		else
 			l_ss->shNoopUnk++;
 	}
-	s_wyShadowNeedsReopen = false;
+	s_wyShadow.needsReopen = false;
+	WyClrProfResolveAllPending(wyReason == WyFboBrkSubmit ? WYCLR_EV_SUBMIT : WYCLR_EV_OTHER, cmdBufId);
 }
 
 void WyPerf_ClrProfSetPassRequestFbo(uint32 fbo)
@@ -732,45 +844,98 @@ void WyPerf_ClrProfSetPassRequestFbo(uint32 fbo)
 	s_wyPassReqFbo = fbo;
 }
 
-void WyPerf_ClrProfPassBegin(uint32 fbo, bool isTarget, uint64 cmdBufId)
+uint32 WyPerf_ClrProfShadowFbo()
+{
+	if (!WyPerf_ClrBreakProfEnabled() || !s_wyShadow.open)
+		return 0;
+	return s_wyShadow.fbo;
+}
+
+uint64 WyPerf_ClrProfShadowFboFull()
+{
+	if (!WyPerf_ClrBreakProfEnabled() || !s_wyShadow.open)
+		return 0;
+	return s_wyShadow.fboFull;
+}
+
+bool WyPerf_ClrProfShadowCapacityOk()
+{
+	if (!WyPerf_ClrBreakProfEnabled())
+		return false;
+	return s_wyShadow.CapacityOk();
+}
+
+uint32 WyPerf_ClrProfShadowClearEnter(uint8 mode, uint32 fbo, uint32 texPhys, uint32 texW, uint32 texH, uint32 texFmt, sint32 slice, sint32 mip, uint8 aliasClass, uint32 rangeStart, uint32 rangeEnd)
+{
+	if (!WyPerf_ClrBreakProfEnabled())
+		return 0;
+	const uint32 l_ext = ((uint32)texW << 16) | ((uint32)texH & 0xFFFFu);
+	return s_wyShClearCtx.Enter(mode, fbo, texPhys, l_ext, texFmt, slice, mip, aliasClass, rangeStart, rangeEnd);
+}
+
+void WyPerf_ClrProfShadowClearLeave(uint32 token)
+{
+	if (!WyPerf_ClrBreakProfEnabled() || token == 0)
+		return;
+	s_wyShClearCtx.Leave(token);
+}
+
+void WyPerf_ClrProfOnFboDestroyed(uint64 fboFull)
+{
+	if (!WyPerf_ClrBreakProfEnabled() || fboFull == 0)
+		return;
+	uint32 l_closedFbo = 0;
+	if (s_wyShadow.OnFboDestroyed(fboFull, l_closedFbo))
+	{
+		s_wyShadowBreaks++;
+		s_wyShadowNormal++;
+		if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_closedFbo))
+			l_ss->shNormal++;
+		WyClrProfResolveAllPending(WYCLR_EV_DESTROY, s_wyClrLastCmd);
+	}
+	if (s_wyShClearCtx.active && s_wyShClearCtx.fbo == (uint32)(fboFull & 0xFFFFFFFFu))
+		s_wyShClearCtx.mode = 0;
+}
+
+void WyPerf_ClrProfPassBegin(uint32 fbo, uint64 fboFull, bool isTarget, uint64 cmdBufId)
 {
 	if (!WyPerf_ClrBreakProfEnabled())
 		return;
-	(void)cmdBufId;
 	if (isTarget)
 	{
-		s_wyActualTargetOpen = true;
-		s_wyLastTargetFbo = fbo;
-		if (!s_wyShadowOpen)
+		s_wyShadow.actualTargetOpen = true;
+		s_wyShadow.lastFbo = fbo;
+		s_wyShadow.lastFboFull = fboFull;
+		if (!s_wyShadow.open)
 		{
-			s_wyShadowOpen = true;
-			s_wyShadowFbo = fbo;
+			s_wyShadow.Open(fbo, fboFull, true);
 		}
-		else if (s_wyShadowFbo != fbo)
+		else if (s_wyShadow.fbo != fbo)
 		{
-			const uint32 l_sf = s_wyShadowFbo;
+			const uint32 l_sf = WyClrProfCloseShadowRaw();
 			s_wyShadowBreaks++;
 			s_wyShadowNormal++;
 			if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
 				l_ss->shNormal++;
-			s_wyShadowFbo = fbo;
+			WyClrProfResolveAllPending(WYCLR_EV_OTHER, cmdBufId);
+			s_wyShadow.Open(fbo, fboFull, true);
 		}
-		s_wyShadowNeedsReopen = false;
+		s_wyShadow.needsReopen = false;
 	}
 	else
 	{
-		s_wyActualTargetOpen = false;
-		if (s_wyShadowOpen)
+		s_wyShadow.actualTargetOpen = false;
+		s_wyShadow.needsReopen = false;
+		if (s_wyShadow.open)
 		{
-			const uint32 l_sf = s_wyShadowFbo;
-			s_wyShadowOpen = false;
-			s_wyShadowFbo = 0;
+			const uint32 l_sf = WyClrProfCloseShadowRaw();
 			s_wyShadowBreaks++;
 			s_wyShadowNormal++;
 			if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
 				l_ss->shNormal++;
+			WyClrProfResolveAllPending(WYCLR_EV_OTHER, cmdBufId);
 		}
-		s_wyShadowNeedsReopen = false;
+		s_wyShadow.ClearLastTarget();
 	}
 }
 
@@ -779,11 +944,10 @@ void WyPerf_ClrProfOnDrawBegin(uint64 cmdBufId)
 	if (!WyPerf_ClrBreakProfEnabled())
 		return;
 	(void)cmdBufId;
-	if (s_wyShadowNeedsReopen && s_wyActualTargetOpen && !s_wyShadowOpen)
+	if (s_wyShadow.needsReopen && s_wyShadow.actualTargetOpen && !s_wyShadow.open && s_wyShadow.lastFboFull != 0)
 	{
-		s_wyShadowOpen = true;
-		s_wyShadowFbo = s_wyLastTargetFbo;
-		s_wyShadowNeedsReopen = false;
+		s_wyShadow.Open(s_wyShadow.lastFbo, s_wyShadow.lastFboFull, true);
+		s_wyShadow.needsReopen = false;
 	}
 }
 
@@ -791,19 +955,18 @@ void WyPerf_ClrProfOnSubmit(uint64 cmdBufId)
 {
 	if (!WyPerf_ClrBreakProfEnabled())
 		return;
-	WyClrProfResolveAllPending(WYCLR_EV_SUBMIT, cmdBufId ? cmdBufId : s_wyClrLastCmd);
-	if (s_wyShadowOpen)
+	const uint64 l_cmd = cmdBufId ? cmdBufId : s_wyClrLastCmd;
+	WyClrProfResolveAllPending(WYCLR_EV_SUBMIT, l_cmd);
+	if (s_wyShadow.open)
 	{
-		const uint32 l_sf = s_wyShadowFbo;
-		s_wyShadowOpen = false;
-		s_wyShadowFbo = 0;
+		const uint32 l_sf = WyClrProfCloseShadowRaw();
 		s_wyShadowBreaks++;
 		s_wyShadowFlush++;
 		if (WyClrProfFboSlot* l_ss = WyClrProfFindOrAdd(l_sf))
 			l_ss->shFlush++;
+		WyClrProfResolveAllPending(WYCLR_EV_SUBMIT, l_cmd);
 	}
-	s_wyActualTargetOpen = false;
-	s_wyShadowNeedsReopen = false;
+	s_wyShadow.ClearLastTarget();
 }
 
 void WyPerf_ClrProfTouchView(LatteTextureView* view, uint8 event, uint64 cmdBufId)
@@ -813,15 +976,19 @@ void WyPerf_ClrProfTouchView(LatteTextureView* view, uint8 event, uint64 cmdBufI
 	if (event >= WYCLR_EV_COUNT)
 		event = WYCLR_EV_OTHER;
 	uint64 l_cmd = cmdBufId ? cmdBufId : s_wyClrLastCmd;
+	const bool l_wasOpen = s_wyShadow.open;
 	for (uint32 i = 0; i < kWyClrTrackN; ++i)
 	{
-		WyClrTrack& t = s_wyClrTracks[i];
-		if (!t.used || !t.pending)
+		WyClrShadow::TrackSlot& l_meta = s_wyClrTrackTable.slots[i];
+		if (!l_meta.used || !l_meta.pending)
 			continue;
+		WyClrTrack& t = s_wyClrTracks[i];
 		bool l_unknown = false;
 		if (WyClrProfTrackOverlapsView(t, view, l_unknown))
-			WyClrProfResolveTrack(t, event, l_cmd, l_unknown);
+			WyClrProfResolveTrack(i, event, l_cmd, l_unknown);
 	}
+	if (l_wasOpen && !s_wyShadow.open)
+		WyClrProfResolveAllPending(event, l_cmd);
 }
 
 void WyPerf_ClrProfTouchTexture(LatteTexture* tex, sint32 sliceIndex, sint32 mipIndex, uint8 event, uint64 cmdBufId)
@@ -831,15 +998,19 @@ void WyPerf_ClrProfTouchTexture(LatteTexture* tex, sint32 sliceIndex, sint32 mip
 	if (event >= WYCLR_EV_COUNT)
 		event = WYCLR_EV_OTHER;
 	uint64 l_cmd = cmdBufId ? cmdBufId : s_wyClrLastCmd;
+	const bool l_wasOpen = s_wyShadow.open;
 	for (uint32 i = 0; i < kWyClrTrackN; ++i)
 	{
-		WyClrTrack& t = s_wyClrTracks[i];
-		if (!t.used || !t.pending)
+		WyClrShadow::TrackSlot& l_meta = s_wyClrTrackTable.slots[i];
+		if (!l_meta.used || !l_meta.pending)
 			continue;
+		WyClrTrack& t = s_wyClrTracks[i];
 		bool l_unknown = false;
 		if (WyClrProfTrackOverlapsSliceMip(t, tex, sliceIndex, mipIndex, l_unknown))
-			WyClrProfResolveTrack(t, event, l_cmd, l_unknown);
+			WyClrProfResolveTrack(i, event, l_cmd, l_unknown);
 	}
+	if (l_wasOpen && !s_wyShadow.open)
+		WyClrProfResolveAllPending(event, l_cmd);
 }
 
 void WyPerf_ClrProfTouchTextureAll(LatteTexture* tex, uint8 event, uint64 cmdBufId)
@@ -849,20 +1020,1338 @@ void WyPerf_ClrProfTouchTextureAll(LatteTexture* tex, uint8 event, uint64 cmdBuf
 	if (event >= WYCLR_EV_COUNT)
 		event = WYCLR_EV_OTHER;
 	uint64 l_cmd = cmdBufId ? cmdBufId : s_wyClrLastCmd;
+	const bool l_wasOpen = s_wyShadow.open;
 	for (uint32 i = 0; i < kWyClrTrackN; ++i)
 	{
-		WyClrTrack& t = s_wyClrTracks[i];
-		if (!t.used || !t.pending)
+		WyClrShadow::TrackSlot& l_meta = s_wyClrTrackTable.slots[i];
+		if (!l_meta.used || !l_meta.pending)
 			continue;
+		WyClrTrack& t = s_wyClrTracks[i];
 		bool l_unknown = false;
 		if (WyClrProfTrackOverlapsTextureAll(t, tex, l_unknown))
-			WyClrProfResolveTrack(t, event, l_cmd, l_unknown);
+			WyClrProfResolveTrack(i, event, l_cmd, l_unknown);
 	}
+	if (l_wasOpen && !s_wyShadow.open)
+		WyClrProfResolveAllPending(event, l_cmd);
 }
 
 void WyPerf_ClrProfNoteCmdId(uint64 cmdBufId)
 {
 	s_wyClrLastCmd = cmdBufId;
+}
+
+// ============================================================================
+// OE383i: A-copy shadow-pass feasibility diagnostic (cpyshadow=1, default off)
+// Analysis only: state machine models deferred A, never changes real commands.
+// ============================================================================
+namespace {
+constexpr uint32 kWyCsPendRangeMax = 16;
+
+struct WyCsRange
+{
+	bool known{};
+	uint32 lo{};
+	uint32 hi{};
+};
+
+struct WyCsPendingRes
+{
+	LatteTexture* tex{};
+	uint64 texId{};
+	sint32 mip{};
+	sint32 slice{};
+	uint32 copyDepth{};
+	bool rangeUnknown{true};
+	WyCsRange ranges[kWyCsPendRangeMax]{};
+};
+
+struct WyCsPending
+{
+	bool valid{};
+	uint64 seq{};
+	WyCsPendingRes src{};
+	WyCsPendingRes dst{};
+};
+
+WyCopyShadow::State s_wyCsState;
+WyCsPending s_wyCsPend;
+uint64 s_wyCsPassReqFbo = 0;
+uint32 s_wyCsOwnCopyDepth = 0;
+uint64 s_wyCsOwnCopyBarriers = 0;
+uint64 s_wyCsLastCmd = 0;
+uint64 s_wyCsEvents = 0;
+uint64 s_wyCsEventsNoop = 0;
+uint64 s_wyCsNoopReqZero = 0;
+uint64 s_wyCsNoopReqOther = 0;
+uint64 s_wyCsNoopReqSame = 0;
+uint64 s_wyCsNoopFlushReason[WyFboBrkReasonCount]{};
+uint64 s_wyCsNoopSameClosed = 0;
+
+inline bool WyCsRangeOverlap(uint32 a0, uint32 a1, uint32 b0, uint32 b1)
+{
+	return a0 < b1 && b0 < a1;
+}
+
+bool WyCsSameImage(LatteTexture* a, LatteTexture* b)
+{
+	if (!a || !b)
+		return false;
+	if (a == b)
+		return true;
+	LatteTextureVk* va = static_cast<LatteTextureVk*>(a);
+	LatteTextureVk* vb = static_cast<LatteTextureVk*>(b);
+	if (va->wyD720TextureId != 0 && va->wyD720TextureId == vb->wyD720TextureId)
+		return true;
+	VKRObjectTexture* oa = va->GetImageObj();
+	VKRObjectTexture* ob = vb->GetImageObj();
+	return oa && ob && oa == ob;
+}
+
+void WyCsFillPendingRes(WyCsPendingRes& r, const void* texPtr, uint64 texId, sint32 mip, sint32 slice, uint32 copyDepth)
+{
+	r = WyCsPendingRes{};
+	r.tex = const_cast<LatteTexture*>(static_cast<const LatteTexture*>(texPtr));
+	r.texId = texId;
+	r.mip = mip;
+	r.slice = slice;
+	r.copyDepth = copyDepth;
+	r.rangeUnknown = true;
+	if (!r.tex || copyDepth == 0 || copyDepth > kWyCsPendRangeMax || !r.tex->sliceMipInfo)
+		return;
+	bool l_anyUnknown = false;
+	for (uint32 i = 0; i < copyDepth; ++i)
+	{
+		const long long l_s64 = (long long)slice + (long long)i;
+		if (l_s64 < 0 || l_s64 > 0x7FFFFFFFLL)
+		{
+			l_anyUnknown = true;
+			continue;
+		}
+		const sint32 l_s = (sint32)l_s64;
+		if (mip < 0 || mip >= r.tex->mipLevels || l_s < 0)
+		{
+			l_anyUnknown = true;
+			continue;
+		}
+		const sint32 l_sliceCount = r.tex->Is3DTexture() ? std::max(1, r.tex->depth >> (mip >= 30 ? 30 : mip)) : r.tex->depth;
+		if (l_s >= l_sliceCount)
+		{
+			l_anyUnknown = true;
+			continue;
+		}
+		LatteTextureSliceMipInfo* e = r.tex->GetSliceMipArrayEntry(l_s, mip);
+		if (!e || e->addrEnd <= e->addrStart)
+		{
+			l_anyUnknown = true;
+			continue;
+		}
+		r.ranges[i].known = true;
+		r.ranges[i].lo = e->addrStart;
+		r.ranges[i].hi = e->addrEnd;
+	}
+	r.rangeUnknown = l_anyUnknown;
+}
+
+bool WyCsRangesOverlapRes(const WyCsPendingRes& p, uint32 lo, uint32 hi)
+{
+	if (!p.tex)
+		return false;
+	if (p.rangeUnknown)
+		return true; // cannot prove non-overlap
+	for (uint32 i = 0; i < p.copyDepth && i < kWyCsPendRangeMax; ++i)
+		if (p.ranges[i].known && WyCsRangeOverlap(p.ranges[i].lo, p.ranges[i].hi, lo, hi))
+			return true;
+	return false;
+}
+
+bool WyCsResOverlapsSubres(const WyCsPendingRes& p, LatteTexture* tex, sint32 slice, sint32 mip)
+{
+	if (!p.tex || !tex)
+		return false;
+	if (WyCsSameImage(p.tex, tex))
+	{
+		if (mip != p.mip)
+			return false;
+		for (uint32 i = 0; i < p.copyDepth && i < kWyCsPendRangeMax; ++i)
+			if (slice == p.slice + (sint32)i)
+				return true;
+		return false;
+	}
+	// different image object: guest physical aliases can still overlap
+	if (!tex->sliceMipInfo || mip < 0 || mip >= tex->mipLevels || slice < 0)
+		return true;
+	const sint32 l_sliceCount = tex->Is3DTexture() ? std::max(1, tex->depth >> (mip >= 30 ? 30 : mip)) : tex->depth;
+	if (slice >= l_sliceCount)
+		return true;
+	LatteTextureSliceMipInfo* e = tex->GetSliceMipArrayEntry(slice, mip);
+	if (!e || e->addrEnd <= e->addrStart)
+		return true;
+	return WyCsRangesOverlapRes(p, e->addrStart, e->addrEnd);
+}
+
+bool WyCsResOverlapsView(const WyCsPendingRes& p, LatteTextureView* view)
+{
+	if (!p.tex)
+		return false;
+	if (!view || !view->baseTexture)
+		return true; // unknown family: conservative conflict
+	LatteTexture* base = view->baseTexture;
+	if (view->numMip <= 0 || view->numSlice <= 0 || view->firstMip < 0 || view->firstSlice < 0)
+		return true;
+	if (WyCsSameImage(p.tex, base))
+	{
+		const sint32 l_p0 = p.slice;
+		const sint32 l_p1 = p.slice + (sint32)std::max(1u, p.copyDepth);
+		for (sint32 m = view->firstMip; m < view->firstMip + view->numMip; ++m)
+		{
+			if (m != p.mip)
+				continue;
+			if (base->Is3DTexture())
+				return true; // conservative for 3D view/slice semantics
+			const sint32 l_v0 = view->firstSlice;
+			const sint32 l_v1 = view->firstSlice + view->numSlice;
+			if (l_v0 < l_p1 && l_p0 < l_v1)
+				return true;
+		}
+		return false;
+	}
+	if (!base->sliceMipInfo)
+		return true;
+	for (sint32 m = view->firstMip; m < view->firstMip + view->numMip; ++m)
+	{
+		if (m < 0 || m >= base->mipLevels)
+			return true;
+		const sint32 l_sliceCount = base->Is3DTexture() ? std::max(1, base->depth >> (m >= 30 ? 30 : m)) : base->depth;
+		for (sint32 s = view->firstSlice; s < view->firstSlice + view->numSlice; ++s)
+		{
+			if (s < 0 || s >= l_sliceCount)
+				return true;
+			LatteTextureSliceMipInfo* e = base->GetSliceMipArrayEntry(s, m);
+			if (!e || e->addrEnd <= e->addrStart)
+				return true; // unresolved range => unknown, conservative conflict
+			if (WyCsRangesOverlapRes(p, e->addrStart, e->addrEnd))
+				return true;
+		}
+	}
+	return false;
+}
+
+bool WyCsPendConflictsView(LatteTextureView* view)
+{
+	if (!s_wyCsState.pending || !s_wyCsPend.valid)
+		return true;
+	return WyCsResOverlapsView(s_wyCsPend.src, view) || WyCsResOverlapsView(s_wyCsPend.dst, view);
+}
+
+bool WyCsPendConflictsTextureExact(LatteTexture* tex, sint32 slice, sint32 mip)
+{
+	if (!s_wyCsState.pending || !s_wyCsPend.valid)
+		return true;
+	if (!tex)
+		return true;
+	return WyCsResOverlapsSubres(s_wyCsPend.src, tex, slice, mip) ||
+		WyCsResOverlapsSubres(s_wyCsPend.dst, tex, slice, mip);
+}
+
+bool WyCsResOverlapsWholeTexture(const WyCsPendingRes& p, LatteTexture* tex)
+{
+	if (!p.tex || !tex)
+		return false;
+	if (WyCsSameImage(p.tex, tex))
+		return true;
+	if (!tex->sliceMipInfo)
+		return true;
+	for (sint32 m = 0; m < tex->mipLevels; ++m)
+	{
+		const sint32 l_sliceCount = tex->Is3DTexture() ? std::max(1, tex->depth >> (m >= 30 ? 30 : m)) : tex->depth;
+		for (sint32 s = 0; s < l_sliceCount; ++s)
+		{
+			LatteTextureSliceMipInfo* e = tex->GetSliceMipArrayEntry(s, m);
+			if (!e || e->addrEnd <= e->addrStart)
+				return true;
+			if (WyCsRangesOverlapRes(p, e->addrStart, e->addrEnd))
+				return true;
+		}
+	}
+	return false;
+}
+
+WyCopyShadow::Reason WyCsMapExtReason(uint8 reason)
+{
+	switch (reason)
+	{
+	case WyCopyShadowExtBarrier: return WyCopyShadow::Reason::Barrier;
+	case WyCopyShadowExtDestroy: return WyCopyShadow::Reason::Destroy;
+	default: return WyCopyShadow::Reason::Resource;
+	}
+}
+
+WyCopyShadow::Reason WyCsMapPassEndReason(uint8 wyReason)
+{
+	switch (wyReason)
+	{
+	case WyFboBrkClear: return WyCopyShadow::Reason::Clear;
+	case WyFboBrkQuery: return WyCopyShadow::Reason::Query;
+	case WyFboBrkSetSame:
+	case WyFboBrkSetSwitch: return WyCopyShadow::Reason::FboSwitch;
+	case WyFboBrkSubmit: return WyCopyShadow::Reason::Submit;
+	default: return WyCopyShadow::Reason::NormalEnd;
+	}
+}
+
+// ============================================================================
+// OE383j: B-copy topology-only tracking (part of cpyshadow=1, analysis only).
+// For each target B break, remember its source FBO/resource pair and classify the
+// very next render-pass request as same/different/unknown, plus outside-pass ops
+// observed in between. Never delays or rewrites a real Vulkan command.
+// ============================================================================
+constexpr uint32 kWyCbPairMax = 8;
+
+struct WyCbPair
+{
+	uint64 fbo{};
+	uint64 srcId{};
+	uint64 dstId{};
+	uint64 brk{};
+	uint64 iss{};
+	uint64 skip{};
+	uint64 reqSame{};
+	uint64 reqDiff{};
+	uint64 reqUnknown{};
+	uint64 ops{};
+};
+
+enum WyCbOpKind : uint8
+{
+	WyCbOpBarrier = 0,
+	WyCbOpCopy,
+	WyCbOpClear,
+	WyCbOpNoop,
+	WyCbOpExt,
+	WyCbOpSubmit,
+	WyCbOpDestroy,
+	WyCbOpRawPass,
+	WyCbOpCount
+};
+
+struct WyCbStats
+{
+	uint64 breaks{};
+	uint64 issued{};
+	uint64 skipped{};
+	uint64 issNoPend{};
+	uint64 overwrite{};
+	uint64 pairOvf{};
+	uint64 reqSame{};
+	uint64 reqDiff{};
+	uint64 reqUnknown{};
+	uint64 sameWithOps{};
+	uint64 diffWithOps{};
+	uint64 unkWithOps{};
+	uint64 opsAny{};
+	uint64 ops[WyCbOpCount]{};
+};
+
+struct WyCbPending
+{
+	bool active{};
+	bool issued{};
+	sint32 pairIdx{-1};
+	uint64 origFbo{};
+	uint64 seq{};
+	uint8 reqClass{}; // 0 unresolved, 1 same, 2 diff, 3 unknown
+	uint64 ops{};
+};
+
+WyCbPair s_wyCbPairs[kWyCbPairMax];
+uint32 s_wyCbPairN = 0;
+WyCbStats s_wyCbStats;
+WyCbPending s_wyCbPend;
+
+WyCbPair* WyCbGetPair(uint64 fbo, uint64 srcId, uint64 dstId)
+{
+	for (uint32 i = 0; i < s_wyCbPairN; ++i)
+	{
+		WyCbPair& p = s_wyCbPairs[i];
+		if (p.fbo == fbo && p.srcId == srcId && p.dstId == dstId)
+			return &p;
+	}
+	if (s_wyCbPairN >= kWyCbPairMax)
+	{
+		s_wyCbStats.pairOvf++;
+		return nullptr;
+	}
+	WyCbPair& p = s_wyCbPairs[s_wyCbPairN++];
+	p = WyCbPair{};
+	p.fbo = fbo;
+	p.srcId = srcId;
+	p.dstId = dstId;
+	return &p;
+}
+
+WyCbPair* WyCbCurPair()
+{
+	const sint32 i = s_wyCbPend.pairIdx;
+	if (i < 0 || (uint32)i >= s_wyCbPairN)
+		return nullptr;
+	return &s_wyCbPairs[i];
+}
+
+void WyCbOnBreak(uint64 fboFull, const WyCopyBreakAttr* attr)
+{
+	if (s_wyCbPend.active)
+		s_wyCbStats.overwrite++;
+	const uint64 l_srcId = attr ? attr->srcTexId : 0;
+	const uint64 l_dstId = attr ? attr->dstTexId : 0;
+	WyCbPair* l_pair = WyCbGetPair(fboFull, l_srcId, l_dstId);
+	s_wyCbStats.breaks++;
+	if (l_pair)
+		l_pair->brk++;
+	s_wyCbPend = WyCbPending{};
+	s_wyCbPend.active = true;
+	s_wyCbPend.pairIdx = l_pair ? (sint32)(l_pair - s_wyCbPairs) : -1;
+	s_wyCbPend.origFbo = fboFull;
+	s_wyCbPend.seq = s_wyCbStats.breaks;
+}
+
+void WyCbNoteOp(WyCbOpKind kind)
+{
+	if (!s_wyCbPend.active || !s_wyCbPend.issued || s_wyCbPend.reqClass != 0)
+		return;
+	s_wyCbStats.opsAny++;
+	s_wyCbStats.ops[(size_t)kind]++;
+	s_wyCbPend.ops++;
+	if (WyCbPair* l_pair = WyCbCurPair())
+		l_pair->ops++;
+}
+
+void WyCbResolve(uint8 cls)
+{
+	if (!s_wyCbPend.active || !s_wyCbPend.issued || s_wyCbPend.reqClass != 0)
+		return;
+	s_wyCbPend.reqClass = cls;
+	WyCbPair* l_pair = WyCbCurPair();
+	const bool l_hadOps = s_wyCbPend.ops != 0;
+	if (cls == 1)
+	{
+		s_wyCbStats.reqSame++;
+		if (l_hadOps) s_wyCbStats.sameWithOps++;
+		if (l_pair) l_pair->reqSame++;
+	}
+	else if (cls == 2)
+	{
+		s_wyCbStats.reqDiff++;
+		if (l_hadOps) s_wyCbStats.diffWithOps++;
+		if (l_pair) l_pair->reqDiff++;
+	}
+	else
+	{
+		s_wyCbStats.reqUnknown++;
+		if (l_hadOps) s_wyCbStats.unkWithOps++;
+		if (l_pair) l_pair->reqUnknown++;
+	}
+	s_wyCbPend.active = false;
+	s_wyCbPend.issued = false;
+}
+
+bool WyCbIsPendingIssued()
+{
+	return s_wyCbPend.active && s_wyCbPend.issued && s_wyCbPend.reqClass == 0;
+}
+
+// ============================================================================
+// OE383k: full B shadow-pass model (independent from A; analysis only).
+// ============================================================================
+WyCopyShadow::State s_wyCbState;
+WyCsPendingRes s_wyCbSrc{};
+WyCsPendingRes s_wyCbDst{};
+bool s_wyCbResValid = false;
+bool s_wyCbShadowDepthTouched = false;
+bool s_wyCbShadowDepthSampled = false;
+bool s_wyCbLastBeginReused = false;
+bool s_wyCbDrawShadowAvailable = false;
+bool s_wyCbIgnoreSetupBarriers = false;
+uint32 s_wyCbOwnCopyDepth = 0;
+uint64 s_wyCbOwnCopyBarriers = 0;
+
+WyCopyShadow::Access WyCbCombineAccess(WyCopyShadow::Access a, WyCopyShadow::Access b)
+{
+	if (a == WyCopyShadow::Access::Conflict || b == WyCopyShadow::Access::Conflict)
+		return WyCopyShadow::Access::Conflict;
+	if (a == WyCopyShadow::Access::Unknown || b == WyCopyShadow::Access::Unknown)
+		return WyCopyShadow::Access::Unknown;
+	return WyCopyShadow::Access::Safe;
+}
+
+WyCopyShadow::Access WyCbClassifyOneView(const WyCsPendingRes& r, LatteTextureView* view)
+{
+	if (!view || !view->baseTexture)
+		return WyCopyShadow::Access::Unknown;
+	if (view->numMip <= 0 || view->numSlice <= 0 || view->firstMip < 0 || view->firstSlice < 0)
+		return WyCopyShadow::Access::Unknown;
+	if (!r.tex)
+		return WyCopyShadow::Access::Unknown;
+	LatteTexture* base = view->baseTexture;
+	if (WyCsSameImage(r.tex, base))
+	{
+		if (base->Is3DTexture() || r.tex->Is3DTexture())
+			return WyCopyShadow::Access::Unknown;
+		for (sint32 m = view->firstMip; m < view->firstMip + view->numMip; ++m)
+		{
+			if (m < 0 || m >= base->mipLevels)
+				return WyCopyShadow::Access::Unknown;
+			if (m != r.mip)
+				continue;
+			const sint32 l_v0 = view->firstSlice;
+			const sint32 l_v1 = view->firstSlice + view->numSlice;
+			if (l_v1 > base->depth)
+				return WyCopyShadow::Access::Unknown;
+			const sint32 l_p0 = r.slice;
+			const sint32 l_p1 = r.slice + (sint32)std::max(1u, r.copyDepth);
+			if (l_v0 < l_p1 && l_p0 < l_v1)
+				return WyCopyShadow::Access::Conflict;
+		}
+		return WyCopyShadow::Access::Safe;
+	}
+	// Different image: compare guest physical ranges, but only when both sides are known.
+	if (r.rangeUnknown || !base->sliceMipInfo)
+		return WyCopyShadow::Access::Unknown;
+	for (sint32 m = view->firstMip; m < view->firstMip + view->numMip; ++m)
+	{
+		if (m < 0 || m >= base->mipLevels)
+			return WyCopyShadow::Access::Unknown;
+		const sint32 l_sliceCount = base->Is3DTexture() ? std::max(1, base->depth >> (m >= 30 ? 30 : m)) : base->depth;
+		for (sint32 s = view->firstSlice; s < view->firstSlice + view->numSlice; ++s)
+		{
+			if (s < 0 || s >= l_sliceCount)
+				return WyCopyShadow::Access::Unknown;
+			LatteTextureSliceMipInfo* e = base->GetSliceMipArrayEntry(s, m);
+			if (!e || e->addrEnd <= e->addrStart)
+				return WyCopyShadow::Access::Unknown;
+			if (WyCsRangesOverlapRes(r, e->addrStart, e->addrEnd))
+				return WyCopyShadow::Access::Conflict;
+		}
+	}
+	return WyCopyShadow::Access::Safe;
+}
+
+WyCopyShadow::Access WyCbClassifyView(LatteTextureView* view)
+{
+	if (!s_wyCbState.pending || !s_wyCbResValid)
+		return WyCopyShadow::Access::Unknown;
+	if (!view || !view->baseTexture)
+		return WyCopyShadow::Access::Unknown;
+	const WyCopyShadow::Access a = WyCbClassifyOneView(s_wyCbSrc, view);
+	if (a == WyCopyShadow::Access::Conflict)
+		return a;
+	const WyCopyShadow::Access b = WyCbClassifyOneView(s_wyCbDst, view);
+	return WyCbCombineAccess(a, b);
+}
+
+WyCopyShadow::Access WyCbClassifyOneTexture(const WyCsPendingRes& r, LatteTexture* tex, sint32 slice, sint32 mip)
+{
+	if (!r.tex || !tex)
+		return WyCopyShadow::Access::Unknown;
+	if (WyCsSameImage(r.tex, tex))
+	{
+		if (r.tex->Is3DTexture() || tex->Is3DTexture())
+			return WyCopyShadow::Access::Unknown;
+		if (mip != r.mip)
+			return WyCopyShadow::Access::Safe;
+		const sint32 l_p0 = r.slice;
+		const sint32 l_p1 = r.slice + (sint32)std::max(1u, r.copyDepth);
+		return (slice >= l_p0 && slice < l_p1) ? WyCopyShadow::Access::Conflict : WyCopyShadow::Access::Safe;
+	}
+	if (r.rangeUnknown || !tex->sliceMipInfo)
+		return WyCopyShadow::Access::Unknown;
+	if (mip < 0 || mip >= tex->mipLevels || slice < 0)
+		return WyCopyShadow::Access::Unknown;
+	const sint32 l_sliceCount = tex->Is3DTexture() ? std::max(1, tex->depth >> (mip >= 30 ? 30 : mip)) : tex->depth;
+	if (slice >= l_sliceCount)
+		return WyCopyShadow::Access::Unknown;
+	LatteTextureSliceMipInfo* e = tex->GetSliceMipArrayEntry(slice, mip);
+	if (!e || e->addrEnd <= e->addrStart)
+		return WyCopyShadow::Access::Unknown;
+	return WyCsRangesOverlapRes(r, e->addrStart, e->addrEnd) ? WyCopyShadow::Access::Conflict : WyCopyShadow::Access::Safe;
+}
+
+WyCopyShadow::Access WyCbClassifyTexture(LatteTexture* tex, sint32 slice, sint32 mip)
+{
+	if (!s_wyCbState.pending || !s_wyCbResValid)
+		return WyCopyShadow::Access::Unknown;
+	if (!tex)
+		return WyCopyShadow::Access::Unknown;
+	const WyCopyShadow::Access a = WyCbClassifyOneTexture(s_wyCbSrc, tex, slice, mip);
+	if (a == WyCopyShadow::Access::Conflict)
+		return a;
+	const WyCopyShadow::Access b = WyCbClassifyOneTexture(s_wyCbDst, tex, slice, mip);
+	return WyCbCombineAccess(a, b);
+}
+
+void WyCbClearResIfIdle()
+{
+	if (!s_wyCbState.pending)
+		s_wyCbResValid = false;
+}
+
+WyCopyShadow::Reason WyCbMapNoopReason(uint8 wyReason)
+{
+	switch (wyReason)
+	{
+	case WyFboBrkCopy: return WyCopyShadow::Reason::CopyOther;
+	case WyFboBrkClear: return WyCopyShadow::Reason::Clear;
+	case WyFboBrkQuery: return WyCopyShadow::Reason::Query;
+	case WyFboBrkReadback: return WyCopyShadow::Reason::NormalEnd;
+	case WyFboBrkSubmit: return WyCopyShadow::Reason::Submit;
+	default: return WyCopyShadow::Reason::Noop;
+	}
+}
+} // anonymous namespace
+
+bool WyPerf_CopyShadowIsTargetA(const WyCopyBreakAttr* a, bool targetPass)
+{
+	if (!WyPerf_CopyShadowEnabled() || !a || !targetPass)
+		return false;
+	if (a->entry != WyCopyEntryImgCopy || !a->isImage)
+		return false;
+	// Exact observed A signature from build20 (persistent resource identities are intentionally
+	// not hardcoded; lifecycle IDs are validated non-zero at copy time).
+	if (a->srcFmt != 0x0816u || a->dstFmt != 0x001au)
+		return false;
+	if (a->srcW != 640 || a->srcH != 368 || a->dstW != 640 || a->dstH != 368)
+		return false;
+	if (a->srcMip != 0 || a->dstMip != 0 || a->srcSlice != 0 || a->dstSlice != 0)
+		return false;
+	if (a->srcCopyDepth != 1 || a->dstCopyDepth != 1)
+		return false;
+	if (a->srcCopyW != 640 || a->srcCopyH != 368 || a->dstCopyW != 640 || a->dstCopyH != 368)
+		return false;
+	if (a->srcX != 0 || a->srcY != 0 || a->dstX != 0 || a->dstY != 0)
+		return false;
+	if (a->srcUnkSlices != 0 || a->dstUnkSlices != 0)
+		return false;
+	if ((a->srcRel | a->dstRel) & WYCOPY_REL_UNKNOWN)
+		return false;
+	if (a->srcTexId == 0 || a->dstTexId == 0 || !a->srcTexPtr || !a->dstTexPtr)
+		return false;
+	return true;
+}
+
+bool WyPerf_CopyShadowIsTargetB(const WyCopyBreakAttr* a, bool targetPass)
+{
+	if (!WyPerf_CopyShadowEnabled() || !a || !targetPass)
+		return false;
+	if (a->entry != WyCopyEntryImgCopy || !a->isImage)
+		return false;
+	// Exact observed B signature from build20:
+	// src 704x240/f1a -> dst 684x234/f1a, region 684x234 at (0,0), single slice/mip.
+	if (a->srcFmt != 0x001au || a->dstFmt != 0x001au)
+		return false;
+	if (a->srcW != 704 || a->srcH != 240 || a->dstW != 684 || a->dstH != 234)
+		return false;
+	if (a->srcMip != 0 || a->dstMip != 0 || a->srcSlice != 0 || a->dstSlice != 0)
+		return false;
+	if (a->srcCopyDepth != 1 || a->dstCopyDepth != 1)
+		return false;
+	if (a->srcCopyW != 684 || a->srcCopyH != 234 || a->dstCopyW != 684 || a->dstCopyH != 234)
+		return false;
+	if (a->srcX != 0 || a->srcY != 0 || a->dstX != 0 || a->dstY != 0)
+		return false;
+	if (a->srcUnkSlices != 0 || a->dstUnkSlices != 0)
+		return false;
+	if ((a->srcRel | a->dstRel) & WYCOPY_REL_UNKNOWN)
+		return false;
+	if (a->srcTexId == 0 || a->dstTexId == 0 || !a->srcTexPtr || !a->dstTexPtr)
+		return false;
+	return true;
+}
+
+void WyPerf_CopyShadowOnActualPassBegin(uint64 fboFull, uint64 cmdBufId)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (WyCbIsPendingIssued())
+	{
+		// A raw/dynamic pass begin without a draw_setRenderPass request cannot be
+		// mapped to the original CachedFBOVk: count as conservative unknown.
+		WyCbNoteOp(WyCbOpRawPass);
+		WyCbResolve(3);
+	}
+	s_wyCsEvents++;
+	s_wyCsLastCmd = cmdBufId ? cmdBufId : s_wyCsLastCmd;
+	s_wyCsState.BeginActualPass(fboFull);
+	const bool l_cbReused = s_wyCbState.shadowOpen && s_wyCbState.shadowKey == fboFull;
+	s_wyCbLastBeginReused = l_cbReused;
+	s_wyCbState.BeginActualPass(fboFull);
+	s_wyCbDrawShadowAvailable = false;
+}
+
+void WyPerf_CopyShadowOnPassEnd(uint64 fboFull, uint8 wyReason, const WyCopyBreakAttr* attr, bool targetPass, uint64 cmdBufId,
+	bool shadowDepthTouched, bool shadowDepthSampled)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	const bool l_cbTarget = (wyReason == WyFboBrkCopy && WyPerf_CopyShadowIsTargetB(attr, targetPass));
+	if (l_cbTarget)
+		WyCbOnBreak(fboFull, attr);
+	s_wyCsEvents++;
+	s_wyCsLastCmd = cmdBufId ? cmdBufId : s_wyCsLastCmd;
+	// ---- B shadow model (independent) ----
+	if (l_cbTarget)
+	{
+		s_wyCbShadowDepthTouched = shadowDepthTouched;
+		s_wyCbShadowDepthSampled = shadowDepthSampled;
+		const uint64 l_beforeSeq = s_wyCbState.pendingSeq;
+		s_wyCbState.EndActualPassCopyB();
+		if (s_wyCbState.pending && s_wyCbState.pendingSeq != l_beforeSeq)
+		{
+			WyCsFillPendingRes(s_wyCbSrc, attr->srcTexPtr, attr->srcTexId, attr->srcMip, attr->srcSlice, attr->srcCopyDepth);
+			WyCsFillPendingRes(s_wyCbDst, attr->dstTexPtr, attr->dstTexId, attr->dstMip, attr->dstSlice, attr->dstCopyDepth);
+			s_wyCbResValid = true;
+		}
+		else if (!s_wyCbState.pending)
+		{
+			s_wyCbResValid = false;
+		}
+	}
+	else if (wyReason == WyFboBrkCopy)
+	{
+		s_wyCbState.EndActualPassCopyOther();
+		WyCbClearResIfIdle();
+	}
+	else
+	{
+		const bool l_hidden = (wyReason == WyFboBrkSetSame && s_wyCbDrawShadowAvailable &&
+			s_wyCbState.shadowOpen && s_wyCbState.actualOpen && fboFull == s_wyCbState.shadowKey);
+		if (l_hidden)
+			s_wyCbState.EndActualPassHiddenForShadowReuse();
+		else
+		{
+			s_wyCbState.EndActualPassNormal(WyCsMapPassEndReason(wyReason));
+			WyCbClearResIfIdle();
+		}
+	}
+	s_wyCbDrawShadowAvailable = false;
+	(void)fboFull;
+	if (wyReason == WyFboBrkCopy)
+	{
+		if (WyPerf_CopyShadowIsTargetA(attr, targetPass))
+		{
+			const uint64 l_beforeSeq = s_wyCsState.pendingSeq;
+			s_wyCsState.EndActualPassCopyA();
+			if (s_wyCsState.pending && s_wyCsState.pendingSeq != l_beforeSeq)
+			{
+				s_wyCsPend = WyCsPending{};
+				s_wyCsPend.valid = true;
+				s_wyCsPend.seq = s_wyCsState.pendingSeq;
+				WyCsFillPendingRes(s_wyCsPend.src, attr->srcTexPtr, attr->srcTexId, attr->srcMip, attr->srcSlice, attr->srcCopyDepth);
+				WyCsFillPendingRes(s_wyCsPend.dst, attr->dstTexPtr, attr->dstTexId, attr->dstMip, attr->dstSlice, attr->dstCopyDepth);
+			}
+			else if (!s_wyCsState.pending)
+			{
+				// second A was conservatively flushed; no new pending deferral
+				s_wyCsPend.valid = false;
+			}
+		}
+		else
+		{
+			s_wyCsState.EndActualPassCopyOther();
+			s_wyCsPend.valid = false;
+		}
+	}
+	else
+	{
+		s_wyCsState.EndActualPassNormal(WyCsMapPassEndReason(wyReason));
+		if (!s_wyCsState.pending)
+			s_wyCsPend.valid = false;
+	}
+}
+
+void WyPerf_CopyShadowOnNoopPassEnd(uint8 wyReason, uint64 cmdBufId)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (WyCbIsPendingIssued() && s_wyCsPassReqFbo == 0)
+	{
+		if (wyReason == WyFboBrkCopy)
+			WyCbNoteOp(WyCbOpCopy);
+		else if (wyReason == WyFboBrkClear)
+			WyCbNoteOp(WyCbOpClear);
+		else
+			WyCbNoteOp(WyCbOpNoop);
+	}
+	s_wyCsEventsNoop++;
+	(void)wyReason;
+	s_wyCsLastCmd = cmdBufId ? cmdBufId : s_wyCsLastCmd;
+	const bool l_wasPending = s_wyCsState.pending;
+	const bool l_sameRequest = (s_wyCsPassReqFbo != 0 && s_wyCsState.shadowOpen && s_wyCsPassReqFbo == s_wyCsState.shadowKey);
+	if (s_wyCsPassReqFbo == 0)
+		s_wyCsNoopReqZero++;
+	else if (s_wyCsPassReqFbo == s_wyCsState.shadowKey)
+		s_wyCsNoopReqSame++;
+	else
+		s_wyCsNoopReqOther++;
+	// OE383i debug: identify the first no-op events that flush pending A
+	if (l_wasPending)
+	{
+		static uint32 s_wyCsNoopDbg = 0;
+		if (s_wyCsNoopDbg < 16)
+		{
+			s_wyCsNoopDbg++;
+			cemuLog_log(LogType::Force, "OE383i noopFlush #{:02d} reason={} req={:x} shadowKey={:x} actualKey={:x} same={} cmd={:x}",
+				s_wyCsNoopDbg, (uint32)wyReason, (uint64)s_wyCsPassReqFbo, (uint64)s_wyCsState.shadowKey,
+				(uint64)s_wyCsState.actualKey, l_sameRequest ? 1u : 0u, (uint64)cmdBufId);
+		}
+	}
+	s_wyCsState.NoopPassEnd(l_sameRequest);
+	if (l_wasPending && !s_wyCsState.pending)
+		s_wyCsNoopFlushReason[wyReason < WyFboBrkReasonCount ? wyReason : 0]++;
+	if (!s_wyCsState.pending)
+		s_wyCsPend.valid = false;
+	// ---- B shadow model no-op handling ----
+	if (s_wyCbState.shadowOpen)
+	{
+		const bool l_sameB = (s_wyCsPassReqFbo != 0 && s_wyCsPassReqFbo == s_wyCbState.shadowKey);
+		if (l_sameB)
+		{
+			s_wyCbState.NoopPassEnd(true);
+		}
+		else if (s_wyCsPassReqFbo == 0 && s_wyCbState.pending)
+		{
+			s_wyCbState.ExternalAccess(WyCopyShadow::Access::Conflict, false, WyCbMapNoopReason(wyReason));
+		}
+		else
+		{
+			s_wyCbState.NoopPassEnd(false);
+		}
+		WyCbClearResIfIdle();
+	}
+}
+
+void WyPerf_CopyShadowSetPassRequestFbo(uint64 fboFull)
+{
+	s_wyCsPassReqFbo = fboFull;
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (fboFull != 0)
+	{
+		if (WyCbIsPendingIssued())
+			WyCbResolve(fboFull == s_wyCbPend.origFbo ? 1 : 2);
+		WyPerf_CopyShadowBOnPassRequest(fboFull);
+	}
+}
+
+void WyPerf_CopyShadowTouchDrawView(LatteTextureView* view, uint64 cmdBufId, bool attachment)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	s_wyCsEvents++;
+	s_wyCsLastCmd = cmdBufId ? cmdBufId : s_wyCsLastCmd;
+	if (s_wyCsState.pending && view)
+	{
+		const bool l_conflict = WyCsPendConflictsView(view);
+		s_wyCsState.DrawAccess(l_conflict);
+		if (!s_wyCsState.pending)
+			s_wyCsPend.valid = false;
+	}
+	if (s_wyCbState.pending)
+	{
+		const WyCopyShadow::Access l_acc = WyCbClassifyView(view);
+		if (l_acc == WyCopyShadow::Access::Conflict)
+		{
+			static uint32 s_cbConflictDbg = 0;
+			if (s_cbConflictDbg < 12)
+			{
+				s_cbConflictDbg++;
+				LatteTexture* l_base = view ? view->baseTexture : nullptr;
+				uint32 l_range0 = 0, l_range1 = 0, l_range2 = 0, l_range3 = 0;
+				if (l_base && l_base->sliceMipInfo && view && view->firstSlice >= 0 && view->firstMip >= 0)
+				{
+					LatteTextureSliceMipInfo* l_e = l_base->GetSliceMipArrayEntry(view->firstSlice, view->firstMip);
+					if (l_e) { l_range0 = l_e->addrStart; l_range1 = l_e->addrEnd; }
+				}
+				if (s_wyCbSrc.tex && s_wyCbSrc.tex->sliceMipInfo)
+				{
+					LatteTextureSliceMipInfo* l_e = s_wyCbSrc.tex->GetSliceMipArrayEntry(0, 0);
+					if (l_e) { l_range2 = l_e->addrStart; l_range3 = l_e->addrEnd; }
+				}
+				cemuLog_log(LogType::Force, "OE383k CbConflict #{} att={} viewBase={} {}x{} fmt={:x} mip={} slice={} range={:x}-{:x} srcSame={} dstSame={} srcTex={} dstTex={} srcRange={:x}-{:x}",
+					s_cbConflictDbg, attachment ? 1 : 0, (void*)l_base,
+					l_base ? l_base->width : 0, l_base ? l_base->height : 0, l_base ? (uint32)l_base->format : 0,
+					view ? view->firstMip : -1, view ? view->firstSlice : -1, l_range0, l_range1,
+					(view && l_base && s_wyCbSrc.tex && s_wyCbSrc.tex == l_base) ? 1 : 0,
+					(view && l_base && s_wyCbDst.tex && s_wyCbDst.tex == l_base) ? 1 : 0,
+					(void*)s_wyCbSrc.tex, (void*)s_wyCbDst.tex, l_range2, l_range3);
+			}
+		}
+		s_wyCbState.DrawAccess(l_acc);
+		WyCbClearResIfIdle();
+	}
+}
+
+void WyPerf_CopyShadowTouchExternalView(LatteTextureView* view, bool willContinue, uint8 wyReason, uint64 cmdBufId)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (WyCbIsPendingIssued())
+		WyCbNoteOp(WyCbOpExt);
+	if (s_wyCbState.pending)
+	{
+		const WyCopyShadow::Access l_acc = WyCbClassifyView(view);
+		s_wyCbState.ExternalAccess(l_acc, willContinue, WyCsMapExtReason(wyReason));
+		WyCbClearResIfIdle();
+	}
+	if (!s_wyCsState.pending || !view)
+		return;
+	s_wyCsEvents++;
+	s_wyCsLastCmd = cmdBufId ? cmdBufId : s_wyCsLastCmd;
+	const bool l_conflict = WyCsPendConflictsView(view);
+	s_wyCsState.ExternalAccess(l_conflict, willContinue, WyCsMapExtReason(wyReason));
+	if (!s_wyCsState.pending)
+		s_wyCsPend.valid = false;
+}
+
+void WyPerf_CopyShadowTouchExternalTexture(LatteTexture* tex, sint32 slice, sint32 mip, bool willContinue, uint8 wyReason, uint64 cmdBufId)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (WyCbIsPendingIssued())
+		WyCbNoteOp(WyCbOpExt);
+	if (s_wyCbState.pending)
+	{
+		const WyCopyShadow::Access l_acc = WyCbClassifyTexture(tex, slice, mip);
+		s_wyCbState.ExternalAccess(l_acc, willContinue, WyCsMapExtReason(wyReason));
+		WyCbClearResIfIdle();
+	}
+	if (!s_wyCsState.pending || !tex)
+		return;
+	s_wyCsEvents++;
+	s_wyCsLastCmd = cmdBufId ? cmdBufId : s_wyCsLastCmd;
+	const bool l_conflict = WyCsPendConflictsTextureExact(tex, slice, mip);
+	s_wyCsState.ExternalAccess(l_conflict, willContinue, WyCsMapExtReason(wyReason));
+	if (!s_wyCsState.pending)
+		s_wyCsPend.valid = false;
+}
+
+void WyPerf_CopyShadowOnTextureDestroyed(LatteTexture* tex, uint64 cmdBufId)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (WyCbIsPendingIssued())
+	{
+		WyCbNoteOp(WyCbOpDestroy);
+		WyCbResolve(3);
+	}
+	s_wyCsEvents++;
+	s_wyCsLastCmd = cmdBufId ? cmdBufId : s_wyCsLastCmd;
+	if (s_wyCsState.pending)
+	{
+		// Any texture destruction is a lifetime boundary; conservative flush.
+		(void)WyCsResOverlapsWholeTexture(s_wyCsPend.src, tex);
+		s_wyCsState.ExternalAccess(true, false, WyCopyShadow::Reason::Destroy);
+	}
+	if (!s_wyCsState.pending)
+		s_wyCsPend.valid = false;
+	if (s_wyCbState.actualOpen || s_wyCbState.shadowOpen || s_wyCbState.pending)
+		s_wyCbState.DestroyBoundary();
+	s_wyCbResValid = false;
+}
+
+void WyPerf_CopyShadowOnFboDestroyed(uint64 cmdBufId)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (WyCbIsPendingIssued())
+	{
+		WyCbNoteOp(WyCbOpDestroy);
+		WyCbResolve(3);
+	}
+	s_wyCsEvents++;
+	s_wyCsLastCmd = cmdBufId ? cmdBufId : s_wyCsLastCmd;
+	if (s_wyCsState.actualOpen || s_wyCsState.shadowOpen || s_wyCsState.pending)
+		s_wyCsState.DestroyBoundary();
+	if (!s_wyCsState.pending)
+		s_wyCsPend.valid = false;
+	if (s_wyCbState.actualOpen || s_wyCbState.shadowOpen || s_wyCbState.pending)
+		s_wyCbState.DestroyBoundary();
+	s_wyCbResValid = false;
+}
+
+void WyPerf_CopyShadowOnBarrier(uint64 cmdBufId)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	s_wyCsLastCmd = cmdBufId ? cmdBufId : s_wyCsLastCmd;
+	if (s_wyCsOwnCopyDepth > 0)
+	{
+		s_wyCsOwnCopyBarriers++;
+	}
+	else if (WyCbIsPendingIssued())
+	{
+		WyCbNoteOp(WyCbOpBarrier);
+	}
+	if (s_wyCsOwnCopyDepth == 0 && s_wyCsState.pending)
+	{
+		s_wyCsEvents++;
+		// A barrier outside A cannot be proven legal inside the hypothetical pass: close & flush.
+		s_wyCsState.ExternalAccess(true, true, WyCopyShadow::Reason::Barrier);
+		if (!s_wyCsState.pending)
+			s_wyCsPend.valid = false;
+	}
+	// ---- B shadow model barrier handling ----
+	if (s_wyCbOwnCopyDepth > 0)
+	{
+		s_wyCbOwnCopyBarriers++;
+		return;
+	}
+	if (s_wyCbIgnoreSetupBarriers)
+		return; // actual new-pass sync barriers do not belong to the hypothetical reuse path
+	if (s_wyCbState.pending)
+	{
+		s_wyCbState.ExternalAccess(WyCopyShadow::Access::Conflict, s_wyCbState.actualOpen, WyCopyShadow::Reason::Barrier);
+		WyCbClearResIfIdle();
+	}
+}
+
+void WyPerf_CopyShadowOnSubmit(uint64 cmdBufId)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (WyCbIsPendingIssued())
+	{
+		WyCbNoteOp(WyCbOpSubmit);
+		// A render pass cannot span submit; classify conservatively as unknown for the
+		// topology upper bound (reported separately so it can be refined if needed).
+		WyCbResolve(3);
+	}
+	s_wyCsLastCmd = cmdBufId ? cmdBufId : s_wyCsLastCmd;
+	s_wyCsState.SubmitOrCmdBoundary();
+	if (!s_wyCsState.pending)
+		s_wyCsPend.valid = false;
+	if (s_wyCbState.actualOpen || s_wyCbState.shadowOpen || s_wyCbState.pending)
+		s_wyCbState.SubmitOrCmdBoundary();
+	s_wyCbResValid = false;
+}
+
+void WyPerf_CopyShadowOwnCopyBegin()
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	s_wyCsOwnCopyDepth++;
+}
+
+void WyPerf_CopyShadowOwnCopyEnd()
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (s_wyCsOwnCopyDepth > 0)
+		s_wyCsOwnCopyDepth--;
+}
+
+void WyPerf_CopyShadowDeferredIssued()
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	s_wyCsState.DeferredIssued();
+}
+
+void WyPerf_CopyShadowDeferredSkipped()
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	s_wyCsState.DeferredSkipped();
+	s_wyCsPend.valid = false;
+}
+
+void WyPerf_CopyShadowBDeferredIssued()
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (s_wyCbState.pending)
+		s_wyCbState.DeferredIssued();
+	if (s_wyCbPend.active && !s_wyCbPend.issued)
+	{
+		s_wyCbPend.issued = true;
+		s_wyCbStats.issued++;
+		if (WyCbPair* l_pair = WyCbCurPair())
+			l_pair->iss++;
+	}
+	else
+	{
+		s_wyCbStats.issNoPend++;
+	}
+}
+
+void WyPerf_CopyShadowBDeferredSkipped()
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (s_wyCbState.pending)
+	{
+		s_wyCbState.DeferredSkipped();
+		s_wyCbResValid = false;
+	}
+	if (s_wyCbPend.active && !s_wyCbPend.issued)
+	{
+		s_wyCbStats.skipped++;
+		if (WyCbPair* l_pair = WyCbCurPair())
+			l_pair->skip++;
+		s_wyCbPend.active = false;
+	}
+	else
+	{
+		s_wyCbStats.issNoPend++;
+	}
+}
+
+bool WyPerf_CopyShadowBShadowOpenFor(uint64 fboFull)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return false;
+	return s_wyCbState.pending && s_wyCbState.shadowOpen && s_wyCbState.shadowKey == fboFull;
+}
+
+void WyPerf_CopyShadowBGetShadowDepth(bool& touched, bool& sampled)
+{
+	touched = s_wyCbShadowDepthTouched;
+	sampled = s_wyCbShadowDepthSampled;
+}
+
+void WyPerf_CopyShadowBOnDrawDecision(uint64 fboFull, bool forcedSplit, bool unknown, bool relaxed,
+	bool writesDepth, bool depthSampled, bool shadowBarrier)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (!s_wyCbState.pending || !s_wyCbState.shadowOpen || s_wyCbState.shadowKey != fboFull)
+	{
+		s_wyCbDrawShadowAvailable = false;
+		return;
+	}
+	if (unknown)
+	{
+		s_wyCbState.MarkUnknown();
+		s_wyCbState.ForcedSplitAtDraw(WyCopyShadow::Reason::Unknown, true);
+		s_wyCbShadowDepthTouched = writesDepth;
+		s_wyCbShadowDepthSampled = depthSampled;
+	}
+	else if (forcedSplit)
+	{
+		s_wyCbState.ForcedSplitAtDraw(WyCopyShadow::Reason::ForcedSplit, true);
+		if (s_wyCbState.actualOpen)
+		{
+			// Shadow pass was reopened for this same draw.
+			s_wyCbShadowDepthTouched = writesDepth;
+			s_wyCbShadowDepthSampled = depthSampled;
+		}
+	}
+	else if (shadowBarrier)
+	{
+		// A barrier that the hypothetical reuse path would emit cannot be proven
+		// legal inside the shadow pass: conservatively force a split/flush.
+		s_wyCbState.ForcedSplitAtDraw(WyCopyShadow::Reason::Barrier, true);
+		if (s_wyCbState.actualOpen)
+		{
+			s_wyCbShadowDepthTouched = writesDepth;
+			s_wyCbShadowDepthSampled = depthSampled;
+		}
+	}
+	else
+	{
+		if (relaxed)
+			s_wyCbShadowDepthSampled = true;
+		if (writesDepth)
+			s_wyCbShadowDepthTouched = true;
+	}
+	s_wyCbDrawShadowAvailable = s_wyCbState.shadowOpen && s_wyCbState.shadowKey == fboFull;
+	WyCbClearResIfIdle();
+}
+
+void WyPerf_CopyShadowBOnPassRequest(uint64 fboFull)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (fboFull != 0 && s_wyCbState.shadowOpen && s_wyCbState.shadowKey != fboFull)
+	{
+		s_wyCbState.ForcedSplitAtDraw(WyCopyShadow::Reason::FboSwitch, false);
+		s_wyCbResValid = false;
+	}
+}
+
+void WyPerf_CopyShadowBSetActualNewPassDepth(bool touched, bool sampled)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (!s_wyCbLastBeginReused)
+	{
+		s_wyCbShadowDepthTouched = touched;
+		s_wyCbShadowDepthSampled = sampled;
+	}
+}
+
+void WyPerf_CopyShadowBSetupBarriersBegin()
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	s_wyCbIgnoreSetupBarriers = true;
+}
+
+void WyPerf_CopyShadowBSetupBarriersEnd()
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	s_wyCbIgnoreSetupBarriers = false;
+}
+
+void WyPerf_CopyShadowBOwnCopyBegin()
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	s_wyCbOwnCopyDepth++;
+}
+
+void WyPerf_CopyShadowBOwnCopyEnd()
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	if (s_wyCbOwnCopyDepth > 0)
+		s_wyCbOwnCopyDepth--;
+}
+
+void WyPerf_CopyShadowPrintAndResetInterval(FILE* f, const char* tbuf)
+{
+	if (!WyPerf_CopyShadowEnabled())
+		return;
+	const WyCopyShadow::State& s = s_wyCsState;
+	const WyCopyShadow::Counters& c = s.c;
+	const long long l_net = (long long)c.completeActualBegins - (long long)c.completeShadowBegins;
+	fprintf(f,
+		"[CS] %s ab=%llu ae=%llu sb=%llu so=%llu sc=%llu "
+		"A[brk=%llu,q=%llu,iss=%llu,fl=%llu,can=%llu,a2=%llu,nosh=%llu,iwp=%llu,swp=%llu] "
+		"p[skip=%llu,reop=%llu,noop=%llu,nreuse=%llu,asafe=%llu,aconf=%llu,sub=%llu,del=%llu] "
+		"iv[done=%llu,inv=%llu,ca=%llu,csb=%llu,caB=%llu,net=%lld] "
+		"tail[ao=%d,so=%d,pd=%d,ca=%llu,cs=%llu,ab=%llu,iv=%d] "
+		"err[proto=%llu,unk=%llu,invEv=%llu,abort=%llu] "
+		"fl[res=%llu,bar=%llu,end=%llu,fbo=%llu,copy=%llu,clr=%llu,qry=%llu,sub=%llu,del=%llu,a2=%llu,noop=%llu,unk=%llu] "
+		"ev=%llu,evN=%llu,ownBar=%llu nr[z=%llu,o=%llu,s=%llu] nf[o=%llu,ss=%llu,sw=%llu,clr=%llu,cpy=%llu,rb=%llu,qry=%llu,vv=%llu,vu=%llu,self=%llu,sub=%llu]\n",
+		tbuf,
+		(unsigned long long)c.actualBegins, (unsigned long long)c.actualEnds,
+		(unsigned long long)c.shadowBegins, (unsigned long long)c.shadowOpens, (unsigned long long)c.shadowCloses,
+		(unsigned long long)c.aBreaks, (unsigned long long)c.aQueued, (unsigned long long)c.aIssued,
+		(unsigned long long)c.aFlushed, (unsigned long long)c.aCancelled, (unsigned long long)c.aNotDeferredSecondA,
+		(unsigned long long)c.aNoShadow, (unsigned long long)c.aIssuedWithoutPending, (unsigned long long)c.aSkippedWithoutPending,
+		(unsigned long long)c.skippedReuseBegins, (unsigned long long)c.reopenedAfterFlush,
+		(unsigned long long)c.noopCalls, (unsigned long long)c.noopReuseSkips,
+		(unsigned long long)c.accessSafe, (unsigned long long)c.accessConflict,
+		(unsigned long long)c.submits, (unsigned long long)c.destroys,
+		(unsigned long long)c.completeIntervals, (unsigned long long)c.invalidIntervals,
+		(unsigned long long)c.completeActualBegins, (unsigned long long)c.completeShadowBegins,
+		(unsigned long long)c.completeABreaks, l_net,
+		s.actualOpen ? 1 : 0, s.shadowOpen ? 1 : 0, s.pending ? 1 : 0,
+		(unsigned long long)s.cur.actualBegins, (unsigned long long)s.cur.shadowBegins, (unsigned long long)s.cur.aBreaks,
+		s.intervalValid ? 1 : 0,
+		(unsigned long long)c.protoError, (unsigned long long)c.unknown,
+		(unsigned long long)c.invalidEvents, (unsigned long long)c.actualAbortedAtBoundary,
+		(unsigned long long)c.flush[(size_t)WyCopyShadow::Reason::Resource],
+		(unsigned long long)c.flush[(size_t)WyCopyShadow::Reason::Barrier],
+		(unsigned long long)c.flush[(size_t)WyCopyShadow::Reason::NormalEnd],
+		(unsigned long long)c.flush[(size_t)WyCopyShadow::Reason::FboSwitch],
+		(unsigned long long)c.flush[(size_t)WyCopyShadow::Reason::CopyOther],
+		(unsigned long long)c.flush[(size_t)WyCopyShadow::Reason::Clear],
+		(unsigned long long)c.flush[(size_t)WyCopyShadow::Reason::Query],
+		(unsigned long long)c.flush[(size_t)WyCopyShadow::Reason::Submit],
+		(unsigned long long)c.flush[(size_t)WyCopyShadow::Reason::Destroy],
+		(unsigned long long)c.flush[(size_t)WyCopyShadow::Reason::SecondA],
+		(unsigned long long)c.flush[(size_t)WyCopyShadow::Reason::Noop],
+		(unsigned long long)c.flush[(size_t)WyCopyShadow::Reason::Unknown],
+		(unsigned long long)s_wyCsEvents, (unsigned long long)s_wyCsEventsNoop,
+		(unsigned long long)s_wyCsOwnCopyBarriers,
+		(unsigned long long)s_wyCsNoopReqZero, (unsigned long long)s_wyCsNoopReqOther, (unsigned long long)s_wyCsNoopReqSame,
+		(unsigned long long)s_wyCsNoopFlushReason[WyFboBrkOther],
+		(unsigned long long)s_wyCsNoopFlushReason[WyFboBrkSetSame],
+		(unsigned long long)s_wyCsNoopFlushReason[WyFboBrkSetSwitch],
+		(unsigned long long)s_wyCsNoopFlushReason[WyFboBrkClear],
+		(unsigned long long)s_wyCsNoopFlushReason[WyFboBrkCopy],
+		(unsigned long long)s_wyCsNoopFlushReason[WyFboBrkReadback],
+		(unsigned long long)s_wyCsNoopFlushReason[WyFboBrkQuery],
+		(unsigned long long)s_wyCsNoopFlushReason[WyFboBrkVtxSnapVertex],
+		(unsigned long long)s_wyCsNoopFlushReason[WyFboBrkVtxSnapUniform],
+		(unsigned long long)s_wyCsNoopFlushReason[WyFboBrkSelfSnap],
+		(unsigned long long)s_wyCsNoopFlushReason[WyFboBrkSubmit]);
+	const WyCbStats& b = s_wyCbStats;
+	fprintf(f,
+		"[CB] %s B[brk=%llu,iss=%llu,skip=%llu,ow=%llu,np=%llu] req[same=%llu,diff=%llu,unk=%llu] "
+		"ops[any=%llu,bar=%llu,cpy=%llu,clr=%llu,noop=%llu,ext=%llu,sub=%llu,del=%llu,raw=%llu] "
+		"wops[s=%llu,d=%llu,u=%llu] pair[n=%u,ovf=%llu] tail[a=%d,iss=%d,req=%u,ops=%llu]\n",
+		tbuf,
+		(unsigned long long)b.breaks, (unsigned long long)b.issued, (unsigned long long)b.skipped,
+		(unsigned long long)b.overwrite, (unsigned long long)b.issNoPend,
+		(unsigned long long)b.reqSame, (unsigned long long)b.reqDiff, (unsigned long long)b.reqUnknown,
+		(unsigned long long)b.opsAny,
+		(unsigned long long)b.ops[WyCbOpBarrier], (unsigned long long)b.ops[WyCbOpCopy],
+		(unsigned long long)b.ops[WyCbOpClear], (unsigned long long)b.ops[WyCbOpNoop],
+		(unsigned long long)b.ops[WyCbOpExt], (unsigned long long)b.ops[WyCbOpSubmit],
+		(unsigned long long)b.ops[WyCbOpDestroy], (unsigned long long)b.ops[WyCbOpRawPass],
+		(unsigned long long)b.sameWithOps, (unsigned long long)b.diffWithOps, (unsigned long long)b.unkWithOps,
+		s_wyCbPairN, (unsigned long long)b.pairOvf,
+		s_wyCbPend.active ? 1 : 0, s_wyCbPend.issued ? 1 : 0, (unsigned)s_wyCbPend.reqClass,
+		(unsigned long long)s_wyCbPend.ops);
+	for (uint32 i = 0; i < s_wyCbPairN; ++i)
+	{
+		const WyCbPair& p = s_wyCbPairs[i];
+		fprintf(f,
+			"[CBP] %s idx=%u fbo=%llx src=%llx dst=%llx brk=%llu iss=%llu skip=%llu "
+			"req[s=%llu,d=%llu,u=%llu] ops=%llu\n",
+			tbuf, i, (unsigned long long)p.fbo, (unsigned long long)p.srcId, (unsigned long long)p.dstId,
+			(unsigned long long)p.brk, (unsigned long long)p.iss, (unsigned long long)p.skip,
+			(unsigned long long)p.reqSame, (unsigned long long)p.reqDiff, (unsigned long long)p.reqUnknown,
+			(unsigned long long)p.ops);
+	}
+	const WyCopyShadow::State& bs = s_wyCbState;
+	const WyCopyShadow::Counters& bc = bs.c;
+	const long long l_bnet = (long long)bs.CompleteNetSavingSigned();
+	fprintf(f,
+		"[BS] %s ab=%llu ae=%llu sb=%llu so=%llu sc=%llu "
+		"B[brk=%llu,q=%llu,iss=%llu,fl=%llu,can=%llu,a2=%llu,nosh=%llu,iwp=%llu,swp=%llu] "
+		"p[skip=%llu,reop=%llu,noop=%llu,nreuse=%llu,asafe=%llu,aconf=%llu,aunk=%llu,sub=%llu,del=%llu] "
+		"iv[done=%llu,inv=%llu,ca=%llu,csb=%llu,caB=%llu,net=%lld] "
+		"tail[ao=%d,so=%d,pd=%d,ca=%llu,cs=%llu,ab=%llu,iv=%d] "
+		"err[proto=%llu,unk=%llu,invEv=%llu,abort=%llu] "
+		"fl[res=%llu,bar=%llu,end=%llu,fbo=%llu,copy=%llu,clr=%llu,qry=%llu,sub=%llu,del=%llu,a2=%llu,noop=%llu,unk=%llu,split=%llu] "
+		"bar[own=%llu] dpth[t=%d,s=%d,lastReuse=%d] setupIgn=%d drawAvail=%d\n",
+		tbuf,
+		(unsigned long long)bc.actualBegins, (unsigned long long)bc.actualEnds,
+		(unsigned long long)bc.shadowBegins, (unsigned long long)bc.shadowOpens, (unsigned long long)bc.shadowCloses,
+		(unsigned long long)bc.aBreaks, (unsigned long long)bc.aQueued, (unsigned long long)bc.aIssued,
+		(unsigned long long)bc.aFlushed, (unsigned long long)bc.aCancelled, (unsigned long long)bc.aNotDeferredSecondA,
+		(unsigned long long)bc.aNoShadow, (unsigned long long)bc.aIssuedWithoutPending, (unsigned long long)bc.aSkippedWithoutPending,
+		(unsigned long long)bc.skippedReuseBegins, (unsigned long long)bc.reopenedAfterFlush,
+		(unsigned long long)bc.noopCalls, (unsigned long long)bc.noopReuseSkips,
+		(unsigned long long)bc.accessSafe, (unsigned long long)bc.accessConflict, (unsigned long long)bc.unknown,
+		(unsigned long long)bc.submits, (unsigned long long)bc.destroys,
+		(unsigned long long)bc.completeIntervals, (unsigned long long)bc.invalidIntervals,
+		(unsigned long long)bc.completeActualBegins, (unsigned long long)bc.completeShadowBegins,
+		(unsigned long long)bc.completeABreaks, l_bnet,
+		bs.actualOpen ? 1 : 0, bs.shadowOpen ? 1 : 0, bs.pending ? 1 : 0,
+		(unsigned long long)bs.cur.actualBegins, (unsigned long long)bs.cur.shadowBegins, (unsigned long long)bs.cur.aBreaks,
+		bs.intervalValid ? 1 : 0,
+		(unsigned long long)bc.protoError, (unsigned long long)bc.unknown,
+		(unsigned long long)bc.invalidEvents, (unsigned long long)bc.actualAbortedAtBoundary,
+		(unsigned long long)bc.flush[(size_t)WyCopyShadow::Reason::Resource],
+		(unsigned long long)bc.flush[(size_t)WyCopyShadow::Reason::Barrier],
+		(unsigned long long)bc.flush[(size_t)WyCopyShadow::Reason::NormalEnd],
+		(unsigned long long)bc.flush[(size_t)WyCopyShadow::Reason::FboSwitch],
+		(unsigned long long)bc.flush[(size_t)WyCopyShadow::Reason::CopyOther],
+		(unsigned long long)bc.flush[(size_t)WyCopyShadow::Reason::Clear],
+		(unsigned long long)bc.flush[(size_t)WyCopyShadow::Reason::Query],
+		(unsigned long long)bc.flush[(size_t)WyCopyShadow::Reason::Submit],
+		(unsigned long long)bc.flush[(size_t)WyCopyShadow::Reason::Destroy],
+		(unsigned long long)bc.flush[(size_t)WyCopyShadow::Reason::SecondA],
+		(unsigned long long)bc.flush[(size_t)WyCopyShadow::Reason::Noop],
+		(unsigned long long)bc.flush[(size_t)WyCopyShadow::Reason::Unknown],
+		(unsigned long long)bc.flush[(size_t)WyCopyShadow::Reason::ForcedSplit],
+		(unsigned long long)s_wyCbOwnCopyBarriers,
+		s_wyCbShadowDepthTouched ? 1 : 0, s_wyCbShadowDepthSampled ? 1 : 0, s_wyCbLastBeginReused ? 1 : 0,
+		s_wyCbIgnoreSetupBarriers ? 1 : 0, s_wyCbDrawShadowAvailable ? 1 : 0);
 }
 
 bool WyPerf_VtxSnapMirrorSkipEnabled()
@@ -1039,6 +2528,922 @@ bool WyPerf_FboBreakProfEnabled()
 #endif
 }
 
+// OE383g: opt-in copy-break entry/resource attribution (debug.andwellu.cpyattr=1, default off)
+bool WyPerf_CopyAttrEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.cpyattr", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+// OE383i: opt-in A-copy shadow-pass feasibility diagnostic (debug.andwellu.cpyshadow=1, default off)
+bool WyPerf_CopyShadowEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.cpyshadow", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+// OE383e: opt-in switch source->target attribution (debug.andwellu.fboswdiag=1, default off).
+// Counts only same reporting window (reset with the 1-second report) and focuses on:
+// - ordered source->target FBO pair counts, including a return to the previous source,
+// - attachment/subresource relation between the two FBOs,
+// - conservative candidate: exact same attachment set/subresources and same layout for every event.
+namespace {
+constexpr uint32 kWyFboSwMaxPairs = 128;
+constexpr uint32 kWyFboSwMaxSrc = 64;
+
+enum WyFboSwFlags : uint32
+{
+	WYFBO_SW_LAYOUT = 1u << 0,
+	WYFBO_SW_SAME_ATT = 1u << 1,
+	WYFBO_SW_SHARE = 1u << 2,
+	WYFBO_SW_OVERLAP = 1u << 3,
+	WYFBO_SW_DISJOINT = 1u << 4,
+	WYFBO_SW_UNKNOWN = 1u << 5,
+};
+
+struct WyFboSwPair
+{
+	uint32 src, dst;
+	uint32 srcExt, dstExt, srcCf, srcDf, dstCf, dstDf;
+	uint32 count, back, candBack;
+	uint32 sameAtt, layout, shareOv, shareDis, noShare, cand, unk;
+};
+
+struct WyFboSwSrc
+{
+	uint32 fbo, ext, cf, df;
+	uint32 sw, back, candBack, cand, sameAtt, layout, shareOv, shareDis, noShare, unk;
+};
+
+struct WyFboSwState
+{
+	uint32 total, back, candBack, cand, sameAtt, layout, shareOv, shareDis, noShare, unk;
+	uint32 pairN, pairOvf, srcN, srcOvf;
+	bool haveLast;
+	uint32 lastSrc, lastDst;
+	uint8 lastCand;
+	WyFboSwPair pairs[kWyFboSwMaxPairs];
+	WyFboSwSrc srcs[kWyFboSwMaxSrc];
+};
+WyFboSwState s_wyFboSw;
+
+bool WyFboSwRangesOverlap(uint32 a0, uint32 a1, uint32 b0, uint32 b1)
+{
+	return a0 < b1 && b0 < a1;
+}
+
+const WyFboSwAttach* WyFboSwFindSlot(const WyFboSwDesc& d, uint32 slot)
+{
+	for (uint32 i = 0; i < d.attachCount && i < 9; ++i)
+		if (d.att[i].slot == slot)
+			return &d.att[i];
+	return nullptr;
+}
+
+uint32 WyFboSwCompare(const WyFboSwDesc& src, const WyFboSwDesc& dst)
+{
+	uint32 l_flags = 0;
+	if (src.ext == dst.ext && src.colorMask == dst.colorMask && src.cf == dst.cf && src.df == dst.df)
+		l_flags |= WYFBO_SW_LAYOUT;
+	bool l_same = (src.attachCount == dst.attachCount) && (src.attachCount <= 9);
+	for (uint32 slot = 0; slot < 9 && l_same; ++slot)
+	{
+		const WyFboSwAttach* a = WyFboSwFindSlot(src, slot);
+		const WyFboSwAttach* b = WyFboSwFindSlot(dst, slot);
+		if (!a && !b)
+			continue;
+		if (!a || !b)
+		{
+			l_same = false;
+			break;
+		}
+		if (a->baseTex != b->baseTex || a->format != b->format ||
+			a->firstMip != b->firstMip || a->numMip != b->numMip ||
+			a->firstSlice != b->firstSlice || a->numSlice != b->numSlice)
+			l_same = false;
+	}
+	if (l_same)
+		l_flags |= WYFBO_SW_SAME_ATT;
+	bool l_share = false, l_ov = false, l_dis = false, l_unk = false;
+	for (uint32 i = 0; i < src.attachCount && i < 9; ++i)
+	{
+		const WyFboSwAttach& a = src.att[i];
+		if (a.baseTex == 0)
+		{
+			l_unk = true;
+			continue;
+		}
+		for (uint32 j = 0; j < dst.attachCount && j < 9; ++j)
+		{
+			const WyFboSwAttach& b = dst.att[j];
+			if (b.baseTex == 0)
+			{
+				l_unk = true;
+				continue;
+			}
+			if (a.baseTex != b.baseTex)
+				continue;
+			l_share = true;
+			if (WyFboSwRangesOverlap(a.firstMip, a.firstMip + a.numMip, b.firstMip, b.firstMip + b.numMip) &&
+				WyFboSwRangesOverlap(a.firstSlice, a.firstSlice + a.numSlice, b.firstSlice, b.firstSlice + b.numSlice))
+				l_ov = true;
+			else
+				l_dis = true;
+		}
+	}
+	if (l_share) l_flags |= WYFBO_SW_SHARE;
+	if (l_ov) l_flags |= WYFBO_SW_OVERLAP;
+	if (l_dis) l_flags |= WYFBO_SW_DISJOINT;
+	if (l_unk) l_flags |= WYFBO_SW_UNKNOWN;
+	return l_flags;
+}
+
+WyFboSwSrc* WyFboSwFindOrAddSrc(const WyFboSwDesc& d)
+{
+	for (uint32 i = 0; i < s_wyFboSw.srcN; ++i)
+		if (s_wyFboSw.srcs[i].fbo == d.fbo)
+			return &s_wyFboSw.srcs[i];
+	if (s_wyFboSw.srcN >= kWyFboSwMaxSrc)
+	{
+		s_wyFboSw.srcOvf++;
+		return nullptr;
+	}
+	WyFboSwSrc& s = s_wyFboSw.srcs[s_wyFboSw.srcN++];
+	memset(&s, 0, sizeof(s));
+	s.fbo = d.fbo;
+	s.ext = d.ext;
+	s.cf = d.cf;
+	s.df = d.df;
+	return &s;
+}
+
+// OE383e narrow topology check requested for f7a7e (1280x720 color0+depth) -> f7a00 (same 1280x720 color-only).
+// Diagnostic only: proves whether color0 image/subresource is identical and counts attachment/depth differences.
+constexpr uint32 kWyFboSwTopoMaxSrc = 8;
+struct WyFboSwTopoSrc
+{
+	uint32 fbo;
+	uint32 sw, pair, qual;
+	uint32 c0Same, c0Diff, c0Unk;
+	uint32 otherSame, otherDiff, otherUnk;
+	uint32 extSame, depthSrcOnly;
+};
+struct WyFboSwTopoState
+{
+	uint32 srcSw, pair, qual, c0Same, c0Diff, c0Unk, otherSame, otherDiff, otherUnk, extSame, depthSrcOnly;
+	uint32 srcN, srcOvf;
+	WyFboSwTopoSrc srcs[kWyFboSwTopoMaxSrc];
+};
+WyFboSwTopoState s_wyFboSwTopo;
+
+// OE383e phase-1: low-overhead association of a qualifying f7a7e->f7a00 switch with the source pass
+// just ended and the target pass up to its next real end. Diagnostic only; never changes rendering.
+struct WyFboSwPassStat
+{
+	uint32 draws, dTest, dWrite, dStencil, c0Smp, depthSmp;
+	uint32 sdVS, sdGS, sdPS, sdAlias, sdShadow, shadowOther, psMirror;
+	uint32 smpUnk, depthClr;
+};
+struct WyFboSwEvent
+{
+	bool pending, syncAssigned, targetStarted;
+	uint64_t targetFull;
+	uint32 srcFbo;
+	WyFboSwPassStat src, tgt;
+	uint32 syncInput, syncLoad;
+	uint32 srcAttachCount;
+	WyFboSwAttach srcAtt[9];
+	bool srcDepthValid;
+	uint64_t srcDepthBase, srcDepthImage;
+	uint32 srcDepthFirstMip, srcDepthNumMip, srcDepthFirstSlice, srcDepthNumSlice, srcDepthFormat;
+	uint32 trigColor, trigSrcDepth, trigOther, trigUnknown;
+	uint32 trigVS, trigGS, trigPS;
+};
+struct WyFboSwAssocState
+{
+	bool activePass, activeSrcLike;
+	uint64_t activeFull, lastFull;
+	bool lastSrcLike;
+	WyFboSwPassStat pass;
+	WyFboSwEvent ev;
+	bool syncCounting;
+	uint32 syncInput, syncLoad;
+	uint32 qual, fin, potQual, potDep, potUnk, trunc, evOvf, tgtZero, srcMiss;
+	WyFboSwPassStat srcSum, tgtSum;
+	uint32 syncEvInput, syncEvLoad, syncEvBoth, syncEvNone, syncNoTrig;
+	uint32 syncInputN, syncLoadN;
+	uint32 syncTrigColor, syncTrigSrcDepth, syncTrigOther, syncTrigUnknown;
+	uint32 syncTrigVS, syncTrigGS, syncTrigPS;
+};
+WyFboSwAssocState s_wyFboSwAssoc;
+
+inline void WyFboSwStatAddObs(WyFboSwPassStat& s, const WyFboSwDrawObs& o)
+{
+	s.draws++;
+	if (o.depthTest) s.dTest++;
+	if (o.depthWrite) s.dWrite++;
+	if (o.stencil) s.dStencil++;
+	if (o.sampledColor0) s.c0Smp++;
+	if (o.sampledTargetDepth) s.depthSmp++;
+	if (o.sampledSrcDepthVS) s.sdVS++;
+	if (o.sampledSrcDepthGS) s.sdGS++;
+	if (o.sampledSrcDepthPS) s.sdPS++;
+	if (o.sampledSrcDepthAlias) s.sdAlias++;
+	if (o.shadowSrcDepth) s.sdShadow++;
+	if (o.shadowOther) s.shadowOther++;
+	if (o.mirrorPS) s.psMirror++;
+	if (o.sampleUnknown) s.smpUnk++;
+}
+inline void WyFboSwStatAccum(WyFboSwPassStat& dst, const WyFboSwPassStat& src)
+{
+	dst.draws += src.draws;
+	dst.dTest += src.dTest;
+	dst.dWrite += src.dWrite;
+	dst.dStencil += src.dStencil;
+	dst.c0Smp += src.c0Smp;
+	dst.depthSmp += src.depthSmp;
+	dst.sdVS += src.sdVS;
+	dst.sdGS += src.sdGS;
+	dst.sdPS += src.sdPS;
+	dst.sdAlias += src.sdAlias;
+	dst.sdShadow += src.sdShadow;
+	dst.shadowOther += src.shadowOther;
+	dst.psMirror += src.psMirror;
+	dst.smpUnk += src.smpUnk;
+	dst.depthClr += src.depthClr;
+}
+
+void WyFboSwFinalizeTargetEvent(WyFboSwAssocState& a, bool ended)
+{
+	WyFboSwEvent& e = a.ev;
+	if (!e.pending)
+		return;
+	WyFboSwStatAccum(a.srcSum, e.src);
+	WyFboSwStatAccum(a.tgtSum, e.tgt);
+	a.syncInputN += e.syncInput;
+	a.syncLoadN += e.syncLoad;
+	a.syncTrigColor += e.trigColor;
+	a.syncTrigSrcDepth += e.trigSrcDepth;
+	a.syncTrigOther += e.trigOther;
+	a.syncTrigUnknown += e.trigUnknown;
+	a.syncTrigVS += e.trigVS;
+	a.syncTrigGS += e.trigGS;
+	a.syncTrigPS += e.trigPS;
+	if (e.syncInput && (e.trigColor + e.trigSrcDepth + e.trigOther + e.trigUnknown) == 0)
+		a.syncNoTrig++;
+	if (e.syncInput && e.syncLoad) a.syncEvBoth++;
+	else if (e.syncInput) a.syncEvInput++;
+	else if (e.syncLoad) a.syncEvLoad++;
+	else a.syncEvNone++;
+	if (!ended)
+	{
+		a.trunc++;
+		a.potUnk++;
+	}
+	else
+	{
+		a.fin++;
+		if (e.tgt.draws == 0)
+		{
+			a.tgtZero++;
+			a.potUnk++;
+		}
+		else if (!e.srcDepthValid || e.tgt.smpUnk != 0 || e.tgt.sdAlias != 0)
+			a.potUnk++;
+		else if (e.tgt.dTest || e.tgt.dWrite || e.tgt.dStencil || e.tgt.c0Smp || e.tgt.depthSmp ||
+			e.tgt.sdVS || e.tgt.sdGS || e.tgt.sdPS || e.tgt.sdShadow)
+			a.potDep++;
+		else
+			a.potQual++;
+	}
+	e.pending = false;
+}
+
+void WyFboSwAssocStartEvent(const WyFboSwDesc& src, const WyFboSwDesc& dst)
+{
+	WyFboSwAssocState& a = s_wyFboSwAssoc;
+	a.qual++;
+	if (a.ev.pending)
+	{
+		a.evOvf++;
+		WyFboSwFinalizeTargetEvent(a, false);
+	}
+	memset(&a.ev, 0, sizeof(a.ev));
+	a.ev.pending = true;
+	a.ev.targetFull = dst.fboFull;
+	a.ev.srcFbo = src.fbo;
+	a.ev.srcAttachCount = src.attachCount < 9 ? src.attachCount : 9;
+	for (uint32 i = 0; i < a.ev.srcAttachCount; ++i)
+		a.ev.srcAtt[i] = src.att[i];
+	const WyFboSwAttach* l_dep = WyFboSwFindSlot(src, 8);
+	if (l_dep && l_dep->baseTex != 0)
+	{
+		a.ev.srcDepthValid = true;
+		a.ev.srcDepthBase = l_dep->baseTex;
+		a.ev.srcDepthImage = l_dep->imageObj;
+		a.ev.srcDepthFirstMip = l_dep->firstMip;
+		a.ev.srcDepthNumMip = l_dep->numMip;
+		a.ev.srcDepthFirstSlice = l_dep->firstSlice;
+		a.ev.srcDepthNumSlice = l_dep->numSlice;
+		a.ev.srcDepthFormat = l_dep->format;
+	}
+	if (a.lastFull == src.fboFull && a.lastSrcLike)
+		a.ev.src = a.pass;
+	else if (a.activePass && a.activeFull == src.fboFull && a.activeSrcLike)
+		a.ev.src = a.pass;
+	else
+		a.srcMiss++;
+}
+
+void WyFboSwAssocObserveDraw(WyFboSwAssocState& a, uint64_t fboFull, const WyFboSwDrawObs& o)
+{
+	if (!a.activePass || a.activeFull != fboFull)
+		return;
+	const bool l_tgt = a.ev.pending && a.ev.targetFull == fboFull;
+	if (!a.activeSrcLike && !l_tgt)
+		return;
+	if (a.activeSrcLike)
+		WyFboSwStatAddObs(a.pass, o);
+	if (l_tgt)
+	{
+		a.ev.targetStarted = true;
+		WyFboSwStatAddObs(a.ev.tgt, o);
+	}
+}
+
+void WyFboSwTriggerInputBarrier(WyFboSwAssocState& a, uint64_t baseTex, uint64_t imageObj, uint32_t stage)
+{
+	if (!a.syncCounting || !a.ev.pending)
+		return;
+	if (stage == 0) a.ev.trigVS++;
+	else if (stage == 1) a.ev.trigGS++;
+	else if (stage == 2) a.ev.trigPS++;
+	if (baseTex == 0 && imageObj == 0)
+	{
+		a.ev.trigUnknown++;
+		return;
+	}
+	for (uint32 i = 0; i < a.ev.srcAttachCount; ++i)
+	{
+		const WyFboSwAttach& att = a.ev.srcAtt[i];
+		const bool l_match = (att.baseTex != 0 && att.baseTex == baseTex) ||
+			(imageObj != 0 && att.imageObj != 0 && att.imageObj == imageObj);
+		if (!l_match)
+			continue;
+		if (att.slot == 8)
+			a.ev.trigSrcDepth++;
+		else
+			a.ev.trigColor++;
+		return;
+	}
+	if (baseTex == 0 || imageObj == 0)
+		a.ev.trigUnknown++;
+	else
+		a.ev.trigOther++;
+}
+
+void WyFboSwAssocPrintAndReset(FILE* f, const char* tbuf, uint32 srcSw)
+{
+	WyFboSwAssocState& a = s_wyFboSwAssoc;
+	if (a.ev.pending)
+		WyFboSwFinalizeTargetEvent(a, false);
+	const uint32 l_potSum = a.potQual + a.potUnk;
+	fprintf(f, "[ST3] %s srcSw=%u qual=%u fin=%u potQual=%u potDep=%u potUnk=%u potSum=%u trunc=%u evOvf=%u tgtZero=%u srcMiss=%u "
+		"src[d=%u,t=%u,w=%u,s=%u,c0=%u,dp=%u,u=%u,clr=%u] "
+		"tgt[d=%u,t=%u,w=%u,s=%u,c0=%u,tdp=%u,sd=%u/%u/%u,alias=%u,shSrcD=%u,shOther=%u,mir=%u,u=%u] "
+		"syncEv[in=%u,load=%u,both=%u,none=%u,noTrig=%u] syncN[%u,%u] "
+		"syncTrig[color=%u,srcDepth=%u,other=%u,u=%u] syncStages[vs=%u,gs=%u,ps=%u]\n",
+		tbuf, srcSw, a.qual, a.fin, a.potQual, a.potDep, a.potUnk, l_potSum, a.trunc, a.evOvf, a.tgtZero, a.srcMiss,
+		a.srcSum.draws, a.srcSum.dTest, a.srcSum.dWrite, a.srcSum.dStencil, a.srcSum.c0Smp, a.srcSum.depthSmp, a.srcSum.smpUnk, a.srcSum.depthClr,
+		a.tgtSum.draws, a.tgtSum.dTest, a.tgtSum.dWrite, a.tgtSum.dStencil, a.tgtSum.c0Smp, a.tgtSum.depthSmp,
+		a.tgtSum.sdVS, a.tgtSum.sdGS, a.tgtSum.sdPS, a.tgtSum.sdAlias, a.tgtSum.sdShadow, a.tgtSum.shadowOther,
+		a.tgtSum.psMirror, a.tgtSum.smpUnk,
+		a.syncEvInput, a.syncEvLoad, a.syncEvBoth, a.syncEvNone, a.syncNoTrig, a.syncInputN, a.syncLoadN,
+		a.syncTrigColor, a.syncTrigSrcDepth, a.syncTrigOther, a.syncTrigUnknown, a.syncTrigVS, a.syncTrigGS, a.syncTrigPS);
+	// Keep activePass/pass so a pass spanning the reset boundary still resolves its next switch.
+	// Drop any unfinished event (already counted as trunc+unknown above) and reset window counters.
+	memset(&a.ev, 0, sizeof(a.ev));
+	a.qual = a.fin = a.potQual = a.potDep = a.potUnk = a.trunc = a.evOvf = a.tgtZero = a.srcMiss = 0;
+	memset(&a.srcSum, 0, sizeof(a.srcSum));
+	memset(&a.tgtSum, 0, sizeof(a.tgtSum));
+	a.syncEvInput = a.syncEvLoad = a.syncEvBoth = a.syncEvNone = a.syncNoTrig = 0;
+	a.syncInputN = a.syncLoadN = 0;
+	a.syncTrigColor = a.syncTrigSrcDepth = a.syncTrigOther = a.syncTrigUnknown = 0;
+	a.syncTrigVS = a.syncTrigGS = a.syncTrigPS = 0;
+}
+
+bool WyFboSwIsSrcTarget(const WyFboSwDesc& d)
+{
+	return d.ext == ((1280u << 16) | 720u) && d.colorMask == 1u &&
+		(d.cf & 0xFFu) == 0x7Au && (d.df & 0xFFu) == 0x7Eu &&
+		WyFboSwFindSlot(d, 0) != nullptr && WyFboSwFindSlot(d, 8) != nullptr;
+}
+
+bool WyFboSwIsDstTarget(const WyFboSwDesc& d)
+{
+	return d.ext == ((1280u << 16) | 720u) && d.colorMask == 1u &&
+		(d.cf & 0xFFu) == 0x7Au && (d.df & 0xFFu) == 0x00u &&
+		WyFboSwFindSlot(d, 0) != nullptr && WyFboSwFindSlot(d, 8) == nullptr;
+}
+
+// 1 = same image/subresource, 0 = different, 2 = unknown metadata
+uint8 WyFboSwCompareSubresource(const WyFboSwAttach& a, const WyFboSwAttach& b, bool& unknown)
+{
+	if (a.baseTex == 0 || b.baseTex == 0 || a.imageObj == 0 || b.imageObj == 0)
+	{
+		unknown = true;
+		return 2;
+	}
+	if (a.baseTex == b.baseTex && a.imageObj == b.imageObj &&
+		a.firstMip == b.firstMip && a.numMip == b.numMip &&
+		a.firstSlice == b.firstSlice && a.numSlice == b.numSlice &&
+		a.format == b.format)
+		return 1;
+	return 0;
+}
+
+uint8 WyFboSwCompareOtherAttachments(const WyFboSwDesc& src, const WyFboSwDesc& dst)
+{
+	bool l_any = false, l_unk = false;
+	for (uint32 slot = 1; slot < 8; ++slot)
+	{
+		const WyFboSwAttach* a = WyFboSwFindSlot(src, slot);
+		const WyFboSwAttach* b = WyFboSwFindSlot(dst, slot);
+		if (!a && !b)
+			continue;
+		l_any = true;
+		if (!a || !b)
+			return 0; // different attachment layout
+		bool l_u = false;
+		const uint8 l_r = WyFboSwCompareSubresource(*a, *b, l_u);
+		if (l_r == 0)
+			return 0;
+		if (l_r == 2)
+			l_unk = true;
+	}
+	if (l_unk)
+		return 2;
+	return l_any ? 1 : 1; // 1 means "present and identical or both absent"
+}
+
+WyFboSwTopoSrc* WyFboSwFindOrAddTopoSrc(uint32 fbo, const WyFboSwDesc& d)
+{
+	for (uint32 i = 0; i < s_wyFboSwTopo.srcN; ++i)
+		if (s_wyFboSwTopo.srcs[i].fbo == fbo)
+			return &s_wyFboSwTopo.srcs[i];
+	if (s_wyFboSwTopo.srcN >= kWyFboSwTopoMaxSrc)
+	{
+		s_wyFboSwTopo.srcOvf++;
+		return nullptr;
+	}
+	WyFboSwTopoSrc& s = s_wyFboSwTopo.srcs[s_wyFboSwTopo.srcN++];
+	memset(&s, 0, sizeof(s));
+	s.fbo = fbo;
+	(void)d;
+	return &s;
+}
+
+void WyFboSwTopoRecordSwitch(const WyFboSwDesc& src, const WyFboSwDesc& dst)
+{
+	if (!WyFboSwIsSrcTarget(src))
+		return;
+	s_wyFboSwTopo.srcSw++;
+	WyFboSwTopoSrc* l_src = WyFboSwFindOrAddTopoSrc(src.fbo, src);
+	if (l_src)
+		l_src->sw++;
+	if (!WyFboSwIsDstTarget(dst))
+		return;
+	s_wyFboSwTopo.pair++;
+	if (l_src) l_src->pair++;
+	const WyFboSwAttach* a0 = WyFboSwFindSlot(src, 0);
+	const WyFboSwAttach* b0 = WyFboSwFindSlot(dst, 0);
+	bool l_u0 = false;
+	const uint8 l_c0 = (a0 && b0) ? WyFboSwCompareSubresource(*a0, *b0, l_u0) : 2;
+	const bool l_extSame = src.ext == dst.ext;
+	const uint8 l_other = WyFboSwCompareOtherAttachments(src, dst);
+	const bool l_depthSrcOnly = WyFboSwFindSlot(src, 8) != nullptr && WyFboSwFindSlot(dst, 8) == nullptr;
+	if (l_c0 == 1) { s_wyFboSwTopo.c0Same++; if (l_src) l_src->c0Same++; }
+	else if (l_c0 == 0) { s_wyFboSwTopo.c0Diff++; if (l_src) l_src->c0Diff++; }
+	else { s_wyFboSwTopo.c0Unk++; if (l_src) l_src->c0Unk++; }
+	if (l_other == 1) { s_wyFboSwTopo.otherSame++; if (l_src) l_src->otherSame++; }
+	else if (l_other == 0) { s_wyFboSwTopo.otherDiff++; if (l_src) l_src->otherDiff++; }
+	else { s_wyFboSwTopo.otherUnk++; if (l_src) l_src->otherUnk++; }
+	if (l_extSame) { s_wyFboSwTopo.extSame++; if (l_src) l_src->extSame++; }
+	if (l_depthSrcOnly) { s_wyFboSwTopo.depthSrcOnly++; if (l_src) l_src->depthSrcOnly++; }
+	const bool l_qual = l_c0 == 1 && l_other == 1 && l_extSame && l_depthSrcOnly;
+	if (l_qual)
+	{
+		s_wyFboSwTopo.qual++;
+		if (l_src) l_src->qual++;
+		WyFboSwAssocStartEvent(src, dst);
+	}
+}
+
+void WyFboSwTopoPrintAndReset(FILE* f, const char* tbuf)
+{
+	WyFboSwTopoState& t = s_wyFboSwTopo;
+	fprintf(f, "[ST] %s srcSw=%u pair=%u qual=%u c0Same=%u c0Diff=%u c0Unk=%u otherSame=%u otherDiff=%u otherUnk=%u extSame=%u depthSrcOnly=%u srcOvf=%u\n",
+		tbuf, t.srcSw, t.pair, t.qual, t.c0Same, t.c0Diff, t.c0Unk,
+		t.otherSame, t.otherDiff, t.otherUnk, t.extSame, t.depthSrcOnly, t.srcOvf);
+	char buf[2048];
+	buf[0] = 0;
+	int pos = 0;
+	for (uint32 i = 0; i < t.srcN && i < kWyFboSwTopoMaxSrc; ++i)
+	{
+		const WyFboSwTopoSrc& s = t.srcs[i];
+		pos += snprintf(buf + pos, sizeof(buf) - pos, "%s%08x:%u/%u/%u[c0=%u/%u/%u,oth=%u/%u/%u]",
+			(i ? "," : ""), s.fbo, s.sw, s.pair, s.qual,
+			s.c0Same, s.c0Diff, s.c0Unk, s.otherSame, s.otherDiff, s.otherUnk);
+		if (pos >= (int)sizeof(buf) - 1)
+			break;
+	}
+	fprintf(f, "[ST2] %s %s\n", tbuf, (buf[0] ? buf : "none"));
+	WyFboSwAssocPrintAndReset(f, tbuf, t.srcSw);
+	memset(&t, 0, sizeof(t));
+}
+
+void WyFboSwPrintAndReset(FILE* f, const char* tbuf)
+{
+	if (!WyPerf_FboSwDiagEnabled())
+		return;
+	WyFboSwState& st = s_wyFboSw;
+	// fmtSame means extent/colorMask/color/depth format equality, not Vulkan image layout or sync compatibility.
+	fprintf(f, "[SW] %s sw=%u exact=%u exactBack=%u sameAtt=%u fmtSame=%u shareOv=%u shareDis=%u noShare=%u unk=%u back=%u pairOvf=%u srcOvf=%u\n",
+		tbuf, st.total, st.cand, st.candBack, st.sameAtt, st.layout, st.shareOv, st.shareDis, st.noShare, st.unk,
+		st.back, st.pairOvf, st.srcOvf);
+	// Top source FBOs by switch count.
+	uint32 l_ord[kWyFboSwMaxSrc];
+	uint32 l_n = st.srcN;
+	for (uint32 i = 0; i < l_n; ++i) l_ord[i] = i;
+	for (uint32 i = 0; i < l_n; ++i)
+		for (uint32 j = i + 1; j < l_n; ++j)
+			if (st.srcs[l_ord[j]].sw > st.srcs[l_ord[i]].sw)
+			{
+				uint32 t = l_ord[i]; l_ord[i] = l_ord[j]; l_ord[j] = t;
+			}
+	char sbuf[4096];
+	sbuf[0] = 0;
+	int pos = 0;
+	for (uint32 k = 0; k < l_n && k < 12; ++k)
+	{
+		const WyFboSwSrc& s = st.srcs[l_ord[k]];
+		pos += snprintf(sbuf + pos, sizeof(sbuf) - pos, "%s%08x:%ux%u/f%02x%02x:%u/%u[ex=%u,exb=%u,same=%u,fmt=%u,ov=%u,dis=%u,no=%u,unk=%u]",
+			(k ? "," : ""), s.fbo, s.ext >> 16, s.ext & 0xFFFF, s.cf & 0xFF, s.df & 0xFF, s.sw, s.back,
+			s.cand, s.candBack, s.sameAtt, s.layout, s.shareOv, s.shareDis, s.noShare, s.unk);
+		if (pos >= (int)sizeof(sbuf) - 1) break;
+	}
+	fprintf(f, "[SF] %s %s\n", tbuf, (sbuf[0] ? sbuf : "none"));
+	// Top ordered pairs by switch count.
+	l_n = st.pairN;
+	uint32 pord[kWyFboSwMaxPairs];
+	for (uint32 i = 0; i < l_n; ++i) pord[i] = i;
+	for (uint32 i = 0; i < l_n; ++i)
+		for (uint32 j = i + 1; j < l_n; ++j)
+			if (st.pairs[pord[j]].count > st.pairs[pord[i]].count)
+			{
+				uint32 t = pord[i]; pord[i] = pord[j]; pord[j] = t;
+			}
+	sbuf[0] = 0;
+	pos = 0;
+	for (uint32 k = 0; k < l_n && k < 16; ++k)
+	{
+		const WyFboSwPair& p = st.pairs[pord[k]];
+		pos += snprintf(sbuf + pos, sizeof(sbuf) - pos, "%s%08x:%ux%u/f%02x%02x>%08x:%ux%u/f%02x%02x:%u/%u/%u[same=%u,fmt=%u,ov=%u,dis=%u,no=%u,ex=%u,unk=%u]",
+			(k ? "," : ""), p.src, p.srcExt >> 16, p.srcExt & 0xFFFF, p.srcCf & 0xFF, p.srcDf & 0xFF,
+			p.dst, p.dstExt >> 16, p.dstExt & 0xFFFF, p.dstCf & 0xFF, p.dstDf & 0xFF,
+			p.count, p.back, p.candBack, p.sameAtt, p.layout, p.shareOv, p.shareDis, p.noShare, p.cand, p.unk);
+		if (pos >= (int)sizeof(sbuf) - 1) break;
+	}
+	fprintf(f, "[SP] %s %s\n", tbuf, (sbuf[0] ? sbuf : "none"));
+	WyFboSwTopoPrintAndReset(f, tbuf);
+	memset(&st, 0, sizeof(st));
+}
+}
+
+bool WyPerf_FboSwDiagEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		const bool l_enabled = __system_property_get("debug.andwellu.fboswdiag", p) > 0 && p[0] == '1';
+		if (l_enabled)
+		{
+			const bool l_ok = WyPerf_FboSwTopoRunSourceDepthSelfTest();
+			cemuLog_log(LogType::Force, "AndWellU: fboswdiag source-depth selftest {}", l_ok ? "PASS" : "FAIL");
+		}
+		return l_enabled;
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+bool WyPerf_FboSwTopoRunSourceDepthSelfTest()
+{
+	WyFboSwAssocState l_saved = s_wyFboSwAssoc;
+	bool l_ok = true;
+	WyFboSwDesc l_src{}, l_dst{};
+	l_src.fboFull = 0x11110000ULL;
+	l_src.fbo = 0x11110000u;
+	l_src.ext = (1280u << 16) | 720u;
+	l_src.colorMask = 1u;
+	l_src.cf = 0x7Au;
+	l_src.df = 0x7Eu;
+	l_src.attachCount = 2;
+	l_src.att[0].baseTex = 0x2000ULL; l_src.att[0].imageObj = 0x2001ULL;
+	l_src.att[0].firstMip = 0; l_src.att[0].numMip = 1; l_src.att[0].firstSlice = 0; l_src.att[0].numSlice = 1;
+	l_src.att[0].format = 0x1A; l_src.att[0].slot = 0;
+	l_src.att[1].baseTex = 0x5000ULL; l_src.att[1].imageObj = 0x5001ULL;
+	l_src.att[1].firstMip = 0; l_src.att[1].numMip = 1; l_src.att[1].firstSlice = 0; l_src.att[1].numSlice = 1;
+	l_src.att[1].format = 0x1A; l_src.att[1].slot = 8;
+	l_dst = l_src;
+	l_dst.fboFull = 0x22220000ULL; l_dst.fbo = 0x22220000u; l_dst.df = 0x00u; l_dst.attachCount = 1;
+	auto runCase = [&](const WyFboSwDrawObs& obs, uint32 expectQ, uint32 expectD, uint32 expectU) -> WyFboSwEvent
+	{
+		memset(&s_wyFboSwAssoc, 0, sizeof(s_wyFboSwAssoc));
+		WyFboSwAssocState& a = s_wyFboSwAssoc;
+		a.activePass = true; a.activeFull = l_src.fboFull; a.activeSrcLike = true;
+		a.pass.draws = 1; a.pass.dTest = 1; a.pass.depthSmp = 1;
+		a.lastFull = l_src.fboFull; a.lastSrcLike = true;
+		WyFboSwAssocStartEvent(l_src, l_dst);
+		a.activePass = true; a.activeFull = l_dst.fboFull; a.activeSrcLike = false;
+		memset(&a.pass, 0, sizeof(a.pass));
+		WyFboSwAssocObserveDraw(a, l_dst.fboFull, obs);
+		WyFboSwFinalizeTargetEvent(a, true);
+		if (a.fin != 1 || a.potQual != expectQ || a.potDep != expectD || a.potUnk != expectU)
+			l_ok = false;
+		return a.ev;
+	};
+	WyFboSwDrawObs l_obs{};
+	runCase(l_obs, 1, 0, 0);
+	l_obs = {};
+	l_obs.sampledSrcDepthPS = true;
+	WyFboSwEvent l_ev = runCase(l_obs, 0, 1, 0);
+	if (l_ev.tgt.sdPS != 1) l_ok = false;
+	l_obs = {};
+	l_obs.sampledSrcDepthGS = true;
+	l_ev = runCase(l_obs, 0, 1, 0);
+	if (l_ev.tgt.sdGS != 1) l_ok = false;
+	l_obs = {};
+	l_obs.sampledSrcDepthVS = true;
+	l_ev = runCase(l_obs, 0, 1, 0);
+	if (l_ev.tgt.sdVS != 1) l_ok = false;
+	l_obs = {};
+	l_obs.shadowSrcDepth = true;
+	l_ev = runCase(l_obs, 0, 1, 0);
+	if (l_ev.tgt.sdShadow != 1) l_ok = false;
+	l_obs = {};
+	l_obs.sampledSrcDepthAlias = true;
+	l_ev = runCase(l_obs, 0, 0, 1);
+	if (l_ev.tgt.sdAlias != 1) l_ok = false;
+	l_obs = {};
+	l_obs.sampleUnknown = true;
+	runCase(l_obs, 0, 0, 1);
+	// Input barrier trigger categorization test (source depth / source color / other / unknown + stages).
+	memset(&s_wyFboSwAssoc, 0, sizeof(s_wyFboSwAssoc));
+	WyFboSwAssocState& a = s_wyFboSwAssoc;
+	WyFboSwAssocStartEvent(l_src, l_dst);
+	a.syncCounting = true;
+	WyFboSwTriggerInputBarrier(a, l_src.att[1].baseTex, l_src.att[1].imageObj, 2);
+	WyFboSwTriggerInputBarrier(a, l_src.att[0].baseTex, l_src.att[0].imageObj, 0);
+	WyFboSwTriggerInputBarrier(a, 0x9000ULL, 0x9001ULL, 1);
+	WyFboSwTriggerInputBarrier(a, 0, 0, 2);
+	if (a.ev.trigSrcDepth != 1 || a.ev.trigColor != 1 || a.ev.trigOther != 1 || a.ev.trigUnknown != 1 ||
+		a.ev.trigVS != 1 || a.ev.trigGS != 1 || a.ev.trigPS != 2)
+		l_ok = false;
+	s_wyFboSwAssoc = l_saved;
+	return l_ok;
+}
+
+void WyPerf_FboSwTopoPassBegin(uint64_t fboFull, bool isSrcLike)
+{
+	if (!WyPerf_FboSwDiagEnabled())
+		return;
+	WyFboSwAssocState& a = s_wyFboSwAssoc;
+	a.activePass = true;
+	a.activeFull = fboFull;
+	a.activeSrcLike = isSrcLike;
+	memset(&a.pass, 0, sizeof(a.pass));
+}
+
+void WyPerf_FboSwTopoPassEnd(uint64_t fboFull)
+{
+	if (!WyPerf_FboSwDiagEnabled())
+		return;
+	WyFboSwAssocState& a = s_wyFboSwAssoc;
+	if (!a.activePass || a.activeFull != fboFull)
+		return;
+	if (a.ev.pending && a.ev.targetFull == fboFull)
+		WyFboSwFinalizeTargetEvent(a, true);
+	a.lastFull = a.activeFull;
+	a.lastSrcLike = a.activeSrcLike;
+	a.activePass = false;
+}
+
+bool WyPerf_FboSwTopoNeedsDraw()
+{
+	if (!WyPerf_FboSwDiagEnabled())
+		return false;
+	const WyFboSwAssocState& a = s_wyFboSwAssoc;
+	if (!a.activePass)
+		return false;
+	return a.activeSrcLike || (a.ev.pending && a.ev.targetFull == a.activeFull);
+}
+
+void WyPerf_FboSwTopoNoteDraw(uint64_t fboFull, const WyFboSwDrawObs& obs)
+{
+	if (!WyPerf_FboSwDiagEnabled())
+		return;
+	WyFboSwAssocObserveDraw(s_wyFboSwAssoc, fboFull, obs);
+}
+
+bool WyPerf_FboSwTopoGetSrcDepth(uint64_t& baseTex, uint64_t& imageObj, uint32_t& firstMip, uint32_t& numMip,
+	uint32_t& firstSlice, uint32_t& numSlice, uint32_t& format)
+{
+	if (!WyPerf_FboSwDiagEnabled())
+		return false;
+	const WyFboSwAssocState& a = s_wyFboSwAssoc;
+	if (!a.activePass || !a.ev.pending || a.activeFull != a.ev.targetFull || !a.ev.srcDepthValid)
+		return false;
+	baseTex = a.ev.srcDepthBase;
+	imageObj = a.ev.srcDepthImage;
+	firstMip = a.ev.srcDepthFirstMip;
+	numMip = a.ev.srcDepthNumMip;
+	firstSlice = a.ev.srcDepthFirstSlice;
+	numSlice = a.ev.srcDepthNumSlice;
+	format = a.ev.srcDepthFormat;
+	return true;
+}
+
+void WyPerf_FboSwTopoInputBarrierTrigger(uint64_t baseTex, uint64_t imageObj, uint32_t stage)
+{
+	if (!WyPerf_FboSwDiagEnabled())
+		return;
+	WyFboSwTriggerInputBarrier(s_wyFboSwAssoc, baseTex, imageObj, stage);
+}
+
+void WyPerf_FboSwTopoPassDepthClear()
+{
+	if (!WyPerf_FboSwDiagEnabled())
+		return;
+	WyFboSwAssocState& a = s_wyFboSwAssoc;
+	if (a.activePass)
+		a.pass.depthClr++;
+}
+
+void WyPerf_FboSwTopoSyncBegin()
+{
+	if (!WyPerf_FboSwDiagEnabled())
+		return;
+	WyFboSwAssocState& a = s_wyFboSwAssoc;
+	a.syncCounting = true;
+	a.syncInput = 0;
+	a.syncLoad = 0;
+}
+
+void WyPerf_FboSwTopoBarrierHit(bool loadSync)
+{
+	if (!WyPerf_FboSwDiagEnabled())
+		return;
+	WyFboSwAssocState& a = s_wyFboSwAssoc;
+	if (!a.syncCounting)
+		return;
+	if (loadSync)
+		a.syncLoad++;
+	else
+		a.syncInput++;
+}
+
+void WyPerf_FboSwTopoSyncEnd()
+{
+	if (!WyPerf_FboSwDiagEnabled())
+		return;
+	WyFboSwAssocState& a = s_wyFboSwAssoc;
+	if (!a.syncCounting)
+		return;
+	a.syncCounting = false;
+	if (a.ev.pending && !a.ev.syncAssigned)
+	{
+		a.ev.syncInput = a.syncInput;
+		a.ev.syncLoad = a.syncLoad;
+		a.ev.syncAssigned = true;
+	}
+}
+
+void WyPerf_FboSwRecordSwitch(const WyFboSwDesc& src, const WyFboSwDesc& dst)
+{
+	if (!WyPerf_FboSwDiagEnabled())
+		return;
+	WyFboSwState& st = s_wyFboSw;
+	WyFboSwTopoRecordSwitch(src, dst);
+	const uint32 l_flags = WyFboSwCompare(src, dst);
+	const bool l_cand = (l_flags & WYFBO_SW_LAYOUT) && (l_flags & WYFBO_SW_SAME_ATT);
+	st.total++;
+	if (l_flags & WYFBO_SW_LAYOUT) st.layout++;
+	if (l_flags & WYFBO_SW_SAME_ATT) st.sameAtt++;
+	if (l_flags & WYFBO_SW_OVERLAP) st.shareOv++;
+	if (l_flags & WYFBO_SW_DISJOINT) st.shareDis++;
+	if (!(l_flags & WYFBO_SW_SHARE)) st.noShare++;
+	if (l_flags & WYFBO_SW_UNKNOWN) st.unk++;
+	if (l_cand) st.cand++;
+
+	// True consecutive return A->B->A: the previous switch was exactly the reverse edge.
+	const bool l_back = st.haveLast && st.lastSrc == dst.fbo && st.lastDst == src.fbo;
+	if (l_back)
+	{
+		st.back++;
+		WyFboSwPair* l_prev = nullptr;
+		for (uint32 i = 0; i < st.pairN; ++i)
+			if (st.pairs[i].src == dst.fbo && st.pairs[i].dst == src.fbo && st.pairs[i].count != 0)
+			{
+				l_prev = &st.pairs[i];
+				break;
+			}
+		const bool l_candBack = l_cand && st.lastCand != 0;
+		if (l_candBack)
+			st.candBack++;
+		if (l_prev)
+		{
+			l_prev->back++;
+			if (l_candBack)
+				l_prev->candBack++;
+		}
+		// The source FBO we returned to is the source of the previous A->B edge.
+		for (uint32 i = 0; i < st.srcN; ++i)
+			if (st.srcs[i].fbo == dst.fbo)
+			{
+				st.srcs[i].back++;
+				if (l_candBack)
+					st.srcs[i].candBack++;
+				break;
+			}
+	}
+
+	WyFboSwPair* l_pair = nullptr;
+	for (uint32 i = 0; i < st.pairN; ++i)
+		if (st.pairs[i].src == src.fbo && st.pairs[i].dst == dst.fbo)
+		{
+			l_pair = &st.pairs[i];
+			break;
+		}
+	if (!l_pair)
+	{
+		if (st.pairN < kWyFboSwMaxPairs)
+		{
+			l_pair = &st.pairs[st.pairN++];
+			memset(l_pair, 0, sizeof(*l_pair));
+			l_pair->src = src.fbo; l_pair->dst = dst.fbo;
+			l_pair->srcExt = src.ext; l_pair->dstExt = dst.ext;
+			l_pair->srcCf = src.cf; l_pair->srcDf = src.df;
+			l_pair->dstCf = dst.cf; l_pair->dstDf = dst.df;
+		}
+		else
+			st.pairOvf++;
+	}
+	if (l_pair)
+	{
+		l_pair->count++;
+		if (l_flags & WYFBO_SW_LAYOUT) l_pair->layout++;
+		if (l_flags & WYFBO_SW_SAME_ATT) l_pair->sameAtt++;
+		if (l_flags & WYFBO_SW_OVERLAP) l_pair->shareOv++;
+		if (l_flags & WYFBO_SW_DISJOINT) l_pair->shareDis++;
+		if (!(l_flags & WYFBO_SW_SHARE)) l_pair->noShare++;
+		if (l_flags & WYFBO_SW_UNKNOWN) l_pair->unk++;
+		if (l_cand) l_pair->cand++;
+	}
+	WyFboSwSrc* l_src = WyFboSwFindOrAddSrc(src);
+	if (l_src)
+	{
+		l_src->sw++;
+		if (l_flags & WYFBO_SW_LAYOUT) l_src->layout++;
+		if (l_flags & WYFBO_SW_SAME_ATT) l_src->sameAtt++;
+		if (l_flags & WYFBO_SW_OVERLAP) l_src->shareOv++;
+		if (l_flags & WYFBO_SW_DISJOINT) l_src->shareDis++;
+		if (!(l_flags & WYFBO_SW_SHARE)) l_src->noShare++;
+		if (l_flags & WYFBO_SW_UNKNOWN) l_src->unk++;
+		if (l_cand) l_src->cand++;
+	}
+	st.haveLast = true;
+	st.lastSrc = src.fbo;
+	st.lastDst = dst.fbo;
+	st.lastCand = l_cand ? 1 : 0;
+}
+
 void WyPerf_RecordFboBreak(uint8 reason, const void* fbo, uint32 ext, uint32 fmt)
 {
 	if (!WyPerf_FboBreakProfEnabled())
@@ -1076,6 +3481,114 @@ void WyPerf_RecordFboBreak(uint8 reason, const void* fbo, uint32 ext, uint32 fmt
 	}
 	performanceMonitor.wyFboBrkTotE[l_slot]++;
 	performanceMonitor.wyFboBrkCatE[l_slot][reason]++;
+}
+
+// OE383g: copy-break entry/resource attribution. Called only when draw_endRenderPass() actually
+// closes an active pass with WyFboBrkCopy (same point as WyPerf_RecordFboBreak), so it aligns
+// event-for-event with [N] cat[cpy]. Diagnostic only: never changes copy or pass behavior.
+static const char* WyCopyEntryName(uint8 entry)
+{
+	switch (entry)
+	{
+	case WyCopyEntryImgCopy: return "ImgCopy";
+	case WyCopyEntrySurfDraw: return "SurfDraw";
+	case WyCopyEntryDcTransfer: return "DcTransfer";
+	case WyCopyEntryBufferCopy: return "BufferCopy";
+	case WyCopyEntryStreamout: return "Streamout";
+	default: return "Unknown";
+	}
+}
+
+static void WyCopyRelToStr(uint8 rel, char* out, size_t outSize)
+{
+	if (!out || outSize == 0)
+		return;
+	if (rel == 0)
+	{
+		snprintf(out, outSize, "N");
+		return;
+	}
+	size_t pos = 0;
+	if (rel & WYCOPY_REL_SAME_IMAGE) out[pos++] = 'I';
+	if (rel & WYCOPY_REL_SAME_SUBRES) out[pos++] = 'S';
+	if (rel & WYCOPY_REL_PHYS_OVERLAP) out[pos++] = 'P';
+	if (rel & WYCOPY_REL_UNKNOWN) out[pos++] = '?';
+	if (pos == 0) out[pos++] = 'N';
+	out[pos < outSize ? pos : outSize - 1] = 0;
+}
+
+void WyPerf_RecordFboCopyBreak(const void* fbo, const WyCopyBreakAttr* attr)
+{
+	if (!WyPerf_CopyAttrEnabled())
+		return;
+	WyCopyBreakAttr l_attr{};
+	if (attr)
+		l_attr = *attr;
+	else
+		l_attr.entry = WyCopyEntryUnknown;
+	if (l_attr.entry >= WyCopyEntryCount)
+		l_attr.entry = WyCopyEntryUnknown;
+	const uint64 l_fboFull = (uint64)(uintptr_t)fbo;
+	performanceMonitor.wyCopyAttrTot++;
+	performanceMonitor.wyCopyAttrEnt[l_attr.entry]++;
+	if (l_attr.isImage && l_attr.entry != WyCopyEntryUnknown)
+	{
+		if (l_attr.srcRel & WYCOPY_REL_UNKNOWN) performanceMonitor.wyCopyAttrRelUnkSrc++;
+		if (l_attr.dstRel & WYCOPY_REL_UNKNOWN) performanceMonitor.wyCopyAttrRelUnkDst++;
+		if ((l_attr.srcRel | l_attr.dstRel) & WYCOPY_REL_UNKNOWN) performanceMonitor.wyCopyAttrRelUnkAny++;
+		performanceMonitor.wyCopyAttrUnkSlicesSrc += l_attr.srcUnkSlices;
+		performanceMonitor.wyCopyAttrUnkSlicesDst += l_attr.dstUnkSlices;
+	}
+	// per-FBO entry accounting (full pointer as key)
+	sint32 l_fslot = -1;
+	for (uint32 i = 0; i < performanceMonitor.wyCopyAttrFboN; ++i)
+	{
+		if (performanceMonitor.wyCopyAttrFboFull[i] == l_fboFull) { l_fslot = (sint32)i; break; }
+	}
+	if (l_fslot < 0)
+	{
+		if (performanceMonitor.wyCopyAttrFboN >= kWyCopyAttrMaxFbo)
+		{
+			performanceMonitor.wyCopyAttrFboOvf++;
+		}
+		else
+		{
+			l_fslot = (sint32)performanceMonitor.wyCopyAttrFboN++;
+			performanceMonitor.wyCopyAttrFboFull[l_fslot] = l_fboFull;
+			performanceMonitor.wyCopyAttrFboTot[l_fslot] = 0;
+			for (uint32 k = 0; k < WyCopyEntryCount; ++k)
+				performanceMonitor.wyCopyAttrFboEnt[l_fslot][k] = 0;
+		}
+	}
+	if (l_fslot >= 0)
+	{
+		performanceMonitor.wyCopyAttrFboTot[l_fslot]++;
+		performanceMonitor.wyCopyAttrFboEnt[l_fslot][l_attr.entry]++;
+	}
+	// resource combination accounting (FBO full pointer + exact entry/resource descriptor)
+	sint32 l_cslot = -1;
+	for (uint32 i = 0; i < performanceMonitor.wyCopyAttrCmpN; ++i)
+	{
+		if (performanceMonitor.wyCopyAttrCmpFbo[i] == l_fboFull &&
+			memcmp(&performanceMonitor.wyCopyAttrCmp[i], &l_attr, sizeof(WyCopyBreakAttr)) == 0)
+		{
+			l_cslot = (sint32)i;
+			break;
+		}
+	}
+	if (l_cslot < 0)
+	{
+		if (performanceMonitor.wyCopyAttrCmpN >= kWyCopyAttrMaxCmp)
+		{
+			performanceMonitor.wyCopyAttrCmpOvf++;
+			return;
+		}
+		l_cslot = (sint32)performanceMonitor.wyCopyAttrCmpN++;
+		performanceMonitor.wyCopyAttrCmpFbo[l_cslot] = l_fboFull;
+		performanceMonitor.wyCopyAttrCmp[l_cslot] = l_attr;
+		performanceMonitor.wyCopyAttrCmpCnt[l_cslot] = 0;
+	}
+	performanceMonitor.wyCopyAttrCmpCnt[l_cslot]++;
 }
 
 // OE344: per-frame FPS trace - persist per-frame timing breakdown to
@@ -1226,6 +3739,154 @@ static void FPSTrace_RecordFrame()
 uint32_t g_wyRingOn = 0; // OE349o66: ring active
 // OE349o62: set once by VulkanRenderer after the logical device exists
 uint32_t g_wyDynRender = 0;
+
+static void WyCopyAttrFormatCombo(char* buf, size_t bufSize, uint64 fboFull, const WyCopyBreakAttr& a, uint32 count)
+{
+	char l_srcRel[8] = { 0 };
+	char l_dstRel[8] = { 0 };
+	if (a.isImage)
+	{
+		WyCopyRelToStr(a.srcRel, l_srcRel, sizeof(l_srcRel));
+		WyCopyRelToStr(a.dstRel, l_dstRel, sizeof(l_dstRel));
+		snprintf(buf, bufSize,
+			"f=0x%016llx,e=%s,n=%u,src=id0x%llx/%ux%ux%u%s/f%04x/m%ds%d/cd%d/us%d/r%d,%d,%d,%d/rel=%s,dst=id0x%llx/%ux%ux%u%s/f%04x/m%ds%d/cd%d/us%d/r%d,%d,%d,%d/rel=%s",
+			(unsigned long long)fboFull, WyCopyEntryName(a.entry), count,
+			(unsigned long long)a.srcTexId, a.srcW, a.srcH, a.srcTexLayers, (a.srcIs3D ? "3D" : "2D"),
+			a.srcFmt, a.srcMip, a.srcSlice, a.srcCopyDepth, a.srcUnkSlices, a.srcX, a.srcY, a.srcCopyW, a.srcCopyH, l_srcRel,
+			(unsigned long long)a.dstTexId, a.dstW, a.dstH, a.dstTexLayers, (a.dstIs3D ? "3D" : "2D"),
+			a.dstFmt, a.dstMip, a.dstSlice, a.dstCopyDepth, a.dstUnkSlices, a.dstX, a.dstY, a.dstCopyW, a.dstCopyH, l_dstRel);
+	}
+	else if (a.entry == WyCopyEntryStreamout)
+	{
+		snprintf(buf, bufSize,
+			"f=0x%016llx,e=%s,n=%u,buf0=0x%016llx,buf1=0x%016llx,srcOff=%llu,dstOff=%llu,size=%llu",
+			(unsigned long long)fboFull, WyCopyEntryName(a.entry), count,
+			(unsigned long long)a.buffer0, (unsigned long long)a.buffer1,
+			(unsigned long long)a.srcOffset, (unsigned long long)a.dstOffset, (unsigned long long)a.size);
+	}
+	else if (a.entry == WyCopyEntryBufferCopy)
+	{
+		snprintf(buf, bufSize,
+			"f=0x%016llx,e=%s,n=%u,buf=0x%016llx,srcOff=%llu,dstOff=%llu,size=%llu",
+			(unsigned long long)fboFull, WyCopyEntryName(a.entry), count,
+			(unsigned long long)a.buffer0,
+			(unsigned long long)a.srcOffset, (unsigned long long)a.dstOffset, (unsigned long long)a.size);
+	}
+	else
+	{
+		snprintf(buf, bufSize, "f=0x%016llx,e=%s,n=%u,u=1",
+			(unsigned long long)fboFull, WyCopyEntryName(a.entry), count);
+	}
+}
+
+static void WyCopyAttrPrintAndReset(FILE* f, const char* tbuf)
+{
+	if (!WyPerf_CopyAttrEnabled())
+		return;
+	performanceMonitor_t& pm = performanceMonitor;
+	fprintf(f, "[CA] %s tot=%u ent[img=%u,surf=%u,dc=%u,buf=%u,strm=%u,unk=%u] relUnk[src=%u,dst=%u,any=%u] unkSlc[src=%u,dst=%u] ovf[cmp=%u,fbo=%u] fboN=%u cmpN=%u\n",
+		tbuf, pm.wyCopyAttrTot,
+		pm.wyCopyAttrEnt[0], pm.wyCopyAttrEnt[1], pm.wyCopyAttrEnt[2],
+		pm.wyCopyAttrEnt[3], pm.wyCopyAttrEnt[4], pm.wyCopyAttrEnt[5],
+		pm.wyCopyAttrRelUnkSrc, pm.wyCopyAttrRelUnkDst, pm.wyCopyAttrRelUnkAny,
+		pm.wyCopyAttrUnkSlicesSrc, pm.wyCopyAttrUnkSlicesDst,
+		pm.wyCopyAttrCmpOvf, pm.wyCopyAttrFboOvf, pm.wyCopyAttrFboN, pm.wyCopyAttrCmpN);
+	// per-FBO entry breakdown, top kWyCopyAttrTopFbo by copy total
+	{
+		uint32 order[kWyCopyAttrMaxFbo];
+		uint32 orderN = 0;
+		for (uint32 i = 0; i < pm.wyCopyAttrFboN && i < kWyCopyAttrMaxFbo; ++i)
+		{
+			const uint32 l_tot = pm.wyCopyAttrFboTot[i];
+			if (orderN < kWyCopyAttrTopFbo)
+			{
+				uint32 pos = orderN;
+				while (pos > 0 && l_tot > pm.wyCopyAttrFboTot[order[pos - 1]])
+				{
+					order[pos] = order[pos - 1];
+					--pos;
+				}
+				order[pos] = i;
+				orderN++;
+			}
+			else if (l_tot > pm.wyCopyAttrFboTot[order[kWyCopyAttrTopFbo - 1]])
+			{
+				uint32 pos = kWyCopyAttrTopFbo - 1;
+				while (pos > 0 && l_tot > pm.wyCopyAttrFboTot[order[pos - 1]])
+				{
+					order[pos] = order[pos - 1];
+					--pos;
+				}
+				order[pos] = i;
+			}
+		}
+		char l_fbBuf[1536];
+		l_fbBuf[0] = 0;
+		int l_fbPos = 0;
+		for (uint32 j = 0; j < orderN; ++j)
+		{
+			const uint32 i = order[j];
+			l_fbPos += snprintf(l_fbBuf + l_fbPos, sizeof(l_fbBuf) - l_fbPos,
+				"%sf=0x%016llx:cpy=%u[%u,%u,%u,%u,%u,%u]",
+				(j ? "," : ""), (unsigned long long)pm.wyCopyAttrFboFull[i],
+				pm.wyCopyAttrFboTot[i],
+				pm.wyCopyAttrFboEnt[i][0], pm.wyCopyAttrFboEnt[i][1], pm.wyCopyAttrFboEnt[i][2],
+				pm.wyCopyAttrFboEnt[i][3], pm.wyCopyAttrFboEnt[i][4], pm.wyCopyAttrFboEnt[i][5]);
+			if (l_fbPos >= (int)sizeof(l_fbBuf) - 1)
+				break;
+		}
+		fprintf(f, "[CF] %s top=%s\n", tbuf, (l_fbBuf[0] ? l_fbBuf : "none"));
+	}
+	// top resource combinations, sorted by count
+	{
+		uint32 order[kWyCopyAttrTopCmp];
+		uint32 orderN = 0;
+		for (uint32 i = 0; i < pm.wyCopyAttrCmpN && i < kWyCopyAttrMaxCmp; ++i)
+		{
+			const uint32 l_cnt = pm.wyCopyAttrCmpCnt[i];
+			if (orderN < kWyCopyAttrTopCmp)
+			{
+				uint32 pos = orderN;
+				while (pos > 0 && l_cnt > pm.wyCopyAttrCmpCnt[order[pos - 1]])
+				{
+					order[pos] = order[pos - 1];
+					--pos;
+				}
+				order[pos] = i;
+				orderN++;
+			}
+			else if (l_cnt > pm.wyCopyAttrCmpCnt[order[kWyCopyAttrTopCmp - 1]])
+			{
+				uint32 pos = kWyCopyAttrTopCmp - 1;
+				while (pos > 0 && l_cnt > pm.wyCopyAttrCmpCnt[order[pos - 1]])
+				{
+					order[pos] = order[pos - 1];
+					--pos;
+				}
+				order[pos] = i;
+			}
+		}
+		char l_cBuf[768];
+		for (uint32 rank = 0; rank < orderN; ++rank)
+		{
+			const uint32 i = order[rank];
+			WyCopyAttrFormatCombo(l_cBuf, sizeof(l_cBuf), pm.wyCopyAttrCmpFbo[i], pm.wyCopyAttrCmp[i], pm.wyCopyAttrCmpCnt[i]);
+			fprintf(f, "[CT] %s rank=%u %s\n", tbuf, rank, l_cBuf);
+		}
+	}
+	pm.wyCopyAttrTot = 0;
+	for (uint32 i = 0; i < WyCopyEntryCount; ++i)
+		pm.wyCopyAttrEnt[i] = 0;
+	pm.wyCopyAttrRelUnkSrc = 0;
+	pm.wyCopyAttrRelUnkDst = 0;
+	pm.wyCopyAttrRelUnkAny = 0;
+	pm.wyCopyAttrUnkSlicesSrc = 0;
+	pm.wyCopyAttrUnkSlicesDst = 0;
+	pm.wyCopyAttrCmpOvf = 0;
+	pm.wyCopyAttrFboOvf = 0;
+	pm.wyCopyAttrFboN = 0;
+	pm.wyCopyAttrCmpN = 0;
+}
 
 static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint32 tlps, uint32 shdBindsPerFrame)
 {
@@ -1464,6 +4125,23 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			(unsigned long long)performanceMonitor.wyVtxBaseDiagSavedBytes,
 			(unsigned long long)performanceMonitor.wyVtxBaseDiagAllCopyBytes);
 	}
+	// OE383f: multi-piece contiguous ring direct-bind shadow diagnostic (opt-in via debug.andwellu.vtxmultidiag=1)
+	if (WyPerf_VtxMultiDiagEnabled())
+	{
+		fprintf(f, "[MD] %s asmCalls=%u asmBytes=%llu singleReq=%u singleBytes=%llu candReq=%u candCalls=%u candBytes=%llu cand2=%u cand3=%u cand4=%u candBaseReq=%u candBaseBytes=%llu failRec=%u failCov=%u failDelta=%u failAlign=%u failLife=%u\n",
+			tbuf, performanceMonitor.wyVtxMultiDiagAsmCalls,
+			(unsigned long long)performanceMonitor.wyVtxMultiDiagAsmBytes,
+			performanceMonitor.wyVtxMultiDiagSingleReq,
+			(unsigned long long)performanceMonitor.wyVtxMultiDiagSingleBytes,
+			performanceMonitor.wyVtxMultiDiagCandReq, performanceMonitor.wyVtxMultiDiagCandCalls,
+			(unsigned long long)performanceMonitor.wyVtxMultiDiagCandBytes,
+			performanceMonitor.wyVtxMultiDiagCand2, performanceMonitor.wyVtxMultiDiagCand3, performanceMonitor.wyVtxMultiDiagCand4,
+			performanceMonitor.wyVtxMultiDiagCandBaseReq,
+			(unsigned long long)performanceMonitor.wyVtxMultiDiagCandBaseBytes,
+			performanceMonitor.wyVtxMultiDiagFailRec, performanceMonitor.wyVtxMultiDiagFailCov,
+			performanceMonitor.wyVtxMultiDiagFailDelta, performanceMonitor.wyVtxMultiDiagFailAlign,
+			performanceMonitor.wyVtxMultiDiagFailLife);
+	}
 	// OE383b: targeted clear-break attribution + alias + post-clear event order + shadow pass (opt-in clrprof=1)
 	if (WyPerf_ClrBreakProfEnabled())
 	{
@@ -1473,14 +4151,16 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		uint32 l_trackUnk = 0;
 		for (uint32 i = 0; i < kWyClrTrackN; ++i)
 		{
-			if (s_wyClrTracks[i].used && s_wyClrTracks[i].pending)
+			const WyClrShadow::TrackSlot& l_meta = s_wyClrTrackTable.slots[i];
+			if (l_meta.used && l_meta.pending)
 			{
 				l_anyPend++;
-				l_pendCalls += s_wyClrTracks[i].pendingCalls;
+				l_pendCalls += l_meta.pendingCalls;
 			}
-			l_trackUnk += s_wyClrTracks[i].unkConfl;
+			if (l_meta.used)
+				l_trackUnk += s_wyClrTracks[i].unkConfl;
 		}
-		if (s_wyClrProfSlotN != 0 || s_wyClrActive.active || l_anyPend != 0 || s_wyShadowOpen)
+		if (s_wyClrProfSlotN != 0 || s_wyClrActive.active || l_anyPend != 0 || s_wyShadow.open)
 		{
 			if (s_wyClrProfSlotN != 0)
 			{
@@ -1517,18 +4197,18 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 							break;
 					}
 					const uint32 l_pendCallSlot = (s_wyClrActive.active && s_wyClrActive.fbo == l_slot.fbo) ? 1u : 0u;
-					const uint32 l_shFixed = l_slot.shNormal + l_slot.shFlush + l_slot.shNoopForce;
-					const uint32 l_shBrk = l_shFixed + l_slot.shNoopClear + l_slot.shNoopUnk;
+					const uint32 l_shFixed = l_slot.shNormal + l_slot.shFlush + l_slot.shNoopForce + l_slot.shNoopClearForce + l_slot.shNoopRaw;
+					const uint32 l_shBrk = l_shFixed + l_slot.shNoopUnk;
 					const uint32 l_shUpper = l_slot.actualBreaks > l_shFixed ? (l_slot.actualBreaks - l_shFixed) : 0u;
-					fprintf(f, "[CB] %s fbo=%08x calls=%u col=%u dep=%u self=%u other=%u nzMip=%u nzSl=%u match=%u unmat=%u noBrk=%u unk=%u ovf=%u actualBrk=%u defer=%u alias=%u/%u/%u ev=%s shBrk=%u shNorm=%u shFlush=%u shNF=%u shNC=%u shNU=%u shSame=%u shSNO=%u shUp=%u top=%s\n",
+					fprintf(f, "[CB] %s fbo=%08x calls=%u col=%u dep=%u self=%u other=%u nzMip=%u nzSl=%u match=%u unmat=%u noBrk=%u unk=%u ovf=%u actualBrk=%u defer=%u alias=%u/%u/%u ev=%s shBrk=%u shNorm=%u shFlush=%u shNF=%u shNCF=%u shNU=%u shNRaw=%u shCont=%u shDup=%u shSame=%u shSNO=%u shUp=%u top=%s\n",
 						tbuf, l_slot.fbo, l_slot.calls, l_slot.colCalls, l_slot.depCalls,
 						l_slot.selfCalls, l_slot.otherCalls, l_slot.nzMip, l_slot.nzSlice,
 						l_slot.matchedClr, l_slot.unmatchedClr, l_slot.noBrk, l_slot.unknown,
 						l_slot.topOvf, l_slot.actualBreaks, l_slot.deferredClr,
 						l_slot.aliasOv, l_slot.aliasNo, l_slot.aliasUnk,
 						evBuf[0] ? evBuf : "none", l_shBrk, l_slot.shNormal, l_slot.shFlush,
-						l_slot.shNoopForce, l_slot.shNoopClear, l_slot.shNoopUnk,
-						l_slot.shSameSkip, l_slot.shSkipNoOpen, l_shUpper, cbBuf);
+						l_slot.shNoopForce, l_slot.shNoopClearForce, l_slot.shNoopUnk, l_slot.shNoopRaw,
+						l_slot.shContClr, l_slot.shDup, l_slot.shSameSkip, l_slot.shSkipNoOpen, l_shUpper, cbBuf);
 					if (l_pendCallSlot && s_wyClrActive.state == 0)
 					{
 						// active call is intentionally not included until it exits; preserved across intervals
@@ -1537,19 +4217,23 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				if (s_wyClrProfFboOvf != 0)
 					fprintf(f, "[CB] %s fboOvf=%u\n", tbuf, s_wyClrProfFboOvf);
 			}
-			fprintf(f, "[CS] %s shadowOpen=%u shadowFbo=%08x actualOpen=%u needReop=%u shadowBrk=%u normal=%u flush=%u noop=%u noopForce=%u noopClear=%u noopUnk=%u noopCalls=%u noopSame=%u noopTot=%u skipClr=%u skipNoOpen=%u pendTrack=%u pendCalls=%u trackOvf=%u activeCall=%u activeState=%u lastCmd=%llu\n",
-				tbuf, s_wyShadowOpen ? 1u : 0u, s_wyShadowFbo, s_wyActualTargetOpen ? 1u : 0u,
-				s_wyShadowNeedsReopen ? 1u : 0u, s_wyShadowBreaks, s_wyShadowNormal, s_wyShadowFlush,
-				s_wyShadowNoop, s_wyShadowNoopForce, s_wyShadowNoopClear, s_wyShadowNoopUnk,
+			fprintf(f, "[CS] %s shadowOpen=%u shadowFbo=%08x actualOpen=%u needReop=%u shadowBrk=%u normal=%u flush=%u noop=%u noopForce=%u noopClearForce=%u noopRaw=%u noopUnk=%u noopDup=%u contClr=%u fifo=%u noopCalls=%u noopSame=%u noopTot=%u skipClr=%u skipNoOpen=%u pendTrack=%u pendCalls=%u trackOvf=%u trkRec=%u trkEv=%u trkEvCalls=%u trkEvUnk=%u activeCall=%u activeState=%u lastCmd=%llu\n",
+				tbuf, s_wyShadow.open ? 1u : 0u, s_wyShadow.fbo, s_wyShadow.actualTargetOpen ? 1u : 0u,
+				s_wyShadow.needsReopen ? 1u : 0u, s_wyShadowBreaks, s_wyShadowNormal, s_wyShadowFlush,
+				s_wyShadowNoop, s_wyShadowNoopForce, s_wyShadowNoopClearForce, s_wyShadowNoopRaw,
+				s_wyShadowNoopUnk, s_wyShadowNoopDup, s_wyShadowContClr, s_wyShadow.fifoPending,
 				s_wyShadowNoopCalls, s_wyShadowNoopSame, s_wyShadowNoopCallsTotal,
 				s_wyShadowSkippedClr, s_wyShadowSkipNoOpen,
-				l_anyPend, l_pendCalls, s_wyClrTrackOvf, s_wyClrActive.active ? 1u : 0u, s_wyClrActive.state,
+				l_anyPend, l_pendCalls, s_wyClrTrackTable.overflow, s_wyClrTrackTable.recycled,
+				s_wyClrEvictedTracks, s_wyClrEvictedCalls, s_wyClrEvictedUnk,
+				s_wyClrActive.active ? 1u : 0u, s_wyClrActive.state,
 				(unsigned long long)s_wyClrLastCmd);
 			for (uint32 ti = 0; ti < kWyClrTrackN; ++ti)
 			{
-				const WyClrTrack& t = s_wyClrTracks[ti];
-				if (!t.used)
+				const WyClrShadow::TrackSlot& tMeta = s_wyClrTrackTable.slots[ti];
+				if (!tMeta.used)
 					continue;
+				const WyClrTrack& t = s_wyClrTracks[ti];
 				char evBuf[512];
 				int evPos = 0;
 				evBuf[0] = 0;
@@ -1565,7 +4249,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				fprintf(f, "[CT] %s fbo=%08x key=%08x:%ux%u/f%04x:s%d/m%d range=%08x-%08x calls=%u resolved=%u pend=%u/%u alias=%u/%u/%u ev=%s first=%s@%llu last=%s@%llu unk=%u\n",
 					tbuf, t.fbo, t.texPhys, t.texExt >> 16, t.texExt & 0xFFFF, t.texFmt,
 					(int)t.slice, (int)t.mip, t.rangeStart, t.rangeEnd, t.clearCalls, t.resolvedCalls,
-					t.pending ? 1u : 0u, t.pendingCalls, t.aliasOv, t.aliasNo, t.aliasUnk,
+					tMeta.pending ? 1u : 0u, tMeta.pendingCalls, t.aliasOv, t.aliasNo, t.aliasUnk,
 					evBuf[0] ? evBuf : "none",
 					t.firstEv < WYCLR_EV_COUNT ? kWyEvNames[t.firstEv] : "none", (unsigned long long)t.firstCmd,
 					t.lastEv < WYCLR_EV_COUNT ? kWyEvNames[t.lastEv] : "none", (unsigned long long)t.lastCmd,
@@ -2124,6 +4808,16 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wyVtxBaseDiagTry = 0; performanceMonitor.wyVtxBaseDiagSampled = 0; performanceMonitor.wyVtxBaseDiagEq = 0; performanceMonitor.wyVtxBaseDiagMis = 0;
 	performanceMonitor.wyVtxBaseDiagPieces = 0; performanceMonitor.wyVtxBaseDiagEqPieces = 0; performanceMonitor.wyVtxBaseDiagCmpBytes = 0; performanceMonitor.wyVtxBaseDiagCmpNeedBytes = 0;
 	performanceMonitor.wyVtxBaseDiagSavedBytes = 0; performanceMonitor.wyVtxBaseDiagAllCopyBytes = 0;
+	performanceMonitor.wyVtxMultiDiagAsmCalls = 0; performanceMonitor.wyVtxMultiDiagAsmBytes = 0;
+	performanceMonitor.wyVtxMultiDiagSingleReq = 0; performanceMonitor.wyVtxMultiDiagSingleBytes = 0;
+	performanceMonitor.wyVtxMultiDiagCandReq = 0; performanceMonitor.wyVtxMultiDiagCandCalls = 0; performanceMonitor.wyVtxMultiDiagCandBytes = 0;
+	performanceMonitor.wyVtxMultiDiagCand2 = 0; performanceMonitor.wyVtxMultiDiagCand3 = 0; performanceMonitor.wyVtxMultiDiagCand4 = 0;
+	performanceMonitor.wyVtxMultiDiagCandBaseReq = 0; performanceMonitor.wyVtxMultiDiagCandBaseBytes = 0;
+	performanceMonitor.wyVtxMultiDiagFailRec = 0; performanceMonitor.wyVtxMultiDiagFailCov = 0;
+	performanceMonitor.wyVtxMultiDiagFailDelta = 0; performanceMonitor.wyVtxMultiDiagFailAlign = 0; performanceMonitor.wyVtxMultiDiagFailLife = 0;
+	WyCopyAttrPrintAndReset(f, tbuf);
+	WyPerf_CopyShadowPrintAndResetInterval(f, tbuf);
+	WyFboSwPrintAndReset(f, tbuf);
 	WyClrProfResetInterval();
 	for (int i = 0; i < 8; ++i) { performanceMonitor.wyVtxSnapBrkFbo[i] = 0; performanceMonitor.wyVtxSnapBrkExt[i] = 0; performanceMonitor.wyVtxSnapBrkFmt[i] = 0; performanceMonitor.wyVtxSnapBrkCnt[i] = 0; performanceMonitor.wyVtxSnapBrkMixed[i] = 0; performanceMonitor.wyVtxSnapBrkPure[i] = 0; performanceMonitor.wyVtxSnapBrkVert[i] = 0; performanceMonitor.wyVtxSnapBrkUni[i] = 0; performanceMonitor.wyVtxSnapBrkMV[i] = 0; performanceMonitor.wyVtxSnapBrkPU[i] = 0; }
 	performanceMonitor.wyVtxSnapBrkOverflow = 0; performanceMonitor.wyVtxSnapUniPureEvents = 0;

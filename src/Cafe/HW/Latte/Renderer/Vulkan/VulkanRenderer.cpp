@@ -2500,6 +2500,8 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	draw_endRenderPass(WyFboBrkSubmit); // OE381v
 	if (WyPerf_ClrBreakProfEnabled())
 		WyPerf_ClrProfOnSubmit(GetCurrentCommandBufferId());
+	if (WyPerf_CopyShadowEnabled())
+		WyPerf_CopyShadowOnSubmit(GetCurrentCommandBufferId());
 
 	occlusionQuery_notifyEndCommandBuffer();
 
@@ -3826,6 +3828,8 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 	VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 	memoryBarrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 	memoryBarrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+	if (WyPerf_CopyShadowEnabled())
+		WyPerf_CopyShadowOnBarrier(GetCurrentCommandBufferId());
 	vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStage, dstStage, 0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
 
 	auto pipeline = backbufferBlit_createGraphicsPipeline(m_swapchainDescriptorSetLayout, padView, shader);
@@ -3891,6 +3895,8 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	auto descriptSet = backbufferBlit_createDescriptorSet(m_swapchainDescriptorSetLayout, texViewVk, useLinearTexFilter);
 
+	if (WyPerf_CopyShadowEnabled())
+		WyPerf_CopyShadowOnActualPassBegin(0x4000000000000001ULL, GetCurrentCommandBufferId());
 	vkCmdBeginRenderPass(m_state.currentCommandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 
 	if (clearBackground)
@@ -3915,6 +3921,8 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	vkCmdDraw(m_state.currentCommandBuffer, 6, 1, 0, 0);
 
+	if (WyPerf_CopyShadowEnabled())
+		WyPerf_CopyShadowOnPassEnd(0x4000000000000001ULL, WyFboBrkSetSwitch, nullptr, false, GetCurrentCommandBufferId());
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
 	// restore viewport
@@ -4392,6 +4400,61 @@ static uint8 WyClrProfClassifyAlias(CachedFBOVk* fbo, LatteTexture* tex, sint32 
 	return l_result;
 }
 
+// OE383d: simulate whether a clear call would qualify for deferral against the shadow pass FBO
+// (the real active FBO may already be null because an earlier clear in the same sequence closed it).
+static uint8 WyClrProfShadowClearMode(LatteTexture* tex, sint32 sliceIndex, sint32 mipIndex, uint32& outFbo, uint8& outAlias, uint32& outRangeStart, uint32& outRangeEnd)
+{
+	outFbo = 0;
+	outAlias = 0;
+	outRangeStart = 0;
+	outRangeEnd = 0;
+	if (!WyPerf_ClrBreakProfEnabled())
+		return 0;
+	outFbo = WyPerf_ClrProfShadowFbo();
+	if (s_wyFlushingClears)
+		return 0;
+	const uint64 l_sf = WyPerf_ClrProfShadowFboFull();
+	if (l_sf == 0)
+		return 0;
+	CachedFBOVk* l_fbo = (CachedFBOVk*)(uintptr_t)l_sf;
+	if (!tex || !l_fbo)
+		return 2;
+	if (WyTexIsActiveAttachment((LatteCachedFBO*)l_fbo, tex))
+		return 0;
+	uint32 l_rs = 0, l_re = 0;
+	const uint8 l_alias = WyClrProfClassifyAlias(l_fbo, tex, sliceIndex, mipIndex, l_rs, l_re);
+	outAlias = l_alias;
+	outRangeStart = l_rs;
+	outRangeEnd = l_re;
+	if (l_alias == 2)
+		return 0;
+	if (l_alias == 0)
+		return 2;
+	if (!WyPerf_ClrProfShadowCapacityOk())
+		return 0;
+	return 1;
+}
+
+static uint32 WyClrProfShadowEnterForClear(LatteTexture* tex, sint32 sliceIndex, sint32 mipIndex)
+{
+	uint32 l_fbo = 0, l_rs = 0, l_re = 0;
+	uint8 l_alias = 0;
+	const uint8 l_mode = WyClrProfShadowClearMode(tex, sliceIndex, mipIndex, l_fbo, l_alias, l_rs, l_re);
+	return WyPerf_ClrProfShadowClearEnter(l_mode, l_fbo,
+		tex ? tex->physAddress : 0, tex ? tex->width : 0, tex ? tex->height : 0,
+		tex ? (uint32)tex->format : 0, sliceIndex, mipIndex, l_alias, l_rs, l_re);
+}
+
+struct WyClrProfShadowClearScope
+{
+	uint32 token{ 0 };
+	~WyClrProfShadowClearScope()
+	{
+		if (token != 0)
+			WyPerf_ClrProfShadowClearLeave(token);
+	}
+};
+
 static uint32 WyLogClearBreak(VulkanRenderer* r, CachedFBOVk* fbo, const char* kind, LatteTexture* tex, sint32 sliceIndex, sint32 mipIndex)
 {
 	uint32 l_callId = 0;
@@ -4454,6 +4517,8 @@ struct WyClrProfCallScope
 void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex)
 {
 	auto vkTexture = (LatteTextureVk*)hostTexture;
+	WyClrProfShadowClearScope l_wyShScope;
+	l_wyShScope.token = WyClrProfShadowEnterForClear(hostTexture, sliceIndex, mipIndex);
 #ifdef __ANDROID__
 	// OE371: 非当前 FBO 附件的 clear 延迟，避免无谓打断当前 pass
 	if (!s_wyFlushingClears && WyDeferClearEnabled() && m_state.activeRenderpassFBO && !WyTexIsActiveAttachment(m_state.activeRenderpassFBO, hostTexture) && s_wyPendingClears.size() < 64)
@@ -4479,6 +4544,8 @@ void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceI
 void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex, float r, float g, float b, float a)
 {
 	auto vkTexture = (LatteTextureVk*)hostTexture;
+	WyClrProfShadowClearScope l_wyShScope;
+	l_wyShScope.token = WyClrProfShadowEnterForClear(hostTexture, sliceIndex, mipIndex);
 	WyClrProfCallScope l_wyClrScope;
 	l_wyClrScope.callId = WyLogClearBreak(this, (CachedFBOVk*)m_state.activeRenderpassFBO, "C", hostTexture, sliceIndex, mipIndex); // OE371/383b
 #ifdef __ANDROID__
@@ -4509,6 +4576,8 @@ void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 s
 
 void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 sliceIndex, sint32 mipIndex, bool clearDepth, bool clearStencil, float depthValue, uint32 stencilValue)
 {
+	WyClrProfShadowClearScope l_wyShScope;
+	l_wyShScope.token = WyClrProfShadowEnterForClear(hostTexture, (sint32)sliceIndex, mipIndex);
 	WyClrProfCallScope l_wyClrScope;
 	l_wyClrScope.callId = WyLogClearBreak(this, (CachedFBOVk*)m_state.activeRenderpassFBO, "D", hostTexture, (sint32)sliceIndex, mipIndex); // OE371/383b
 #ifdef __ANDROID__
@@ -4684,6 +4753,8 @@ void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 {
 	if (WyPerf_ClrBreakProfEnabled())
 		WyPerf_ClrProfTouchTexture(hostTexture, sliceIndex, mipIndex, WYCLR_EV_UPLOAD, GetCurrentCommandBufferId());
+	if (WyPerf_CopyShadowEnabled())
+		WyPerf_CopyShadowTouchExternalTexture(hostTexture, sliceIndex, mipIndex, false, WyCopyShadowExtResource, GetCurrentCommandBufferId());
 	auto vkTexture = (LatteTextureVk*)hostTexture;
 	auto vkImageObj = vkTexture->GetImageObj();
 	vkImageObj->flagForCurrentCommandBuffer();
@@ -4913,7 +4984,59 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 	}
 #endif
 
-	draw_endRenderPass(WyFboBrkCopy); // OE381v: vkCmdCopyImage must be called outside of a renderpass
+	// OE383i/j: A/B's own barrier/copy group ends at this function's exit; early returns cancel.
+	bool l_wyCsA = false;
+	bool l_wyCsB = false;
+	struct WyCsOwnCopyGuard
+	{
+		bool active = false;
+		~WyCsOwnCopyGuard()
+		{
+			if (active)
+				WyPerf_CopyShadowOwnCopyEnd();
+		}
+	} l_wyCsGuard;
+	struct WyCsOwnCopyGuardB
+	{
+		bool active = false;
+		~WyCsOwnCopyGuardB()
+		{
+			if (active)
+				WyPerf_CopyShadowBOwnCopyEnd();
+		}
+	} l_wyCsGuardB;
+	{
+		const WyCopyBreakAttr* l_wyCopyAttr = nullptr;
+		WyCopyBreakAttr l_wyCopyAttrStorage;
+		if (WyPerf_CopyAttrEnabled() || WyPerf_CopyShadowEnabled())
+		{
+			WyFillCopyBreakImageAttr(WyCopyEntryImgCopy, l_wyCopyAttrStorage, m_state.activeRenderpassFBO,
+				srcVk, srcMip, srcSlice, effectiveSrcX, effectiveSrcY,
+				dstVk, dstMip, dstSlice, effectiveDstX, effectiveDstY,
+				effectiveCopyWidth, effectiveCopyHeight, srcDepth);
+			l_wyCopyAttr = &l_wyCopyAttrStorage;
+			if (WyPerf_CopyShadowEnabled() && m_state.activeRenderpassFBO)
+			{
+				const VkExtent2D l_wyCsExt = m_state.activeRenderpassFBO->GetExtend();
+				const bool l_wyCsTargetPass = (l_wyCsExt.width == 1280 && l_wyCsExt.height == 720 &&
+					m_state.activeRenderpassFBO->depthBuffer.texture == nullptr &&
+					m_state.activeRenderpassFBO->colorBuffer[0].texture != nullptr);
+				l_wyCsA = WyPerf_CopyShadowIsTargetA(l_wyCopyAttr, l_wyCsTargetPass);
+				l_wyCsB = WyPerf_CopyShadowIsTargetB(l_wyCopyAttr, l_wyCsTargetPass);
+			}
+		}
+		draw_endRenderPass(WyFboBrkCopy, l_wyCopyAttr); // OE381v: vkCmdCopyImage must be called outside of a renderpass
+		if (l_wyCsA)
+		{
+			l_wyCsGuard.active = true;
+			WyPerf_CopyShadowOwnCopyBegin();
+		}
+		if (l_wyCsB)
+		{
+			l_wyCsGuardB.active = true;
+			WyPerf_CopyShadowBOwnCopyBegin();
+		}
+	}
 
 	VKRObjectTexture* srcVkObj = srcVk->GetImageObj();
 	VKRObjectTexture* dstVkObj = dstVk->GetImageObj();
@@ -4975,6 +5098,10 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 		if (mipWidth < 4 || mipHeight < 4)
 		{
 			cemuLog_logDebug(LogType::Force, "vkCmdCopyImage - blocked copy for unsupported uncompressed->compressed copy with dst smaller than 4x4");
+			if (l_wyCsA)
+				WyPerf_CopyShadowDeferredSkipped();
+			if (l_wyCsB)
+				WyPerf_CopyShadowBDeferredSkipped();
 			return;
 		}
 	}
@@ -5002,6 +5129,10 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 
 	// OE367b: 统计 vkCmdCopyImage 本身的 GPU 耗时（[Q] 中 id=fe000002）
 	const sint32 l_wyProbe = wyGpuProbeBegin(0xFE000002u);
+	if (l_wyCsA)
+		WyPerf_CopyShadowDeferredIssued();
+	if (l_wyCsB)
+		WyPerf_CopyShadowBDeferredIssued();
 	vkCmdCopyImage(m_state.currentCommandBuffer, srcVkObj->m_image, VK_IMAGE_LAYOUT_GENERAL, dstVkObj->m_image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
 	wyGpuProbeEnd(l_wyProbe);
 
@@ -5014,6 +5145,8 @@ LatteTextureReadbackInfo* VulkanRenderer::texture_createReadback(LatteTextureVie
 {
 	if (WyPerf_ClrBreakProfEnabled())
 		WyPerf_ClrProfTouchView(textureView, WYCLR_EV_READBACK, GetCurrentCommandBufferId());
+	if (WyPerf_CopyShadowEnabled())
+		WyPerf_CopyShadowTouchExternalView(textureView, true, WyCopyShadowExtResource, GetCurrentCommandBufferId());
 	auto* result = new LatteTextureReadbackInfoVk(m_logicalDevice, textureView);
 	const uint32 linearImageSize = result->GetImageSize();
 	if (linearImageSize == 0)
@@ -6156,6 +6289,11 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 		performanceMonitor.wyVtxSnapCover++;
 		performanceMonitor.wyVtxSnapOk++;
 		performanceMonitor.wyVtxSnapSingleDirect++;
+		if (WyPerf_VtxMultiDiagEnabled())
+		{
+			performanceMonitor.wyVtxMultiDiagSingleReq++;
+			performanceMonitor.wyVtxMultiDiagSingleBytes += size;
+		}
 		outRingOff = pieces[0].srcOff;
 		return finish(true);
 	}
@@ -6581,6 +6719,135 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 					}
 					if (l_hit) l_pm.wyVtxWinFboOpenHit[c][l_slot]++;
 					else l_pm.wyVtxWinFboOpenBuild[c][l_slot]++;
+				}
+			}
+		}
+	}
+	// OE383f: opt-in shadow diagnostic for multi-piece contiguous ring direct-bind
+	// (debug.andwellu.vtxmultidiag=1, default off). Pure accounting only; never changes the binding,
+	// capacity decisions or copy loop below. Only requests that are actually about to execute the
+	// CPU memcpy loop are measured; single-record direct-bind eligible requests are reported separately.
+	if (WyPerf_VtxMultiDiagEnabled())
+	{
+		auto& l_md = performanceMonitor;
+		uint32 l_asmCalls = 0;
+		uint64 l_asmBytes = 0;
+		uint32 l_sumLen = 0;
+		bool l_allRecord = true;
+		for (const SnapPiece& pc : pieces)
+		{
+			if (pc.fromMirror != 1u)
+			{
+				++l_asmCalls;
+				l_asmBytes += pc.len;
+			}
+			else
+			{
+				l_allRecord = false;
+			}
+			l_sumLen += pc.len;
+		}
+		l_md.wyVtxMultiDiagAsmCalls += l_asmCalls;
+		l_md.wyVtxMultiDiagAsmBytes += l_asmBytes;
+		if (allowMirrorOnlySkip && !m_wyRingAlias)
+		{
+			if (pieces.size() == 1 && gaps.empty() && pieces[0].fromMirror == 0u &&
+				pieces[0].dstOff == 0u && pieces[0].len == size && (pieces[0].srcOff & 3u) == 0u)
+			{
+				// Existing OE382 single-record direct bind; reported separately and never counted as multi savings.
+				l_md.wyVtxMultiDiagSingleReq++;
+				l_md.wyVtxMultiDiagSingleBytes += size;
+			}
+			else if (pieces.size() >= 2)
+			{
+				if (!l_allRecord || !gaps.empty())
+				{
+					l_md.wyVtxMultiDiagFailRec++;
+				}
+				else
+				{
+					bool l_cov = (l_sumLen == size);
+					if (l_cov)
+					{
+						for (const SnapPiece& pc : pieces)
+						{
+							if (pc.dstOff > size || pc.len > size - pc.dstOff)
+							{
+								l_cov = false;
+								break;
+							}
+						}
+					}
+					if (l_cov)
+					{
+						for (size_t i = 0; i < pieces.size() && l_cov; ++i)
+						{
+							const uint32 a0 = pieces[i].dstOff;
+							const uint32 a1 = a0 + pieces[i].len;
+							for (size_t j = i + 1; j < pieces.size(); ++j)
+							{
+								const uint32 b0 = pieces[j].dstOff;
+								const uint32 b1 = b0 + pieces[j].len;
+								if (a0 < b1 && b0 < a1)
+								{
+									l_cov = false;
+									break;
+								}
+							}
+						}
+					}
+					if (!l_cov)
+					{
+						l_md.wyVtxMultiDiagFailCov++;
+					}
+					else
+					{
+						const int64_t l_delta = (int64_t)pieces[0].srcOff - (int64_t)pieces[0].dstOff;
+						bool l_deltaOk = l_delta >= 0;
+						for (const SnapPiece& pc : pieces)
+						{
+							if ((int64_t)pc.srcOff - (int64_t)pc.dstOff != l_delta)
+							{
+								l_deltaOk = false;
+								break;
+							}
+						}
+						if (!l_deltaOk)
+						{
+							l_md.wyVtxMultiDiagFailDelta++;
+						}
+						else if (((uint64_t)l_delta & 3ull) != 0ull)
+						{
+							l_md.wyVtxMultiDiagFailAlign++;
+						}
+						else
+						{
+							const uint64_t l_regionBegin = (uint64_t)kWyRingScratchSize +
+								(uint64_t)m_wyRingCurRegion * kWyRingRegionSize;
+							const uint64_t l_srcBegin = (uint64_t)l_delta;
+							const uint64_t l_srcEnd = l_srcBegin + (uint64_t)size;
+							if (l_srcBegin < l_regionBegin || l_srcEnd > (uint64_t)m_wyRingCur ||
+								l_srcEnd > (uint64_t)m_wyRingLapLimit)
+							{
+								l_md.wyVtxMultiDiagFailLife++;
+							}
+							else if (l_hasBase)
+							{
+								// Base exists but newer records fully cover the request; reported separately as extra info.
+								l_md.wyVtxMultiDiagCandBaseReq++;
+								l_md.wyVtxMultiDiagCandBaseBytes += size;
+							}
+							else
+							{
+								l_md.wyVtxMultiDiagCandReq++;
+								l_md.wyVtxMultiDiagCandCalls += (uint32)pieces.size();
+								l_md.wyVtxMultiDiagCandBytes += size;
+								if (pieces.size() == 2) l_md.wyVtxMultiDiagCand2++;
+								else if (pieces.size() == 3) l_md.wyVtxMultiDiagCand3++;
+								else l_md.wyVtxMultiDiagCand4++;
+							}
+						}
+					}
 				}
 			}
 		}
@@ -7235,7 +7502,23 @@ void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32
 	}
 	cemu_assert_debug(!m_useHostMemoryForCache);
 	wyRingSpillIfNeeded(srcOffset, size, 4); // site4: bufferCache_copy needs mirror
-	draw_endRenderPass(WyFboBrkCopy); // OE381v
+	{
+		const WyCopyBreakAttr* l_wyCopyAttr = nullptr;
+		WyCopyBreakAttr l_wyCopyAttrStorage;
+		if (WyPerf_CopyAttrEnabled())
+		{
+			memset(&l_wyCopyAttrStorage, 0, sizeof(l_wyCopyAttrStorage));
+			l_wyCopyAttrStorage.entry = WyCopyEntryBufferCopy;
+			l_wyCopyAttrStorage.isImage = 0;
+			l_wyCopyAttrStorage.buffer0 = (uint64)(uintptr_t)m_bufferCache;
+			l_wyCopyAttrStorage.buffer1 = l_wyCopyAttrStorage.buffer0;
+			l_wyCopyAttrStorage.srcOffset = srcOffset;
+			l_wyCopyAttrStorage.dstOffset = dstOffset;
+			l_wyCopyAttrStorage.size = size;
+			l_wyCopyAttr = &l_wyCopyAttrStorage;
+		}
+		draw_endRenderPass(WyFboBrkCopy, l_wyCopyAttr); // OE381v
+	}
 	// OE373: copy 写 dst 前先把更早的 pending 上传按顺序落 mirror
 	if (m_wyRingActive && !m_wyRingPendingRecs.empty())
 		wyRingFlushPending();
@@ -7258,7 +7541,24 @@ void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32
 
 void VulkanRenderer::bufferCache_copyStreamoutToMainBuffer(uint32 srcOffset, uint32 dstOffset, uint32 size)
 {
-	draw_endRenderPass(WyFboBrkCopy); // OE381v
+	{
+		const WyCopyBreakAttr* l_wyCopyAttr = nullptr;
+		WyCopyBreakAttr l_wyCopyAttrStorage;
+		if (WyPerf_CopyAttrEnabled())
+		{
+			memset(&l_wyCopyAttrStorage, 0, sizeof(l_wyCopyAttrStorage));
+			l_wyCopyAttrStorage.entry = WyCopyEntryStreamout;
+			l_wyCopyAttrStorage.isImage = 0;
+			l_wyCopyAttrStorage.buffer0 = (uint64)(uintptr_t)m_xfbRingBuffer;
+			const VkBuffer l_dstBuffer = m_useHostMemoryForCache ? m_importedMem : m_bufferCache;
+			l_wyCopyAttrStorage.buffer1 = (uint64)(uintptr_t)l_dstBuffer;
+			l_wyCopyAttrStorage.srcOffset = srcOffset;
+			l_wyCopyAttrStorage.dstOffset = m_useHostMemoryForCache ? (uint64)(dstOffset - m_importedMemBaseAddress) : (uint64)dstOffset;
+			l_wyCopyAttrStorage.size = size;
+			l_wyCopyAttr = &l_wyCopyAttrStorage;
+		}
+		draw_endRenderPass(WyFboBrkCopy, l_wyCopyAttr); // OE381v
+	}
 	// OE373: streamout 覆盖 mirror 前先回写所有更早的 pending 上传，保证 GPU 写入顺序正确
 	if (m_wyRingActive && !m_wyRingPendingRecs.empty())
 		wyRingFlushPending();

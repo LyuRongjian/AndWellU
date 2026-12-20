@@ -4,6 +4,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureViewVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 
 LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels, uint32 swizzle,
 	Latte::E_HWTILEMODE tileMode, bool isDepth)
@@ -251,6 +252,8 @@ LatteTextureVk::~LatteTextureVk()
 {
 	cemu_assert_debug(views.empty());
 
+	if (WyPerf_CopyShadowEnabled())
+		WyPerf_CopyShadowOnTextureDestroyed(this, 0);
 	m_vkr->surfaceCopy_notifyTextureRelease(this);
 	m_vkr->wyD720OnTextureDestroyed(this); // OE382: retire per-texture depth shadow snapshots (deferred if in flight)
 	VulkanRenderer::GetInstance()->ReleaseDestructibleObject(vkObjTex);

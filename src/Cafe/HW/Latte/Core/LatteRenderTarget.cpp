@@ -136,6 +136,9 @@ void LatteMRT::DeleteCachedFBO(LatteCachedFBO* cfbo)
 		cfbo->depthBuffer.texture->list_fboLookup.erase(std::remove(cfbo->depthBuffer.texture->list_fboLookup.begin(), cfbo->depthBuffer.texture->list_fboLookup.end(), cfbo), cfbo->depthBuffer.texture->list_fboLookup.end());
 		cfbo->depthBuffer.texture->list_associatedFbo.erase(std::remove(cfbo->depthBuffer.texture->list_associatedFbo.begin(), cfbo->depthBuffer.texture->list_associatedFbo.end(), cfbo), cfbo->depthBuffer.texture->list_associatedFbo.end());
 	}
+	WyPerf_ClrProfOnFboDestroyed((uint64)(uintptr_t)cfbo);
+		if (WyPerf_CopyShadowEnabled())
+			WyPerf_CopyShadowOnFboDestroyed(0);
 	g_renderer->rendertarget_deleteCachedFBO(cfbo);
 	delete cfbo;
 }

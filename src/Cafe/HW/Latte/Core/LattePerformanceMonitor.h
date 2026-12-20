@@ -94,6 +94,49 @@ enum WyFboBreakReason : uint8
 	WyFboBrkReasonCount = 11
 };
 static constexpr uint32 kWyFboBrkMax = 64; // OE381v: max distinct FBOs tracked per second by fbobreakprof
+// OE383g: opt-in copy-break entry/resource attribution (debug.andwellu.cpyattr=1, default off)
+enum WyCopyBreakEntry : uint8
+{
+	WyCopyEntryImgCopy = 0,   // texture_copyImageSubData
+	WyCopyEntrySurfDraw = 1,  // surfaceCopy_viaDrawcall
+	WyCopyEntryDcTransfer = 2,// surfaceCopy_viaDcTransfer
+	WyCopyEntryBufferCopy = 3,// bufferCache_copy
+	WyCopyEntryStreamout = 4, // bufferCache_copyStreamoutToMainBuffer
+	WyCopyEntryUnknown = 5,
+	WyCopyEntryCount = 6
+};
+enum WyCopyBreakRel : uint8
+{
+	WYCOPY_REL_SAME_IMAGE = 1u << 0,  // same base texture / VkImage as an active attachment
+	WYCOPY_REL_SAME_SUBRES = 1u << 1, // attachment view covers the copied mip/slice
+	WYCOPY_REL_PHYS_OVERLAP = 1u << 2,// guest physical range overlaps an active attachment subresource
+	WYCOPY_REL_UNKNOWN = 1u << 3      // range/identity unavailable, cannot classify
+};
+struct WyCopyBreakAttr
+{
+	uint8 entry;      // WyCopyBreakEntry
+	uint8 isImage;    // 1 = image src/dst fields valid, 0 = buffer fields valid
+	uint8 srcRel;     // WyCopyBreakRel bits, OR over all copied slices (unknown if any slice unknown)
+	uint8 dstRel;     // WyCopyBreakRel bits, OR over all copied slices (unknown if any slice unknown)
+	uint8 srcIs3D, dstIs3D; // LatteTexture dimension kind (3D vs 2D/array)
+	uint32 srcFmt, dstFmt;
+	uint32 srcW, srcH, dstW, dstH;
+	uint32 srcTexLayers, dstTexLayers; // base texture depth/array layer count
+	uint32 srcCopyDepth, dstCopyDepth; // slice count covered by this copy (srcDepth parameter)
+	uint32 srcUnkSlices, dstUnkSlices; // copied slices whose relation could not be fully evaluated
+	uint64 srcTexId, dstTexId; // LatteTextureVk::wyD720TextureId lifecycle identity (stable per texture object, no pointer reuse)
+	sint32 srcMip, srcSlice, dstMip, dstSlice;
+	sint32 srcX, srcY, srcCopyW, srcCopyH;
+	sint32 dstX, dstY, dstCopyW, dstCopyH;
+	uint64 buffer0, buffer1; // BufferCopy: buffer0; Streamout: src/dst VkBuffer
+	uint64 srcOffset, dstOffset, size;
+	const void* srcTexPtr; // OE383i: diagnostic-only texture object pointers for cpyshadow overlap checks
+	const void* dstTexPtr;
+};
+static constexpr uint32 kWyCopyAttrMaxFbo = 64; // per-FBO copy-entry accounting cap (same as fbobreakprof)
+static constexpr uint32 kWyCopyAttrMaxCmp = 192; // distinct resource-combination cap per second
+static constexpr uint32 kWyCopyAttrTopFbo = 10;
+static constexpr uint32 kWyCopyAttrTopCmp = 32; // all observed resource combinations per second (ties never truncated)
 static constexpr uint32 kWyVtxMixMax = 8; // OE381x: max distinct mixed-gap vertex keys tracked per second by vtxmixdiag
 static constexpr uint32 kWyVtxWinCfgN = 2; // OE381y2: 1KB/2KB and 2KB/4KB shadow window configs (actual mixed-copy only)
 static constexpr uint32 kWyVtxWinFboTopN = 8;
@@ -300,6 +343,24 @@ typedef struct
 	uint64 wyVtxBaseDiagCmpNeedBytes{};	// sampled bytes a full equality proof would compare
 	uint64 wyVtxBaseDiagSavedBytes{};	// sampled equal rebuilds: assembler memcpy bytes avoidable (= size)
 	uint64 wyVtxBaseDiagAllCopyBytes{};	// all assembler CPU memcpy bytes performed this interval
+	// OE383f: opt-in multi-piece contiguous ring direct-bind shadow diagnostic (debug.andwellu.vtxmultidiag=1, default off)
+	uint32 wyVtxMultiDiagAsmCalls{};	// actual assembler CPU memcpy calls about to execute this interval
+	uint64 wyVtxMultiDiagAsmBytes{};	// actual assembler CPU memcpy bytes about to execute this interval
+	uint32 wyVtxMultiDiagSingleReq{};	// single-record direct-bind eligible requests (already supported, reported separately)
+	uint64 wyVtxMultiDiagSingleBytes{};
+	uint32 wyVtxMultiDiagCandReq{};		// multi-piece same-delta full-cover candidates (no base/mirror), no double count
+	uint32 wyVtxMultiDiagCandCalls{};	// memcpy calls avoidable by those candidates (= sum of piece counts)
+	uint64 wyVtxMultiDiagCandBytes{};	// memcpy bytes avoidable by those candidates (= sum of sizes)
+	uint32 wyVtxMultiDiagCand2{};		// candidates with 2 pieces
+	uint32 wyVtxMultiDiagCand3{};		// candidates with 3 pieces
+	uint32 wyVtxMultiDiagCand4{};		// candidates with 4+ pieces
+	uint32 wyVtxMultiDiagCandBaseReq{};	// extra info only: same geometric candidate but a base exists (gaps case excluded by failRec)
+	uint64 wyVtxMultiDiagCandBaseBytes{};
+	uint32 wyVtxMultiDiagFailRec{};		// multi-piece requests with mirror/base pieces or non-empty gaps
+	uint32 wyVtxMultiDiagFailCov{};		// record pieces do not fully/disjointly cover the request
+	uint32 wyVtxMultiDiagFailDelta{};	// record pieces do not share one non-negative srcOff-dstOff delta
+	uint32 wyVtxMultiDiagFailAlign{};	// common ring source offset not 4-byte aligned
+	uint32 wyVtxMultiDiagFailLife{};	// source range outside current rotation region / allocated cursor
 	// OE383: opt-in clear-break attribution for 1280x720 color-only FBO is kept as file-static state in LattePerformanceMonitor.cpp
 	// OE381j: snapshot pass-break attribution by active FBO (top8) and reopen outcome
 	uint32 wyVtxSnapBrkFbo[8]{};
@@ -384,6 +445,24 @@ typedef struct
 	uint32 wyFboBrkFmt[kWyFboBrkMax]{}; // low byte = color format, high byte = depth format
 	uint32 wyFboBrkTotE[kWyFboBrkMax]{};
 	uint32 wyFboBrkCatE[kWyFboBrkMax][WyFboBrkReasonCount]{};
+	// OE383g: opt-in copy-break entry/resource attribution (debug.andwellu.cpyattr=1)
+	uint32 wyCopyAttrTot{};
+	uint32 wyCopyAttrEnt[WyCopyEntryCount]{};
+	uint32 wyCopyAttrRelUnkSrc{};
+	uint32 wyCopyAttrRelUnkDst{};
+	uint32 wyCopyAttrRelUnkAny{};
+	uint32 wyCopyAttrUnkSlicesSrc{};
+	uint32 wyCopyAttrUnkSlicesDst{};
+	uint32 wyCopyAttrCmpOvf{};
+	uint32 wyCopyAttrFboOvf{};
+	uint32 wyCopyAttrFboN{};
+	uint64 wyCopyAttrFboFull[kWyCopyAttrMaxFbo]{};
+	uint32 wyCopyAttrFboTot[kWyCopyAttrMaxFbo]{};
+	uint32 wyCopyAttrFboEnt[kWyCopyAttrMaxFbo][WyCopyEntryCount]{};
+	uint32 wyCopyAttrCmpN{};
+	uint64 wyCopyAttrCmpFbo[kWyCopyAttrMaxCmp]{};
+	WyCopyBreakAttr wyCopyAttrCmp[kWyCopyAttrMaxCmp]{};
+	uint32 wyCopyAttrCmpCnt[kWyCopyAttrMaxCmp]{};
 	// OE381w: same-FBO draw_setRenderPass split events, all conditions measured on the same event (debug diagnostics, low cost)
 	uint32 wySameSplitTot{};
 	uint32 wySameSplitDepthOnly{};      // wyOnlyDepthDep
@@ -602,11 +681,57 @@ bool WySnapRunCompareEnabled(); // OE381t: opt-in merged contiguous-page exact s
 
 // OE381v: per-FBO render-pass break attribution (opt-in, debug.andwellu.fbobreakprof=1)
 bool WyPerf_FboBreakProfEnabled();
+bool WyPerf_FboSwDiagEnabled(); // OE383e: opt-in FBO switch source->target diagnostic (default off)
+// OE383e: compact FBO attachment descriptor used by the switch diagnostic (no Vulkan types).
+struct WyFboSwAttach
+{
+	uint64_t baseTex;
+	uint64_t imageObj; // underlying renderer image object, for color0 image/subresource identity
+	uint32_t firstMip, numMip, firstSlice, numSlice;
+	uint32_t format;
+	uint32_t slot; // 0..7 color, 8 depth
+};
+struct WyFboSwDesc
+{
+	uint64_t fboFull;
+	uint32_t fbo;
+	uint32_t ext; // width<<16 | height
+	uint32_t colorMask;
+	uint32_t cf, df; // VkFormat values (low byte matches [N] fXXYY)
+	uint32_t attachCount;
+	WyFboSwAttach att[9];
+};
+void WyPerf_FboSwRecordSwitch(const WyFboSwDesc& src, const WyFboSwDesc& dst);
+// OE383e phase-1 pass association for the narrow f7a7e->f7a00 path (diagnostic only).
+struct WyFboSwDrawObs
+{
+	bool depthTest, depthWrite, stencil;
+	bool sampledColor0, sampledTargetDepth;
+	bool sampledSrcDepthVS, sampledSrcDepthGS, sampledSrcDepthPS;
+	bool sampledSrcDepthAlias; // same source depth image/subresource ambiguity via alias/disjoint view
+	bool shadowSrcDepth;       // effective pixel shadow snapshot is the source depth attachment
+	bool shadowOther;          // effective pixel shadow is used for some other texture
+	bool mirrorPS;             // mirror descriptor variant selected for pixel stage
+	bool sampleUnknown;
+};
+void WyPerf_FboSwTopoPassBegin(uint64_t fboFull, bool isSrcLike);
+void WyPerf_FboSwTopoPassEnd(uint64_t fboFull);
+bool WyPerf_FboSwTopoNeedsDraw();
+void WyPerf_FboSwTopoNoteDraw(uint64_t fboFull, const WyFboSwDrawObs& obs);
+bool WyPerf_FboSwTopoGetSrcDepth(uint64_t& baseTex, uint64_t& imageObj, uint32_t& firstMip, uint32_t& numMip,
+	uint32_t& firstSlice, uint32_t& numSlice, uint32_t& format);
+void WyPerf_FboSwTopoInputBarrierTrigger(uint64_t baseTex, uint64_t imageObj, uint32_t stage /*0=VS,1=GS,2=PS*/);
+bool WyPerf_FboSwTopoRunSourceDepthSelfTest();
+void WyPerf_FboSwTopoPassDepthClear();
+void WyPerf_FboSwTopoSyncBegin();
+void WyPerf_FboSwTopoSyncEnd();
+void WyPerf_FboSwTopoBarrierHit(bool loadSync);
 bool WyPerf_Depth720DiagEnabled();
 bool WyPerf_Depth720CopyEnabled(); // OE382 prototype: opt-in via debug.andwellu.depth720copy=1, default off
 bool WyPerf_Depth720TrackEnabled(); // true when either diag or copy needs 720p depth write tracking
 bool WyPerf_VtxWinDiagEnabled(); // OE381y: opt-in vertex window shadow diagnostics (default off)
 bool WyPerf_VtxBaseDiagEnabled(); // OE383: opt-in vertex base-reuse shadow diagnostics (default off)
+bool WyPerf_VtxMultiDiagEnabled(); // OE383f: opt-in multi-piece contiguous ring direct-bind shadow diagnostics (default off)
 bool WyPerf_ClrBreakProfEnabled(); // OE383: opt-in targeted color-only FBO clear-break counters (default off)
 class LatteTexture;
 class LatteTextureView;
@@ -628,15 +753,66 @@ uint32 WyPerf_ClrProfBeginCall(uint32 fbo, bool isDepth, bool isSelf, uint32 tex
 void WyPerf_ClrProfEndCall(uint32 callId);
 void WyPerf_ClrProfRecordBreak(uint32 fbo, bool isTarget, bool isClrReason, uint64 cmdBufId);
 void WyPerf_ClrProfNoopDrawEnd(uint64 cmdBufId, uint8 wyReason);
+uint32 WyPerf_ClrProfShadowFbo();
+uint64 WyPerf_ClrProfShadowFboFull();
+bool WyPerf_ClrProfShadowCapacityOk();
+uint32 WyPerf_ClrProfShadowClearEnter(uint8 mode, uint32 fbo, uint32 texPhys, uint32 texW, uint32 texH, uint32 texFmt, sint32 slice, sint32 mip, uint8 aliasClass, uint32 rangeStart, uint32 rangeEnd);
+void WyPerf_ClrProfShadowClearLeave(uint32 token);
+void WyPerf_ClrProfOnFboDestroyed(uint64 fboFull);
 void WyPerf_ClrProfSetPassRequestFbo(uint32 fbo);
-void WyPerf_ClrProfPassBegin(uint32 fbo, bool isTarget, uint64 cmdBufId);
+void WyPerf_ClrProfPassBegin(uint32 fbo, uint64 fboFull, bool isTarget, uint64 cmdBufId);
 void WyPerf_ClrProfOnDrawBegin(uint64 cmdBufId);
 void WyPerf_ClrProfOnSubmit(uint64 cmdBufId);
 void WyPerf_ClrProfTouchView(LatteTextureView* view, uint8 event, uint64 cmdBufId);
 void WyPerf_ClrProfTouchTexture(LatteTexture* tex, sint32 sliceIndex, sint32 mipIndex, uint8 event, uint64 cmdBufId);
 void WyPerf_ClrProfTouchTextureAll(LatteTexture* tex, uint8 event, uint64 cmdBufId);
 void WyPerf_ClrProfNoteCmdId(uint64 cmdBufId);
+// OE383i: opt-in A-copy shadow-pass feasibility diagnostic (debug.andwellu.cpyshadow=1, default off)
+enum WyCopyShadowExtReason : uint8
+{
+	WyCopyShadowExtResource = 0,
+	WyCopyShadowExtBarrier = 1,
+	WyCopyShadowExtDestroy = 2
+};
+bool WyPerf_CopyShadowEnabled();
+bool WyPerf_CopyShadowIsTargetA(const WyCopyBreakAttr* attr, bool targetPass);
+bool WyPerf_CopyShadowIsTargetB(const WyCopyBreakAttr* attr, bool targetPass);
+void WyPerf_CopyShadowBDeferredIssued();
+void WyPerf_CopyShadowBDeferredSkipped();
+bool WyPerf_CopyShadowBShadowOpenFor(uint64 fboFull);
+void WyPerf_CopyShadowBGetShadowDepth(bool& touched, bool& sampled);
+void WyPerf_CopyShadowBOnDrawDecision(uint64 fboFull, bool forcedSplit, bool unknown, bool relaxed,
+	bool writesDepth, bool depthSampled, bool shadowBarrier);
+void WyPerf_CopyShadowBOnPassRequest(uint64 fboFull);
+void WyPerf_CopyShadowBSetActualNewPassDepth(bool touched, bool sampled);
+void WyPerf_CopyShadowBSetupBarriersBegin();
+void WyPerf_CopyShadowBSetupBarriersEnd();
+void WyPerf_CopyShadowBOwnCopyBegin();
+void WyPerf_CopyShadowBOwnCopyEnd();
+void WyPerf_CopyShadowOnActualPassBegin(uint64 fboFull, uint64 cmdBufId);
+void WyPerf_CopyShadowOnPassEnd(uint64 fboFull, uint8 wyReason, const WyCopyBreakAttr* attr, bool targetPass, uint64 cmdBufId,
+	bool shadowDepthTouched = false, bool shadowDepthSampled = false);
+void WyPerf_CopyShadowOnNoopPassEnd(uint8 wyReason, uint64 cmdBufId);
+void WyPerf_CopyShadowSetPassRequestFbo(uint64 fboFull);
+void WyPerf_CopyShadowTouchDrawView(LatteTextureView* view, uint64 cmdBufId, bool attachment = false);
+void WyPerf_CopyShadowTouchExternalView(LatteTextureView* view, bool willContinue, uint8 wyReason, uint64 cmdBufId);
+void WyPerf_CopyShadowTouchExternalTexture(LatteTexture* tex, sint32 slice, sint32 mip, bool willContinue, uint8 wyReason, uint64 cmdBufId);
+void WyPerf_CopyShadowOnTextureDestroyed(LatteTexture* tex, uint64 cmdBufId);
+void WyPerf_CopyShadowOnFboDestroyed(uint64 cmdBufId);
+void WyPerf_CopyShadowOnBarrier(uint64 cmdBufId);
+void WyPerf_CopyShadowOnSubmit(uint64 cmdBufId);
+void WyPerf_CopyShadowOwnCopyBegin();
+void WyPerf_CopyShadowOwnCopyEnd();
+void WyPerf_CopyShadowDeferredIssued();
+void WyPerf_CopyShadowDeferredSkipped();
+void WyPerf_CopyShadowPrintAndResetInterval(FILE* f, const char* tbuf);
 void WyPerf_RecordFboBreak(uint8 reason, const void* fbo, uint32 ext, uint32 fmt);
+bool WyPerf_CopyAttrEnabled(); // OE383g: opt-in copy-break entry/resource attribution (default off)
+// Filled in VulkanRendererCore.cpp (has CachedFBOVk/LatteTextureVk definitions); diagnostic only.
+void WyFillCopyBreakImageAttr(uint8 entry, WyCopyBreakAttr& attr, const void* fbo, const void* srcTex,
+	sint32 srcMip, sint32 srcSlice, sint32 srcX, sint32 srcY, const void* dstTex,
+	sint32 dstMip, sint32 dstSlice, sint32 dstX, sint32 dstY, sint32 copyW, sint32 copyH, sint32 copyDepth);
+void WyPerf_RecordFboCopyBreak(const void* fbo, const WyCopyBreakAttr* attr);
 void WyPerf_AccountSurfaceCopy(uint32 kind, uint32 width, uint32 height);
 void WyPerf_AccountSelfSnap(uint32 width, uint32 height);
 

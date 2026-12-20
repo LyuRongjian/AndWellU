@@ -60,6 +60,364 @@ static uint32 s_wyPDSLeft = 0;
 static uint32 s_wyPDSCheckTick = 0;
 static uint32 s_wyPDSLogged = 0;
 
+// OE383e: source->target switch diagnostic support (opt-in, default off).
+static CachedFBOVk* s_wySwTargetFbo = nullptr;
+
+static void WyBuildFboSwDesc(CachedFBOVk* fbo, WyFboSwDesc& d)
+{
+	memset(&d, 0, sizeof(d));
+	if (!fbo)
+		return;
+	d.fboFull = (uint64)(uintptr_t)fbo;
+	d.fbo = (uint32)((uintptr_t)fbo & 0xFFFFFFFFu);
+	const VkExtent2D l_ext = fbo->GetExtend();
+	d.ext = ((uint32)l_ext.width << 16) | ((uint32)l_ext.height & 0xFFFFu);
+	VKRObjectRenderPass* l_rp = fbo->GetRenderPassObj();
+	if (l_rp)
+	{
+		d.cf = (uint32)l_rp->GetColorFormat(0);
+		d.df = (uint32)l_rp->GetDepthFormat();
+	}
+	uint32 l_n = 0;
+	for (uint32 i = 0; i < 8; ++i)
+	{
+		LatteTextureView* l_view = fbo->colorBuffer[i].texture;
+		if (!l_view)
+			continue;
+		d.colorMask |= (1u << i);
+		if (l_n < 9 && l_view->baseTexture)
+		{
+			WyFboSwAttach& a = d.att[l_n++];
+			a.baseTex = (uint64)(uintptr_t)l_view->baseTexture;
+			a.imageObj = (uint64)(uintptr_t)((LatteTextureVk*)l_view->baseTexture)->GetImageObj();
+			a.firstMip = (uint32)l_view->firstMip;
+			a.numMip = (uint32)l_view->numMip;
+			a.firstSlice = (uint32)l_view->firstSlice;
+			a.numSlice = (uint32)l_view->numSlice;
+			a.format = (uint32)l_view->format;
+			a.slot = i;
+		}
+	}
+	if (fbo->depthBuffer.texture && fbo->depthBuffer.texture->baseTexture)
+	{
+		LatteTextureView* l_view = fbo->depthBuffer.texture;
+		if (l_n < 9)
+		{
+			WyFboSwAttach& a = d.att[l_n++];
+			a.baseTex = (uint64)(uintptr_t)l_view->baseTexture;
+			a.imageObj = (uint64)(uintptr_t)((LatteTextureVk*)l_view->baseTexture)->GetImageObj();
+			a.firstMip = (uint32)l_view->firstMip;
+			a.numMip = (uint32)l_view->numMip;
+			a.firstSlice = (uint32)l_view->firstSlice;
+			a.numSlice = (uint32)l_view->numSlice;
+			a.format = (uint32)l_view->format;
+			a.slot = 8;
+		}
+	}
+	d.attachCount = l_n;
+}
+
+// OE383g: copy-break resource relationship helper (diagnostic only, default off).
+static bool WyCopyAttrGetSubresRange(LatteTexture* tex, sint32 mip, sint32 slice, uint32& lo, uint32& hi)
+{
+	lo = 0;
+	hi = 0;
+	if (!tex || !tex->sliceMipInfo)
+		return false;
+	if (mip < 0 || mip >= tex->mipLevels || slice < 0)
+		return false;
+	const sint32 l_sliceCount = tex->Is3DTexture() ? std::max(1, tex->depth >> (mip >= 30 ? 30 : mip)) : tex->depth;
+	if (slice >= l_sliceCount)
+		return false;
+	LatteTextureSliceMipInfo* l_e = tex->GetSliceMipArrayEntry(slice, mip);
+	if (!l_e || l_e->addrEnd <= l_e->addrStart)
+		return false;
+	lo = l_e->addrStart;
+	hi = l_e->addrEnd;
+	return true;
+}
+
+static bool WyCopyAttrSameImage(LatteTexture* a, LatteTexture* b)
+{
+	if (a == b)
+		return true;
+	if (!a || !b)
+		return false;
+	LatteTextureVk* l_a = static_cast<LatteTextureVk*>(a);
+	LatteTextureVk* l_b = static_cast<LatteTextureVk*>(b);
+	if (l_a->wyD720TextureId != 0 && l_a->wyD720TextureId == l_b->wyD720TextureId)
+		return true;
+	VKRObjectTexture* l_ao = l_a->GetImageObj();
+	VKRObjectTexture* l_bo = l_b->GetImageObj();
+	return l_ao && l_bo && l_ao == l_bo;
+}
+
+static uint8 WyCopyAttrRelToFboSlice(const CachedFBOVk* fbo, LatteTexture* tex, sint32 mip, sint32 slice)
+{
+	if (!fbo || !tex)
+		return WYCOPY_REL_UNKNOWN;
+	uint32 l_copyLo = 0, l_copyHi = 0;
+	const bool l_copyRangeOk = WyCopyAttrGetSubresRange(tex, mip, slice, l_copyLo, l_copyHi);
+	uint8 l_flags = 0;
+	bool l_anyAtt = false;
+	bool l_rangeUnknown = !l_copyRangeOk;
+	auto l_checkView = [&](LatteTextureView* v)
+	{
+		if (!v || !v->baseTexture)
+			return;
+		l_anyAtt = true;
+		LatteTexture* l_bt = v->baseTexture;
+		if (WyCopyAttrSameImage(l_bt, tex))
+		{
+			l_flags |= WYCOPY_REL_SAME_IMAGE;
+			if (v->numMip > 0 && v->numSlice > 0 &&
+				mip >= v->firstMip && mip < v->firstMip + v->numMip &&
+				slice >= v->firstSlice && slice < v->firstSlice + v->numSlice)
+				l_flags |= WYCOPY_REL_SAME_SUBRES;
+		}
+		if (!l_copyRangeOk)
+		{
+			l_rangeUnknown = true;
+			return;
+		}
+		if (!l_bt)
+			return;
+		if (v->numMip <= 0 || v->numSlice <= 0 || v->firstMip < 0 || v->firstSlice < 0)
+		{
+			l_rangeUnknown = true;
+			return;
+		}
+		for (sint32 m = v->firstMip; m < v->firstMip + v->numMip; ++m)
+		{
+			if (m < 0 || m >= l_bt->mipLevels)
+			{
+				l_rangeUnknown = true;
+				continue;
+			}
+			const sint32 l_sliceCount = l_bt->Is3DTexture() ? std::max(1, l_bt->depth >> (m >= 30 ? 30 : m)) : l_bt->depth;
+			for (sint32 s = v->firstSlice; s < v->firstSlice + v->numSlice; ++s)
+			{
+				if (s < 0 || s >= l_sliceCount)
+				{
+					l_rangeUnknown = true;
+					continue;
+				}
+				uint32 l_attLo = 0, l_attHi = 0;
+				if (!WyCopyAttrGetSubresRange(l_bt, m, s, l_attLo, l_attHi))
+				{
+					l_rangeUnknown = true;
+					continue;
+				}
+				if (l_copyLo < l_attHi && l_attLo < l_copyHi)
+					l_flags |= WYCOPY_REL_PHYS_OVERLAP;
+			}
+		}
+	};
+	for (uint32 i = 0; i < 8; ++i)
+		l_checkView(fbo->colorBuffer[i].texture);
+	if (fbo->depthBuffer.texture)
+		l_checkView(fbo->depthBuffer.texture);
+	if (!l_anyAtt)
+		return WYCOPY_REL_UNKNOWN;
+	// OE383i: an unresolved range/slice is still unknown even when another aspect already
+	// proved a conflict (same subresource or physical overlap); never mask unknown.
+	if (l_rangeUnknown)
+		l_flags |= WYCOPY_REL_UNKNOWN;
+	return l_flags;
+}
+
+// OE383h: evaluate every copied slice (not just first); any slice whose range/identity cannot be
+// fully resolved is counted in outUnknownSlices and sets WYCOPY_REL_UNKNOWN.
+static uint8 WyCopyAttrRelToFboSlices(const void* fboPtr, LatteTexture* tex, sint32 mip, sint32 firstSlice, sint32 sliceCount, uint32& outUnknownSlices)
+{
+	outUnknownSlices = 0;
+	if (!fboPtr || !tex)
+	{
+		if (sliceCount > 0) outUnknownSlices = (uint32)sliceCount;
+		return WYCOPY_REL_UNKNOWN;
+	}
+	if (sliceCount <= 0)
+	{
+		outUnknownSlices = 1;
+		return WYCOPY_REL_UNKNOWN;
+	}
+	if (sliceCount > 1024)
+	{
+		outUnknownSlices = (uint32)sliceCount;
+		return WYCOPY_REL_UNKNOWN;
+	}
+	const CachedFBOVk* l_fbo = static_cast<const CachedFBOVk*>(fboPtr);
+	uint8 l_flags = 0;
+	uint32 l_unknown = 0;
+	for (sint32 i = 0; i < sliceCount; ++i)
+	{
+		const long long l_slice64 = (long long)firstSlice + i;
+		uint8 l_sliceFlags = WYCOPY_REL_UNKNOWN;
+		if (l_slice64 >= 0 && l_slice64 <= 0x7FFFFFFFLL)
+			l_sliceFlags = WyCopyAttrRelToFboSlice(l_fbo, tex, mip, (sint32)l_slice64);
+		l_flags |= l_sliceFlags;
+		if (l_sliceFlags & WYCOPY_REL_UNKNOWN)
+			l_unknown++;
+	}
+	outUnknownSlices = l_unknown;
+	if (l_unknown > 0)
+		l_flags |= WYCOPY_REL_UNKNOWN;
+	return l_flags;
+}
+
+void WyFillCopyBreakImageAttr(uint8 entry, WyCopyBreakAttr& attr, const void* fbo, const void* srcTex,
+	sint32 srcMip, sint32 srcSlice, sint32 srcX, sint32 srcY, const void* dstTex,
+	sint32 dstMip, sint32 dstSlice, sint32 dstX, sint32 dstY, sint32 copyW, sint32 copyH, sint32 copyDepth)
+{
+	memset(&attr, 0, sizeof(attr));
+	attr.entry = entry;
+	attr.isImage = 1;
+	const sint32 l_copyDepth = copyDepth > 0 ? copyDepth : 0;
+	LatteTextureVk* l_src = srcTex ? const_cast<LatteTextureVk*>(static_cast<const LatteTextureVk*>(srcTex)) : nullptr;
+	LatteTextureVk* l_dst = dstTex ? const_cast<LatteTextureVk*>(static_cast<const LatteTextureVk*>(dstTex)) : nullptr;
+	attr.srcTexPtr = l_src;
+	attr.dstTexPtr = l_dst;
+	if (l_src)
+	{
+		attr.srcFmt = (uint32)l_src->format;
+		attr.srcW = (uint32)l_src->width;
+		attr.srcH = (uint32)l_src->height;
+		attr.srcTexLayers = (uint32)l_src->depth;
+		attr.srcIs3D = l_src->Is3DTexture() ? 1 : 0;
+		attr.srcTexId = l_src->wyD720TextureId;
+		attr.srcCopyDepth = (uint32)l_copyDepth;
+		attr.srcMip = srcMip;
+		attr.srcSlice = srcSlice;
+		attr.srcX = srcX;
+		attr.srcY = srcY;
+		attr.srcCopyW = copyW;
+		attr.srcCopyH = copyH;
+		attr.srcRel = WyCopyAttrRelToFboSlices(fbo, l_src, srcMip, srcSlice, l_copyDepth, attr.srcUnkSlices);
+	}
+	else
+	{
+		attr.srcCopyDepth = (uint32)l_copyDepth;
+		attr.srcUnkSlices = l_copyDepth > 0 ? (uint32)l_copyDepth : 1;
+		attr.srcRel = WYCOPY_REL_UNKNOWN;
+	}
+	if (l_dst)
+	{
+		attr.dstFmt = (uint32)l_dst->format;
+		attr.dstW = (uint32)l_dst->width;
+		attr.dstH = (uint32)l_dst->height;
+		attr.dstTexLayers = (uint32)l_dst->depth;
+		attr.dstIs3D = l_dst->Is3DTexture() ? 1 : 0;
+		attr.dstTexId = l_dst->wyD720TextureId;
+		attr.dstCopyDepth = (uint32)l_copyDepth;
+		attr.dstMip = dstMip;
+		attr.dstSlice = dstSlice;
+		attr.dstX = dstX;
+		attr.dstY = dstY;
+		attr.dstCopyW = copyW;
+		attr.dstCopyH = copyH;
+		attr.dstRel = WyCopyAttrRelToFboSlices(fbo, l_dst, dstMip, dstSlice, l_copyDepth, attr.dstUnkSlices);
+	}
+	else
+	{
+		attr.dstCopyDepth = (uint32)l_copyDepth;
+		attr.dstUnkSlices = l_copyDepth > 0 ? (uint32)l_copyDepth : 1;
+		attr.dstRel = WYCOPY_REL_UNKNOWN;
+	}
+}
+
+// OE383e phase-1: capture one draw's depth/stencil state and actual texture sampling dependencies
+// for the narrow f7a7e->f7a00 pass-association diagnostic. Only called while a watched pass is open.
+static inline void WyFboSwTopoNoteDraw(CachedFBOVk* fbo, const VkDescriptorSetInfo* vertexDS,
+	const VkDescriptorSetInfo* pixelDS, const VkDescriptorSetInfo* geometryDS,
+	const LatteTexture* shadowTarget, bool shadowActive, bool mirrorPS)
+{
+	if (!fbo)
+		return;
+	WyFboSwDrawObs l_o{};
+	const auto& l_dc = LatteGPUState.contextNew.DB_DEPTH_CONTROL;
+	l_o.depthTest = l_dc.get_Z_ENABLE() != 0;
+	l_o.depthWrite = l_dc.get_Z_WRITE_ENABLE() != 0;
+	l_o.stencil = (l_dc.get_STENCIL_ENABLE() != 0) || (l_dc.get_BACK_STENCIL_ENABLE() != 0);
+	l_o.mirrorPS = mirrorPS;
+	const LatteTexture* l_c0 = fbo->colorBuffer[0].texture ? fbo->colorBuffer[0].texture->baseTexture : nullptr;
+	const LatteTexture* l_dep = fbo->depthBuffer.texture ? fbo->depthBuffer.texture->baseTexture : nullptr;
+	uint64_t l_sdBase = 0, l_sdImg = 0;
+	uint32_t l_sdFM = 0, l_sdNM = 0, l_sdFS = 0, l_sdNS = 0, l_sdFmt = 0;
+	const bool l_hasSrcDepth = WyPerf_FboSwTopoGetSrcDepth(l_sdBase, l_sdImg, l_sdFM, l_sdNM, l_sdFS, l_sdNS, l_sdFmt);
+	auto rangeOverlap = [](uint32 a, uint32 an, uint32 b, uint32 bn) -> bool
+	{
+		return an != 0 && bn != 0 && a < b + bn && b < a + an;
+	};
+	// Stage order matches monitor: 0=VS, 1=GS, 2=PS.
+	const VkDescriptorSetInfo* l_stages[3] = { vertexDS, geometryDS, pixelDS };
+	for (int s = 0; s < 3; ++s)
+	{
+		const VkDescriptorSetInfo* l_ds = l_stages[s];
+		if (!l_ds)
+			continue;
+		if ((uint32)l_ds->statsNumSamplerTextures > (uint32)l_ds->wyTexBindings.size())
+			l_o.sampleUnknown = true;
+		for (const auto& tb : l_ds->wyTexBindings)
+		{
+			if (!tb.baseTexture)
+			{
+				l_o.sampleUnknown = true;
+				continue;
+			}
+			const LatteTexture* l_bt = (const LatteTexture*)tb.baseTexture;
+			if (l_c0 && l_bt == l_c0)
+				l_o.sampledColor0 = true;
+			if (l_dep && l_bt == l_dep)
+				l_o.sampledTargetDepth = true;
+			if (!l_hasSrcDepth)
+				continue;
+			const uint64_t l_base = (uint64_t)(uintptr_t)l_bt;
+			const uint64_t l_img = (uint64_t)(uintptr_t)((LatteTextureVk*)tb.baseTexture)->GetImageObj();
+			if (l_base == l_sdBase)
+			{
+				bool l_overlap = false;
+				if (tb.view && tb.view->numMip > 0 && tb.view->numSlice > 0)
+				{
+					const uint32 vfm = (uint32)tb.view->firstMip, vnm = (uint32)tb.view->numMip;
+					const uint32 vfs = (uint32)tb.view->firstSlice, vns = (uint32)tb.view->numSlice;
+					l_overlap = rangeOverlap(l_sdFM, l_sdNM, vfm, vnm) && rangeOverlap(l_sdFS, l_sdNS, vfs, vns);
+				}
+				if (l_overlap)
+				{
+					if (s == 0) l_o.sampledSrcDepthVS = true;
+					else if (s == 1) l_o.sampledSrcDepthGS = true;
+					else l_o.sampledSrcDepthPS = true;
+				}
+				else
+				{
+					// Same base texture but missing/disjoint view metadata: conservative unknown.
+					l_o.sampledSrcDepthAlias = true;
+				}
+			}
+			else if (l_sdImg != 0 && l_img != 0 && l_img == l_sdImg)
+			{
+				// Different wrapper/texture object sharing the source depth image object.
+				l_o.sampledSrcDepthAlias = true;
+			}
+		}
+	}
+	if (shadowActive)
+	{
+		if (!shadowTarget)
+			l_o.sampleUnknown = true;
+		else
+		{
+			const uint64_t l_st = (uint64_t)(uintptr_t)shadowTarget;
+			const uint64_t l_si = (uint64_t)(uintptr_t)((const LatteTextureVk*)shadowTarget)->GetImageObj();
+			if (l_hasSrcDepth && (l_st == l_sdBase || (l_sdImg != 0 && l_si != 0 && l_si == l_sdImg)))
+				l_o.shadowSrcDepth = true;
+			else
+				l_o.shadowOther = true;
+		}
+	}
+	WyPerf_FboSwTopoNoteDraw((uint64)(uintptr_t)fbo, l_o);
+}
+
 static uint64 PadProbeNowMs()
 {
 	return (uint64)std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1808,6 +2166,8 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 		mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 		mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
 		mb.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+		if (WyPerf_CopyShadowEnabled())
+			WyPerf_CopyShadowOnBarrier(0);
 		vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 	}
 	return pixelDS->wyShadowDS;
@@ -2160,6 +2520,8 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 		mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
 		mb.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+		if (WyPerf_CopyShadowEnabled())
+			WyPerf_CopyShadowOnBarrier(0);
 		vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 	}
 	return pixelDS->wyShadowDS;
@@ -2181,7 +2543,11 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		{
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
 			if (tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
+			{
 				writeFlushRequired = true;
+				if (WyPerf_FboSwDiagEnabled())
+					WyPerf_FboSwTopoInputBarrierTrigger((uint64)(uintptr_t)tex, (uint64)(uintptr_t)tex->GetImageObj(), 0);
+			}
 		}
 	}
 	if (m_state.activeGeometryDS)
@@ -2190,7 +2556,11 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		{
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
 			if (tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
+			{
 				writeFlushRequired = true;
+				if (WyPerf_FboSwDiagEnabled())
+					WyPerf_FboSwTopoInputBarrierTrigger((uint64)(uintptr_t)tex, (uint64)(uintptr_t)tex->GetImageObj(), 1);
+			}
 		}
 	}
 	if (m_state.activePixelDS)
@@ -2201,7 +2571,11 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 				continue; // OE382: sampled through independent shadow copy, not the live attachment
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
 			if (tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
+			{
 				writeFlushRequired = true;
+				if (WyPerf_FboSwDiagEnabled())
+					WyPerf_FboSwTopoInputBarrierTrigger((uint64)(uintptr_t)tex, (uint64)(uintptr_t)tex->GetImageObj(), 2);
+			}
 		}
 	}
 	// barrier here
@@ -2248,7 +2622,11 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		}
 
 		VkDependencyFlags dependencyFlags = withinFeedbackLoopRenderPass ? VK_DEPENDENCY_BY_REGION_BIT : 0;
+		if (WyPerf_CopyShadowEnabled())
+			WyPerf_CopyShadowOnBarrier(GetCurrentCommandBufferId());
 		vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStage, dstStage, dependencyFlags, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
+		if (WyPerf_FboSwDiagEnabled())
+			WyPerf_FboSwTopoBarrierHit(false);
 
 		performanceMonitor.vk.numDrawBarriersPerFrame.increment();
 
@@ -2298,7 +2676,11 @@ void VulkanRenderer::sync_RenderPassLoadTextures(CachedFBOVk* fboVk)
 		dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 		memoryBarrier.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 
+		if (WyPerf_CopyShadowEnabled())
+			WyPerf_CopyShadowOnBarrier(GetCurrentCommandBufferId());
 		vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStage, dstStage, 0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
+		if (WyPerf_FboSwDiagEnabled())
+			WyPerf_FboSwTopoBarrierHit(true);
 
 		performanceMonitor.vk.numDrawBarriersPerFrame.increment();
 
@@ -2462,6 +2844,29 @@ void VulkanRenderer::draw_setRenderPass()
 		}
 		// If a sampling conflict flushed the pending clears above, the draw needs a fresh shadow pass.
 		WyPerf_ClrProfOnDrawBegin(l_wyClrCmdId);
+	}
+	// OE383i: A-copy shadow diagnostic: sampled/SSBO-style views may conflict with a pending copy
+	if (WyPerf_CopyShadowEnabled())
+	{
+		const uint64 l_wyCsCmdId = GetCurrentCommandBufferId();
+		const VkDescriptorSetInfo* l_wyCsDS[3] = { m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS };
+		for (const VkDescriptorSetInfo* l_ds : l_wyCsDS)
+		{
+			if (!l_ds)
+				continue;
+			for (LatteTextureView* l_view : l_ds->list_referencedViews)
+				WyPerf_CopyShadowTouchDrawView(l_view, l_wyCsCmdId);
+			for (const auto& l_tb : l_ds->wyTexBindings)
+				if (l_tb.view)
+					WyPerf_CopyShadowTouchDrawView(l_tb.view, l_wyCsCmdId);
+		}
+		// RT/DS attachment accesses happen on this draw regardless of whether the real
+		// path takes the early same-FBO reuse branch; touch them before that decision.
+		for (int i = 0; i < 8; ++i)
+			if (fboVk && fboVk->colorBuffer[i].texture)
+				WyPerf_CopyShadowTouchDrawView(fboVk->colorBuffer[i].texture, l_wyCsCmdId, true);
+		if (fboVk && fboVk->depthBuffer.texture)
+			WyPerf_CopyShadowTouchDrawView(fboVk->depthBuffer.texture, l_wyCsCmdId, true);
 	}
 	// OE371: 若本 draw 采样的纹理还有延迟 clear 未执行，先结束当前 pass 并补清，保证语义顺序
 #ifdef __ANDROID__
@@ -2640,6 +3045,45 @@ void VulkanRenderer::draw_setRenderPass()
 	// if the current renderpass is already the one we want to use, we dont have to do anything
 	bool overridePassReuse = wyForceSplitForWrite || wyRelaxNeedsInPassBarrier || (selfDependencyNeedsPassSplit && (GetConfig().vk_accurate_barriers || m_state.activePipelineInfo->neverSkipAccurateBarrier));
 
+	// OE383k: B shadow model decision for this draw. Mirrors the reuse branch above but
+	// evaluates it against the hypothetical shadow pass/depth history, never the actual
+	// activeRenderpassFBO (which may already be null after the real B copy break).
+	if (WyPerf_CopyShadowEnabled() && WyPerf_CopyShadowBShadowOpenFor((uint64)(uintptr_t)fboVk))
+	{
+		bool l_cbTouched = false, l_cbSampled = false;
+		WyPerf_CopyShadowBGetShadowDepth(l_cbTouched, l_cbSampled);
+		const bool l_cbDepthSampledAspect = (currentSelfDependencyInfo.GetAspectMask() & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+		const bool l_cbRelaxPre = wyOnlyDepthDep && wyDepthNotWritten && !l_cbTouched;
+		const bool l_cbRelaxBarrierBlocked = l_cbRelaxPre && m_state.descriptorSetsChanged && l_wyInputWriteFlushRequired();
+		const bool l_cbRelax = wyDepRelaxEnabled() && l_cbRelaxPre && !l_cbRelaxBarrierBlocked;
+		const bool l_cbForceSplitWrite = l_cbSampled && wyDrawWritesDepth;
+		const bool l_cbSelfDepSplit = currentSelfDependencyInfo.HasSelfDependency() && !feedbackLoopHandlesSelfDependency && !l_cbRelax;
+		bool l_cbUnknown = false;
+		bool l_cbSelfDepOverride = false;
+		if (l_cbSelfDepSplit)
+		{
+			if (!m_state.activePipelineInfo)
+				l_cbUnknown = true;
+			else
+				l_cbSelfDepOverride = GetConfig().vk_accurate_barriers || m_state.activePipelineInfo->neverSkipAccurateBarrier;
+		}
+		const bool l_cbForced = l_cbForceSplitWrite || l_cbRelaxBarrierBlocked || l_cbSelfDepOverride;
+		// Hypothetical reuse branch calls sync_inputTexturesChanged(feedbackLoop) when
+		// descriptorSetsChanged || feedbackLoopHandlesSelfDependency. If that would emit a
+		// memory barrier we cannot prove legal inside the shadow pass, force a split.
+		bool l_cbWouldBarrier = false;
+		if (m_state.descriptorSetsChanged || feedbackLoopHandlesSelfDependency)
+		{
+			bool l_writeFlush = feedbackLoopHandlesSelfDependency || l_wyInputWriteFlushRequired();
+			if (l_writeFlush && feedbackLoopHandlesSelfDependency && !m_state.descriptorSetsChanged &&
+				!m_state.colorBufferSyncPending && currentSelfDependencyInfo.GetAspectMask() == VK_IMAGE_ASPECT_COLOR_BIT)
+				l_writeFlush = false;
+			l_cbWouldBarrier = l_writeFlush;
+		}
+		WyPerf_CopyShadowBOnDrawDecision((uint64)(uintptr_t)fboVk, l_cbForced, l_cbUnknown,
+			l_cbRelax, wyDrawWritesDepth, l_cbDepthSampledAspect, l_cbWouldBarrier);
+	}
+
 	if (!overridePassReuse && m_state.activeRenderpassFBO == fboVk)
 	{
 		if (m_state.descriptorSetsChanged || feedbackLoopHandlesSelfDependency)
@@ -2671,9 +3115,19 @@ void VulkanRenderer::draw_setRenderPass()
 	CachedFBOVk* o59Prev = m_state.activeRenderpassFBO; // OE349o59 (nullptr if an external op already ended it)
 	void* o59LastEnded = s_o59LastEnded;
 	bool l_wyResumeKind = false; // OE366b: 本次 pass 开始是否是 same-FBO 重开/被外部打断后的恢复
+	if (WyPerf_FboSwDiagEnabled())
+		WyPerf_FboSwTopoSyncBegin();
 	if (WyPerf_ClrBreakProfEnabled())
 		WyPerf_ClrProfSetPassRequestFbo((uint32)((uintptr_t)fboVk & 0xFFFFFFFFu));
+	if (WyPerf_FboSwDiagEnabled())
+		s_wySwTargetFbo = (o59Prev != fboVk) ? fboVk : nullptr;
+	if (WyPerf_CopyShadowEnabled())
+		WyPerf_CopyShadowSetPassRequestFbo((uint64)(uintptr_t)fboVk);
 	draw_endRenderPass((o59Prev == fboVk) ? WyFboBrkSetSame : WyFboBrkSetSwitch); // OE381v
+	if (WyPerf_CopyShadowEnabled())
+		WyPerf_CopyShadowSetPassRequestFbo(0);
+	if (WyPerf_FboSwDiagEnabled())
+		s_wySwTargetFbo = nullptr;
 	if (WyPerf_ClrBreakProfEnabled())
 		WyPerf_ClrProfSetPassRequestFbo(0);
 	// OE383b: attachment use conflicts must flush deferred clears before this new pass starts
@@ -2743,10 +3197,14 @@ void VulkanRenderer::draw_setRenderPass()
 		if (!known && performanceMonitor.wyFboN < 48)
 			performanceMonitor.wyFboSeen[performanceMonitor.wyFboN++] = (void*)fboVk;
 	}
+	WyPerf_CopyShadowBSetupBarriersBegin();
 	if (m_state.descriptorSetsChanged)
 		sync_inputTexturesChanged();
 
 	sync_RenderPassLoadTextures(fboVk);
+	WyPerf_CopyShadowBSetupBarriersEnd();
+	if (WyPerf_FboSwDiagEnabled())
+		WyPerf_FboSwTopoSyncEnd();
 
 	// OE361: 新 pass 开始前写 GPU begin 时间戳，并记下该 pass 的 RT 尺寸分桶
 	if (m_gpuPassTsPool)
@@ -2774,8 +3232,11 @@ void VulkanRenderer::draw_setRenderPass()
 		const VkExtent2D l_wyClrExt = fboVk->GetExtend();
 		const bool l_wyClrTarget = (l_wyClrExt.width == 1280 && l_wyClrExt.height == 720 &&
 			fboVk->depthBuffer.texture == nullptr && fboVk->colorBuffer[0].texture != nullptr);
-		WyPerf_ClrProfPassBegin((uint32)((uintptr_t)fboVk & 0xFFFFFFFFu), l_wyClrTarget, GetCurrentCommandBufferId());
+		WyPerf_ClrProfPassBegin((uint32)((uintptr_t)fboVk & 0xFFFFFFFFu), (uint64)(uintptr_t)fboVk, l_wyClrTarget, GetCurrentCommandBufferId());
 	}
+	// OE383i: count every real render-pass begin reached in this process (dynamic or legacy)
+	if (WyPerf_CopyShadowEnabled())
+		WyPerf_CopyShadowOnActualPassBegin((uint64)(uintptr_t)fboVk, GetCurrentCommandBufferId());
 	if (m_featureControl.deviceExtensions.dynamic_rendering)
 	{
 		vkCmdBeginRenderingKHR(m_state.currentCommandBuffer, fboVk->GetRenderingInfo());
@@ -2816,6 +3277,15 @@ void VulkanRenderer::draw_setRenderPass()
 		s_wyPDSDF = (uint32)vkObjRenderPass->GetDepthFormat();
 		s_wyPDS.fullArea = (uint64)l_ext2.width * (uint64)l_ext2.height;
 	}
+	if (WyPerf_FboSwDiagEnabled())
+	{
+		const VkExtent2D l_wyTopoExt = fboVk->GetExtend();
+		const bool l_wyTopoSrcLike = l_wyTopoExt.width == 1280 && l_wyTopoExt.height == 720 &&
+			fboVk->depthBuffer.texture != nullptr && fboVk->colorBuffer[0].texture != nullptr &&
+			((uint32)vkObjRenderPass->GetColorFormat(0) & 0xFFu) == 0x7Au &&
+			((uint32)vkObjRenderPass->GetDepthFormat() & 0xFFu) == 0x7Eu;
+		WyPerf_FboSwTopoPassBegin((uint64)(uintptr_t)fboVk, l_wyTopoSrcLike);
+	}
 	// OE365b: 新 pass 开始，重置 depth 读写追踪
 	s_wyPassDepthTouched = wyDrawWritesDepth;
 	if (l_wyD720 && wyDrawWritesDepth)
@@ -2824,6 +3294,7 @@ void VulkanRenderer::draw_setRenderPass()
 	// Track that so a later depth-writing draw in the same pass is forced to split instead of assuming
 	// the pass has not sampled depth yet.
 	s_wyPassDepthSampled = (currentSelfDependencyInfo.GetAspectMask() & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+	WyPerf_CopyShadowBSetActualNewPassDepth(s_wyPassDepthTouched, s_wyPassDepthSampled);
 	// AndWellU fix: vkCmdClearDepthStencilImage issued between renderpasses is not reliably
 	// observed by the next renderpass on Adreno 650 (tiled depth). If the depth texture that
 	// was just bound has a pending GX2 clear, re-issue it as an in-pass attachment clear,
@@ -2840,6 +3311,8 @@ void VulkanRenderer::draw_setRenderPass()
 				if (l_wyD720)
 					performanceMonitor.wyD720InPassClear++;
 				l_wyD720MarkAttachmentWrite();
+				if (WyPerf_FboSwDiagEnabled())
+					WyPerf_FboSwTopoPassDepthClear();
 				VkClearAttachment clearAttachment{};
 				clearAttachment.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
 				if (pendingDepthView->baseTexture->hasStencil)
@@ -2944,7 +3417,7 @@ void VulkanRenderer::draw_setRenderPass()
 	}
 }
 
-void VulkanRenderer::draw_endRenderPass(uint8 wyReason)
+void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* wyCopyAttr)
 {
 	if (s_o58FsOpen)
 	{
@@ -2971,13 +3444,32 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason)
 		}
 	}
 	if (!m_state.activeRenderpassFBO)
+	{
+		// OE383i: record no-op end calls (draw_setRenderPass pass request, copy/clear/readback no-ops)
+		if (WyPerf_CopyShadowEnabled())
+			WyPerf_CopyShadowOnNoopPassEnd(wyReason, GetCurrentCommandBufferId());
 		return;
+	}
+	if (WyPerf_FboSwDiagEnabled())
+	{
+		WyPerf_FboSwTopoPassEnd((uint64)(uintptr_t)m_state.activeRenderpassFBO);
+		if (wyReason == WyFboBrkSetSwitch && s_wySwTargetFbo)
+		{
+			WyFboSwDesc l_src{}, l_dst{};
+			WyBuildFboSwDesc((CachedFBOVk*)m_state.activeRenderpassFBO, l_src);
+			WyBuildFboSwDesc(s_wySwTargetFbo, l_dst);
+			WyPerf_FboSwRecordSwitch(l_src, l_dst);
+			s_wySwTargetFbo = nullptr;
+		}
+	}
 	// OE381v: opt-in per-FBO / per-caller-category render-pass break accounting
 	{
 		const bool l_pdsMatch = (s_wyPDSFbo == (const void*)m_state.activeRenderpassFBO);
 		const uint32 l_ext = l_pdsMatch ? s_wyPDSExt : 0;
 		const uint32 l_fmt = l_pdsMatch ? ((s_wyPDSCF & 0xFFu) | ((s_wyPDSDF & 0xFFu) << 8)) : 0;
 		WyPerf_RecordFboBreak(wyReason, m_state.activeRenderpassFBO, l_ext, l_fmt);
+		if (wyReason == WyFboBrkCopy && WyPerf_CopyAttrEnabled())
+			WyPerf_RecordFboCopyBreak(m_state.activeRenderpassFBO, wyCopyAttr);
 	}
 	if (performanceMonitor.wyVtxSnapBrkPendingValid != 0)
 	{
@@ -3022,6 +3514,16 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason)
 			cemuLog_log(LogType::Force, "OE371PD end total={}", s_wyPDSLogged);
 	}
 #endif
+	// OE383i: feed the shadow model immediately before the real pass end (actual state still open)
+	if (WyPerf_CopyShadowEnabled())
+	{
+		auto* l_wyCsFbo = (CachedFBOVk*)m_state.activeRenderpassFBO;
+		const VkExtent2D l_wyCsExt = l_wyCsFbo->GetExtend();
+		const bool l_wyCsTarget = (l_wyCsExt.width == 1280 && l_wyCsExt.height == 720 &&
+			l_wyCsFbo->depthBuffer.texture == nullptr && l_wyCsFbo->colorBuffer[0].texture != nullptr);
+		WyPerf_CopyShadowOnPassEnd((uint64)(uintptr_t)l_wyCsFbo, wyReason, wyCopyAttr, l_wyCsTarget,
+			GetCurrentCommandBufferId(), s_wyPassDepthTouched, s_wyPassDepthSampled);
+	}
 	if (m_featureControl.deviceExtensions.dynamic_rendering)
 		vkCmdEndRenderingKHR(m_state.currentCommandBuffer);
 	else
@@ -3710,6 +4212,20 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		performanceMonitor.wyDpFirstStageNs[8] += l_wyDpT9 - l_wyDpT8;
 	// draw
 	buffer_wyRebindIfOrphaned(); // AndWellU: repair vertex/index binds orphaned by a mid-draw submit
+	if (WyPerf_FboSwTopoNeedsDraw())
+	{
+		const bool l_wySwShadowActive = pixelSetOverride != VK_NULL_HANDLE;
+		const LatteTexture* l_wySwShadow = nullptr;
+		if (l_wySwShadowActive)
+		{
+			if (pixelDS && pixelDS->wyShadowTarget)
+				l_wySwShadow = (const LatteTexture*)pixelDS->wyShadowTarget;
+			else if (m_wyDepthShadowTarget)
+				l_wySwShadow = (const LatteTexture*)m_wyDepthShadowTarget;
+		}
+		WyFboSwTopoNoteDraw(m_state.activeRenderpassFBO, vertexDS, pixelDS, geometryDS,
+			l_wySwShadow, l_wySwShadowActive, useMirrorPS);
+	}
 	if (hostIndexType != INDEX_TYPE::NONE)
 		vkCmdDrawIndexed(m_state.currentCommandBuffer, hostIndexCount, instanceCount, 0, baseVertex, baseInstance);
 	else
@@ -4080,6 +4596,20 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 		performanceMonitor.wyDpContStageNs[8] += l_wyDpT9 - l_wyDpT8;
 	// draw
 	buffer_wyRebindIfOrphaned(); // AndWellU: repair vertex/index binds orphaned by a mid-draw submit
+	if (WyPerf_FboSwTopoNeedsDraw())
+	{
+		const bool l_wySwShadowActive = pixelShadowDS != VK_NULL_HANDLE;
+		const LatteTexture* l_wySwShadow = nullptr;
+		if (l_wySwShadowActive)
+		{
+			if (pixelDS && pixelDS->wyShadowTarget)
+				l_wySwShadow = (const LatteTexture*)pixelDS->wyShadowTarget;
+			else if (m_wyDepthShadowTarget)
+				l_wySwShadow = (const LatteTexture*)m_wyDepthShadowTarget;
+		}
+		WyFboSwTopoNoteDraw(m_state.activeRenderpassFBO, vertexDS, pixelDS, geometryDS,
+			l_wySwShadow, l_wySwShadowActive, useMirrorPS);
+	}
 	if (hostIndexType != INDEX_TYPE::NONE)
 		vkCmdDrawIndexed(m_state.currentCommandBuffer, hostIndexCount, instanceCount, 0, baseVertex, baseInstance);
 	else
@@ -4301,5 +4831,7 @@ void VulkanRenderer::debug_genericBarrier()
 		VK_ACCESS_MEMORY_READ_BIT |
 		VK_ACCESS_MEMORY_WRITE_BIT;
 
+	if (WyPerf_CopyShadowEnabled())
+		WyPerf_CopyShadowOnBarrier(GetCurrentCommandBufferId());
 	vkCmdPipelineBarrier(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
 }
