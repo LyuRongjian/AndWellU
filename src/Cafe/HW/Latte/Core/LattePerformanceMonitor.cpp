@@ -66,6 +66,20 @@ bool WyPerf_VtxSnapFastEnabled()
 #endif
 }
 
+// OE382: opt-in single-record direct vertex-buffer bind (debug.andwellu.vtxsnapbind=1, default off)
+bool WyPerf_VtxSnapDirectBindEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.vtxsnapbind", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
 bool WyPerf_VtxWinDiagEnabled()
 {
 #ifdef __ANDROID__
@@ -201,6 +215,31 @@ bool WySnapRunCompareEnabled()
 	return false;
 #endif
 }
+
+// OE382: opt-in 1280x720 depth same-FBO split/content-change feasibility counters (debug.andwellu.depth720diag=1)
+bool WyPerf_Depth720DiagEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.depth720diag", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+
+// OE382: opt-in narrow 720p depth read-only snapshot prototype (debug.andwellu.depth720copy=1, default off)
+bool WyPerf_Depth720CopyEnabled()
+{
+	// Disabled 2026-12-20 after Copilot review: the depth-shadow prototype still needs per-snapshot
+	// clean versions, continued-draw rebinding and lifecycle fixes. Keep the code compiled for future
+	// work, but never enter the prototype path until those correctness tests pass.
+	return false;
+}
+
 
 // OE381v: opt-in per-FBO render-pass break attribution (debug.andwellu.fbobreakprof=1, default off)
 bool WyPerf_FboBreakProfEnabled()
@@ -617,7 +656,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		for (uint32 i = 0; i < 8; ++i)
 			pos += snprintf(spBuf + pos, sizeof(spBuf) - pos, "%ss%u=%u/%u/%u", (i ? " " : ""), i,
 				performanceMonitor.wySpillCall[i], performanceMonitor.wySpillHit[i], performanceMonitor.wySpillBreak[i]);
-		fprintf(f, "[B] %s %s vtx=%u/%u/%u/%u/%u/%lluKB sp=%u bf=%u bm=%u bs=%u mm=%u ma=%u ms=%u mo=%u mx=%u gc=%u pb=%u ck=%lluKB mz=%u\n", tbuf, spBuf,
+		fprintf(f, "[B] %s %s vtx=%u/%u/%u/%u/%u/%lluKB sp=%u bf=%u bm=%u bs=%u mm=%u ma=%u ms=%u mo=%u mx=%u gc=%u pb=%u ck=%lluKB mz=%u sd=%u\n", tbuf, spBuf,
 			performanceMonitor.wyVtxSnapTry, performanceMonitor.wyVtxSnapCover,
 			performanceMonitor.wyVtxSnapOk, performanceMonitor.wyVtxSnapHit,
 			performanceMonitor.wyVtxSnapFail, (unsigned long long)(performanceMonitor.wyVtxSnapBytes / 1024),
@@ -627,7 +666,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			performanceMonitor.wyVtxSnapMapStale, performanceMonitor.wyVtxSnapMirrorOnly,
 			performanceMonitor.wyVtxSnapMixedGap, performanceMonitor.wyVtxSnapGapCopy,
 			performanceMonitor.wyVtxSnapPassBreak, (unsigned long long)(performanceMonitor.wyVtxSnapCopyBytes / 1024),
-			performanceMonitor.wyVtxSnapMirrorSkip);
+			performanceMonitor.wyVtxSnapMirrorSkip, performanceMonitor.wyVtxSnapSingleDirect);
 	}
 	// OE381j: snapshot pass-break attribution by FBO (ext/fmt, mixed/pure, vertex/uniform, mixed-vertex/pure-uniform, reopen)
 	if (performanceMonitor.wyVtxSnapPassBreak != 0 || performanceMonitor.wyVtxSnapBrkReopenSame != 0 ||
@@ -723,6 +762,32 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				performanceMonitor.wySameSplitNonPixelDep, performanceMonitor.wySameSplitVertexDep,
 				performanceMonitor.wySameSplitColorOrMixed, performanceMonitor.wySameSplitActualRelax);
 		}
+	}
+	// OE382: 720p depth split / content-change feasibility counters (opt-in depth720diag=1)
+	if (performanceMonitor.wyD720SameDepth != 0 || performanceMonitor.wyD720WouldRelax != 0 ||
+		performanceMonitor.wyD720Split != 0 || performanceMonitor.wyD720WriteOnset != 0 ||
+		performanceMonitor.wyD720Clear != 0 || performanceMonitor.wyD720InPassClear != 0 ||
+		performanceMonitor.wyD720Copy != 0 || performanceMonitor.wyD720SampleOnset != 0 || performanceMonitor.wyD720Refresh != 0 ||
+		performanceMonitor.wyD720CandDepth != 0 || performanceMonitor.wyD720CandOtherFbo != 0 || performanceMonitor.wyD720CandNonFbo != 0 ||
+		performanceMonitor.wyD720WrAttach != 0 || performanceMonitor.wyD720WrClear != 0 || performanceMonitor.wyD720WrLoad != 0 ||
+		performanceMonitor.wyD720WrCopy != 0 || performanceMonitor.wyD720WrSurfDraw != 0 ||
+		performanceMonitor.wyD720RefreshUnknown != 0 || performanceMonitor.wyD720UnknownChange != 0 ||
+		performanceMonitor.wyD720SampleUnmatched != 0 || performanceMonitor.wyD720SampleLive != 0 || performanceMonitor.wyD720UnknownLive != 0 ||
+		performanceMonitor.wyD720ShadowTry != 0 || performanceMonitor.wyD720ShadowCopy != 0 || performanceMonitor.wyD720ShadowReuse != 0 || performanceMonitor.wyD720ShadowFail != 0)
+	{
+		fprintf(f, "[D720] %s sameDepth=%u wouldRelax=%u barrierBlock=%u split=%u relaxHit=%u writeOn=%u clear=%u inPassClear=%u copy=%u sample=%u refresh=%u candDep=%u candFbo=%u candNon=%u barOther=%u wrAtt=%u wrClr=%u wrLoad=%u wrCpy=%u wrSD=%u unk=%u unkChg=%u unmatched=%u smpLive=%u unkLive=%u shTry=%u shCpy=%u shReuse=%u shFail=%u\n",
+			tbuf, performanceMonitor.wyD720SameDepth, performanceMonitor.wyD720WouldRelax,
+			performanceMonitor.wyD720BarrierBlock, performanceMonitor.wyD720Split, performanceMonitor.wyD720RelaxHit,
+			performanceMonitor.wyD720WriteOnset, performanceMonitor.wyD720Clear, performanceMonitor.wyD720InPassClear,
+			performanceMonitor.wyD720Copy, performanceMonitor.wyD720SampleOnset, performanceMonitor.wyD720Refresh,
+			performanceMonitor.wyD720CandDepth, performanceMonitor.wyD720CandOtherFbo,
+			performanceMonitor.wyD720CandNonFbo, performanceMonitor.wyD720BarrierOther,
+			performanceMonitor.wyD720WrAttach, performanceMonitor.wyD720WrClear, performanceMonitor.wyD720WrLoad,
+			performanceMonitor.wyD720WrCopy, performanceMonitor.wyD720WrSurfDraw, performanceMonitor.wyD720RefreshUnknown,
+			performanceMonitor.wyD720UnknownChange, performanceMonitor.wyD720SampleUnmatched,
+			performanceMonitor.wyD720SampleLive, performanceMonitor.wyD720UnknownLive,
+			performanceMonitor.wyD720ShadowTry, performanceMonitor.wyD720ShadowCopy,
+			performanceMonitor.wyD720ShadowReuse, performanceMonitor.wyD720ShadowFail);
 	}
 	// OE381x: opt-in mixed-gap vertex snapshot diagnostics (debug.andwellu.vtxmixdiag=1)
 	if (performanceMonitor.wyVtxMixTot != 0)
@@ -1149,7 +1214,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wyVtxSnapTry = 0; performanceMonitor.wyVtxSnapCover = 0; performanceMonitor.wyVtxSnapOk = 0; performanceMonitor.wyVtxSnapHit = 0; performanceMonitor.wyVtxSnapFail = 0; performanceMonitor.wyVtxSnapBytes = 0;
 	performanceMonitor.wyVtxSnapPromoted = 0; performanceMonitor.wyVtxSnapBaseFast = 0; performanceMonitor.wyVtxSnapBaseCpuMap = 0; performanceMonitor.wyVtxSnapBaseScan = 0; performanceMonitor.wyVtxSnapMapMiss = 0;
 	performanceMonitor.wyVtxSnapMapAbsent = 0; performanceMonitor.wyVtxSnapMapStale = 0; performanceMonitor.wyVtxSnapMirrorOnly = 0; performanceMonitor.wyVtxSnapMixedGap = 0;
-	performanceMonitor.wyVtxSnapGapCopy = 0; performanceMonitor.wyVtxSnapPassBreak = 0; performanceMonitor.wyVtxSnapCopyBytes = 0; performanceMonitor.wyVtxSnapMirrorSkip = 0;
+	performanceMonitor.wyVtxSnapGapCopy = 0; performanceMonitor.wyVtxSnapPassBreak = 0; performanceMonitor.wyVtxSnapCopyBytes = 0; performanceMonitor.wyVtxSnapMirrorSkip = 0; performanceMonitor.wyVtxSnapSingleDirect = 0;
 	for (int i = 0; i < 8; ++i) { performanceMonitor.wyVtxSnapBrkFbo[i] = 0; performanceMonitor.wyVtxSnapBrkExt[i] = 0; performanceMonitor.wyVtxSnapBrkFmt[i] = 0; performanceMonitor.wyVtxSnapBrkCnt[i] = 0; performanceMonitor.wyVtxSnapBrkMixed[i] = 0; performanceMonitor.wyVtxSnapBrkPure[i] = 0; performanceMonitor.wyVtxSnapBrkVert[i] = 0; performanceMonitor.wyVtxSnapBrkUni[i] = 0; performanceMonitor.wyVtxSnapBrkMV[i] = 0; performanceMonitor.wyVtxSnapBrkPU[i] = 0; }
 	performanceMonitor.wyVtxSnapBrkOverflow = 0; performanceMonitor.wyVtxSnapUniPureEvents = 0;
 	performanceMonitor.wyVtxSnapUniStageAligned = 0; performanceMonitor.wyVtxSnapUniStageRange = 0;
@@ -1177,6 +1242,18 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wySameSplitTot = 0; performanceMonitor.wySameSplitDepthOnly = 0; performanceMonitor.wySameSplitReadOnly = 0;
 	performanceMonitor.wySameSplitPassTouched = 0; performanceMonitor.wySameSplitNoNonPixelDep = 0;
 	performanceMonitor.wySameSplitRelaxWouldHit = 0; performanceMonitor.wySameSplitActualRelax = 0;
+	performanceMonitor.wyD720SameDepth = 0; performanceMonitor.wyD720WouldRelax = 0;
+	performanceMonitor.wyD720BarrierBlock = 0; performanceMonitor.wyD720Split = 0;
+	performanceMonitor.wyD720RelaxHit = 0; performanceMonitor.wyD720WriteOnset = 0;
+	performanceMonitor.wyD720Clear = 0; performanceMonitor.wyD720InPassClear = 0;
+	performanceMonitor.wyD720Copy = 0; performanceMonitor.wyD720SampleOnset = 0; performanceMonitor.wyD720Refresh = 0;
+	performanceMonitor.wyD720CandDepth = 0; performanceMonitor.wyD720CandOtherFbo = 0;
+	performanceMonitor.wyD720CandNonFbo = 0; performanceMonitor.wyD720BarrierOther = 0;
+	performanceMonitor.wyD720WrAttach = 0; performanceMonitor.wyD720WrClear = 0;
+	performanceMonitor.wyD720WrLoad = 0; performanceMonitor.wyD720WrCopy = 0;
+	performanceMonitor.wyD720WrSurfDraw = 0; performanceMonitor.wyD720SampleLive = 0; performanceMonitor.wyD720UnknownLive = 0;
+	performanceMonitor.wyD720ShadowTry = 0; performanceMonitor.wyD720ShadowCopy = 0; performanceMonitor.wyD720ShadowReuse = 0; performanceMonitor.wyD720ShadowFail = 0;
+	performanceMonitor.wyD720RefreshUnknown = 0; performanceMonitor.wyD720UnknownChange = 0; performanceMonitor.wyD720SampleUnmatched = 0;
 	performanceMonitor.wySameSplitSelfDep = 0; performanceMonitor.wySameSplitForceWrite = 0; performanceMonitor.wySameSplitBarrierAvoid = 0;
 	performanceMonitor.wySameSplitNonPixelDep = 0; performanceMonitor.wySameSplitVertexDep = 0; performanceMonitor.wySameSplitColorOrMixed = 0;
 	performanceMonitor.wyVtxMixTot = 0; performanceMonitor.wyVtxMixOpen = 0; performanceMonitor.wyVtxMixNoBase = 0; performanceMonitor.wyVtxMixN = 0; performanceMonitor.wyVtxMixUni = 0;

@@ -15,6 +15,7 @@ public:
 	uint64 GetUniqueId() const { return m_uniqueId; };
 	VKRObjectTextureView* GetIdentityView(); // for attachments
 	VKRObjectTextureView* GetSamplerView(uint32 gpuSamplerSwizzle);
+	VkComponentMapping wyGetSamplerComponentMapping(uint32 gpuSamplerSwizzle) const;
 	VkSampler GetDefaultTextureSampler(bool useLinearTexFilter);
 	VkFormat GetFormat() const { return m_format; }
 

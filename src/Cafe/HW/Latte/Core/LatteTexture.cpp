@@ -478,6 +478,8 @@ void LatteTexture_MarkDynamicTextureAsChanged(LatteTextureView* textureView, sin
 {
 	LatteTexture* baseTexture = textureView->baseTexture;
 	baseTexture->lastWriteEventCounter = eventCounter;
+	if (!baseTexture->isDepth || wyKind != 0)
+		baseTexture->lastContentWriteEventCounter = eventCounter;
 	// AndWellU: trace GPU writes to atlas surfaces
 	if (baseTexture->physAddress == 0x144c2b00 || baseTexture->physAddress == 0x146c2c00 || baseTexture->physAddress == 0x1a24dc00)
 	{

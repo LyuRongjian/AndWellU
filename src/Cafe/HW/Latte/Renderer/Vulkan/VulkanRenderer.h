@@ -52,11 +52,14 @@ struct VkDescriptorSetInfo
 		uint32 binding;
 		VkDescriptorImageInfo imageInfo;
 		LatteTextureVk* baseTexture;
+		LatteTextureViewVk* view{};
+		uint32 samplerSwizzle{}; // raw GX2 sampler swizzle word captured when the binding was built
 	};
 	std::vector<WyTexBinding> wyTexBindings;
 	std::vector<uint32> wyBindings;
 	VkDescriptorSet wyShadowDS{ VK_NULL_HANDLE };
 	LatteTextureVk* wyShadowTarget{};
+	uint64 wyShadowSnapKey{}; // depth prototype: snapshot slot/generation identity bound by wyShadowDS
 	// OE375: lazy descriptor variant whose dynamic uniform-buffer bindings point at the
 	// authoritative m_bufferCache mirror. Used only when the ring cannot provide a slot.
 	struct WyMirrorUniformBinding { uint32 binding; VkDeviceSize range; };
@@ -503,6 +506,12 @@ private:
 		bool drawSequenceSkip; // if true, skip draw_execute()
 		uint32 drawSequenceSkipReason{}; // OE349o80 1=rastkill 2=noRT 3=shadererr
 	}m_state;
+
+	// OE382 prototype: live 720p depth texture whose pixel descriptor sample is redirected to an
+	// independent shadow copy for the current draw. Cleared/updated before draw_setRenderPass.
+	LatteTextureVk* m_wyDepthShadowTarget{};
+	bool m_wyPrevDrawUsedDepthShadow{}; // next continued draw must not reuse cleared self-dep state
+	bool m_wyForceRecomputeSelfDep{};
 
 	std::unique_ptr<SwapchainInfoVk> m_mainSwapchainInfo{}, m_padSwapchainInfo{};
 	std::atomic_flag m_destroyPadSwapchainNextAcquire{};

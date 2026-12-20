@@ -141,6 +141,32 @@ VKRObjectTextureView* LatteTextureViewVk::GetIdentityView()
 	return m_identityView;
 }
 
+VkComponentMapping LatteTextureViewVk::wyGetSamplerComponentMapping(uint32 gpuSamplerSwizzle) const
+{
+	gpuSamplerSwizzle &= 0x0FFF0000;
+	static constexpr VkComponentSwizzle swizzle[] =
+	{
+		VK_COMPONENT_SWIZZLE_R,
+		VK_COMPONENT_SWIZZLE_G,
+		VK_COMPONENT_SWIZZLE_B,
+		VK_COMPONENT_SWIZZLE_A,
+		VK_COMPONENT_SWIZZLE_ZERO,
+		VK_COMPONENT_SWIZZLE_ONE,
+		VK_COMPONENT_SWIZZLE_ZERO,
+		VK_COMPONENT_SWIZZLE_ZERO
+	};
+	const uint32 compSelR = LatteTextureVk_AdjustTextureCompSel(format, (gpuSamplerSwizzle >> 16) & 0x7);
+	const uint32 compSelG = LatteTextureVk_AdjustTextureCompSel(format, (gpuSamplerSwizzle >> 19) & 0x7);
+	const uint32 compSelB = LatteTextureVk_AdjustTextureCompSel(format, (gpuSamplerSwizzle >> 22) & 0x7);
+	const uint32 compSelA = LatteTextureVk_AdjustTextureCompSel(format, (gpuSamplerSwizzle >> 25) & 0x7);
+	VkComponentMapping mapping{};
+	mapping.r = swizzle[compSelR];
+	mapping.g = swizzle[compSelG];
+	mapping.b = swizzle[compSelB];
+	mapping.a = swizzle[compSelA];
+	return mapping;
+}
+
 VKRObjectTextureView* LatteTextureViewVk::GetSamplerView(uint32 gpuSamplerSwizzle)
 {
 	gpuSamplerSwizzle &= 0x0FFF0000;
@@ -158,22 +184,8 @@ VKRObjectTextureView* LatteTextureViewVk::GetSamplerView(uint32 gpuSamplerSwizzl
 			return it->second;
 	}
 	// not cached, create new view and store in cache
-	static constexpr VkComponentSwizzle swizzle[] =
-	{
-		VK_COMPONENT_SWIZZLE_R,
-		VK_COMPONENT_SWIZZLE_G,
-		VK_COMPONENT_SWIZZLE_B,
-		VK_COMPONENT_SWIZZLE_A,
-		VK_COMPONENT_SWIZZLE_ZERO,
-		VK_COMPONENT_SWIZZLE_ONE,
-		VK_COMPONENT_SWIZZLE_ZERO,
-		VK_COMPONENT_SWIZZLE_ZERO
-	};
-	const uint32 compSelR = LatteTextureVk_AdjustTextureCompSel(format, (gpuSamplerSwizzle >> 16) & 0x7);
-	const uint32 compSelG = LatteTextureVk_AdjustTextureCompSel(format, (gpuSamplerSwizzle >> 19) & 0x7);
-	const uint32 compSelB = LatteTextureVk_AdjustTextureCompSel(format, (gpuSamplerSwizzle >> 22) & 0x7);
-	const uint32 compSelA = LatteTextureVk_AdjustTextureCompSel(format, (gpuSamplerSwizzle >> 25) & 0x7);
-	auto viewObj = CreateView(swizzle[compSelR], swizzle[compSelG], swizzle[compSelB], swizzle[compSelA]);
+	const VkComponentMapping mapping = wyGetSamplerComponentMapping(gpuSamplerSwizzle);
+	auto viewObj = CreateView(mapping.r, mapping.g, mapping.b, mapping.a);
 	if (m_smallCacheSwizzle0 == CACHE_EMPTY_ENTRY)
 	{
 		m_smallCacheSwizzle0 = gpuSamplerSwizzle;

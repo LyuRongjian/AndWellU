@@ -37,6 +37,7 @@ uint64 PPCTimer_getRawTsc() { return 0; }
 bool WySnapCmpDiagEnabled() { return true; }
 bool g_wyTestSnapRun = false;
 bool WySnapRunCompareEnabled() { return g_wyTestSnapRun; }
+bool WyPerf_StageTimingEnabled() { return false; }
 struct {
 	uint64 wySnapMissCnt{}, wySnapReuseCnt{}, wySnapRamCnt{}, wySnapUploadCnt{};
 	uint64 wySnapUploadBytes{}, wySnapUploadFullCnt{}, dcSubStageNs[32]{}, wyUpSite[8]{}, wyCurSite{};
@@ -219,6 +220,21 @@ int main()
 	LatteBufferCache_WyTryRecordedSnapshot(0, recordedCommand, guestMemory.size() - 1, first.size(), 0);
 	assert(!LatteBufferCache_WyBindFromSnapshot(0, guestMemory.size() - 1, 1400, &offset));
 	WyResetAttribSnapshots();
+
+	// OE382 stress: direct record path enforces the 4096-entry recorded cap under a large burst,
+	// and the newest recorded command remains resolvable after an older-entry eviction.
+	{
+		std::vector<uint8> cmdPool(4104 * 8, 0);
+		std::array<uint8, 8> payload{1, 2, 3, 4, 5, 6, 7, 8};
+		std::copy(payload.begin(), payload.end(), guestMemory.begin() + address);
+		for (uint32 i = 0; i < 4100; ++i)
+			LatteBufferCache_WyRecordAttribSnapshot(address, guestMemory.data() + address, 8, 1, 0, &cmdPool[i * 8]);
+		assert(s_wyRecordedAttribSnapshots.size() <= 4096);
+		LatteBufferCache_WyInvalidateAttribSnapshots(0x8c0, 7);
+		LatteBufferCache_WyTryRecordedSnapshot(1, &cmdPool[4099 * 8], address, 8, 0);
+		assert(LatteBufferCache_WyBindFromSnapshot(1, address, 8, &offset));
+		WyResetAttribSnapshots();
+	}
 
 	std::thread recorder([&] {
 		for (uint32 i = 0; i < 2000; ++i)

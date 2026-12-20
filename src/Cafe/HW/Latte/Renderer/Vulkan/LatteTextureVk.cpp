@@ -1,4 +1,5 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
+#include <algorithm>
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureViewVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
@@ -116,6 +117,133 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 		m_layouts.resize(m_layoutsMips, VK_IMAGE_LAYOUT_UNDEFINED); // one per mip
 	else
 		m_layouts.resize(m_layoutsMips * m_layoutsDepth, VK_IMAGE_LAYOUT_UNDEFINED); // one per layer per mip
+	if (isDepth && effectiveBaseWidth == 1280 && effectiveBaseHeight == 720)
+		wyD720InitTracking();
+}
+
+void LatteTextureVk::wyD720InitTracking()
+{
+	if (wyD720Tracked)
+		return;
+	wyD720Tracked = true;
+	const size_t count = (size_t)m_layoutsMips * (size_t)std::max(m_layoutsDepth, 1u);
+	wyD720WriteGen.assign(count, 1); // initially dirty: contents were never observed
+	wyD720CleanGen.assign(count, 0);
+	wyD720ShadowCleanGen.assign(count, 0);
+	wyD720SeenWriteCounter = lastContentWriteEventCounter;
+	wyD720SeenUpdateCounter = lastUpdateEventCounter;
+	wyD720ShadowSeenWriteCounter = lastContentWriteEventCounter;
+	wyD720ShadowSeenUpdateCounter = lastUpdateEventCounter;
+}
+
+bool LatteTextureVk::wyD720ShadowAnyDirty(sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount) const
+{
+	if (!wyD720Tracked || m_layoutsMips == 0 || m_layoutsDepth == 0 || wyD720ShadowCleanGen.size() != wyD720WriteGen.size())
+		return true;
+	const sint32 mipEnd = std::min<sint32>(m_layoutsMips, std::max<sint32>(firstMip, 0) + std::max<sint32>(mipCount, 1));
+	const sint32 sliceEnd = std::min<sint32>(m_layoutsDepth, std::max<sint32>(firstSlice, 0) + std::max<sint32>(sliceCount, 1));
+	for (sint32 m = std::max<sint32>(firstMip, 0); m < mipEnd; ++m)
+		for (sint32 s = std::max<sint32>(firstSlice, 0); s < sliceEnd; ++s)
+		{
+			const size_t idx = (size_t)m * m_layoutsDepth + (size_t)s;
+			if (wyD720ShadowCleanGen[idx] != wyD720WriteGen[idx])
+				return true;
+		}
+	return false;
+}
+
+void LatteTextureVk::wyD720ShadowMarkClean(sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount)
+{
+	if (!wyD720Tracked || m_layoutsMips == 0 || m_layoutsDepth == 0)
+		return;
+	if (wyD720ShadowCleanGen.size() != wyD720WriteGen.size())
+		wyD720ShadowCleanGen.assign(wyD720WriteGen.size(), 0);
+	const sint32 mipEnd = std::min<sint32>(m_layoutsMips, std::max<sint32>(firstMip, 0) + std::max<sint32>(mipCount, 1));
+	const sint32 sliceEnd = std::min<sint32>(m_layoutsDepth, std::max<sint32>(firstSlice, 0) + std::max<sint32>(sliceCount, 1));
+	for (sint32 m = std::max<sint32>(firstMip, 0); m < mipEnd; ++m)
+		for (sint32 s = std::max<sint32>(firstSlice, 0); s < sliceEnd; ++s)
+		{
+			const size_t idx = (size_t)m * m_layoutsDepth + (size_t)s;
+			wyD720ShadowCleanGen[idx] = wyD720WriteGen[idx];
+		}
+}
+
+bool LatteTextureVk::wyD720ShadowCheckEvents()
+{
+	if (!wyD720Tracked)
+		return false;
+	const bool changed = (lastContentWriteEventCounter != wyD720ShadowSeenWriteCounter) || (lastUpdateEventCounter != wyD720ShadowSeenUpdateCounter);
+	if (!changed)
+		return false;
+	wyD720ShadowSeenWriteCounter = lastContentWriteEventCounter;
+	wyD720ShadowSeenUpdateCounter = lastUpdateEventCounter;
+	if (m_layoutsMips != 0 && m_layoutsDepth != 0 && wyD720WriteGen.size() == (size_t)m_layoutsMips * (size_t)m_layoutsDepth)
+		for (auto& gen : wyD720WriteGen)
+			gen++; // untracked/content event: force a fresh copy
+	return true;
+}
+
+void LatteTextureVk::wyD720MarkWrite(sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount)
+{
+	if (!wyD720Tracked)
+		return;
+	wyD720WriteSeen = true;
+	if (m_layoutsMips == 0 || m_layoutsDepth == 0)
+		return;
+	const sint32 mipEnd = std::min<sint32>(m_layoutsMips, std::max<sint32>(firstMip, 0) + std::max<sint32>(mipCount, 1));
+	const sint32 sliceEnd = std::min<sint32>(m_layoutsDepth, std::max<sint32>(firstSlice, 0) + std::max<sint32>(sliceCount, 1));
+	for (sint32 m = std::max<sint32>(firstMip, 0); m < mipEnd; ++m)
+		for (sint32 s = std::max<sint32>(firstSlice, 0); s < sliceEnd; ++s)
+			wyD720WriteGen[(size_t)m * m_layoutsDepth + (size_t)s]++;
+}
+
+bool LatteTextureVk::wyD720TakeRefresh(sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount)
+{
+	if (!wyD720Tracked || m_layoutsMips == 0 || m_layoutsDepth == 0)
+		return false;
+	bool refreshed = false;
+	const sint32 mipEnd = std::min<sint32>(m_layoutsMips, std::max<sint32>(firstMip, 0) + std::max<sint32>(mipCount, 1));
+	const sint32 sliceEnd = std::min<sint32>(m_layoutsDepth, std::max<sint32>(firstSlice, 0) + std::max<sint32>(sliceCount, 1));
+	for (sint32 m = std::max<sint32>(firstMip, 0); m < mipEnd; ++m)
+	{
+		for (sint32 s = std::max<sint32>(firstSlice, 0); s < sliceEnd; ++s)
+		{
+			const size_t idx = (size_t)m * m_layoutsDepth + (size_t)s;
+			if (wyD720CleanGen[idx] != wyD720WriteGen[idx])
+			{
+				wyD720CleanGen[idx] = wyD720WriteGen[idx];
+				refreshed = true;
+			}
+		}
+	}
+	return refreshed;
+}
+
+bool LatteTextureVk::wyD720AnyDirty(sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount) const
+{
+	if (!wyD720Tracked || m_layoutsMips == 0 || m_layoutsDepth == 0)
+		return false;
+	const sint32 mipEnd = std::min<sint32>(m_layoutsMips, std::max<sint32>(firstMip, 0) + std::max<sint32>(mipCount, 1));
+	const sint32 sliceEnd = std::min<sint32>(m_layoutsDepth, std::max<sint32>(firstSlice, 0) + std::max<sint32>(sliceCount, 1));
+	for (sint32 m = std::max<sint32>(firstMip, 0); m < mipEnd; ++m)
+		for (sint32 s = std::max<sint32>(firstSlice, 0); s < sliceEnd; ++s)
+		{
+			const size_t idx = (size_t)m * m_layoutsDepth + (size_t)s;
+			if (wyD720CleanGen[idx] != wyD720WriteGen[idx])
+				return true;
+		}
+	return false;
+}
+
+bool LatteTextureVk::wyD720NoteEvents()
+{
+	const bool changed = (lastContentWriteEventCounter != wyD720SeenWriteCounter) || (lastUpdateEventCounter != wyD720SeenUpdateCounter);
+	if (changed)
+	{
+		wyD720SeenWriteCounter = lastContentWriteEventCounter;
+		wyD720SeenUpdateCounter = lastUpdateEventCounter;
+	}
+	return changed;
 }
 
 LatteTextureVk::~LatteTextureVk()

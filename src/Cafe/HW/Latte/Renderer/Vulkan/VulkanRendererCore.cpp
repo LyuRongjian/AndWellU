@@ -1040,6 +1040,8 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 	std::vector<VkWriteDescriptorSet> descriptorWrites;
 	std::vector<VkDescriptorImageInfo> textureArray;
 	std::vector<LatteTextureVk*> wyTexBases(textureCount, nullptr);
+	std::vector<LatteTextureViewVk*> wyTexViews(textureCount, nullptr);
+	std::vector<uint32> wyTexSwizzles(textureCount, 0);
 	for (int i = 0; i < textureCount; ++i)
 	{
 		VkDescriptorImageInfo info{};
@@ -1115,9 +1117,11 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 
 		LatteTextureVk* baseTexture = static_cast<LatteTextureVk*>(textureView->baseTexture);
 		wyTexBases[i] = baseTexture;
+		wyTexViews[i] = static_cast<LatteTextureViewVk*>(textureView);
 		info.imageLayout = baseTexture->GetDefaultLayout();
 		// get texture register word 0
 		uint32 word4 = LatteGPUState.contextRegister[texUnitRegIndex + 4];
+		wyTexSwizzles[i] = word4 & 0x0FFF0000;
 
 		auto imageViewObj = textureView->GetSamplerView(word4);
 		info.imageView = imageViewObj->m_textureImageView;
@@ -1332,7 +1336,7 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 			performanceMonitor.vk.numDescriptorSamplerTextures.increment();
 			dsInfo->statsNumSamplerTextures++;
 			if (wyTexBases[i])
-				dsInfo->wyTexBindings.push_back({ write_descriptor.dstBinding, textureArray[i], wyTexBases[i] });
+				dsInfo->wyTexBindings.push_back({ write_descriptor.dstBinding, textureArray[i], wyTexBases[i], wyTexViews[i], wyTexSwizzles[i] });
 		}
 	}
 
@@ -1482,9 +1486,59 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 	const VkFormat targetFormat = targetTex->GetFormat();
 	if (targetW == 0 || targetH == 0 || targetFormat == VK_FORMAT_UNDEFINED)
 		return VK_NULL_HANDLE;
+	const VkImageAspectFlags targetAspect = targetTex->isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+	if (targetTex->isDepth)
+	{
+		VkFormatProperties l_fmtProps{};
+		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, targetFormat, &l_fmtProps);
+		const VkFormatFeatureFlags l_req = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+		if ((l_fmtProps.optimalTilingFeatures & l_req) != l_req)
+		{
+			static uint32 l_wyFmtFailLogs = 0;
+			if (l_wyFmtFailLogs < 4)
+			{
+				l_wyFmtFailLogs++;
+				cemuLog_log(LogType::Force, "AndWellU: depth720 snapshot unsupported format {} features=0x{:x} req=0x{:x}", (int)targetFormat, (uint32)l_fmtProps.optimalTilingFeatures, (uint32)l_req);
+			}
+			return VK_NULL_HANDLE;
+		}
+	}
 
-	// find snapshot image for (format, width, height)
-	const uint64 snapKey = ((uint64)targetFormat << 48) ^ ((uint64)targetW << 24) ^ (uint64)targetH;
+	// Preserve the exact component swizzle of the sampled depth view in the snapshot image view.
+	// All depth bindings overriding for one target must agree on the swizzle (prototype limit).
+	uint32 l_depthSwizzle = 0;
+	LatteTextureViewVk* l_depthView = nullptr;
+	bool l_hasDepthSwizzle = false;
+	if (targetTex->isDepth)
+	{
+		for (auto& tb : pixelDS->wyTexBindings)
+		{
+			if (tb.baseTexture != targetTex || !tb.view)
+				continue;
+			if (!l_hasDepthSwizzle)
+			{
+				l_hasDepthSwizzle = true;
+				l_depthSwizzle = tb.samplerSwizzle & 0x0FFF0000;
+				l_depthView = tb.view;
+			}
+			else if ((tb.samplerSwizzle & 0x0FFF0000) != l_depthSwizzle)
+				return VK_NULL_HANDLE;
+		}
+		if (!l_hasDepthSwizzle)
+			return VK_NULL_HANDLE;
+	}
+
+	// find snapshot image. Depth copies are keyed by source texture identity as well as format/size,
+	// swizzle and command-buffer slot so same-format textures can never alias one cached snapshot.
+	uint64 snapKey = ((uint64)targetAspect << 60) ^ ((uint64)targetFormat << 48) ^ ((uint64)targetW << 24) ^ (uint64)targetH;
+	if (targetTex->isDepth)
+	{
+		// One snapshot per source texture AND per in-flight command buffer slot, so recording a
+		// later frame can never overwrite a snapshot still read by an earlier submitted frame.
+		snapKey ^= ((uint64)(uintptr_t)targetTex * 0x9e3779b97f4a7c15ULL);
+		snapKey ^= ((uint64)(uint32)m_commandBufferIndex * 0xbf58476d1ce4e5b9ULL);
+		snapKey ^= ((uint64)l_depthSwizzle << 31);
+	}
 	SnapshotImage* snap = nullptr;
 	auto snapIt = s_snapshots.find(snapKey);
 	if (snapIt != s_snapshots.end())
@@ -1537,11 +1591,13 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		viewInfo.image = snap->image;
 		viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
 		viewInfo.format = targetFormat;
-		viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		viewInfo.subresourceRange.aspectMask = targetAspect;
 		viewInfo.subresourceRange.baseMipLevel = 0;
 		viewInfo.subresourceRange.levelCount = 1;
 		viewInfo.subresourceRange.baseArrayLayer = 0;
 		viewInfo.subresourceRange.layerCount = 1;
+		if (targetTex->isDepth && l_depthView)
+			viewInfo.components = l_depthView->wyGetSamplerComponentMapping(l_depthSwizzle);
 		if (vkCreateImageView(m_logicalDevice, &viewInfo, nullptr, &snap->view) != VK_SUCCESS)
 		{
 			vkFreeMemory(m_logicalDevice, snap->memory, nullptr);
@@ -1557,8 +1613,12 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 	}
 
 	// build (or rebuild) the shadow descriptor set that binds the snapshot for the self-sampled units
-	if (pixelDS->wyShadowDS == VK_NULL_HANDLE || pixelDS->wyShadowTarget != targetTex)
+	bool rebuiltShadow = false;
+	if (pixelDS->wyShadowDS == VK_NULL_HANDLE || pixelDS->wyShadowTarget != targetTex ||
+		(targetTex->isDepth && pixelDS->wyShadowSnapKey != snapKey))
 	{
+		rebuiltShadow = true;
+		pixelDS->wyShadowSnapKey = snapKey;
 		if (pixelDS->wyShadowDS != VK_NULL_HANDLE)
 		{
 			wyReleaseDescriptorSetLater(pixelDS->wyShadowDS);
@@ -1647,6 +1707,22 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		}
 	}
 
+	// OE382 depth shadow: flush deferred clears first, then check the independent shadow generation.
+	// Any engine content-write/update event also forces a copy before deciding to reuse (unknown-write guard).
+	if (targetTex->isDepth)
+	{
+		if (!targetTex->wyD720Tracked)
+			targetTex->wyD720InitTracking();
+		wyFlushClearsIfSampled();
+		targetTex->wyD720ShadowCheckEvents();
+		const bool needCopy = rebuiltShadow || targetTex->wyD720ShadowAnyDirty(0, 1, 0, 1);
+		if (!needCopy)
+		{
+			performanceMonitor.wyD720ShadowReuse++;
+			return pixelDS->wyShadowDS;
+		}
+	}
+
 	// GPU copy of the current attachment content into the snapshot image (must be outside a renderpass)
 	WyPerf_AccountSelfSnap(targetW, targetH); // OE365
 	draw_endRenderPass(WyFboBrkSelfSnap); // OE381v
@@ -1654,12 +1730,12 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 	srcImageObj->flagForCurrentCommandBuffer();
 	VkCommandBuffer cmdBuf = m_state.currentCommandBuffer;
 	VkImageSubresourceLayers layer{};
-	layer.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	layer.aspectMask = targetAspect;
 	layer.mipLevel = 0;
 	layer.baseArrayLayer = 0;
 	layer.layerCount = 1;
 	VkImageSubresourceRange snapRange{};
-	snapRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	snapRange.aspectMask = targetAspect;
 	snapRange.baseMipLevel = 0;
 	snapRange.levelCount = 1;
 	snapRange.baseArrayLayer = 0;
@@ -1674,6 +1750,12 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 	barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::TRANSFER_READ>(snap->image, snapRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
 	snap->layout = VK_IMAGE_LAYOUT_GENERAL;
 	barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(targetTex, layer, targetTex->GetDefaultLayout());
+	if (targetTex->isDepth)
+	{
+		// Shadow clean generation is independent from the diagnostic sampling generation.
+		targetTex->wyD720ShadowMarkClean(0, 1, 0, 1);
+		performanceMonitor.wyD720ShadowCopy++;
+	}
 	// make the snapshot copy visible to all later shader reads in this command buffer
 	{
 		VkMemoryBarrier mb{};
@@ -1717,6 +1799,8 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 	{
 		for (auto& tex : m_state.activePixelDS->list_fboCandidates)
 		{
+			if (m_wyDepthShadowTarget && tex == (LatteTexture*)m_wyDepthShadowTarget)
+				continue; // OE382: sampled through independent shadow copy, not the live attachment
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
 			if (tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
 				writeFlushRequired = true;
@@ -1973,9 +2057,23 @@ void VulkanRenderer::draw_setRenderPass()
 	{
 		currentSelfDependencyInfo = fboVk->CheckForSelfDependency(m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS);
 	}
+	// OE382 prototype: pixel sample of the 720p depth attachment is redirected to an independent
+	// shadow copy, so it no longer forms a live-attachment self-dependency. Keep other aspects intact.
+	if (m_wyDepthShadowTarget && fboVk && fboVk->depthBuffer.texture &&
+		static_cast<LatteTextureVk*>(fboVk->depthBuffer.texture->baseTexture) == m_wyDepthShadowTarget)
+	{
+		if (!currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency() &&
+			(currentSelfDependencyInfo.GetAspectMask() & ~(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) == 0)
+			currentSelfDependencyInfo.aspectMaskFlags = 0;
+		else
+			m_wyDepthShadowTarget = nullptr; // unexpected mixture: fall back to normal split
+	}
 
 	auto vkObjRenderPass = fboVk->GetRenderPassObj();
 	auto vkObjFramebuffer = fboVk->GetFramebufferObj();
+	const VkExtent2D l_wyD720Ext = fboVk->GetExtend();
+	const bool l_wyD720 = WyPerf_Depth720DiagEnabled() && l_wyD720Ext.width == 1280 && l_wyD720Ext.height == 720;
+	const bool l_wyDepthAspectSampled = (currentSelfDependencyInfo.GetAspectMask() & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
 
 	auto& l_dc = LatteGPUState.contextNew.DB_DEPTH_CONTROL;
 	// OE365c: depth self-dep 的 draw 只要不写 depth/stencil（允许 Z_ENABLE 只读测试），且当前 pass 尚未写深度
@@ -1987,19 +2085,128 @@ void VulkanRenderer::draw_setRenderPass()
 	// OE381w: audit sync_inputTexturesChanged(false) when relaxing depth: if any sampled FBO candidate was written in this
 	// same flush, sync would emit a non-BY_REGION memory barrier inside the open render pass (invalid Vulkan). In that
 	// case reject the relax so the normal split ends the pass first and the barrier runs outside a render pass.
+	LatteTexture* l_wyD720DepthTex = nullptr;
+	LatteTextureView* l_wyD720DepthView = nullptr;
+	if (l_wyD720)
+	{
+		l_wyD720DepthView = LatteMRT::GetDepthAttachment();
+		if (l_wyD720DepthView)
+			l_wyD720DepthTex = l_wyD720DepthView->baseTexture;
+	}
+	// OE382: all 720p depth writes go through per-texture/subresource write generations (no global
+	// dirty bit). Unknown/untracked writes are counted separately; sampling refreshes only the
+	// subresources whose generation has advanced since the last observed sampling.
+	const auto l_wyD720MarkAttachmentWrite = [&]()
+	{
+		if (!WyPerf_Depth720DiagEnabled())
+			return;
+		// Track any 1280x720 depth texture attached to the current FBO, including non-720p FBOs
+		// (a 720p depth surface can be bound as an attachment of a smaller/larger render target).
+		LatteTextureView* l_view = LatteMRT::GetDepthAttachment();
+		if (!l_view)
+			return;
+		auto* l_tex = (LatteTextureVk*)l_view->baseTexture;
+		if (!l_tex || !l_tex->isDepth || l_tex->width != 1280 || l_tex->height != 720)
+			return;
+		if (!l_tex->wyD720Tracked)
+			l_tex->wyD720InitTracking();
+		l_tex->wyD720MarkWrite(l_view->firstMip, l_view->numMip, l_view->firstSlice, l_view->numSlice);
+		performanceMonitor.wyD720WrAttach++;
+	};
+	const auto l_wyD720SampleRefresh = [&]()
+	{
+		if (!l_wyD720)
+			return;
+		performanceMonitor.wyD720SampleOnset++;
+		const LatteTextureView* l_liveLiveView = LatteMRT::GetDepthAttachment();
+		const LatteTextureVk* l_liveDepth = l_liveLiveView ? static_cast<LatteTextureVk*>(l_liveLiveView->baseTexture) : nullptr;
+		bool matched = false;
+		const VkDescriptorSetInfo* l_dsList[3] = { m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS };
+		for (const VkDescriptorSetInfo* l_ds : l_dsList)
+		{
+			if (!l_ds) continue;
+			for (const auto& l_tb : l_ds->wyTexBindings)
+			{
+				LatteTextureVk* l_tex = l_tb.baseTexture;
+				if (!l_tex || !l_tex->isDepth || l_tex->width != 1280 || l_tex->height != 720)
+					continue;
+				if (!l_tex->wyD720Tracked)
+					l_tex->wyD720InitTracking();
+				matched = true;
+				if (l_tex == l_liveDepth)
+					performanceMonitor.wyD720SampleLive++;
+				sint32 firstMip = 0, mipCount = l_tex->mipLevels, firstSlice = 0, sliceCount = l_tex->depth;
+				if (l_tb.view)
+				{
+					firstMip = l_tb.view->firstMip; mipCount = l_tb.view->numMip;
+					firstSlice = l_tb.view->firstSlice; sliceCount = l_tb.view->numSlice;
+				}
+				// Also detect writes that bypassed explicit tracking: engine write/update counters are
+				// advanced by the guest texture tracker on many write paths. If they advanced while our
+				// per-subresource generation stayed clean, mark dirty and count it as an unknown source.
+				const bool l_seenBefore = l_tex->wyD720WriteSeen;
+				const bool l_hadDirty = l_tex->wyD720AnyDirty(firstMip, mipCount, firstSlice, sliceCount);
+				const bool l_eventChanged = l_tex->wyD720NoteEvents();
+				if (!l_hadDirty && l_eventChanged)
+				{
+					l_tex->wyD720MarkWrite(firstMip, mipCount, firstSlice, sliceCount);
+					performanceMonitor.wyD720UnknownChange++;
+					if (l_tex == l_liveDepth)
+						performanceMonitor.wyD720UnknownLive++;
+				}
+				if (l_tex->wyD720TakeRefresh(firstMip, mipCount, firstSlice, sliceCount))
+				{
+					performanceMonitor.wyD720Refresh++;
+					if (!l_seenBefore)
+						performanceMonitor.wyD720RefreshUnknown++;
+				}
+			}
+		}
+		// Do not fall back to the live attachment here: if the sampled binding was not found in the
+		// descriptor metadata, the tracking is incomplete and must be reported (unmatched), not hidden.
+		if (!matched)
+			performanceMonitor.wyD720SampleUnmatched++;
+	};
 	const auto l_wyInputWriteFlushRequired = [&]() -> bool
 	{
+		bool any = false;
+		bool anyOther = false;
 		const VkDescriptorSetInfo* l_dsList[3] = { m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS };
 		for (const VkDescriptorSetInfo* l_ds : l_dsList)
 		{
 			if (!l_ds) continue;
 			for (const auto& l_tex : l_ds->list_fboCandidates)
 			{
+				if (l_ds == m_state.activePixelDS && m_wyDepthShadowTarget && l_tex == (LatteTexture*)m_wyDepthShadowTarget)
+					continue; // OE382: redirected to independent shadow copy
 				if (l_tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
-					return true;
+				{
+					any = true;
+					if (l_wyD720)
+					{
+						const LatteTexture* l_texPtr = (const LatteTexture*)l_tex;
+						if (l_wyD720DepthTex && l_texPtr == l_wyD720DepthTex)
+						{
+							performanceMonitor.wyD720CandDepth++;
+						}
+						else
+						{
+							anyOther = true;
+							bool isFbo = false;
+							for (auto* l_fboTex : fboVk->GetTextures())
+								if ((const LatteTexture*)l_fboTex == l_texPtr) { isFbo = true; break; }
+							if (isFbo)
+								performanceMonitor.wyD720CandOtherFbo++;
+							else
+								performanceMonitor.wyD720CandNonFbo++;
+						}
+					}
+				}
 			}
 		}
-		return false;
+		if (l_wyD720 && anyOther)
+			performanceMonitor.wyD720BarrierOther++;
+		return any;
 	};
 	const bool wyRelaxDepthPre = wyOnlyDepthDep && wyDepthNotWritten && !s_wyPassDepthTouched && m_state.activeRenderpassFBO == fboVk;
 	// OE381w: audit potential in-pass barrier independent of the deprelax switch. If any sampled FBO candidate was
@@ -2029,10 +2236,19 @@ void VulkanRenderer::draw_setRenderPass()
 		{
 			performanceMonitor.wyDepRelaxN++; // OE365b
 			performanceMonitor.wySameSplitActualRelax++; // OE381w: actual early-return reuses due to deprelax
+			if (l_wyD720)
+				performanceMonitor.wyD720RelaxHit++;
+			if (l_wyD720 && l_wyDepthAspectSampled && !s_wyPassDepthSampled)
+				l_wyD720SampleRefresh();
 			s_wyPassDepthSampled = true;
 		}
 		if (wyDrawWritesDepth)
+		{
+			if (l_wyD720 && !s_wyPassDepthTouched)
+				performanceMonitor.wyD720WriteOnset++;
+			l_wyD720MarkAttachmentWrite();
 			s_wyPassDepthTouched = true;
+		}
 		return;
 	}
 	CachedFBOVk* o59Prev = m_state.activeRenderpassFBO; // OE349o59 (nullptr if an external op already ended it)
@@ -2048,6 +2264,13 @@ void VulkanRenderer::draw_setRenderPass()
 				{
 					auto& l_pm = performanceMonitor;
 					l_pm.wySameSplitTot++;
+					if (l_wyD720)
+					{
+						l_pm.wyD720Split++;
+						if (wyOnlyDepthDep) l_pm.wyD720SameDepth++;
+						if (wyOnlyDepthDep && wyDepthNotWritten && !s_wyPassDepthTouched) l_pm.wyD720WouldRelax++;
+						if (wyDepthRelaxBarrierBlocked) l_pm.wyD720BarrierBlock++;
+					}
 					if (wyOnlyDepthDep) l_pm.wySameSplitDepthOnly++;
 					if (wyDepthNotWritten) l_pm.wySameSplitReadOnly++;
 					if (s_wyPassDepthTouched) l_pm.wySameSplitPassTouched++;
@@ -2157,6 +2380,8 @@ void VulkanRenderer::draw_setRenderPass()
 	}
 	// OE365b: 新 pass 开始，重置 depth 读写追踪
 	s_wyPassDepthTouched = wyDrawWritesDepth;
+	if (l_wyD720 && wyDrawWritesDepth)
+		performanceMonitor.wyD720WriteOnset++;
 	// OE381w: the first draw of this new pass may already sample the depth attachment as a texture.
 	// Track that so a later depth-writing draw in the same pass is forced to split instead of assuming
 	// the pass has not sampled depth yet.
@@ -2174,6 +2399,9 @@ void VulkanRenderer::draw_setRenderPass()
 			uint32 pendingStencilValue = 0;
 			if (texture_takePendingDepthClear(pendingDepthView->baseTexture, pendingDepthValue, pendingStencilValue))
 			{
+				if (l_wyD720)
+					performanceMonitor.wyD720InPassClear++;
+				l_wyD720MarkAttachmentWrite();
 				VkClearAttachment clearAttachment{};
 				clearAttachment.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
 				if (pendingDepthView->baseTexture->hasStencil)
@@ -2201,6 +2429,10 @@ void VulkanRenderer::draw_setRenderPass()
 			}
 		}
 	}
+	if (l_wyD720 && l_wyDepthAspectSampled)
+		l_wyD720SampleRefresh();
+	if (wyDrawWritesDepth)
+		l_wyD720MarkAttachmentWrite();
 	if (UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.GetAspectMask() != m_state.feedbackLoopImageAspect)
 	{
 		m_state.feedbackLoopImageAspect = currentSelfDependencyInfo.GetAspectMask();
@@ -2876,6 +3108,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	VkDescriptorSet pixelSetOverride = VK_NULL_HANDLE;
 	if (pixelDS && m_state.activeFBO && !UseAttachmentFeedbackLoop())
 	{
+		// Keep the original pixel-only self-dependency test for the default/color path.
 		auto selfDep = m_state.activeFBO->CheckForSelfDependency(nullptr, nullptr, pixelDS);
 		if ((selfDep.aspectMaskFlags & VK_IMAGE_ASPECT_COLOR_BIT) != 0)
 		{
@@ -2898,6 +3131,84 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 			if (selfTex)
 				pixelSetOverride = wy_getSelfFeedbackSnapshotDS(pixelDS, selfTex);
 		}
+		else if (WyPerf_Depth720CopyEnabled() && WyPerf_Depth720DiagEnabled() && !UseAttachmentFeedbackLoop())
+		{
+			// Depth prototype is disabled pending correctness work; when enabled, use the full DS
+			// check so vertex/geometry self-dependencies are never missed.
+			const auto depthSelfDep = m_state.activeFBO->CheckForSelfDependency(m_state.activeVertexDS, m_state.activeGeometryDS, pixelDS);
+			if ((depthSelfDep.aspectMaskFlags & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0 &&
+				!depthSelfDep.HasVertexOrGeometrySelfDependency() &&
+				(depthSelfDep.aspectMaskFlags & ~(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) == 0)
+			{
+			performanceMonitor.wyD720ShadowTry++;
+			auto& l_dc = LatteGPUState.contextNew.DB_DEPTH_CONTROL;
+			const bool l_drawWritesDepth = l_dc.get_Z_WRITE_ENABLE() || l_dc.get_STENCIL_ENABLE() || l_dc.get_BACK_STENCIL_ENABLE();
+			LatteTextureVk* depthTex = nullptr;
+			if (!l_drawWritesDepth && m_state.activeFBO->depthBuffer.texture)
+				depthTex = static_cast<LatteTextureVk*>(m_state.activeFBO->depthBuffer.texture->baseTexture);
+			bool l_eligible = depthTex && depthTex->isDepth && depthTex->width == 1280 && depthTex->height == 720 &&
+				depthTex->mipLevels == 1 && depthTex->depth == 1 && depthTex->dim == Latte::E_DIM::DIM_2D;
+				// Engine texture views only ever expose the depth aspect for depth textures (stencil is
+				// not sampleable), so a combined D/S format is safe for a DEPTH_BIT-only snapshot view/copy.
+			if (l_eligible)
+			{
+				bool l_hasBinding = false;
+				for (auto& tb : pixelDS->wyTexBindings)
+				{
+					if (tb.baseTexture != depthTex)
+						continue;
+					l_hasBinding = true;
+					if (!tb.view || tb.view->firstMip != 0 || tb.view->numMip != 1 || tb.view->firstSlice != 0 || tb.view->numSlice != 1 || tb.view->format != depthTex->format || tb.view->dim != Latte::E_DIM::DIM_2D)
+					{
+						l_eligible = false;
+						break;
+					}
+					// Require the sampled descriptor to use the view's identity-swizzle image view.
+					VKRObjectTextureView* l_dv = tb.view->GetSamplerView(tb.samplerSwizzle);
+					if (!l_dv || l_dv->m_textureImageView != tb.imageInfo.imageView)
+					{
+						l_eligible = false;
+						break;
+					}
+				}
+				if (!l_hasBinding)
+					l_eligible = false;
+			}
+			if (l_eligible)
+			{
+				pixelSetOverride = wy_getSelfFeedbackSnapshotDS(pixelDS, depthTex);
+				if (pixelSetOverride != VK_NULL_HANDLE)
+					m_wyDepthShadowTarget = depthTex;
+				else
+					performanceMonitor.wyD720ShadowFail++;
+			}
+			else
+			{
+				performanceMonitor.wyD720ShadowFail++;
+				static uint32 l_wyEligFailLogs = 0;
+				if (l_wyEligFailLogs < 8)
+				{
+					l_wyEligFailLogs++;
+					cemuLog_log(LogType::Force, "AndWellU: d720 fail dt={} fmt={} {}x{} dim={} stencil={} mips={} depth={} writes={}",
+						depthTex ? 1 : 0, depthTex ? (int)depthTex->GetFormat() : -1, depthTex ? (int)depthTex->width : 0, depthTex ? (int)depthTex->height : 0,
+						depthTex ? (int)depthTex->dim : -1, depthTex ? (int)depthTex->hasStencil : -1, depthTex ? (int)depthTex->mipLevels : -1, depthTex ? (int)depthTex->depth : -1, l_drawWritesDepth ? 1 : 0);
+					if (depthTex)
+					{
+						for (auto& tb : pixelDS->wyTexBindings)
+						{
+							if (tb.baseTexture != depthTex)
+								continue;
+							VKRObjectTextureView* l_dv = tb.view ? tb.view->GetSamplerView(tb.samplerSwizzle) : nullptr;
+							cemuLog_log(LogType::Force, "AndWellU: d720 bind view={} vfmt={} vdim={} mip={}+{} slice={}+{} defView={} defMatch={}",
+								tb.view ? 1 : 0, tb.view ? (int)tb.view->format : -1, tb.view ? (int)tb.view->dim : -1,
+								tb.view ? tb.view->firstMip : -1, tb.view ? tb.view->numMip : -1, tb.view ? tb.view->firstSlice : -1, tb.view ? tb.view->numSlice : -1,
+								l_dv ? 1 : 0, (l_dv && l_dv->m_textureImageView == tb.imageInfo.imageView) ? 1 : 0);
+						}
+					}
+				}
+			}
+		}
+	}
 	}
 	const uint64 l_wyDpT5 = l_wyDp ? PPCTimer_getRawTsc() : 0;
 	if (l_wyDp)
@@ -2929,6 +3240,17 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	}
 	if (geometryDS)
 		useMirrorG = draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY, dynamicOffsetsG, numDynOffsetsG, pipeline_info, geometryDS);
+	// Atomic fallback: if the uniform path ends up selecting the normal mirror descriptor while the
+	// depth shadow has no mirror variant, cancel the shadow override BEFORE draw_setRenderPass so
+	// the original self-dependency split/barrier path is restored for this draw.
+	if (m_wyDepthShadowTarget != nullptr && useMirrorPS &&
+		(!pixelDS || pixelDS->wyShadowMirrorDS == VK_NULL_HANDLE))
+	{
+		m_wyDepthShadowTarget = nullptr;
+		pixelSetOverride = VK_NULL_HANDLE;
+		s_wyPixelOverrideThisDraw = false;
+	}
+	m_wyPrevDrawUsedDepthShadow = (m_wyDepthShadowTarget != nullptr);
 
 	// OE375: orphaned vertex binds must be re-resolved before draw_setRenderPass(): resolving may spill
 	buffer_wyPrepareOrphanedRebind();
@@ -3170,7 +3492,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	if (l_wyDp)
 		performanceMonitor.wyDpContStageNs[2] += l_wyDpT3 - l_wyDpT2;
 
-	m_state.descriptorSetsChanged = false;
+	m_state.descriptorSetsChanged = m_wyForceRecomputeSelfDep;
 	PipelineInfo* pipeline_info = m_state.activePipelineInfo;
 	// recalculate the part of the pipeline hash that can change during fast draws
 	if (m_state.activePipelineInfo->minimalStateHash != draw_calculateMinimalGraphicsPipelineHash(vertexShader->compatibleFetchShader, LatteGPUState.contextNew)) [[unlikely]]
@@ -3365,6 +3687,10 @@ void VulkanRenderer::draw_execute(uint32 baseVertex, uint32 baseInstance, uint32
 {
 	const bool l_wyDp = WyPerf_DrawProfEnabled();
 	const uint64 l_wyDpT0 = l_wyDp ? PPCTimer_getRawTsc() : 0;
+	const bool l_wyContAfterShadow = !drawcallContext.isFirst && m_wyPrevDrawUsedDepthShadow;
+	m_wyPrevDrawUsedDepthShadow = false;
+	m_wyForceRecomputeSelfDep = l_wyContAfterShadow;
+	m_wyDepthShadowTarget = nullptr;
 	const uint64 l_wyDpC0 = l_wyDp ? WyPerf_GetThreadCpuNs() : 0;
 	const bool l_wyDpSkip = l_wyDp && m_state.drawSequenceSkip;
 	// OE345: measure CPU time of the drawcall processing path

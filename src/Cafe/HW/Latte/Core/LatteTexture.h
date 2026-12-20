@@ -162,6 +162,10 @@ public:
 	bool reloadFromDynamicTextures{};
 	// last update (dynamic)
 	uint64 lastWriteEventCounter;
+	// OE382: last event that actually changed texture content. For depth textures, render-target
+	// tracking also bumps lastWriteEventCounter for read-only attachment draws (wyKind==0); those
+	// do not modify depth content and must not be treated as writes by the 720p depth diagnostic.
+	uint64 lastContentWriteEventCounter{};
 	uint64 lastUpdateEventCounter;
 	uint32 lastUpdateFrameCounter{};
 	uint32 reloadCount{};

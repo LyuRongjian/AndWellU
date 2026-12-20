@@ -288,6 +288,7 @@ typedef struct
 	uint32 wyVtxSnapPassBreak{};	// OE381g: builds that ended an active render pass for a GPU copy
 	uint64 wyVtxSnapCopyBytes{};	// OE381g: bytes copied from mirror by vkCmdCopyBuffer during snapshot builds
 	uint32 wyVtxSnapMirrorSkip{};	// OE381h: pure-mirror vertex ranges returned to cache bind before build/copy (opt-in)
+	uint32 wyVtxSnapSingleDirect{};	// OE382: vertex range covered by one newest record bound directly without copy
 	// OE381j: snapshot pass-break attribution by active FBO (top8) and reopen outcome
 	uint32 wyVtxSnapBrkFbo[8]{};
 	uint32 wyVtxSnapBrkExt[8]{};
@@ -385,6 +386,36 @@ typedef struct
 	uint32 wySameSplitNonPixelDep{};
 	uint32 wySameSplitVertexDep{};      // HasVertexOrGeometrySelfDependency with only depth aspect (rare, diagnostic)
 	uint32 wySameSplitColorOrMixed{};
+	// OE382: opt-in 1280x720 depth same-FBO split / content-change feasibility diagnostics (debug.andwellu.depth720diag=1)
+	uint32 wyD720SameDepth{};
+	uint32 wyD720WouldRelax{};
+	uint32 wyD720BarrierBlock{};
+	uint32 wyD720Split{};
+	uint32 wyD720RelaxHit{};
+	uint32 wyD720WriteOnset{};
+	uint32 wyD720Clear{};
+	uint32 wyD720InPassClear{};
+	uint32 wyD720Copy{};
+	uint32 wyD720SampleOnset{};
+	uint32 wyD720Refresh{};
+	uint32 wyD720CandDepth{};
+	uint32 wyD720CandOtherFbo{};
+	uint32 wyD720CandNonFbo{};
+	uint32 wyD720BarrierOther{};
+	uint32 wyD720WrAttach{};      // depth-attachment writes observed at draw_setRenderPass
+	uint32 wyD720WrClear{};       // texture_clearDepthSlice calls on tracked 720p depth
+	uint32 wyD720WrLoad{};        // texture_loadSlice writes on tracked 720p depth
+	uint32 wyD720WrCopy{};        // texture_copyImageSubData writes into tracked 720p depth
+	uint32 wyD720RefreshUnknown{}; // refresh before any observed write (initial contents / unknown source)
+	uint32 wyD720UnknownChange{}; // engine write/update counter advanced without a tracked generation change
+	uint32 wyD720SampleUnmatched{}; // depth aspect sampled but no tracked 720p depth binding found
+	uint32 wyD720WrSurfDraw{};    // surfaceCopy_viaDrawcall writes into tracked 720p depth
+	uint32 wyD720SampleLive{};    // sampled tracked 720p depth bindings equal to the live depth attachment
+	uint32 wyD720UnknownLive{};   // unknown-event changes whose sampled texture is the live depth attachment
+	uint32 wyD720ShadowTry{};     // depth720copy eligible read-only depth self-dep draws
+	uint32 wyD720ShadowCopy{};    // shadow copies actually issued after a dirty generation
+	uint32 wyD720ShadowReuse{};   // shadow reuse without copy (generation clean)
+	uint32 wyD720ShadowFail{};    // shadow path fell back to normal split
 	// OE381x: opt-in mixed-gap vertex snapshot build diagnostics (debug.andwellu.vtxmixdiag=1)
 	uint32 wyVtxMixTot{};
 	uint32 wyVtxMixOpen{};
@@ -547,6 +578,7 @@ uint64 WyPerf_GetThreadCpuNs();
 bool WyPerf_WallProfEnabled();
 bool WyPerf_DrawProfEnabled();
 bool WyPerf_VtxSnapFastEnabled();
+bool WyPerf_VtxSnapDirectBindEnabled(); // OE382: opt-in, default off
 bool WyPerf_VtxSnapMirrorSkipEnabled();
 bool WyPerf_VtxSnapMirrorUniEnabled(); // OE381k: opt-in pure-uniform stage direct mirror descriptor
 bool WyPerf_CopySampleEnabled(); // OE381L: bounded per-frame copy sampling log
@@ -558,6 +590,8 @@ bool WySnapRunCompareEnabled(); // OE381t: opt-in merged contiguous-page exact s
 
 // OE381v: per-FBO render-pass break attribution (opt-in, debug.andwellu.fbobreakprof=1)
 bool WyPerf_FboBreakProfEnabled();
+bool WyPerf_Depth720DiagEnabled();
+bool WyPerf_Depth720CopyEnabled(); // OE382 prototype: default off // OE382: opt-in 720p depth split/content-change feasibility counters (default off)
 bool WyPerf_VtxWinDiagEnabled(); // OE381y: opt-in vertex window shadow diagnostics (default off)
 void WyPerf_RecordFboBreak(uint8 reason, const void* fbo, uint32 ext, uint32 fmt);
 void WyPerf_AccountSurfaceCopy(uint32 kind, uint32 width, uint32 height);

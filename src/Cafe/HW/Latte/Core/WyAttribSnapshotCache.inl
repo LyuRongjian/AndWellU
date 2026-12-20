@@ -77,15 +77,22 @@ static void WyResetAttribSnapshots()
 	s_wyGpuAttribSnapshots.clear();
 }
 
-uint64 LatteBufferCache_WyCaptureAttribSnapshot(MPTR address, const void* data, uint32 size, uint32 index, uint32 stride, const void* command)
+static bool WyAttribSnapshotInputValid(MPTR address, const void* data, uint32 size, uint32 index, const void* command)
 {
 	if (address == MPTR_NULL || data == nullptr || command == nullptr || index >= 16 || size == 0 || size > WyMaxAttribSnapshotSize)
 	{
 		static std::atomic<bool> logged{false};
 		if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed))
 			cemuLog_log(LogType::Force, "WySnap: unsupported capture; falling back to RAM");
-		return 0;
+		return false;
 	}
+	return true;
+}
+
+uint64 LatteBufferCache_WyCaptureAttribSnapshot(MPTR address, const void* data, uint32 size, uint32 index, uint32 stride, const void* command)
+{
+	if (!WyAttribSnapshotInputValid(address, data, size, index, command))
+		return 0;
 	s_wyAttribSnapshotLock.lock();
 	auto it = s_wyAttribSnapshots.find(address);
 	auto previous = it == s_wyAttribSnapshots.end() ? WyAttribSnapshot::Ref{} : it->second;
@@ -206,24 +213,33 @@ void LatteBufferCache_WySetAttribSnapshot(uint32 index, uint64 token, const void
 
 void LatteBufferCache_WyRecordAttribSnapshot(MPTR address, const void* data, uint32 size, uint32 index, uint32 stride, const void* command)
 {
-	auto token = LatteBufferCache_WyCaptureAttribSnapshot(address, data, size, index, stride, command);
-	if (!token)
+	if (!WyAttribSnapshotInputValid(address, data, size, index, command))
 		return;
-	auto snapshot = WyTakePendingAttribSnapshot(token);
-	if (!snapshot.data)
-	{
-		cemuLog_log(LogType::Force, "WySnap: recorded snapshot unavailable; falling back to RAM");
-		return;
-	}
+	// OE382: display-list recording used to enqueue a pending token only to consume it immediately.
+	// Capture and record without leaving a pending token behind, keeping the same previous-snapshot
+	// cache, epoch check and recorded-snapshot capacity accounting below. Reaching 4096 entries or
+	// 256MB clears the recorded table (falling back to RAM), matching the existing capacity policy.
+	// The transient pending-map eviction and 64-bit token-exhaustion checks only apply to tokens that
+	// stay pending between capture and set; this synchronous path never leaves such a token behind.
+	s_wyAttribSnapshotLock.lock();
+	auto itPrev = s_wyAttribSnapshots.find(address);
+	auto previous = itPrev == s_wyAttribSnapshots.end() ? WyAttribSnapshot::Ref{} : itPrev->second;
+	const uint64 epoch = s_wyAttribEpoch;
+	s_wyAttribSnapshotLock.unlock();
+	auto snapshot = WyAttribSnapshot::Capture(previous, data, size);
+	decltype(s_wyAttribSnapshots) oldSnapshots;
 	decltype(s_wyRecordedAttribSnapshots) oldRecorded;
 	WyAttribSnapshot::Ref oldData;
 	s_wyAttribSnapshotLock.lock();
-	if (snapshot.epoch != s_wyAttribEpoch)
+	if (epoch != s_wyAttribEpoch)
 	{
 		s_wyAttribSnapshotLock.unlock();
 		cemuLog_log(LogType::Force, "WySnap: recording crossed cache reset; falling back to RAM");
 		return;
 	}
+	if (s_wyAttribSnapshots.size() > 512)
+		oldSnapshots.swap(s_wyAttribSnapshots);
+	s_wyAttribSnapshots[address] = snapshot;
 	auto it = s_wyRecordedAttribSnapshots.find((uintptr_t)command);
 	if (it != s_wyRecordedAttribSnapshots.end())
 	{
@@ -238,7 +254,7 @@ void LatteBufferCache_WyRecordAttribSnapshot(MPTR address, const void* data, uin
 		s_wyRecordedAttribBytes = 0;
 		cleared = true;
 	}
-	s_wyRecordedAttribSnapshots.emplace((uintptr_t)command, std::move(snapshot));
+	s_wyRecordedAttribSnapshots.emplace((uintptr_t)command, WyPendingAttribSnapshot{address, std::move(snapshot), index, stride, command, epoch});
 	s_wyRecordedAttribBytes += size;
 	s_wyAttribSnapshotLock.unlock();
 	if (cleared)

@@ -4418,6 +4418,15 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 	}
 #endif
 	draw_endRenderPass(WyFboBrkClear); // OE381v: vkCmdClearDepthStencilImage must not be inside renderpass
+	if (WyPerf_Depth720DiagEnabled() && hostTexture->isDepth && hostTexture->width == 1280 && hostTexture->height == 720)
+	{
+		auto* l_wyTex = (LatteTextureVk*)hostTexture;
+		performanceMonitor.wyD720Clear++;
+		if (!l_wyTex->wyD720Tracked)
+			l_wyTex->wyD720InitTracking();
+		l_wyTex->wyD720MarkWrite(mipIndex, 1, (sint32)sliceIndex, 1);
+		performanceMonitor.wyD720WrClear++;
+	}
 
 	auto vkTexture = (LatteTextureVk*)hostTexture;
 
@@ -4667,6 +4676,14 @@ void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 
 	vkCmdCopyBufferToImage(m_state.currentCommandBuffer, uploadResv.vkBuffer, vkImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, imageRegionCount, imageRegion);
 
+	if (WyPerf_Depth720DiagEnabled() && hostTexture->isDepth && hostTexture->width == 1280 && hostTexture->height == 720)
+	{
+		if (!vkTexture->wyD720Tracked)
+			vkTexture->wyD720InitTracking();
+		vkTexture->wyD720MarkWrite(mipIndex, 1, sliceIndex, 1);
+		performanceMonitor.wyD720WrLoad++;
+	}
+
 	barrier_image<ANY_TRANSFER, ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE>(vkTexture, barrierSubresourceRange, vkTexture->GetDefaultLayout());
 }
 
@@ -4850,6 +4867,22 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 		}
 	}
 
+	if (WyPerf_Depth720DiagEnabled() && (src->isDepth || dst->isDepth))
+	{
+		const bool src720 = src->isDepth && src->width == 1280 && src->height == 720;
+		const bool dst720 = dst->isDepth && dst->width == 1280 && dst->height == 720;
+		if (src720 || dst720)
+		{
+			performanceMonitor.wyD720Copy++;
+			if (dst720)
+			{
+				if (!dstVk->wyD720Tracked)
+					dstVk->wyD720InitTracking();
+				dstVk->wyD720MarkWrite(dstMip, 1, dstSlice, srcDepth);
+				performanceMonitor.wyD720WrCopy++;
+			}
+		}
+	}
 	// make sure all write operations to the src image have finished
 	barrier_image<SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER, SYNC_OP::ANY_TRANSFER>(srcVk, region.srcSubresource, VK_IMAGE_LAYOUT_GENERAL);
 	// make sure all read and write operations to the dst image have finished
@@ -5994,6 +6027,22 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 			gaps.insert(gaps.begin() + (ptrdiff_t)g + 1, Gap{ ovEnd, l_oldEnd });
 			++g;
 		}
+	}
+	// OE382: if the whole request is exactly one newest current-generation upload record, bind its
+	// ring subrange directly. Copying that same immutable range into a fresh slot only wastes a slot
+	// and a memcpy; the source record stays protected by the same in-flight ring lifetime rules.
+	// Safety restrictions (Copilot review): only vertex-buffer callers (uniform dynamic offsets use
+	// the same assembler but have their own alignment/rollback obligations), not alias mode where
+	// uploads overwrite the record in place while draws may still be in flight, and only when the
+	// recorded ring offset is aligned to the 4-byte vertex-binding requirement.
+	if (WyPerf_VtxSnapDirectBindEnabled() && !m_wyRingAlias && allowMirrorOnlySkip && gaps.empty() && pieces.size() == 1 && pieces[0].fromMirror == 0u &&
+		pieces[0].dstOff == 0u && pieces[0].len == size && (pieces[0].srcOff & 3u) == 0u)
+	{
+		performanceMonitor.wyVtxSnapCover++;
+		performanceMonitor.wyVtxSnapOk++;
+		performanceMonitor.wyVtxSnapSingleDirect++;
+		outRingOff = pieces[0].srcOff;
+		return finish(true);
 	}
 	// OE375c4: a remaining gap without a base snapshot has no valid current-gen CPU upload record,
 	// so the mirror is the authoritative source for those bytes (upload fallback / copy / streamout
