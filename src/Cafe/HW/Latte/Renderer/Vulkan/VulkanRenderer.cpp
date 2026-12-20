@@ -5764,6 +5764,7 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 {
 	const bool l_prof = WyPerf_DrawProfEnabled();
 	const bool l_fast = WyPerf_VtxSnapFastEnabled();
+	const bool l_baseDiag = WyPerf_VtxBaseDiagEnabled();
 	performanceMonitor.wyVtxSnapLastMirrorOnly = 0;
 	// OE381g: index-off mode keeps the original 2048-slot scan window and performs no map maintenance,
 	// so debug.andwellu.vtxsnapfast=0 is again a meaningful A/B baseline.
@@ -6270,6 +6271,58 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 		performanceMonitor.wyVtxSnapFail++;
 		return finish(false);
 	}
+	// OE383: opt-in shadow diagnostic (default off): estimate whether an existing CPU-readable base
+	// could be returned instead of assembling/copying an identical range. Never changes binding or
+	// cache metadata; samples 1/8 of eligible rebuilds to bound diagnostic overhead.
+	if (l_baseDiag && l_hasBase && !m_wyRingAlias && allowMirrorOnlySkip)
+	{
+		const uint64 l_regionBegin = (uint64)kWyRingScratchSize + (uint64)m_wyRingCurRegion * kWyRingRegionSize;
+		const bool l_baseSlotOk = (uint64)l_baseRingOff >= l_regionBegin &&
+			(uint64)l_baseRingOff + l_aligned <= l_regionBegin + kWyRingRegionSize &&
+			(uint64)l_baseRingOff + l_aligned <= (uint64)m_wyRingLapLimit;
+		if (l_baseSlotOk)
+		{
+			const uint32 l_tryNo = ++performanceMonitor.wyVtxBaseDiagTry;
+			if ((l_tryNo & 7u) == 0u)
+			{
+				uint32 l_recordPieces = 0;
+				uint32 l_eqPieces = 0;
+				uint64 l_cmpDone = 0;
+				uint64 l_cmpNeed = 0;
+				bool l_eq = true;
+				for (const SnapPiece& pc : pieces)
+				{
+					if (pc.fromMirror != 0u)
+						continue;
+					++l_recordPieces;
+					l_cmpNeed += pc.len;
+					if (!l_eq)
+						continue;
+					l_cmpDone += pc.len;
+					if (memcmp(m_wyRingPtr + pc.srcOff, m_wyRingPtr + l_baseRingOff + pc.dstOff, pc.len) != 0)
+					{
+						l_eq = false;
+						continue;
+					}
+					++l_eqPieces;
+				}
+				performanceMonitor.wyVtxBaseDiagSampled++;
+				performanceMonitor.wyVtxBaseDiagPieces += l_recordPieces;
+				performanceMonitor.wyVtxBaseDiagEqPieces += l_eqPieces;
+				performanceMonitor.wyVtxBaseDiagCmpBytes += l_cmpDone;
+				performanceMonitor.wyVtxBaseDiagCmpNeedBytes += l_cmpNeed;
+				if (l_eq)
+				{
+					performanceMonitor.wyVtxBaseDiagEq++;
+					performanceMonitor.wyVtxBaseDiagSavedBytes += size;
+				}
+				else
+				{
+					performanceMonitor.wyVtxBaseDiagMis++;
+				}
+			}
+		}
+	}
 	// OE381y2: refined vertex window shadow model. Only requests that really execute the mixed
 	// GPU-copy build below are simulated (not pure-mirror / pure-record paths), and invalidation
 	// mirrors wyRingDropRecords' full-record invalidation plus allocation identity changes.
@@ -6426,11 +6479,17 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 	}
 	const uint32 l_ringOff = (uint32)m_wyRingCur;
 	m_wyRingCur += l_aligned;
+	uint64 l_cpuCopyBytes = 0;
 	for (const SnapPiece& pc : pieces)
 	{
 		if (pc.fromMirror != 1u)
+		{
 			memcpy(m_wyRingPtr + l_ringOff + pc.dstOff, m_wyRingPtr + pc.srcOff, pc.len);
+			l_cpuCopyBytes += pc.len;
+		}
 	}
+	if (l_baseDiag)
+		performanceMonitor.wyVtxBaseDiagAllCopyBytes += l_cpuCopyBytes;
 	if (l_hasMirrorPieces)
 	{
 		performanceMonitor.wyVtxSnapGapCopy++;

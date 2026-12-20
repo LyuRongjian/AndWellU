@@ -93,6 +93,20 @@ bool WyPerf_VtxWinDiagEnabled()
 #endif
 }
 
+// OE383: opt-in vertex-base reuse shadow diagnostic (debug.andwellu.vtxbasediag=1, default off)
+bool WyPerf_VtxBaseDiagEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.vtxbasediag", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
 bool WyPerf_VtxSnapMirrorSkipEnabled()
 {
 #ifdef __ANDROID__
@@ -680,6 +694,18 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			performanceMonitor.wyVtxSnapPassBreak, (unsigned long long)(performanceMonitor.wyVtxSnapCopyBytes / 1024),
 			performanceMonitor.wyVtxSnapMirrorSkip, performanceMonitor.wyVtxSnapSingleDirect);
 	}
+	// OE383: vertex-base reuse shadow diagnostic (opt-in via debug.andwellu.vtxbasediag=1)
+	if (performanceMonitor.wyVtxBaseDiagTry != 0 || performanceMonitor.wyVtxBaseDiagAllCopyBytes != 0)
+	{
+		fprintf(f, "[BR] %s try=%u smp=%u eq=%u mis=%u pcs=%u eqPcs=%u cmpB=%llu needB=%llu saveB=%llu allCopyB=%llu\n",
+			tbuf, performanceMonitor.wyVtxBaseDiagTry, performanceMonitor.wyVtxBaseDiagSampled,
+			performanceMonitor.wyVtxBaseDiagEq, performanceMonitor.wyVtxBaseDiagMis,
+			performanceMonitor.wyVtxBaseDiagPieces, performanceMonitor.wyVtxBaseDiagEqPieces,
+			(unsigned long long)performanceMonitor.wyVtxBaseDiagCmpBytes,
+			(unsigned long long)performanceMonitor.wyVtxBaseDiagCmpNeedBytes,
+			(unsigned long long)performanceMonitor.wyVtxBaseDiagSavedBytes,
+			(unsigned long long)performanceMonitor.wyVtxBaseDiagAllCopyBytes);
+	}
 	// OE381j: snapshot pass-break attribution by FBO (ext/fmt, mixed/pure, vertex/uniform, mixed-vertex/pure-uniform, reopen)
 	if (performanceMonitor.wyVtxSnapPassBreak != 0 || performanceMonitor.wyVtxSnapBrkReopenSame != 0 ||
 		performanceMonitor.wyVtxSnapBrkReopenDiff != 0 || performanceMonitor.wyVtxSnapBrkOther != 0 ||
@@ -1227,6 +1253,9 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wyVtxSnapPromoted = 0; performanceMonitor.wyVtxSnapBaseFast = 0; performanceMonitor.wyVtxSnapBaseCpuMap = 0; performanceMonitor.wyVtxSnapBaseScan = 0; performanceMonitor.wyVtxSnapMapMiss = 0;
 	performanceMonitor.wyVtxSnapMapAbsent = 0; performanceMonitor.wyVtxSnapMapStale = 0; performanceMonitor.wyVtxSnapMirrorOnly = 0; performanceMonitor.wyVtxSnapMixedGap = 0;
 	performanceMonitor.wyVtxSnapGapCopy = 0; performanceMonitor.wyVtxSnapPassBreak = 0; performanceMonitor.wyVtxSnapCopyBytes = 0; performanceMonitor.wyVtxSnapMirrorSkip = 0; performanceMonitor.wyVtxSnapSingleDirect = 0;
+	performanceMonitor.wyVtxBaseDiagTry = 0; performanceMonitor.wyVtxBaseDiagSampled = 0; performanceMonitor.wyVtxBaseDiagEq = 0; performanceMonitor.wyVtxBaseDiagMis = 0;
+	performanceMonitor.wyVtxBaseDiagPieces = 0; performanceMonitor.wyVtxBaseDiagEqPieces = 0; performanceMonitor.wyVtxBaseDiagCmpBytes = 0; performanceMonitor.wyVtxBaseDiagCmpNeedBytes = 0;
+	performanceMonitor.wyVtxBaseDiagSavedBytes = 0; performanceMonitor.wyVtxBaseDiagAllCopyBytes = 0;
 	for (int i = 0; i < 8; ++i) { performanceMonitor.wyVtxSnapBrkFbo[i] = 0; performanceMonitor.wyVtxSnapBrkExt[i] = 0; performanceMonitor.wyVtxSnapBrkFmt[i] = 0; performanceMonitor.wyVtxSnapBrkCnt[i] = 0; performanceMonitor.wyVtxSnapBrkMixed[i] = 0; performanceMonitor.wyVtxSnapBrkPure[i] = 0; performanceMonitor.wyVtxSnapBrkVert[i] = 0; performanceMonitor.wyVtxSnapBrkUni[i] = 0; performanceMonitor.wyVtxSnapBrkMV[i] = 0; performanceMonitor.wyVtxSnapBrkPU[i] = 0; }
 	performanceMonitor.wyVtxSnapBrkOverflow = 0; performanceMonitor.wyVtxSnapUniPureEvents = 0;
 	performanceMonitor.wyVtxSnapUniStageAligned = 0; performanceMonitor.wyVtxSnapUniStageRange = 0;

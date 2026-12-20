@@ -289,6 +289,17 @@ typedef struct
 	uint64 wyVtxSnapCopyBytes{};	// OE381g: bytes copied from mirror by vkCmdCopyBuffer during snapshot builds
 	uint32 wyVtxSnapMirrorSkip{};	// OE381h: pure-mirror vertex ranges returned to cache bind before build/copy (opt-in)
 	uint32 wyVtxSnapSingleDirect{};	// OE382: vertex range covered by one newest record bound directly without copy
+	// OE383: opt-in shadow diagnostic for vertex-base reuse (debug.andwellu.vtxbasediag=1, default off)
+	uint32 wyVtxBaseDiagTry{};		// eligible base rebuilds after existing capacity checks
+	uint32 wyVtxBaseDiagSampled{};		// eligible rebuilds sampled for byte comparison (1/8)
+	uint32 wyVtxBaseDiagEq{};		// sampled rebuilds whose newly covered record bytes all equal base bytes
+	uint32 wyVtxBaseDiagMis{};		// sampled rebuilds with at least one differing record byte
+	uint32 wyVtxBaseDiagPieces{};		// sampled record pieces inspected
+	uint32 wyVtxBaseDiagEqPieces{};	// sampled record pieces equal to base bytes
+	uint64 wyVtxBaseDiagCmpBytes{};		// sampled bytes actually compared (stop at first mismatch)
+	uint64 wyVtxBaseDiagCmpNeedBytes{};	// sampled bytes a full equality proof would compare
+	uint64 wyVtxBaseDiagSavedBytes{};	// sampled equal rebuilds: assembler memcpy bytes avoidable (= size)
+	uint64 wyVtxBaseDiagAllCopyBytes{};	// all assembler CPU memcpy bytes performed this interval
 	// OE381j: snapshot pass-break attribution by active FBO (top8) and reopen outcome
 	uint32 wyVtxSnapBrkFbo[8]{};
 	uint32 wyVtxSnapBrkExt[8]{};
@@ -594,6 +605,7 @@ bool WyPerf_Depth720DiagEnabled();
 bool WyPerf_Depth720CopyEnabled(); // OE382 prototype: opt-in via debug.andwellu.depth720copy=1, default off
 bool WyPerf_Depth720TrackEnabled(); // true when either diag or copy needs 720p depth write tracking
 bool WyPerf_VtxWinDiagEnabled(); // OE381y: opt-in vertex window shadow diagnostics (default off)
+bool WyPerf_VtxBaseDiagEnabled(); // OE383: opt-in vertex base-reuse shadow diagnostics (default off)
 void WyPerf_RecordFboBreak(uint8 reason, const void* fbo, uint32 ext, uint32 fmt);
 void WyPerf_AccountSurfaceCopy(uint32 kind, uint32 width, uint32 height);
 void WyPerf_AccountSelfSnap(uint32 width, uint32 height);
