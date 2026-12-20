@@ -4161,7 +4161,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	{
 		char asSrc[3][384];
 		char asMix[3][1024];
-		char asPub[3][640];
+		char asPub[3][1024];
 		for (uint32 s = 0; s < 3; ++s)
 		{
 			uint32 l_eqRdy = performanceMonitor.wyAsmProfPubBucket[s][1][0][0] + performanceMonitor.wyAsmProfPubBucket[s][1][0][1] +
@@ -4173,7 +4173,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			uint32 l_neGpu = performanceMonitor.wyAsmProfPubBucket[s][0][1][0] + performanceMonitor.wyAsmProfPubBucket[s][0][1][1] +
 				performanceMonitor.wyAsmProfPubBucket[s][0][1][2] + performanceMonitor.wyAsmProfPubBucket[s][0][1][3];
 			snprintf(asPub[s], sizeof(asPub[s]),
-				"pub=%u/emptyRdy=%u/emptyGpu=%u/nf=%u/eqRdy=%u/eqGpu=%u/neRdy=%u/neGpu=%u/eqRdyPtr=%u/%u/%u/%u/eqGpuPtr=%u/%u/%u/%u/neRdyPtr=%u/%u/%u/%u/neGpuPtr=%u/%u/%u/%u",
+				"pub=%u/emptyRdy=%u/emptyGpu=%u/nf=%u/eqRdy=%u/eqGpu=%u/neRdy=%u/neGpu=%u/eqRdyPtr=%u/%u/%u/%u/eqGpuPtr=%u/%u/%u/%u/neRdyPtr=%u/%u/%u/%u/neGpuPtr=%u/%u/%u/%u/genDiff=%u/invDiff=%u/sameGenInv=%u/genDiffPtr=%u/%u/%u/%u/invDiffPtr=%u/%u/%u/%u/sameGenInvPtr=%u/%u/%u/%u",
 				performanceMonitor.wyAsmProfPubSrc[s],
 				performanceMonitor.wyAsmProfPubOldEmpty[s][0], performanceMonitor.wyAsmProfPubOldEmpty[s][1],
 				performanceMonitor.wyAsmProfPubNoFast[s], l_eqRdy, l_eqGpu, l_neRdy, l_neGpu,
@@ -4184,7 +4184,14 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				performanceMonitor.wyAsmProfPubBucket[s][0][0][0], performanceMonitor.wyAsmProfPubBucket[s][0][0][1],
 				performanceMonitor.wyAsmProfPubBucket[s][0][0][2], performanceMonitor.wyAsmProfPubBucket[s][0][0][3],
 				performanceMonitor.wyAsmProfPubBucket[s][0][1][0], performanceMonitor.wyAsmProfPubBucket[s][0][1][1],
-				performanceMonitor.wyAsmProfPubBucket[s][0][1][2], performanceMonitor.wyAsmProfPubBucket[s][0][1][3]);
+				performanceMonitor.wyAsmProfPubBucket[s][0][1][2], performanceMonitor.wyAsmProfPubBucket[s][0][1][3],
+				performanceMonitor.wyAsmProfPubInvSrc[s][0], performanceMonitor.wyAsmProfPubInvSrc[s][1], performanceMonitor.wyAsmProfPubInvSrc[s][2],
+				performanceMonitor.wyAsmProfPubInvPtr[s][0][0], performanceMonitor.wyAsmProfPubInvPtr[s][0][1],
+				performanceMonitor.wyAsmProfPubInvPtr[s][0][2], performanceMonitor.wyAsmProfPubInvPtr[s][0][3],
+				performanceMonitor.wyAsmProfPubInvPtr[s][1][0], performanceMonitor.wyAsmProfPubInvPtr[s][1][1],
+				performanceMonitor.wyAsmProfPubInvPtr[s][1][2], performanceMonitor.wyAsmProfPubInvPtr[s][1][3],
+				performanceMonitor.wyAsmProfPubInvPtr[s][2][0], performanceMonitor.wyAsmProfPubInvPtr[s][2][1],
+				performanceMonitor.wyAsmProfPubInvPtr[s][2][2], performanceMonitor.wyAsmProfPubInvPtr[s][2][3]);
 			asSrc[s][0] = 0;
 			asMix[s][0] = 0;
 			int p = 0;
@@ -4931,6 +4938,12 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			for (uint32 g = 0; g < 2; ++g)
 				for (uint32 m = 0; m < 4; ++m)
 					performanceMonitor.wyAsmProfPubBucket[s][k][g][m] = 0;
+		for (uint32 inv = 0; inv < 3; ++inv)
+		{
+			performanceMonitor.wyAsmProfPubInvSrc[s][inv] = 0;
+			for (uint32 m = 0; m < 4; ++m)
+				performanceMonitor.wyAsmProfPubInvPtr[s][inv][m] = 0;
+		}
 	}
 	WyCopyAttrPrintAndReset(f, tbuf);
 	WyPerf_CopyShadowPrintAndResetInterval(f, tbuf);

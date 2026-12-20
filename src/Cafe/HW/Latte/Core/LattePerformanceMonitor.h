@@ -387,6 +387,10 @@ typedef struct
 	uint32 wyAsmProfPubOldEmpty[3][2]{};	// reused slot had no previous key (no old-key map lookups)
 	uint32 wyAsmProfPubNoFast[3]{};		// old slot populated but l_fast=false (no old-key map lookups)
 	uint32 wyAsmProfPubBucket[3][2][2][4]{};
+	// OE384c: old-slot validity buckets (same two old-key find results, no extra lookups):
+	// invState 0=snap.gen!=current, 1=gen same but invSeq differs, 2=both same; ptrMask same as above.
+	uint32 wyAsmProfPubInvSrc[3][3]{};
+	uint32 wyAsmProfPubInvPtr[3][3][4]{};
 	// OE383: opt-in clear-break attribution for 1280x720 color-only FBO is kept as file-static state in LattePerformanceMonitor.cpp
 	// OE381j: snapshot pass-break attribution by active FBO (top8) and reopen outcome
 	uint32 wyVtxSnapBrkFbo[8]{};

@@ -6995,6 +6995,7 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 	}
 	if (snap.size != 0 && l_fast)
 	{
+		const uint32 l_oldInvState = snap.gen != m_wyRingGen ? 0u : (snap.invSeq != m_wyRingInvalidateSeq ? 1u : 2u);
 		const uint64 l_oldKey = ((uint64)snap.cacheOff << 32) | (uint64)snap.size;
 		auto l_oldIt = m_wyRingVtxSnapMap.find(l_oldKey);
 		const bool l_oldIsSlot = l_oldIt != m_wyRingVtxSnapMap.end() && l_oldIt->second == l_slot;
@@ -7009,6 +7010,8 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 			const uint32 l_ptrMask = (l_oldIsSlot ? 1u : 0u) | (l_oldCpuIsSlot ? 2u : 0u);
 			performanceMonitor.wyAsmProfPubBucket[l_asmSrc][l_oldKey == l_key ? 1u : 0u]
 				[l_hasMirrorPieces ? 1u : 0u][l_ptrMask]++;
+			performanceMonitor.wyAsmProfPubInvSrc[l_asmSrc][l_oldInvState]++;
+			performanceMonitor.wyAsmProfPubInvPtr[l_asmSrc][l_oldInvState][l_ptrMask]++;
 		}
 	}
 	else if (l_asmProf && snap.size != 0)
