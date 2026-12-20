@@ -855,7 +855,7 @@ private:
 	bool wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff, WyRingFindDbg* dbg = nullptr);
 	// OE375c: assemble a vertex binding spanning multiple CPU upload records into an immutable ring snapshot.
 	// OE381h: allowMirrorOnlySkip is true only for vertex-bind callers; uniform callers keep the old path.
-	bool wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uint32& outRingOff, bool allowMirrorOnlySkip = false);
+	bool wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uint32& outRingOff, bool allowMirrorOnlySkip = false, uint32 wyAsmSource = 2); // OE384 wyAsmSource: 0=vertex bind, 1=orphan rebind, 2=uniform
 	struct WyRingVertexSnap
 	{
 		uint32 cacheOff = 0;

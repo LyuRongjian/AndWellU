@@ -1167,7 +1167,7 @@ bool VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderSta
 					uint32 l_snapOff = 0;
 					// OE375c9: a snapshot offset goes directly into a dynamic uniform offset; unlike
 					// wyRingResolveUniform this path must also satisfy the device alignment requirement.
-					const bool l_asmOkU = wyRingAssembleVertexRange(l_off, l_size, l_snapOff);
+					const bool l_asmOkU = wyRingAssembleVertexRange(l_off, l_size, l_snapOff, false, 2);
 					if (WyPerf_DrawProfEnabled() && performanceMonitor.wyVtxSnapLastMirrorOnly != 0)
 					{
 						// OE381j: pure-mirror uniform event reached the assembler. Estimate whether this whole

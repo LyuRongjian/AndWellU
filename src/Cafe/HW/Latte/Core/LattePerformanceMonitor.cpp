@@ -125,6 +125,20 @@ bool WyPerf_VtxMultiDiagEnabled()
 #endif
 }
 
+// OE384: opt-in read-only vertex assembler outcome buckets (debug.andwellu.vtxasmprof=1, default off)
+bool WyPerf_VtxAsmProfEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[32] = { 0 };
+		return __system_property_get("debug.andwellu.vtxasmprof", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
 // OE383: opt-in targeted clear-break attribution for the 1280x720 color-only FBO (default off)
 bool WyPerf_ClrBreakProfEnabled()
 {
@@ -4142,6 +4156,56 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			performanceMonitor.wyVtxMultiDiagFailDelta, performanceMonitor.wyVtxMultiDiagFailAlign,
 			performanceMonitor.wyVtxMultiDiagFailLife);
 	}
+	// OE384: read-only vertex assembler outcome buckets (opt-in via debug.andwellu.vtxasmprof=1)
+	if (WyPerf_VtxAsmProfEnabled())
+	{
+		char asSrc[3][384];
+		char asMix[3][1024];
+		for (uint32 s = 0; s < 3; ++s)
+		{
+			asSrc[s][0] = 0;
+			asMix[s][0] = 0;
+			int p = 0;
+			p += snprintf(asSrc[s] + p, sizeof(asSrc[s]) - p,
+				"calls=%u/try=%u/hit=%u/dir=%u/bld=%u/msk=%u/fail=%u/cpN=%u/cpB=%llu/gpB=%llu/scan=%llu",
+				performanceMonitor.wyAsmProfSrcCalls[s], performanceMonitor.wyAsmProfSrcTry[s],
+				performanceMonitor.wyAsmProfOut[s][0], performanceMonitor.wyAsmProfOut[s][1],
+				performanceMonitor.wyAsmProfOut[s][2], performanceMonitor.wyAsmProfOut[s][3],
+				performanceMonitor.wyAsmProfOut[s][4],
+				performanceMonitor.wyAsmProfCpuCopyCalls[s][0] + performanceMonitor.wyAsmProfCpuCopyCalls[s][1] +
+					performanceMonitor.wyAsmProfCpuCopyCalls[s][2] + performanceMonitor.wyAsmProfCpuCopyCalls[s][3] +
+					performanceMonitor.wyAsmProfCpuCopyCalls[s][4],
+				(unsigned long long)(performanceMonitor.wyAsmProfCpuCopyBytes[s][0] + performanceMonitor.wyAsmProfCpuCopyBytes[s][1] +
+					performanceMonitor.wyAsmProfCpuCopyBytes[s][2] + performanceMonitor.wyAsmProfCpuCopyBytes[s][3] +
+					performanceMonitor.wyAsmProfCpuCopyBytes[s][4]),
+				(unsigned long long)(performanceMonitor.wyAsmProfGpuCopyBytes[s][0] + performanceMonitor.wyAsmProfGpuCopyBytes[s][1] +
+					performanceMonitor.wyAsmProfGpuCopyBytes[s][2] + performanceMonitor.wyAsmProfGpuCopyBytes[s][3] +
+					performanceMonitor.wyAsmProfGpuCopyBytes[s][4]),
+				(unsigned long long)(performanceMonitor.wyAsmProfRecScans[s][0] + performanceMonitor.wyAsmProfRecScans[s][1] +
+					performanceMonitor.wyAsmProfRecScans[s][2] + performanceMonitor.wyAsmProfRecScans[s][3] +
+					performanceMonitor.wyAsmProfRecScans[s][4]));
+			int mp = 0;
+			for (uint32 m = 1; m < 8; ++m)
+			{
+				if (performanceMonitor.wyAsmProfMixCalls[s][m] == 0 && performanceMonitor.wyAsmProfMixBytes[s][m] == 0)
+					continue;
+				mp += snprintf(asMix[s] + mp, sizeof(asMix[s]) - mp, "%s%u:%u/%llu/%u/%llu/%llu",
+					(mp ? "," : ""), m, performanceMonitor.wyAsmProfMixCalls[s][m],
+					(unsigned long long)performanceMonitor.wyAsmProfMixBytes[s][m],
+					performanceMonitor.wyAsmProfMixCpuCopyCalls[s][m],
+					(unsigned long long)performanceMonitor.wyAsmProfMixCpuCopyBytes[s][m],
+					(unsigned long long)performanceMonitor.wyAsmProfMixGpuCopyBytes[s][m]);
+				if (mp >= (int)sizeof(asMix[s]) - 1)
+					break;
+			}
+			if (mp == 0)
+				snprintf(asMix[s], sizeof(asMix[s]), "-");
+		}
+		const uint32 l_trySum = performanceMonitor.wyAsmProfSrcTry[0] + performanceMonitor.wyAsmProfSrcTry[1] + performanceMonitor.wyAsmProfSrcTry[2];
+		fprintf(f, "[A] %s try=%u inv=%u v:%s o:%s u:%s\n", tbuf, l_trySum, performanceMonitor.wyAsmProfInvalid,
+			asSrc[0], asSrc[1], asSrc[2]);
+		fprintf(f, "[AM] %s v:%s o:%s u:%s\n", tbuf, asMix[0], asMix[1], asMix[2]);
+	}
 	// OE383b: targeted clear-break attribution + alias + post-clear event order + shadow pass (opt-in clrprof=1)
 	if (WyPerf_ClrBreakProfEnabled())
 	{
@@ -4815,6 +4879,28 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wyVtxMultiDiagCandBaseReq = 0; performanceMonitor.wyVtxMultiDiagCandBaseBytes = 0;
 	performanceMonitor.wyVtxMultiDiagFailRec = 0; performanceMonitor.wyVtxMultiDiagFailCov = 0;
 	performanceMonitor.wyVtxMultiDiagFailDelta = 0; performanceMonitor.wyVtxMultiDiagFailAlign = 0; performanceMonitor.wyVtxMultiDiagFailLife = 0;
+	performanceMonitor.wyAsmProfTry = 0; performanceMonitor.wyAsmProfInvalid = 0;
+	for (uint32 s = 0; s < 3; ++s)
+	{
+		performanceMonitor.wyAsmProfSrcTry[s] = 0;
+		performanceMonitor.wyAsmProfSrcCalls[s] = 0;
+		for (uint32 o = 0; o < 5; ++o)
+		{
+			performanceMonitor.wyAsmProfOut[s][o] = 0;
+			performanceMonitor.wyAsmProfCpuCopyCalls[s][o] = 0;
+			performanceMonitor.wyAsmProfCpuCopyBytes[s][o] = 0;
+			performanceMonitor.wyAsmProfGpuCopyBytes[s][o] = 0;
+			performanceMonitor.wyAsmProfRecScans[s][o] = 0;
+		}
+		for (uint32 m = 0; m < 8; ++m)
+		{
+			performanceMonitor.wyAsmProfMixCalls[s][m] = 0;
+			performanceMonitor.wyAsmProfMixBytes[s][m] = 0;
+			performanceMonitor.wyAsmProfMixCpuCopyCalls[s][m] = 0;
+			performanceMonitor.wyAsmProfMixCpuCopyBytes[s][m] = 0;
+			performanceMonitor.wyAsmProfMixGpuCopyBytes[s][m] = 0;
+		}
+	}
 	WyCopyAttrPrintAndReset(f, tbuf);
 	WyPerf_CopyShadowPrintAndResetInterval(f, tbuf);
 	WyFboSwPrintAndReset(f, tbuf);

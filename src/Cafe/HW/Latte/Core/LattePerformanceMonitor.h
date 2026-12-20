@@ -361,6 +361,25 @@ typedef struct
 	uint32 wyVtxMultiDiagFailDelta{};	// record pieces do not share one non-negative srcOff-dstOff delta
 	uint32 wyVtxMultiDiagFailAlign{};	// common ring source offset not 4-byte aligned
 	uint32 wyVtxMultiDiagFailLife{};	// source range outside current rotation region / allocated cursor
+	// OE384: opt-in read-only vertex assembler outcome buckets (debug.andwellu.vtxasmprof=1, default off)
+	// source: 0=vertex bind, 1=orphan rebind, 2=uniform dynamic offset
+	// outcome: 0=exact snapshot hit, 1=single-record direct bind, 2=actual rebuild,
+	//          3=mirror-only skip fallback, 4=other failure
+	uint32 wyAsmProfTry{};			// calls passing the initial active/bounds guard (same point as wyVtxSnapTry)
+	uint32 wyAsmProfSrcTry[3]{};
+	uint32 wyAsmProfInvalid{};		// calls rejected by the initial active/bounds guard
+	uint32 wyAsmProfSrcCalls[3]{};
+	uint32 wyAsmProfOut[3][5]{};
+	uint32 wyAsmProfCpuCopyCalls[3][5]{};
+	uint64 wyAsmProfCpuCopyBytes[3][5]{};
+	uint64 wyAsmProfGpuCopyBytes[3][5]{};
+	uint64 wyAsmProfRecScans[3][5]{};
+	// actual rebuilds further split by actual sources copied (bit0=record, bit1=base, bit2=mirror)
+	uint32 wyAsmProfMixCalls[3][8]{};
+	uint64 wyAsmProfMixBytes[3][8]{};
+	uint32 wyAsmProfMixCpuCopyCalls[3][8]{};
+	uint64 wyAsmProfMixCpuCopyBytes[3][8]{};
+	uint64 wyAsmProfMixGpuCopyBytes[3][8]{};
 	// OE383: opt-in clear-break attribution for 1280x720 color-only FBO is kept as file-static state in LattePerformanceMonitor.cpp
 	// OE381j: snapshot pass-break attribution by active FBO (top8) and reopen outcome
 	uint32 wyVtxSnapBrkFbo[8]{};
@@ -732,6 +751,7 @@ bool WyPerf_Depth720TrackEnabled(); // true when either diag or copy needs 720p 
 bool WyPerf_VtxWinDiagEnabled(); // OE381y: opt-in vertex window shadow diagnostics (default off)
 bool WyPerf_VtxBaseDiagEnabled(); // OE383: opt-in vertex base-reuse shadow diagnostics (default off)
 bool WyPerf_VtxMultiDiagEnabled(); // OE383f: opt-in multi-piece contiguous ring direct-bind shadow diagnostics (default off)
+bool WyPerf_VtxAsmProfEnabled(); // OE384: opt-in read-only vertex assembler outcome buckets (default off)
 bool WyPerf_ClrBreakProfEnabled(); // OE383: opt-in targeted color-only FBO clear-break counters (default off)
 class LatteTexture;
 class LatteTextureView;

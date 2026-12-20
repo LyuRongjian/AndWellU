@@ -5249,7 +5249,7 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 				// provably owned by a current-generation ring record; otherwise keep the conservative spill.
 				uint32 l_snapOff = 0;
 				const uint64 l_asmT0 = l_prof ? PPCTimer_getRawTsc() : 0;
-				const bool l_asmOk = wyRingAssembleVertexRange(binding.bindOffset, binding.bindSize, l_snapOff, true);
+				const bool l_asmOk = wyRingAssembleVertexRange(binding.bindOffset, binding.bindSize, l_snapOff, true, 0);
 				if (l_prof)
 					l_profAsmNs += PPCTimer_getRawTsc() - l_asmT0;
 				if (l_asmOk)
@@ -5389,7 +5389,7 @@ void VulkanRenderer::buffer_wyPrepareOrphanedRebind()
 			else
 			{
 				uint32 l_snapOff = 0;
-				if (wyRingAssembleVertexRange(cacheOff, cacheSize, l_snapOff, true))
+				if (wyRingAssembleVertexRange(cacheOff, cacheSize, l_snapOff, true, 1))
 				{
 					useBuffer = m_wyRing;
 					useOffset = l_snapOff;
@@ -6001,9 +6001,19 @@ bool VulkanRenderer::wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBu
 // host-visible/coherent, so the copy is a plain memcpy into fresh ring space and does not end the
 // render pass.  Any range byte whose newest authority is not a valid ring record (mirror/GPU writes,
 // partial overlap within a 256B unit, old generation) fails conservatively and keeps the spill path.
-bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uint32& outRingOff, bool allowMirrorOnlySkip)
+bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uint32& outRingOff, bool allowMirrorOnlySkip, uint32 wyAsmSource)
 {
 	const bool l_prof = WyPerf_DrawProfEnabled();
+	const bool l_asmProf = WyPerf_VtxAsmProfEnabled();
+	const uint32 l_asmSrc = wyAsmSource < 3u ? wyAsmSource : 2u;
+	// OE384: read-only per-call outcome buckets (no clocks). outcome: 0=exact hit, 1=single direct,
+	// 2=actual rebuild, 3=mirror-only skip fallback, 4=other failure.
+	uint32 l_asmOutcome = 4;
+	uint32 l_asmTry = 0;
+	uint32 l_asmMixMask = 0;
+	uint32 l_asmCpuCopyCalls = 0;
+	uint64 l_asmCpuCopyBytes = 0;
+	uint64 l_asmGpuCopyBytes = 0;
 	const bool l_fast = WyPerf_VtxSnapFastEnabled();
 	const bool l_baseDiag = WyPerf_VtxBaseDiagEnabled();
 	performanceMonitor.wyVtxSnapLastMirrorOnly = 0;
@@ -6019,12 +6029,41 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 			performanceMonitor.wyVbAsmSnapScan += l_snapScans;
 			performanceMonitor.wyVbAsmRecScan += l_recScans;
 		}
+		if (l_asmProf)
+		{
+			auto& l_pm = performanceMonitor;
+			l_pm.wyAsmProfSrcCalls[l_asmSrc]++;
+			if (l_asmTry)
+			{
+				l_pm.wyAsmProfTry++;
+				l_pm.wyAsmProfSrcTry[l_asmSrc]++;
+			}
+			else
+			{
+				l_pm.wyAsmProfInvalid++;
+			}
+			l_pm.wyAsmProfOut[l_asmSrc][l_asmOutcome]++;
+			l_pm.wyAsmProfCpuCopyCalls[l_asmSrc][l_asmOutcome] += l_asmCpuCopyCalls;
+			l_pm.wyAsmProfCpuCopyBytes[l_asmSrc][l_asmOutcome] += l_asmCpuCopyBytes;
+			l_pm.wyAsmProfGpuCopyBytes[l_asmSrc][l_asmOutcome] += l_asmGpuCopyBytes;
+			l_pm.wyAsmProfRecScans[l_asmSrc][l_asmOutcome] += l_recScans;
+			if (l_asmOutcome == 2)
+			{
+				const uint32 l_m = l_asmMixMask & 7u;
+				l_pm.wyAsmProfMixCalls[l_asmSrc][l_m]++;
+				l_pm.wyAsmProfMixBytes[l_asmSrc][l_m] += size;
+				l_pm.wyAsmProfMixCpuCopyCalls[l_asmSrc][l_m] += l_asmCpuCopyCalls;
+				l_pm.wyAsmProfMixCpuCopyBytes[l_asmSrc][l_m] += l_asmCpuCopyBytes;
+				l_pm.wyAsmProfMixGpuCopyBytes[l_asmSrc][l_m] += l_asmGpuCopyBytes;
+			}
+		}
 		return result;
 	};
 	if (!m_wyRingActive || m_wyRingPtr == nullptr || size == 0 || m_wyRingOwner.empty())
 		return finish(false);
 	if ((uint64)cacheOff + (uint64)size > (uint64)m_wyRingCacheSize)
 		return finish(false);
+	l_asmTry = 1;
 	performanceMonitor.wyVtxSnapTry++;
 	const uint64 l_end = (uint64)cacheOff + (uint64)size;
 	const uint64 l_key = ((uint64)cacheOff << 32) | (uint64)size;
@@ -6114,6 +6153,7 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 					{
 						snap.validatedRecCount = (uint32)m_wyRingRecs.size();
 						performanceMonitor.wyVtxSnapHit++;
+						l_asmOutcome = 0;
 						outRingOff = snap.ringOff;
 						return finish(true);
 					}
@@ -6161,6 +6201,7 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 			{
 				snap.validatedRecCount = (uint32)m_wyRingRecs.size();
 				performanceMonitor.wyVtxSnapHit++;
+				l_asmOutcome = 0;
 				outRingOff = snap.ringOff;
 				return finish(true);
 			}
@@ -6295,6 +6336,7 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 			performanceMonitor.wyVtxMultiDiagSingleBytes += size;
 		}
 		outRingOff = pieces[0].srcOff;
+		l_asmOutcome = 1;
 		return finish(true);
 	}
 	// OE375c4: a remaining gap without a base snapshot has no valid current-gen CPU upload record,
@@ -6507,6 +6549,7 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 		if (allowMirrorOnlySkip && !m_wyRingAlias && l_fast && WyPerf_VtxSnapMirrorSkipEnabled())
 		{
 			performanceMonitor.wyVtxSnapMirrorSkip++;
+			l_asmOutcome = 3;
 			return finish(false);
 		}
 	}
@@ -6861,6 +6904,11 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 		{
 			memcpy(m_wyRingPtr + l_ringOff + pc.dstOff, m_wyRingPtr + pc.srcOff, pc.len);
 			l_cpuCopyBytes += pc.len;
+			if (l_asmProf)
+			{
+				l_asmCpuCopyCalls++;
+				l_asmCpuCopyBytes += pc.len;
+			}
 		}
 	}
 	if (l_baseDiag)
@@ -6932,6 +6980,8 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 			region.size = pc.len;
 			vkCmdCopyBuffer(m_state.currentCommandBuffer, m_bufferCache, m_wyRing, 1, &region);
 			performanceMonitor.wyVtxSnapCopyBytes += pc.len;
+			if (l_asmProf)
+				l_asmGpuCopyBytes += pc.len;
 		}
 		wyBarrierRingCopyDone();
 	}
@@ -6974,6 +7024,21 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 	outRingOff = l_ringOff;
 	performanceMonitor.wyVtxSnapOk++;
 	performanceMonitor.wyVtxSnapBytes += size;
+	l_asmOutcome = 2;
+	if (l_asmProf)
+	{
+		uint32 l_m = 0;
+		for (const SnapPiece& pc : pieces)
+		{
+			if (pc.fromMirror == 0u)
+				l_m |= 1u; // record
+			else if (pc.fromMirror == 2u)
+				l_m |= 2u; // base snapshot
+			else if (pc.fromMirror == 1u)
+				l_m |= 4u; // mirror (GPU copy)
+		}
+		l_asmMixMask = l_m;
+	}
 	return finish(true);
 }
 
