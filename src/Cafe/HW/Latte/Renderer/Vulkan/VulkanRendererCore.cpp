@@ -2914,6 +2914,15 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason)
 	}
 	if (!m_state.activeRenderpassFBO)
 		return;
+	// OE383: per-FBO clear call <-> actual clr pass-break reconciliation (opt-in clrprof=1)
+	if (WyPerf_ClrBreakProfEnabled())
+	{
+		auto* l_wyFbo = (CachedFBOVk*)m_state.activeRenderpassFBO;
+		const VkExtent2D l_wyExt = l_wyFbo->GetExtend();
+		const bool l_wyTarget = (l_wyExt.width == 1280 && l_wyExt.height == 720 &&
+			l_wyFbo->depthBuffer.texture == nullptr && l_wyFbo->colorBuffer[0].texture != nullptr);
+		WyPerf_ClrProfRecordBreak((uint32)((uintptr_t)m_state.activeRenderpassFBO & 0xFFFFFFFFu), l_wyTarget, wyReason == WyFboBrkClear);
+	}
 	// OE381v: opt-in per-FBO / per-caller-category render-pass break accounting
 	{
 		const bool l_pdsMatch = (s_wyPDSFbo == (const void*)m_state.activeRenderpassFBO);

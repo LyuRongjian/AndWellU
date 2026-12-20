@@ -300,25 +300,7 @@ typedef struct
 	uint64 wyVtxBaseDiagCmpNeedBytes{};	// sampled bytes a full equality proof would compare
 	uint64 wyVtxBaseDiagSavedBytes{};	// sampled equal rebuilds: assembler memcpy bytes avoidable (= size)
 	uint64 wyVtxBaseDiagAllCopyBytes{};	// all assembler CPU memcpy bytes performed this interval
-	// OE383: opt-in targeted clear-break attribution for the 1280x720 color-only FBO (debug.andwellu.clrprof=1)
-	uint32 wyClrTgtTot{};
-	uint32 wyClrTgtColor{};
-	uint32 wyClrTgtDepth{};
-	uint32 wyClrTgtSelf{};
-	uint32 wyClrTgtOther{};
-	uint32 wyClrTgtSelfColor{};
-	uint32 wyClrTgtSelfDepth{};
-	uint32 wyClrTgtOtherColor{};
-	uint32 wyClrTgtOtherDepth{};
-	uint32 wyClrTgtNzMip{};
-	uint32 wyClrTgtNzSlice{};
-	uint32 wyClrTgtFbo{};
-	uint32 wyClrTgtTopPhys[8]{};
-	uint32 wyClrTgtTopExt[8]{};
-	uint32 wyClrTgtTopFmt[8]{};
-	uint32 wyClrTgtTopFlags[8]{};	// bit0 self, bit1 depth
-	uint32 wyClrTgtTopCnt[8]{};
-	uint32 wyClrTgtTopOvf{};
+	// OE383: opt-in clear-break attribution for 1280x720 color-only FBO is kept as file-static state in LattePerformanceMonitor.cpp
 	// OE381j: snapshot pass-break attribution by active FBO (top8) and reopen outcome
 	uint32 wyVtxSnapBrkFbo[8]{};
 	uint32 wyVtxSnapBrkExt[8]{};
@@ -626,6 +608,8 @@ bool WyPerf_Depth720TrackEnabled(); // true when either diag or copy needs 720p 
 bool WyPerf_VtxWinDiagEnabled(); // OE381y: opt-in vertex window shadow diagnostics (default off)
 bool WyPerf_VtxBaseDiagEnabled(); // OE383: opt-in vertex base-reuse shadow diagnostics (default off)
 bool WyPerf_ClrBreakProfEnabled(); // OE383: opt-in targeted color-only FBO clear-break counters (default off)
+void WyPerf_ClrProfRecordCall(uint32 fbo, bool isDepth, bool isSelf, uint32 texPhys, uint32 texW, uint32 texH, uint32 texFmt, sint32 sliceIndex, sint32 mipIndex);
+void WyPerf_ClrProfRecordBreak(uint32 fbo, bool isTarget, bool isClrReason);
 void WyPerf_RecordFboBreak(uint8 reason, const void* fbo, uint32 ext, uint32 fmt);
 void WyPerf_AccountSurfaceCopy(uint32 kind, uint32 width, uint32 height);
 void WyPerf_AccountSelfSnap(uint32 width, uint32 height);

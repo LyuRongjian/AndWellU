@@ -121,6 +121,178 @@ bool WyPerf_ClrBreakProfEnabled()
 #endif
 }
 
+// OE383: per-FBO clear-call <-> actual clr pass-break reconciliation for the 1280x720 color-only FBO.
+// Calls are recorded when WyLogClearBreak sees an active target FBO; breaks are recorded in draw_endRenderPass
+// (reason=clr) and matched to the immediately preceding call on the same FBO. Calls without a break before the
+// next call are counted as noBrk; ambiguous/unresolved ones are counted as unknown (never as safe candidates).
+namespace {
+constexpr uint32 kWyClrProfMaxFbo = 4;
+constexpr uint32 kWyClrProfTopN = 6;
+
+struct WyClrProfFboSlot
+{
+	uint32 fbo{};
+	uint32 calls{}, colCalls{}, depCalls{}, selfCalls{}, otherCalls{};
+	uint32 nzMip{}, nzSlice{};
+	uint32 matchedClr{}, unmatchedClr{}, noBrk{}, unknown{};
+	uint32 topPhys[kWyClrProfTopN]{};
+	uint32 topExt[kWyClrProfTopN]{};
+	uint32 topFmt[kWyClrProfTopN]{};
+	uint32 topFlags[kWyClrProfTopN]{}; // bit0 self, bit1 depth
+	uint32 topCalls[kWyClrProfTopN]{};
+	uint32 topMatch[kWyClrProfTopN]{};
+	uint32 topNoBrk[kWyClrProfTopN]{};
+	uint32 topUnknown[kWyClrProfTopN]{};
+	uint32 topOvf{};
+};
+
+WyClrProfFboSlot s_wyClrProfSlots[kWyClrProfMaxFbo];
+uint32 s_wyClrProfSlotN = 0;
+uint32 s_wyClrProfFboOvf = 0;
+bool s_wyClrPendActive = false;
+uint32 s_wyClrPendFbo = 0;
+int s_wyClrPendSlot = -1;
+int s_wyClrPendTop = -1;
+
+WyClrProfFboSlot* WyClrProfFindOrAdd(uint32 fbo)
+{
+	for (uint32 i = 0; i < s_wyClrProfSlotN; ++i)
+		if (s_wyClrProfSlots[i].fbo == fbo)
+			return &s_wyClrProfSlots[i];
+	if (s_wyClrProfSlotN >= kWyClrProfMaxFbo)
+	{
+		s_wyClrProfFboOvf++;
+		return nullptr;
+	}
+	auto& l_slot = s_wyClrProfSlots[s_wyClrProfSlotN++];
+	memset(&l_slot, 0, sizeof(l_slot));
+	l_slot.fbo = fbo;
+	return &l_slot;
+}
+
+void WyClrProfResolvePending(bool asUnknown)
+{
+	if (!s_wyClrPendActive)
+		return;
+	WyClrProfFboSlot* l_slot = (s_wyClrPendSlot >= 0) ? &s_wyClrProfSlots[s_wyClrPendSlot] : WyClrProfFindOrAdd(s_wyClrPendFbo);
+	if (l_slot)
+	{
+		if (asUnknown)
+		{
+			l_slot->unknown++;
+			if (s_wyClrPendTop >= 0)
+				l_slot->topUnknown[s_wyClrPendTop]++;
+		}
+		else
+		{
+			l_slot->noBrk++;
+			if (s_wyClrPendTop >= 0)
+				l_slot->topNoBrk[s_wyClrPendTop]++;
+		}
+	}
+	s_wyClrPendActive = false;
+	s_wyClrPendSlot = -1;
+	s_wyClrPendTop = -1;
+}
+
+void WyClrProfResetInterval()
+{
+	if (s_wyClrPendActive)
+		WyClrProfResolvePending(true);
+	memset(s_wyClrProfSlots, 0, sizeof(s_wyClrProfSlots));
+	s_wyClrProfSlotN = 0;
+	s_wyClrProfFboOvf = 0;
+}
+}
+
+void WyPerf_ClrProfRecordCall(uint32 fbo, bool isDepth, bool isSelf, uint32 texPhys, uint32 texW, uint32 texH, uint32 texFmt, sint32 sliceIndex, sint32 mipIndex)
+{
+	if (!WyPerf_ClrBreakProfEnabled())
+		return;
+	// A new call before any break resolved the previous call means that previous one did not end a pass.
+	if (s_wyClrPendActive)
+		WyClrProfResolvePending(false);
+	WyClrProfFboSlot* l_slot = WyClrProfFindOrAdd(fbo);
+	if (!l_slot)
+		return;
+	l_slot->calls++;
+	if (isDepth) l_slot->depCalls++; else l_slot->colCalls++;
+	if (isSelf) l_slot->selfCalls++; else l_slot->otherCalls++;
+	if (mipIndex != 0) l_slot->nzMip++;
+	if (sliceIndex != 0) l_slot->nzSlice++;
+	const uint32 l_flags = (isSelf ? 1u : 0u) | (isDepth ? 2u : 0u);
+	const uint32 l_ext = ((uint32)texW << 16) | ((uint32)texH & 0xFFFFu);
+	int l_top = -1;
+	for (uint32 i = 0; i < kWyClrProfTopN; ++i)
+	{
+		if (l_slot->topCalls[i] && l_slot->topPhys[i] == texPhys && l_slot->topExt[i] == l_ext &&
+			l_slot->topFmt[i] == texFmt && l_slot->topFlags[i] == l_flags)
+		{
+			l_top = (int)i;
+			break;
+		}
+	}
+	if (l_top < 0)
+	{
+		for (uint32 i = 0; i < kWyClrProfTopN; ++i)
+			if (l_slot->topCalls[i] == 0)
+			{
+				l_top = (int)i;
+				break;
+			}
+	}
+	if (l_top >= 0)
+	{
+		if (l_slot->topCalls[l_top] == 0)
+		{
+			l_slot->topPhys[l_top] = texPhys;
+			l_slot->topExt[l_top] = l_ext;
+			l_slot->topFmt[l_top] = texFmt;
+			l_slot->topFlags[l_top] = l_flags;
+		}
+		l_slot->topCalls[l_top]++;
+	}
+	else
+	{
+		l_slot->topOvf++;
+	}
+	s_wyClrPendActive = true;
+	s_wyClrPendFbo = fbo;
+	s_wyClrPendSlot = (int)(l_slot - s_wyClrProfSlots);
+	s_wyClrPendTop = l_top;
+}
+
+void WyPerf_ClrProfRecordBreak(uint32 fbo, bool isTarget, bool isClrReason)
+{
+	if (!WyPerf_ClrBreakProfEnabled())
+		return;
+	if (s_wyClrPendActive)
+	{
+		if (isClrReason && s_wyClrPendFbo == fbo)
+		{
+			WyClrProfFboSlot* l_slot = (s_wyClrPendSlot >= 0) ? &s_wyClrProfSlots[s_wyClrPendSlot] : WyClrProfFindOrAdd(s_wyClrPendFbo);
+			if (l_slot)
+			{
+				l_slot->matchedClr++;
+				if (s_wyClrPendTop >= 0)
+					l_slot->topMatch[s_wyClrPendTop]++;
+			}
+			s_wyClrPendActive = false;
+			s_wyClrPendSlot = -1;
+			s_wyClrPendTop = -1;
+			return;
+		}
+		// The pending call did not produce this break (different FBO or non-clear break): mark it unknown.
+		WyClrProfResolvePending(true);
+	}
+	if (isTarget && isClrReason)
+	{
+		WyClrProfFboSlot* l_slot = WyClrProfFindOrAdd(fbo);
+		if (l_slot)
+			l_slot->unmatchedClr++;
+	}
+}
+
 bool WyPerf_VtxSnapMirrorSkipEnabled()
 {
 #ifdef __ANDROID__
@@ -720,33 +892,37 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			(unsigned long long)performanceMonitor.wyVtxBaseDiagSavedBytes,
 			(unsigned long long)performanceMonitor.wyVtxBaseDiagAllCopyBytes);
 	}
-	// OE383: targeted clear-break attribution for the 1280x720 color-only FBO (opt-in clrprof=1)
-	if (performanceMonitor.wyClrTgtTot != 0)
+	// OE383: per-FBO clear-call <-> actual clr pass-break reconciliation (opt-in clrprof=1)
+	if (s_wyClrProfSlotN != 0)
 	{
-		char cbBuf[512];
-		int cbPos = 0;
-		cbBuf[0] = 0;
-		for (uint32 i = 0; i < 8; ++i)
+		for (uint32 si = 0; si < s_wyClrProfSlotN; ++si)
 		{
-			if (performanceMonitor.wyClrTgtTopCnt[i] == 0)
-				continue;
-			const uint32 l_ext = performanceMonitor.wyClrTgtTopExt[i];
-			const uint32 l_flags = performanceMonitor.wyClrTgtTopFlags[i];
-			cbPos += snprintf(cbBuf + cbPos, sizeof(cbBuf) - cbPos, "%s%08x:%ux%u/f%04x:%c:%u:%u",
-				(cbPos ? "," : ""), performanceMonitor.wyClrTgtTopPhys[i],
-				l_ext >> 16, l_ext & 0xFFFF, performanceMonitor.wyClrTgtTopFmt[i],
-				(l_flags & 2) ? 'D' : 'C', l_flags & 1, performanceMonitor.wyClrTgtTopCnt[i]);
-			if (cbPos >= (int)sizeof(cbBuf) - 1)
-				break;
+			const WyClrProfFboSlot& l_slot = s_wyClrProfSlots[si];
+			char cbBuf[2048];
+			int cbPos = 0;
+			cbBuf[0] = 0;
+			for (uint32 i = 0; i < kWyClrProfTopN; ++i)
+			{
+				if (l_slot.topCalls[i] == 0)
+					continue;
+				const uint32 l_ext = l_slot.topExt[i];
+				const uint32 l_flags = l_slot.topFlags[i];
+				cbPos += snprintf(cbBuf + cbPos, sizeof(cbBuf) - cbPos, "%s%08x:%ux%u/f%04x:%c:%u:%u/%u/%u/%u",
+					(cbPos ? "," : ""), l_slot.topPhys[i], l_ext >> 16, l_ext & 0xFFFF,
+					l_slot.topFmt[i], (l_flags & 2) ? 'D' : 'C', l_flags & 1,
+					l_slot.topCalls[i], l_slot.topMatch[i], l_slot.topNoBrk[i], l_slot.topUnknown[i]);
+				if (cbPos >= (int)sizeof(cbBuf) - 1)
+					break;
+			}
+			const uint32 l_pend = (s_wyClrPendActive && s_wyClrPendSlot == (int)si) ? 1u : 0u;
+			fprintf(f, "[CB] %s fbo=%08x calls=%u col=%u dep=%u self=%u other=%u nzMip=%u nzSl=%u match=%u unmat=%u noBrk=%u unk=%u ovf=%u pend=%u top=%s\n",
+				tbuf, l_slot.fbo, l_slot.calls, l_slot.colCalls, l_slot.depCalls,
+				l_slot.selfCalls, l_slot.otherCalls, l_slot.nzMip, l_slot.nzSlice,
+				l_slot.matchedClr, l_slot.unmatchedClr, l_slot.noBrk, l_slot.unknown,
+				l_slot.topOvf, l_pend, cbBuf);
 		}
-		fprintf(f, "[CB] %s fbo=%08x tot=%u col=%u dep=%u self=%u other=%u selfC=%u selfD=%u otherC=%u otherD=%u nzMip=%u nzSl=%u ovf=%u top=%s\n",
-			tbuf, performanceMonitor.wyClrTgtFbo, performanceMonitor.wyClrTgtTot,
-			performanceMonitor.wyClrTgtColor, performanceMonitor.wyClrTgtDepth,
-			performanceMonitor.wyClrTgtSelf, performanceMonitor.wyClrTgtOther,
-			performanceMonitor.wyClrTgtSelfColor, performanceMonitor.wyClrTgtSelfDepth,
-			performanceMonitor.wyClrTgtOtherColor, performanceMonitor.wyClrTgtOtherDepth,
-			performanceMonitor.wyClrTgtNzMip, performanceMonitor.wyClrTgtNzSlice,
-			performanceMonitor.wyClrTgtTopOvf, cbBuf);
+		if (s_wyClrProfFboOvf != 0)
+			fprintf(f, "[CB] %s fboOvf=%u\n", tbuf, s_wyClrProfFboOvf);
 	}
 	// OE381j: snapshot pass-break attribution by FBO (ext/fmt, mixed/pure, vertex/uniform, mixed-vertex/pure-uniform, reopen)
 	if (performanceMonitor.wyVtxSnapPassBreak != 0 || performanceMonitor.wyVtxSnapBrkReopenSame != 0 ||
@@ -1298,13 +1474,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wyVtxBaseDiagTry = 0; performanceMonitor.wyVtxBaseDiagSampled = 0; performanceMonitor.wyVtxBaseDiagEq = 0; performanceMonitor.wyVtxBaseDiagMis = 0;
 	performanceMonitor.wyVtxBaseDiagPieces = 0; performanceMonitor.wyVtxBaseDiagEqPieces = 0; performanceMonitor.wyVtxBaseDiagCmpBytes = 0; performanceMonitor.wyVtxBaseDiagCmpNeedBytes = 0;
 	performanceMonitor.wyVtxBaseDiagSavedBytes = 0; performanceMonitor.wyVtxBaseDiagAllCopyBytes = 0;
-	performanceMonitor.wyClrTgtTot = 0; performanceMonitor.wyClrTgtColor = 0; performanceMonitor.wyClrTgtDepth = 0;
-	performanceMonitor.wyClrTgtSelf = 0; performanceMonitor.wyClrTgtOther = 0;
-	performanceMonitor.wyClrTgtSelfColor = 0; performanceMonitor.wyClrTgtSelfDepth = 0;
-	performanceMonitor.wyClrTgtOtherColor = 0; performanceMonitor.wyClrTgtOtherDepth = 0;
-	performanceMonitor.wyClrTgtNzMip = 0; performanceMonitor.wyClrTgtNzSlice = 0; performanceMonitor.wyClrTgtFbo = 0;
-	performanceMonitor.wyClrTgtTopOvf = 0;
-	for (int i = 0; i < 8; ++i) { performanceMonitor.wyClrTgtTopPhys[i] = 0; performanceMonitor.wyClrTgtTopExt[i] = 0; performanceMonitor.wyClrTgtTopFmt[i] = 0; performanceMonitor.wyClrTgtTopFlags[i] = 0; performanceMonitor.wyClrTgtTopCnt[i] = 0; }
+	WyClrProfResetInterval();
 	for (int i = 0; i < 8; ++i) { performanceMonitor.wyVtxSnapBrkFbo[i] = 0; performanceMonitor.wyVtxSnapBrkExt[i] = 0; performanceMonitor.wyVtxSnapBrkFmt[i] = 0; performanceMonitor.wyVtxSnapBrkCnt[i] = 0; performanceMonitor.wyVtxSnapBrkMixed[i] = 0; performanceMonitor.wyVtxSnapBrkPure[i] = 0; performanceMonitor.wyVtxSnapBrkVert[i] = 0; performanceMonitor.wyVtxSnapBrkUni[i] = 0; performanceMonitor.wyVtxSnapBrkMV[i] = 0; performanceMonitor.wyVtxSnapBrkPU[i] = 0; }
 	performanceMonitor.wyVtxSnapBrkOverflow = 0; performanceMonitor.wyVtxSnapUniPureEvents = 0;
 	performanceMonitor.wyVtxSnapUniStageAligned = 0; performanceMonitor.wyVtxSnapUniStageRange = 0;
