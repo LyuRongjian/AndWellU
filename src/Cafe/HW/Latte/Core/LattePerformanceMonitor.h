@@ -238,6 +238,19 @@ typedef struct
 	uint32 wyVtxSnapHit{};
 	uint32 wyVtxSnapFail{};
 	uint64 wyVtxSnapBytes{};
+	uint32 wyVtxSnapPromoted{};	// OE381c: GPU-copy snapshots promoted to CPU-readable bases
+	uint32 wyVtxSnapBaseFast{};	// OE381c: base taken from newest indexed snapshot
+	uint32 wyVtxSnapBaseCpuMap{};	// OE381c: base taken from CPU-readable index
+	uint32 wyVtxSnapBaseScan{};	// OE381c: base selection linear fallback scans
+	uint32 wyVtxSnapMapMiss{};	// OE381c: fast lookup found no structurally valid indexed slot
+	uint32 wyVtxSnapMapAbsent{};	// OE381g: map miss because key had no index entry
+	uint32 wyVtxSnapMapStale{};	// OE381g: map miss because indexed slot failed structural validation
+	uint32 wyVtxSnapMirrorOnly{};	// OE381g: builds with only mirror gaps (no record/base bytes), GPU-copied
+	uint32 wyVtxSnapMixedGap{};	// OE381g: builds with record pieces plus mirror gaps (no base), GPU-copied
+	uint32 wyVtxSnapGapCopy{};	// OE381g: builds that issued vkCmdCopyBuffer for mirror gaps
+	uint32 wyVtxSnapPassBreak{};	// OE381g: builds that ended an active render pass for a GPU copy
+	uint64 wyVtxSnapCopyBytes{};	// OE381g: bytes copied from mirror by vkCmdCopyBuffer during snapshot builds
+	uint32 wyVtxSnapMirrorSkip{};	// OE381h: pure-mirror vertex ranges returned to cache bind before build/copy (opt-in)
 	uint32 wyCurSite{};
 	uint64 wyBcBytes{};
 	uint32 wyBcCnt{};
@@ -365,6 +378,31 @@ typedef struct
 	uint32 wyDpDescHit{};
 	uint32 wyDpDescMiss{};
 	uint32 wyDpDescAlloc{};
+	// OE380: vertex binding sub-breakdown (gated by debug.andwellu.drawprof=1)
+	uint64 wyVbCallNs{};		// buffer_bindVertexBuffers inclusive wall time
+	uint32 wyVbCallN{};
+	uint32 wyVbBindN{};		// total BindBufferParam entries processed
+	uint32 wyVbHist[5]{};		// calls by binding count: 0,1,2,3,4+
+	uint32 wyVbChangedN{};		// actual vkCmdBindVertexBuffers calls issued
+	uint32 wyVbDedupN{};		// unchanged bindings skipped
+	uint32 wyVbRunsN{};		// contiguous changed binding runs (candidate batch count)
+	uint32 wyVbNoRingN{};		// bindings processed with ring inactive
+	uint32 wyVbResolveOkN{};	// wyRingResolve success
+	uint32 wyVbResolveMissN{};	// wyRingResolve miss -> assemble
+	uint32 wyVbAssembleOkN{};	// wyRingAssembleVertexRange success
+	uint32 wyVbAssembleMissN{};	// assemble miss -> spill
+	uint32 wyVbSpillN{};		// wyRingSpillIfNeeded calls
+	uint64 wyVbResolveNs{};
+	uint64 wyVbAssembleNs{};
+	uint64 wyVbSpillNs{};
+	uint64 wyVbShadowNs{};
+	uint64 wyVbVkBindNs{};		// time inside vkCmdBindVertexBuffers
+	uint32 wyVbResOwnerHit{};	// wyRingFindRecordForRange owner fast-path hits
+	uint32 wyVbResExactHit{};	// wyRingFindRecordForRange exact-map hits
+	uint64 wyVbResOwnerUnits{};	// owner table units checked in vertex resolves
+	uint64 wyVbResRecScan{};	// record entries scanned by exact fallback in vertex resolves
+	uint64 wyVbAsmSnapScan{};	// snapshot slots examined in assemble
+	uint64 wyVbAsmRecScan{};	// upload record entries scanned in assemble
 }performanceMonitor_t;
 
 extern performanceMonitor_t performanceMonitor;
@@ -372,6 +410,8 @@ static constexpr uint64 kWyCpuNsInvalid = ~0ULL;
 uint64 WyPerf_GetThreadCpuNs();
 bool WyPerf_WallProfEnabled();
 bool WyPerf_DrawProfEnabled();
+bool WyPerf_VtxSnapFastEnabled();
+bool WyPerf_VtxSnapMirrorSkipEnabled();
 void WyPerf_AccountSurfaceCopy(uint32 kind, uint32 width, uint32 height);
 void WyPerf_AccountSelfSnap(uint32 width, uint32 height);
 

@@ -801,7 +801,8 @@ private:
 	std::vector<uint32> m_wyRingOwner; // record index + 1，0 表示当前代无 CPU 上传覆盖
 	std::unordered_map<uint64, uint32> m_wyRingExact; // OE373: (cacheOff<<32)|size -> record index+1，小范围/同单元碰撞兜底
 	std::vector<uint32> m_wyRingPendingRecs; // 按上传顺序记录待回写的 record index
-	uint32 wyRingFindRecordForRange(uint32 cacheOff, uint32 size) const;
+		struct WyRingFindDbg { uint32 path = 0; uint32 ownerUnits = 0; uint64 recScan = 0; }; // path 1=owner hit 2=exact hit 0=miss
+	uint32 wyRingFindRecordForRange(uint32 cacheOff, uint32 size, WyRingFindDbg* dbg = nullptr) const;
 	void wyRingOwnerSet(uint32 cacheOff, uint32 size, uint32 recId);
 	void wyRingOwnerClear(uint32 cacheOff, uint32 size);
 	void wyRingClearGenRecords();
@@ -820,9 +821,10 @@ private:
 	bool wyRingReserve(uint64 aligned, uint32& outOff); // OE349fix in-flight aware cursor advance
 	bool wyRingTryRotateRegion();                      // OE374: rotate to next safe region
 	uint32 wyRingInflightBegin() const;                 // OE349fix first byte of the live range
-	bool wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff);
+	bool wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff, WyRingFindDbg* dbg = nullptr);
 	// OE375c: assemble a vertex binding spanning multiple CPU upload records into an immutable ring snapshot.
-	bool wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uint32& outRingOff);
+	// OE381h: allowMirrorOnlySkip is true only for vertex-bind callers; uniform callers keep the old path.
+	bool wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uint32& outRingOff, bool allowMirrorOnlySkip = false);
 	struct WyRingVertexSnap
 	{
 		uint32 cacheOff = 0;
@@ -830,11 +832,23 @@ private:
 		uint32 ringOff = 0;
 		uint32 gen = 0;
 		uint32 builtRecCount = 0; // record count when assembled; later overlapping records invalidate
+		uint32 validatedRecCount = 0; // OE381: records already checked clean for direct-hit reuse
+		uint32 directHitBlocked = 0; // OE381: newer overlap seen; still usable as CPU base, not as direct hit
 		uint64 invSeq = 0;        // drop/invalidate sequence when assembled
-		uint32 cpuReadable = 0;   // OE375c9: 1 only if every byte was written by CPU memcpy (no mirror GPU copy), safe as CPU base
+		uint32 cpuReadable = 0;   // OE375c9: 1 only if every byte was written by CPU memcpy (or a completed GPU copy), safe as CPU base
+		uint32 gpuCopyPending = 0; // OE381b: mirror gaps were copied by vkCmdCopyBuffer; CPU read allowed after fence window
+		uint64 builtFrameNo = 0;  // OE381b: ring frame number when the snapshot/copy was recorded
+		uint64 builtCmdBufferId = 0; // OE381g: command buffer id that records the GPU copy; promotion waits for HasCommandBufferFinished(id)
+		uint32 serial = 0;        // OE381c: unique per build; validates deferred GPU-copy promotion entries
 	};
-	static constexpr uint32 kWyRingVtxSnapCount = 2048;
+	static constexpr uint32 kWyRingVtxSnapCount = 8192;
 	WyRingVertexSnap m_wyRingVtxSnaps[kWyRingVtxSnapCount];
+	std::unordered_map<uint64, uint32> m_wyRingVtxSnapMap; // OE381: (cacheOff<<32)|size -> newest live slot
+	std::unordered_map<uint64, uint32> m_wyRingVtxSnapCpuMap; // OE381b: (cacheOff<<32)|size -> newest CPU-readable slot
+	struct WyRingVtxSnapPending { uint32 slot; uint32 serial; };
+	std::vector<WyRingVtxSnapPending> m_wyRingVtxSnapPending; // OE381c: FIFO of GPU-copy snapshots awaiting fence window
+	size_t m_wyRingVtxSnapPendingHead = 0;
+	uint32 m_wyRingVtxSnapSerial = 0;
 	uint32 m_wyRingVtxSnapCur = 0;
 	uint64 m_wyRingInvalidateSeq = 0;
 	void wyRingSpillIfNeeded(uint32 cacheOff, uint32 size, uint32 site = 7);

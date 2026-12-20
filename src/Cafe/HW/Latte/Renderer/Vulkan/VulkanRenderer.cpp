@@ -2358,7 +2358,8 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 				if (vkGetQueryPoolResults(m_logicalDevice, m_gpuTsQueryPool, m_commandBufferSyncIndex * 2, 2,
 					sizeof(ts), ts, sizeof(uint64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] > ts[0])
 				{
-					performanceMonitor.gpuExecuteNsAccum += (ts[1] - ts[0]) * (uint64)(m_gpuTsPeriodNs + 0.5);
+					// OE381g: keep fractional timestampPeriod instead of rounding it to an integer ns/tick.
+					performanceMonitor.gpuExecuteNsAccum += (uint64)((double)(ts[1] - ts[0]) * m_gpuTsPeriodNs + 0.5);
 					performanceMonitor.gpuExecuteSamples++;
 				}
 			}
@@ -4869,6 +4870,14 @@ void VulkanRenderer::streamout_rendererFinishDrawcall()
 void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> bindings)
 {
 	cemu_assert_debug(!m_useHostMemoryForCache);
+	const bool l_prof = WyPerf_DrawProfEnabled();
+	const uint64 l_profT0 = l_prof ? PPCTimer_getRawTsc() : 0;
+	uint64 l_profResNs = 0, l_profAsmNs = 0, l_profSpillNs = 0, l_profShadowNs = 0, l_profVkNs = 0;
+	uint32 l_profResOk = 0, l_profResMiss = 0, l_profAsmOk = 0, l_profAsmMiss = 0, l_profSpill = 0, l_profNoRing = 0;
+	uint32 l_profOwnerHit = 0, l_profExactHit = 0, l_profChanged = 0, l_profDedup = 0, l_profRuns = 0;
+	uint64 l_profOwnerUnits = 0, l_profRecScan = 0;
+	uint32 l_profPrevIndex = 0;
+	bool l_profHasPrev = false;
 	VkBuffer buffer = m_bufferCache;
 	for (auto& binding : bindings)
 	{
@@ -4879,35 +4888,71 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 		if (m_wyRingActive)
 		{
 			uint32 ringOff = 0;
-			if (wyRingResolve(binding.bindOffset, binding.bindSize, useBuffer, ringOff))
+			WyRingFindDbg l_fdbg{};
+			const uint64 l_resT0 = l_prof ? PPCTimer_getRawTsc() : 0;
+			const bool l_resOk = wyRingResolve(binding.bindOffset, binding.bindSize, useBuffer, ringOff, l_prof ? &l_fdbg : nullptr);
+			if (l_prof)
 			{
+				l_profResNs += PPCTimer_getRawTsc() - l_resT0;
+				l_profOwnerUnits += l_fdbg.ownerUnits;
+				l_profRecScan += l_fdbg.recScan;
+				if (l_fdbg.path == 1)
+					l_profOwnerHit++;
+				else if (l_fdbg.path == 2)
+					l_profExactHit++;
+			}
+			if (l_resOk)
+			{
+				if (l_prof)
+					l_profResOk++;
 				useOffset = ringOff;
 				fromMirror = false;
 			}
 			else
 			{
+				if (l_prof)
+					l_profResMiss++;
 				// OE375c: bindings that span multiple CPU upload records can be assembled into an immutable
 				// ring snapshot on the CPU without ending the render pass. Only do this when every byte is
 				// provably owned by a current-generation ring record; otherwise keep the conservative spill.
 				uint32 l_snapOff = 0;
-				if (wyRingAssembleVertexRange(binding.bindOffset, binding.bindSize, l_snapOff))
+				const uint64 l_asmT0 = l_prof ? PPCTimer_getRawTsc() : 0;
+				const bool l_asmOk = wyRingAssembleVertexRange(binding.bindOffset, binding.bindSize, l_snapOff, true);
+				if (l_prof)
+					l_profAsmNs += PPCTimer_getRawTsc() - l_asmT0;
+				if (l_asmOk)
 				{
+					if (l_prof)
+						l_profAsmOk++;
 					useBuffer = m_wyRing;
 					useOffset = l_snapOff;
 					fromMirror = false;
 				}
 				else
 				{
+					if (l_prof)
+					{
+						l_profAsmMiss++;
+						l_profSpill++;
+					}
 					// descriptors/binds that cannot read the ring get the ring ranges spilled back
+					const uint64 l_spillT0 = l_prof ? PPCTimer_getRawTsc() : 0;
 					wyRingSpillIfNeeded(binding.bindOffset, binding.bindSize, 0); // site0: vertex bind range resolve failed
+					if (l_prof)
+						l_profSpillNs += PPCTimer_getRawTsc() - l_spillT0;
 					useBuffer = m_bufferCache;
 					useOffset = binding.bindOffset;
 				}
 			}
 		}
+		else if (l_prof)
+		{
+			l_profNoRing++;
+		}
 		// AndWellU/OE375: shadow the live binding and its original cache range. A later orphaned
 		// rebind must re-resolve the cache range against the current ring generation; replaying a
 		// previously resolved ring offset could read overwritten bytes after region rotation.
+		const uint64 l_shadowT0 = l_prof ? PPCTimer_getRawTsc() : 0;
 		m_state.wyVertexBoundValid[binding.index] = true;
 		m_state.wyVertexBoundCacheOffset[binding.index] = binding.bindOffset;
 		m_state.wyVertexBoundCacheSize[binding.index] = binding.bindSize;
@@ -4915,13 +4960,56 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 		m_state.wyVertexBoundBuffer[binding.index] = useBuffer;
 		m_state.wyVertexBoundRingGen[binding.index] = m_wyRingGen;
 		m_state.wyVertexBoundFromMirror[binding.index] = fromMirror ? 1 : 0;
+		if (l_prof)
+			l_profShadowNs += PPCTimer_getRawTsc() - l_shadowT0;
 		if (m_state.currentVertexBinding[binding.index].offset == useOffset && m_state.currentVertexBinding[binding.index].buffer == useBuffer)
+		{
+			if (l_prof)
+				l_profDedup++;
 			continue;
+		}
+		if (l_prof)
+		{
+			l_profChanged++;
+			if (!l_profHasPrev || (uint32)binding.index != l_profPrevIndex + 1)
+				l_profRuns++;
+			l_profPrevIndex = binding.index;
+			l_profHasPrev = true;
+		}
 		m_state.currentVertexBinding[binding.index].offset = useOffset;
 		m_state.currentVertexBinding[binding.index].buffer = useBuffer;
 		buffer = useBuffer;
 		VkDeviceSize bindOffset = useOffset;
+		const uint64 l_vkT0 = l_prof ? PPCTimer_getRawTsc() : 0;
 		vkCmdBindVertexBuffers(m_state.currentCommandBuffer, binding.index, 1, &buffer, &bindOffset);
+		if (l_prof)
+			l_profVkNs += PPCTimer_getRawTsc() - l_vkT0;
+	}
+	if (l_prof)
+	{
+		const uint32 l_n = (uint32)bindings.size();
+		performanceMonitor.wyVbCallNs += PPCTimer_getRawTsc() - l_profT0;
+		performanceMonitor.wyVbCallN++;
+		performanceMonitor.wyVbBindN += l_n;
+		performanceMonitor.wyVbHist[l_n >= 4 ? 4 : l_n]++;
+		performanceMonitor.wyVbChangedN += l_profChanged;
+		performanceMonitor.wyVbDedupN += l_profDedup;
+		performanceMonitor.wyVbRunsN += l_profRuns;
+		performanceMonitor.wyVbNoRingN += l_profNoRing;
+		performanceMonitor.wyVbResolveOkN += l_profResOk;
+		performanceMonitor.wyVbResolveMissN += l_profResMiss;
+		performanceMonitor.wyVbAssembleOkN += l_profAsmOk;
+		performanceMonitor.wyVbAssembleMissN += l_profAsmMiss;
+		performanceMonitor.wyVbSpillN += l_profSpill;
+		performanceMonitor.wyVbResolveNs += l_profResNs;
+		performanceMonitor.wyVbAssembleNs += l_profAsmNs;
+		performanceMonitor.wyVbSpillNs += l_profSpillNs;
+		performanceMonitor.wyVbShadowNs += l_profShadowNs;
+		performanceMonitor.wyVbVkBindNs += l_profVkNs;
+		performanceMonitor.wyVbResOwnerHit += l_profOwnerHit;
+		performanceMonitor.wyVbResExactHit += l_profExactHit;
+		performanceMonitor.wyVbResOwnerUnits += l_profOwnerUnits;
+		performanceMonitor.wyVbResRecScan += l_profRecScan;
 	}
 }
 
@@ -4969,7 +5057,7 @@ void VulkanRenderer::buffer_wyPrepareOrphanedRebind()
 			else
 			{
 				uint32 l_snapOff = 0;
-				if (wyRingAssembleVertexRange(cacheOff, cacheSize, l_snapOff))
+				if (wyRingAssembleVertexRange(cacheOff, cacheSize, l_snapOff, true))
 				{
 					useBuffer = m_wyRing;
 					useOffset = l_snapOff;
@@ -5182,6 +5270,16 @@ void VulkanRenderer::wyRingInit(sint32 bufferSize)
 	m_wyRingScratchUsed = 0;
 	m_wyRingVtxSnapCur = 0;
 	m_wyRingInvalidateSeq = 0;
+	const bool l_vtxSnapFast = WyPerf_VtxSnapFastEnabled();
+	m_wyRingVtxSnapMap.clear();
+	if (l_vtxSnapFast)
+		m_wyRingVtxSnapMap.reserve(kWyRingVtxSnapCount * 2);
+	m_wyRingVtxSnapCpuMap.clear();
+	if (l_vtxSnapFast)
+		m_wyRingVtxSnapCpuMap.reserve(kWyRingVtxSnapCount * 2);
+	m_wyRingVtxSnapPending.clear();
+	m_wyRingVtxSnapPendingHead = 0;
+	m_wyRingVtxSnapSerial = 0;
 	for (uint32 i = 0; i < kWyRingVtxSnapCount; ++i)
 	{
 		m_wyRingVtxSnaps[i].cacheOff = 0;
@@ -5189,8 +5287,14 @@ void VulkanRenderer::wyRingInit(sint32 bufferSize)
 		m_wyRingVtxSnaps[i].ringOff = 0;
 		m_wyRingVtxSnaps[i].gen = 0xFFFFFFFFu;
 		m_wyRingVtxSnaps[i].builtRecCount = 0;
+		m_wyRingVtxSnaps[i].validatedRecCount = 0;
+		m_wyRingVtxSnaps[i].directHitBlocked = 0;
 		m_wyRingVtxSnaps[i].invSeq = 0;
 		m_wyRingVtxSnaps[i].cpuReadable = 0;
+		m_wyRingVtxSnaps[i].gpuCopyPending = 0;
+		m_wyRingVtxSnaps[i].builtFrameNo = 0;
+		m_wyRingVtxSnaps[i].builtCmdBufferId = 0;
+		m_wyRingVtxSnaps[i].serial = 0;
 	}
 	m_wyRingFrameNo = 0;
 	m_wyRingPages = new WyRingPage[m_wyRingPageCount]{};
@@ -5222,6 +5326,10 @@ void VulkanRenderer::wyRingShutdown()
 	m_wyRingRecs.clear();
 	m_wyRingOwner.clear();
 	m_wyRingExact.clear();
+	m_wyRingVtxSnapMap.clear();
+	m_wyRingVtxSnapCpuMap.clear();
+	m_wyRingVtxSnapPending.clear();
+	m_wyRingVtxSnapPendingHead = 0;
 	m_wyRingPendingRecs.clear();
 	m_wyRingPending.clear();
 	m_wyRingActive = false;
@@ -5229,12 +5337,25 @@ void VulkanRenderer::wyRingShutdown()
 
 // OE373: 查找完整覆盖 [cacheOff, cacheOff+size) 的最新 CPU 上传记录。
 // 256B 归属表避免同页多次局部上传互相覆盖记录；任何一段被更新上传碰到都保守回退。
-uint32 VulkanRenderer::wyRingFindRecordForRange(uint32 cacheOff, uint32 size) const
+uint32 VulkanRenderer::wyRingFindRecordForRange(uint32 cacheOff, uint32 size, WyRingFindDbg* dbg) const
 {
+	uint32 l_dbgPath = 0;
+	uint32 l_dbgOwnerUnits = 0;
+	uint64 l_dbgRecScan = 0;
+	const auto finish = [&](uint32 result) -> uint32
+	{
+		if (dbg)
+		{
+			dbg->path = l_dbgPath;
+			dbg->ownerUnits = l_dbgOwnerUnits;
+			dbg->recScan = l_dbgRecScan;
+		}
+		return result;
+	};
 	if (!m_wyRingActive || size == 0)
-		return 0;
+		return finish(0);
 	if ((uint64)cacheOff + (uint64)size > (uint64)m_wyRingCacheSize)
-		return 0;
+		return finish(0);
 	const uint64 l_end = (uint64)cacheOff + (uint64)size;
 	// 快路径：256B 归属表全范围一致
 	if (!m_wyRingOwner.empty())
@@ -5244,12 +5365,14 @@ uint32 VulkanRenderer::wyRingFindRecordForRange(uint32 cacheOff, uint32 size) co
 		const uint32 l_u1 = (uint32)((l_end + l_unitSize - 1) >> kWyRingOwnerShift);
 		if (l_u0 < l_u1 && l_u1 <= m_wyRingOwner.size())
 		{
+			l_dbgOwnerUnits = 1;
 			const uint32 l_recId = m_wyRingOwner[l_u0];
 			if (l_recId != 0 && l_recId <= (uint32)m_wyRingRecs.size())
 			{
 				bool allSame = true;
 				for (uint32 u = l_u0 + 1; u < l_u1; ++u)
 				{
+					l_dbgOwnerUnits++;
 					if (m_wyRingOwner[u] != l_recId)
 					{
 						allSame = false;
@@ -5262,7 +5385,8 @@ uint32 VulkanRenderer::wyRingFindRecordForRange(uint32 cacheOff, uint32 size) co
 					if (r.gen == m_wyRingGen && r.len != 0 && cacheOff >= r.cacheOff && l_end <= (uint64)r.cacheOff + r.len)
 					{
 						// 所有覆盖单元的归属仍指向同一条记录 => 之后没有上传碰过该范围，直接命中
-						return l_recId;
+						l_dbgPath = 1;
+						return finish(l_recId);
 					}
 				}
 			}
@@ -5272,20 +5396,22 @@ uint32 VulkanRenderer::wyRingFindRecordForRange(uint32 cacheOff, uint32 size) co
 	const uint64 l_key = ((uint64)cacheOff << 32) | (uint64)size;
 	auto it = m_wyRingExact.find(l_key);
 	if (it == m_wyRingExact.end())
-		return 0;
+		return finish(0);
 	const uint32 l_recId = it->second;
 	if (l_recId == 0 || l_recId > (uint32)m_wyRingRecs.size())
-		return 0;
+		return finish(0);
 	const WyRingRec& r = m_wyRingRecs[l_recId - 1];
 	if (r.gen != m_wyRingGen || r.len == 0 || r.cacheOff != cacheOff || r.len != size)
-		return 0;
+		return finish(0);
 	for (size_t i = l_recId; i < m_wyRingRecs.size(); ++i)
 	{
+		l_dbgRecScan++;
 		const WyRingRec& n = m_wyRingRecs[i];
 		if (n.gen == m_wyRingGen && n.len != 0 && (uint64)n.cacheOff < l_end && (uint64)cacheOff < (uint64)n.cacheOff + n.len)
-			return 0;
+			return finish(0);
 	}
-	return l_recId;
+	l_dbgPath = 2;
+	return finish(l_recId);
 }
 
 void VulkanRenderer::wyRingOwnerSet(uint32 cacheOff, uint32 size, uint32 recId)
@@ -5317,6 +5443,10 @@ void VulkanRenderer::wyRingOwnerClear(uint32 cacheOff, uint32 size)
 void VulkanRenderer::wyRingClearGenRecords()
 {
 	m_wyRingInvalidateSeq++; // OE375c: invalidate assembled vertex snapshots
+	m_wyRingVtxSnapMap.clear(); // OE381: snapshot index must follow generation invalidation
+	m_wyRingVtxSnapCpuMap.clear();
+	m_wyRingVtxSnapPending.clear();
+	m_wyRingVtxSnapPendingHead = 0;
 	m_wyRingRecs.clear();
 	m_wyRingPendingRecs.clear();
 	m_wyRingPending.clear();
@@ -5352,9 +5482,11 @@ void VulkanRenderer::wyBarrierRingCopyDone()
 	mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
 		VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
 		VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
-		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+		VK_ACCESS_HOST_READ_BIT; // OE381g: make copied bytes visible to CPU promotion reads
 	vkCmdPipelineBarrier(m_state.currentCommandBuffer,
-		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
 		0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
@@ -5520,10 +5652,10 @@ bool VulkanRenderer::wyRingReserve(uint64 aligned, uint32& outOff)
 
 // A bind can use a ring slot only if the entire range lies inside ONE upload of the current
 // generation whose mirror copy is stale (if the mirror is fresh, binding it is just as good).
-bool VulkanRenderer::wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff)
+bool VulkanRenderer::wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff, WyRingFindDbg* dbg)
 {
 	// OE373: 用精确上传记录+256B 归属表解析完整 binding，避免同页其他上传覆盖元数据后错误 spill
-	const uint32 l_recId = wyRingFindRecordForRange(cacheOff, size);
+	const uint32 l_recId = wyRingFindRecordForRange(cacheOff, size, dbg);
 	if (l_recId == 0)
 		return false;
 	const WyRingRec& rec = m_wyRingRecs[l_recId - 1];
@@ -5537,38 +5669,167 @@ bool VulkanRenderer::wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBu
 // host-visible/coherent, so the copy is a plain memcpy into fresh ring space and does not end the
 // render pass.  Any range byte whose newest authority is not a valid ring record (mirror/GPU writes,
 // partial overlap within a 256B unit, old generation) fails conservatively and keeps the spill path.
-bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uint32& outRingOff)
+bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uint32& outRingOff, bool allowMirrorOnlySkip)
 {
+	const bool l_prof = WyPerf_DrawProfEnabled();
+	const bool l_fast = WyPerf_VtxSnapFastEnabled();
+	// OE381g: index-off mode keeps the original 2048-slot scan window and performs no map maintenance,
+	// so debug.andwellu.vtxsnapfast=0 is again a meaningful A/B baseline.
+	const uint32 l_snapCap = l_fast ? kWyRingVtxSnapCount : 2048u;
+	uint64 l_snapScans = 0;
+	uint64 l_recScans = 0;
+	const auto finish = [&](bool result) -> bool
+	{
+		if (l_prof)
+		{
+			performanceMonitor.wyVbAsmSnapScan += l_snapScans;
+			performanceMonitor.wyVbAsmRecScan += l_recScans;
+		}
+		return result;
+	};
 	if (!m_wyRingActive || m_wyRingPtr == nullptr || size == 0 || m_wyRingOwner.empty())
-		return false;
+		return finish(false);
 	if ((uint64)cacheOff + (uint64)size > (uint64)m_wyRingCacheSize)
-		return false;
+		return finish(false);
 	performanceMonitor.wyVtxSnapTry++;
 	const uint64 l_end = (uint64)cacheOff + (uint64)size;
-	// Cache hit: exact range, same generation, no drop/invalidate since built, and no newer valid
-	// record overlapping the range. Unrelated uploads elsewhere do not invalidate the snapshot.
-	for (uint32 i = 0; i < kWyRingVtxSnapCount; ++i)
+	const uint64 l_key = ((uint64)cacheOff << 32) | (uint64)size;
+	// OE381c: promote completed GPU-copy snapshots in build order. Newest slots can be rebuilt every
+	// frame before their own fence window elapses; queued older slots still become CPU-readable bases.
+	const auto l_drainPending = [&]()
 	{
-		WyRingVertexSnap& snap = m_wyRingVtxSnaps[i];
-		if (snap.gen != m_wyRingGen || snap.cacheOff != cacheOff || snap.size != size ||
-			snap.invSeq != m_wyRingInvalidateSeq || snap.builtRecCount > (uint32)m_wyRingRecs.size())
-			continue;
-		bool touched = false;
-		for (uint32 r = snap.builtRecCount; r < (uint32)m_wyRingRecs.size(); ++r)
+		while (m_wyRingVtxSnapPendingHead < m_wyRingVtxSnapPending.size())
 		{
-			const WyRingRec& rec = m_wyRingRecs[r];
-			if (rec.gen == m_wyRingGen && rec.len != 0 &&
-				(uint64)rec.cacheOff < l_end && (uint64)cacheOff < (uint64)rec.cacheOff + rec.len)
+			const WyRingVtxSnapPending e = m_wyRingVtxSnapPending[m_wyRingVtxSnapPendingHead];
+			if (e.slot >= kWyRingVtxSnapCount)
 			{
-				touched = true;
+				m_wyRingVtxSnapPendingHead++;
+				continue;
+			}
+			WyRingVertexSnap& snap = m_wyRingVtxSnaps[e.slot];
+			if (snap.serial != e.serial || snap.gen != m_wyRingGen || snap.gpuCopyPending == 0)
+			{
+				m_wyRingVtxSnapPendingHead++;
+				continue;
+			}
+			// OE381g: promote only after the exact command buffer holding the mirror copy has
+			// actually completed (fence-polled count), not merely after a frame-count estimate.
+			if (!HasCommandBufferFinished(snap.builtCmdBufferId))
 				break;
+			m_wyRingVtxSnapPendingHead++;
+			snap.cpuReadable = 1;
+			snap.gpuCopyPending = 0;
+			performanceMonitor.wyVtxSnapPromoted++;
+			const uint64 l_pkey = ((uint64)snap.cacheOff << 32) | (uint64)snap.size;
+			auto l_cit = m_wyRingVtxSnapCpuMap.find(l_pkey);
+			bool l_set = true;
+			if (l_cit != m_wyRingVtxSnapCpuMap.end() && l_cit->second < kWyRingVtxSnapCount)
+			{
+				const WyRingVertexSnap& cs = m_wyRingVtxSnaps[l_cit->second];
+				if (cs.cpuReadable != 0 && cs.gen == m_wyRingGen && cs.cacheOff == snap.cacheOff &&
+					cs.size == snap.size && cs.invSeq == snap.invSeq && cs.builtRecCount >= snap.builtRecCount)
+					l_set = false;
+			}
+			if (l_set)
+				m_wyRingVtxSnapCpuMap[l_pkey] = e.slot;
+		}
+		if (m_wyRingVtxSnapPendingHead > 256 &&
+			m_wyRingVtxSnapPendingHead * 2 >= m_wyRingVtxSnapPending.size())
+		{
+			m_wyRingVtxSnapPending.erase(m_wyRingVtxSnapPending.begin(),
+				m_wyRingVtxSnapPending.begin() + (ptrdiff_t)m_wyRingVtxSnapPendingHead);
+			m_wyRingVtxSnapPendingHead = 0;
+		}
+	};
+	if (l_fast)
+		l_drainPending();
+	// OE381: opt-in O(1) lookup + incremental newer-record validation for direct hits.
+	// Misses/invalid candidates still fall through to the original full scan and base selection,
+	// so single-slot index loss can only cost time, never correctness.
+	uint32 l_fastSlot = kWyRingVtxSnapCount;
+	WyRingVertexSnap* l_fastSnap = nullptr;
+	bool l_fastMapEntry = false;
+	if (l_fast)
+	{
+		auto l_mpIt = m_wyRingVtxSnapMap.find(l_key);
+		if (l_mpIt != m_wyRingVtxSnapMap.end() && l_mpIt->second < kWyRingVtxSnapCount)
+		{
+			l_fastMapEntry = true;
+			WyRingVertexSnap& snap = m_wyRingVtxSnaps[l_mpIt->second];
+			if (snap.gen == m_wyRingGen && snap.cacheOff == cacheOff && snap.size == size &&
+				snap.invSeq == m_wyRingInvalidateSeq && snap.builtRecCount <= (uint32)m_wyRingRecs.size() &&
+				snap.validatedRecCount >= snap.builtRecCount && snap.validatedRecCount <= (uint32)m_wyRingRecs.size())
+			{
+				l_fastSlot = l_mpIt->second;
+				l_fastSnap = &snap;
+				if (snap.directHitBlocked == 0)
+				{
+					bool touched = false;
+					for (uint32 r = snap.validatedRecCount; r < (uint32)m_wyRingRecs.size(); ++r)
+					{
+						l_recScans++;
+						const WyRingRec& rec = m_wyRingRecs[r];
+						if (rec.gen == m_wyRingGen && rec.len != 0 &&
+							(uint64)rec.cacheOff < l_end && (uint64)cacheOff < (uint64)rec.cacheOff + rec.len)
+						{
+							touched = true;
+							break;
+						}
+					}
+					if (!touched)
+					{
+						snap.validatedRecCount = (uint32)m_wyRingRecs.size();
+						performanceMonitor.wyVtxSnapHit++;
+						outRingOff = snap.ringOff;
+						return finish(true);
+					}
+					// Keep the snapshot usable as a CPU base; it just cannot be reused as a direct hit.
+					snap.directHitBlocked = 1;
+				}
 			}
 		}
-		if (!touched)
+	}
+	if (l_fast && l_fastSnap == nullptr)
+	{
+		performanceMonitor.wyVtxSnapMapMiss++;
+		if (l_fastMapEntry)
+			performanceMonitor.wyVtxSnapMapStale++;
+		else
+			performanceMonitor.wyVtxSnapMapAbsent++;
+	}
+	// Cache hit: exact range, same generation, no drop/invalidate since built, and no newer valid
+	// record overlapping the range. Unrelated uploads elsewhere do not invalidate the snapshot.
+	// OE381: with the opt-in index enabled, map miss means a fresh build is required; rebuilding
+	// from records+mirror is correct without a linear 2048/8192-slot fallback scan. Keep the original
+	// linear path for the default (index-off) mode so A/B compares the untouched baseline behavior.
+	if (!l_fast)
+	{
+		for (uint32 i = 0; i < l_snapCap; ++i)
 		{
-			performanceMonitor.wyVtxSnapHit++;
-			outRingOff = snap.ringOff;
-			return true;
+			l_snapScans++;
+			WyRingVertexSnap& snap = m_wyRingVtxSnaps[i];
+			if (snap.gen != m_wyRingGen || snap.cacheOff != cacheOff || snap.size != size ||
+				snap.invSeq != m_wyRingInvalidateSeq || snap.builtRecCount > (uint32)m_wyRingRecs.size())
+				continue;
+			bool touched = false;
+			for (uint32 r = snap.builtRecCount; r < (uint32)m_wyRingRecs.size(); ++r)
+			{
+				l_recScans++;
+				const WyRingRec& rec = m_wyRingRecs[r];
+				if (rec.gen == m_wyRingGen && rec.len != 0 &&
+					(uint64)rec.cacheOff < l_end && (uint64)cacheOff < (uint64)rec.cacheOff + rec.len)
+				{
+					touched = true;
+					break;
+				}
+			}
+			if (!touched)
+			{
+				snap.validatedRecCount = (uint32)m_wyRingRecs.size();
+				performanceMonitor.wyVtxSnapHit++;
+				outRingOff = snap.ringOff;
+				return finish(true);
+			}
 		}
 	}
 	// OE375c5: when the range is rebuilt only because newer upload records overlap it, reuse the
@@ -5581,19 +5842,50 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 	uint32 l_baseIdx = kWyRingVtxSnapCount;
 	uint32 l_baseRecCount = 0;
 	uint32 l_baseRingOff = 0;
-	for (uint32 i = 0; i < kWyRingVtxSnapCount; ++i)
+	// OE381: index points to the newest live slot for the key; when it is CPU-readable it is the
+	// same highest-builtRecCount candidate the linear scan would choose. Otherwise use the tracked
+	// newest CPU-readable slot, then fall back to the full scan for safety.
+	if (l_fastSnap != nullptr && l_fastSnap->cpuReadable != 0)
 	{
-		const WyRingVertexSnap& snap = m_wyRingVtxSnaps[i];
-		if (snap.cpuReadable == 0)
-			continue;
-		if (snap.gen != m_wyRingGen || snap.cacheOff != cacheOff || snap.size != size ||
-			snap.invSeq != m_wyRingInvalidateSeq || snap.builtRecCount > (uint32)m_wyRingRecs.size())
-			continue;
-		if (l_baseIdx == kWyRingVtxSnapCount || snap.builtRecCount > l_baseRecCount)
+		performanceMonitor.wyVtxSnapBaseFast++;
+		l_baseIdx = l_fastSlot;
+		l_baseRecCount = l_fastSnap->builtRecCount;
+		l_baseRingOff = l_fastSnap->ringOff;
+	}
+	else
+	{
+		auto l_cpuIt = m_wyRingVtxSnapCpuMap.find(l_key);
+		if (l_cpuIt != m_wyRingVtxSnapCpuMap.end() && l_cpuIt->second < kWyRingVtxSnapCount)
 		{
-			l_baseIdx = i;
-			l_baseRecCount = snap.builtRecCount;
-			l_baseRingOff = snap.ringOff;
+			const WyRingVertexSnap& cs = m_wyRingVtxSnaps[l_cpuIt->second];
+			if (cs.cpuReadable != 0 && cs.gen == m_wyRingGen && cs.cacheOff == cacheOff && cs.size == size &&
+				cs.invSeq == m_wyRingInvalidateSeq && cs.builtRecCount <= (uint32)m_wyRingRecs.size())
+			{
+				performanceMonitor.wyVtxSnapBaseCpuMap++;
+				l_baseIdx = l_cpuIt->second;
+				l_baseRecCount = cs.builtRecCount;
+				l_baseRingOff = cs.ringOff;
+			}
+		}
+	}
+	if (!l_fast && l_baseIdx == kWyRingVtxSnapCount)
+	{
+		performanceMonitor.wyVtxSnapBaseScan++;
+		for (uint32 i = 0; i < l_snapCap; ++i)
+		{
+			l_snapScans++;
+			const WyRingVertexSnap& snap = m_wyRingVtxSnaps[i];
+			if (snap.cpuReadable == 0)
+				continue;
+			if (snap.gen != m_wyRingGen || snap.cacheOff != cacheOff || snap.size != size ||
+				snap.invSeq != m_wyRingInvalidateSeq || snap.builtRecCount > (uint32)m_wyRingRecs.size())
+				continue;
+			if (l_baseIdx == kWyRingVtxSnapCount || snap.builtRecCount > l_baseRecCount)
+			{
+				l_baseIdx = i;
+				l_baseRecCount = snap.builtRecCount;
+				l_baseRingOff = snap.ringOff;
+			}
 		}
 	}
 	const bool l_hasBase = l_baseIdx < kWyRingVtxSnapCount;
@@ -5609,6 +5901,7 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 	const sint32 l_scanFloor = l_hasBase ? (sint32)l_baseRecCount : 0;
 	for (sint32 r = (sint32)m_wyRingRecs.size() - 1; r >= l_scanFloor && !gaps.empty(); --r)
 	{
+		l_recScans++;
 		const WyRingRec& rec = m_wyRingRecs[r];
 		if (rec.gen != m_wyRingGen || rec.len == 0)
 			continue;
@@ -5655,12 +5948,13 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 	// read it: CPU-copy the ring-record pieces and GPU-copy the mirror-only gaps into it once.
 	// With a base snapshot the remaining gap bytes come straight from the old snapshot ring slot.
 	const bool l_hasMirrorPieces = !gaps.empty() && !l_hasBase;
+	const bool l_hadRecordPieces = !pieces.empty();
 	if (!gaps.empty())
 	{
 		for (const Gap& g : gaps)
 		{
 			if (g.end <= g.begin)
-				return false;
+				return finish(false);
 			const uint32 l_dstOff = (uint32)(g.begin - cacheOff);
 			const uint32 l_len = (uint32)(g.end - g.begin);
 			if (l_hasBase)
@@ -5669,16 +5963,25 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 				continue;
 			}
 			if ((g.begin & 3) != 0 || (l_len & 3) != 0 || l_len > 0x7FFFFFFFu)
-				return false;
+				return finish(false);
 			pieces.push_back({ l_dstOff, (uint32)g.begin, l_len, 1u });
 		}
+	}
+	// OE381h: a vertex range with no base snapshot and zero covering records is pure mirror:
+	// nothing to assemble. Returning false lets the caller spill (no-op) and bind m_bufferCache
+	// directly instead of allocating a snapshot slot, ending the render pass, and copying
+	// mirror->ring only to bind those identical bytes. Opt-in and vertex-bind only.
+	if (allowMirrorOnlySkip && !m_wyRingAlias && l_fast && WyPerf_VtxSnapMirrorSkipEnabled() && l_hasMirrorPieces && !l_hadRecordPieces)
+	{
+		performanceMonitor.wyVtxSnapMirrorSkip++;
+		return finish(false);
 	}
 	performanceMonitor.wyVtxSnapCover++;
 	const uint64 l_aligned = ((uint64)size + 255ull) & ~255ull;
 	if (l_aligned > kWyRingRegionSize || m_wyRingCur + l_aligned > (uint64)m_wyRingLapLimit)
 	{
 		performanceMonitor.wyVtxSnapFail++;
-		return false;
+		return finish(false);
 	}
 	const uint32 l_ringOff = (uint32)m_wyRingCur;
 	m_wyRingCur += l_aligned;
@@ -5689,10 +5992,18 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 	}
 	if (l_hasMirrorPieces)
 	{
+		performanceMonitor.wyVtxSnapGapCopy++;
+		if (l_hadRecordPieces)
+			performanceMonitor.wyVtxSnapMixedGap++;
+		else
+			performanceMonitor.wyVtxSnapMirrorOnly++;
 		// vkCmdCopyBuffer cannot be recorded inside a render pass; end the pass once for this build
 		// (the legacy spill path ends it on every bind), then copy the mirror-only bytes once.
 		if (m_state.activeRenderpassFBO != nullptr)
+		{
+			performanceMonitor.wyVtxSnapPassBreak++;
 			draw_endRenderPass();
+		}
 		wyBarrierRingCopyBegin();
 		for (const SnapPiece& pc : pieces)
 		{
@@ -5703,21 +6014,50 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 			region.dstOffset = (VkDeviceSize)l_ringOff + pc.dstOff;
 			region.size = pc.len;
 			vkCmdCopyBuffer(m_state.currentCommandBuffer, m_bufferCache, m_wyRing, 1, &region);
+			performanceMonitor.wyVtxSnapCopyBytes += pc.len;
 		}
 		wyBarrierRingCopyDone();
-	}	WyRingVertexSnap& snap = m_wyRingVtxSnaps[m_wyRingVtxSnapCur];
-	m_wyRingVtxSnapCur = (m_wyRingVtxSnapCur + 1) % kWyRingVtxSnapCount;
+	}
+	const uint32 l_slot = m_wyRingVtxSnapCur;
+	WyRingVertexSnap& snap = m_wyRingVtxSnaps[l_slot];
+	if (snap.size != 0 && l_fast)
+	{
+		const uint64 l_oldKey = ((uint64)snap.cacheOff << 32) | (uint64)snap.size;
+		auto l_oldIt = m_wyRingVtxSnapMap.find(l_oldKey);
+		if (l_oldIt != m_wyRingVtxSnapMap.end() && l_oldIt->second == l_slot)
+			m_wyRingVtxSnapMap.erase(l_oldIt);
+		auto l_oldCpuIt = m_wyRingVtxSnapCpuMap.find(l_oldKey);
+		if (l_oldCpuIt != m_wyRingVtxSnapCpuMap.end() && l_oldCpuIt->second == l_slot)
+			m_wyRingVtxSnapCpuMap.erase(l_oldCpuIt);
+	}
+	m_wyRingVtxSnapCur = (l_slot + 1) % l_snapCap;
 	snap.cacheOff = cacheOff;
 	snap.size = size;
 	snap.ringOff = l_ringOff;
 	snap.gen = m_wyRingGen;
 	snap.builtRecCount = (uint32)m_wyRingRecs.size();
+	snap.validatedRecCount = (uint32)m_wyRingRecs.size();
+	snap.directHitBlocked = 0;
 	snap.invSeq = m_wyRingInvalidateSeq;
 	snap.cpuReadable = l_hasMirrorPieces ? 0u : 1u;
+	snap.gpuCopyPending = l_hasMirrorPieces ? 1u : 0u;
+	snap.builtFrameNo = m_wyRingFrameNo;
+	snap.builtCmdBufferId = GetCurrentCommandBufferId();
+	snap.serial = ++m_wyRingVtxSnapSerial;
+	if (snap.serial == 0)
+		snap.serial = ++m_wyRingVtxSnapSerial;
+	if (l_fast)
+	{
+		m_wyRingVtxSnapMap[l_key] = l_slot;
+		if (snap.cpuReadable != 0)
+			m_wyRingVtxSnapCpuMap[l_key] = l_slot;
+		else
+			m_wyRingVtxSnapPending.push_back({ l_slot, snap.serial });
+	}
 	outRingOff = l_ringOff;
 	performanceMonitor.wyVtxSnapOk++;
 	performanceMonitor.wyVtxSnapBytes += size;
-	return true;
+	return finish(true);
 }
 
 void VulkanRenderer::wyRingMarkFresh(uint32 cacheOff, uint32 size)
@@ -5739,12 +6079,30 @@ void VulkanRenderer::wyRingDropRecords(uint32 cacheOff, uint32 size)
 	// OE375c5: invalidate only the assembled vertex snapshots that actually include this range;
 	// a global sequence invalidation would discard every cached range on every mirror update.
 	const uint64 l_end = (uint64)cacheOff + (uint64)size;
-	for (uint32 i = 0; i < kWyRingVtxSnapCount; ++i)
+	// OE381g: index-off mode only uses the original 2048-slot window and has no maps.
+	const bool l_snapFast = WyPerf_VtxSnapFastEnabled();
+	const uint32 l_snapCap = l_snapFast ? kWyRingVtxSnapCount : 2048u;
+	const auto l_eraseSnapMap = [this, l_snapFast](uint32 idx, const WyRingVertexSnap& snap)
+	{
+		if (!l_snapFast || snap.size == 0)
+			return;
+		auto l_key = ((uint64)snap.cacheOff << 32) | (uint64)snap.size;
+		auto it = m_wyRingVtxSnapMap.find(l_key);
+		if (it != m_wyRingVtxSnapMap.end() && it->second == idx)
+			m_wyRingVtxSnapMap.erase(it);
+		auto cpuIt = m_wyRingVtxSnapCpuMap.find(l_key);
+		if (cpuIt != m_wyRingVtxSnapCpuMap.end() && cpuIt->second == idx)
+			m_wyRingVtxSnapCpuMap.erase(cpuIt);
+	};
+	for (uint32 i = 0; i < l_snapCap; ++i)
 	{
 		WyRingVertexSnap& snap = m_wyRingVtxSnaps[i];
 		if (snap.size != 0 && snap.gen == m_wyRingGen &&
 			(uint64)snap.cacheOff < l_end && (uint64)cacheOff < (uint64)snap.cacheOff + snap.size)
+		{
 			snap.gen = 0xFFFFFFFFu;
+			l_eraseSnapMap(i, snap);
+		}
 	}
 	// OE375c9: when a record is invalidated as a whole, also invalidate snapshots built BEFORE that record
 	// whose range overlaps the record's full extent. Otherwise a GPU write to a non-overlapping part of
@@ -5759,13 +6117,16 @@ void VulkanRenderer::wyRingDropRecords(uint32 cacheOff, uint32 size)
 		const uint64 rEnd = (uint64)rec.cacheOff + rec.len;
 		if (!(rBegin < l_end && (uint64)cacheOff < rEnd))
 			continue;
-		for (uint32 i = 0; i < kWyRingVtxSnapCount; ++i)
+		for (uint32 i = 0; i < l_snapCap; ++i)
 		{
 			WyRingVertexSnap& snap = m_wyRingVtxSnaps[i];
 			if (snap.size == 0 || snap.gen != m_wyRingGen || snap.builtRecCount > r)
 				continue;
 			if ((uint64)snap.cacheOff < rEnd && rBegin < (uint64)snap.cacheOff + snap.size)
+			{
 				snap.gen = 0xFFFFFFFFu;
+				l_eraseSnapMap(i, snap);
+			}
 		}
 		rec.len = 0;
 	}
