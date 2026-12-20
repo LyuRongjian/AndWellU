@@ -4335,17 +4335,73 @@ static void WyLogClearBreak(VulkanRenderer* r, CachedFBOVk* fbo, const char* kin
 #ifdef __ANDROID__
 	if (!fbo)
 		return;
+	bool self = false;
+	const bool profOn = WyPerf_ClrBreakProfEnabled();
+	const VkExtent2D e = fbo->GetExtend();
+	if (profOn)
+	{
+		for (int i = 0; i < 8; ++i)
+			if (fbo->colorBuffer[i].texture && fbo->colorBuffer[i].texture->baseTexture == tex) self = true;
+		if (fbo->depthBuffer.texture && fbo->depthBuffer.texture->baseTexture == tex) self = true;
+		// OE383: targeted attribution for the 1280x720 color-only FBO (opt-in clrprof=1, independent of clrbreak cap)
+		if (e.width == 1280 && e.height == 720 && fbo->depthBuffer.texture == nullptr && fbo->colorBuffer[0].texture != nullptr)
+		{
+			auto& pm = performanceMonitor;
+			const bool isDepth = kind[0] == 'D';
+			const uint32 l_flags = (self ? 1u : 0u) | (isDepth ? 2u : 0u);
+			const uint32 l_ext = ((uint32)tex->width << 16) | ((uint32)tex->height & 0xFFFFu);
+			const uint32 l_fmt = (uint32)tex->format;
+			pm.wyClrTgtFbo = (uint32)((uintptr_t)fbo & 0xFFFFFFFFu);
+			pm.wyClrTgtTot++;
+			if (isDepth) pm.wyClrTgtDepth++; else pm.wyClrTgtColor++;
+			if (self) pm.wyClrTgtSelf++; else pm.wyClrTgtOther++;
+			if (self) { if (isDepth) pm.wyClrTgtSelfDepth++; else pm.wyClrTgtSelfColor++; }
+			else { if (isDepth) pm.wyClrTgtOtherDepth++; else pm.wyClrTgtOtherColor++; }
+			if (mipIndex != 0) pm.wyClrTgtNzMip++;
+			if (sliceIndex != 0) pm.wyClrTgtNzSlice++;
+			uint32 l_slot = 8;
+			for (uint32 i = 0; i < 8; ++i)
+			{
+				if (pm.wyClrTgtTopCnt[i] && pm.wyClrTgtTopPhys[i] == (uint32)tex->physAddress && pm.wyClrTgtTopExt[i] == l_ext && pm.wyClrTgtTopFmt[i] == l_fmt && pm.wyClrTgtTopFlags[i] == l_flags)
+				{
+					l_slot = i;
+					break;
+				}
+			}
+			if (l_slot == 8)
+			{
+				for (uint32 i = 0; i < 8; ++i)
+					if (pm.wyClrTgtTopCnt[i] == 0) { l_slot = i; break; }
+			}
+			if (l_slot < 8)
+			{
+				if (pm.wyClrTgtTopCnt[l_slot] == 0)
+				{
+					pm.wyClrTgtTopPhys[l_slot] = (uint32)tex->physAddress;
+					pm.wyClrTgtTopExt[l_slot] = l_ext;
+					pm.wyClrTgtTopFmt[l_slot] = l_fmt;
+					pm.wyClrTgtTopFlags[l_slot] = l_flags;
+				}
+				pm.wyClrTgtTopCnt[l_slot]++;
+			}
+			else
+			{
+				pm.wyClrTgtTopOvf++;
+			}
+		}
+	}
 	static uint32 s_cnt = 0;
 	if (s_cnt >= 160)
 		return;
 	char p[16] = { 0 };
 	if (__system_property_get("debug.andwellu.clrbreak", p) == 0 || p[0] != '1')
 		return;
-	bool self = false;
-	for (int i = 0; i < 8; ++i)
-		if (fbo->colorBuffer[i].texture && fbo->colorBuffer[i].texture->baseTexture == tex) self = true;
-	if (fbo->depthBuffer.texture && fbo->depthBuffer.texture->baseTexture == tex) self = true;
-	const VkExtent2D e = fbo->GetExtend();
+	if (!profOn)
+	{
+		for (int i = 0; i < 8; ++i)
+			if (fbo->colorBuffer[i].texture && fbo->colorBuffer[i].texture->baseTexture == tex) self = true;
+		if (fbo->depthBuffer.texture && fbo->depthBuffer.texture->baseTexture == tex) self = true;
+	}
 	s_cnt++;
 	cemuLog_log(LogType::Force, "OE371CLRB f={} kind={} fbo={:08x} ext={}x{} self={} tex={:08x} {}x{} fmt={:04x} sl={} ml={}",
 		LatteGPUState.frameCounter, kind, (uint32)((uintptr_t)fbo & 0xFFFFFFFFu), e.width, e.height, self ? 1 : 0,

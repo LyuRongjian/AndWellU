@@ -107,6 +107,20 @@ bool WyPerf_VtxBaseDiagEnabled()
 #endif
 }
 
+// OE383: opt-in targeted clear-break attribution for the 1280x720 color-only FBO (default off)
+bool WyPerf_ClrBreakProfEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.clrprof", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
 bool WyPerf_VtxSnapMirrorSkipEnabled()
 {
 #ifdef __ANDROID__
@@ -706,6 +720,34 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			(unsigned long long)performanceMonitor.wyVtxBaseDiagSavedBytes,
 			(unsigned long long)performanceMonitor.wyVtxBaseDiagAllCopyBytes);
 	}
+	// OE383: targeted clear-break attribution for the 1280x720 color-only FBO (opt-in clrprof=1)
+	if (performanceMonitor.wyClrTgtTot != 0)
+	{
+		char cbBuf[512];
+		int cbPos = 0;
+		cbBuf[0] = 0;
+		for (uint32 i = 0; i < 8; ++i)
+		{
+			if (performanceMonitor.wyClrTgtTopCnt[i] == 0)
+				continue;
+			const uint32 l_ext = performanceMonitor.wyClrTgtTopExt[i];
+			const uint32 l_flags = performanceMonitor.wyClrTgtTopFlags[i];
+			cbPos += snprintf(cbBuf + cbPos, sizeof(cbBuf) - cbPos, "%s%08x:%ux%u/f%04x:%c:%u:%u",
+				(cbPos ? "," : ""), performanceMonitor.wyClrTgtTopPhys[i],
+				l_ext >> 16, l_ext & 0xFFFF, performanceMonitor.wyClrTgtTopFmt[i],
+				(l_flags & 2) ? 'D' : 'C', l_flags & 1, performanceMonitor.wyClrTgtTopCnt[i]);
+			if (cbPos >= (int)sizeof(cbBuf) - 1)
+				break;
+		}
+		fprintf(f, "[CB] %s fbo=%08x tot=%u col=%u dep=%u self=%u other=%u selfC=%u selfD=%u otherC=%u otherD=%u nzMip=%u nzSl=%u ovf=%u top=%s\n",
+			tbuf, performanceMonitor.wyClrTgtFbo, performanceMonitor.wyClrTgtTot,
+			performanceMonitor.wyClrTgtColor, performanceMonitor.wyClrTgtDepth,
+			performanceMonitor.wyClrTgtSelf, performanceMonitor.wyClrTgtOther,
+			performanceMonitor.wyClrTgtSelfColor, performanceMonitor.wyClrTgtSelfDepth,
+			performanceMonitor.wyClrTgtOtherColor, performanceMonitor.wyClrTgtOtherDepth,
+			performanceMonitor.wyClrTgtNzMip, performanceMonitor.wyClrTgtNzSlice,
+			performanceMonitor.wyClrTgtTopOvf, cbBuf);
+	}
 	// OE381j: snapshot pass-break attribution by FBO (ext/fmt, mixed/pure, vertex/uniform, mixed-vertex/pure-uniform, reopen)
 	if (performanceMonitor.wyVtxSnapPassBreak != 0 || performanceMonitor.wyVtxSnapBrkReopenSame != 0 ||
 		performanceMonitor.wyVtxSnapBrkReopenDiff != 0 || performanceMonitor.wyVtxSnapBrkOther != 0 ||
@@ -1256,6 +1298,13 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wyVtxBaseDiagTry = 0; performanceMonitor.wyVtxBaseDiagSampled = 0; performanceMonitor.wyVtxBaseDiagEq = 0; performanceMonitor.wyVtxBaseDiagMis = 0;
 	performanceMonitor.wyVtxBaseDiagPieces = 0; performanceMonitor.wyVtxBaseDiagEqPieces = 0; performanceMonitor.wyVtxBaseDiagCmpBytes = 0; performanceMonitor.wyVtxBaseDiagCmpNeedBytes = 0;
 	performanceMonitor.wyVtxBaseDiagSavedBytes = 0; performanceMonitor.wyVtxBaseDiagAllCopyBytes = 0;
+	performanceMonitor.wyClrTgtTot = 0; performanceMonitor.wyClrTgtColor = 0; performanceMonitor.wyClrTgtDepth = 0;
+	performanceMonitor.wyClrTgtSelf = 0; performanceMonitor.wyClrTgtOther = 0;
+	performanceMonitor.wyClrTgtSelfColor = 0; performanceMonitor.wyClrTgtSelfDepth = 0;
+	performanceMonitor.wyClrTgtOtherColor = 0; performanceMonitor.wyClrTgtOtherDepth = 0;
+	performanceMonitor.wyClrTgtNzMip = 0; performanceMonitor.wyClrTgtNzSlice = 0; performanceMonitor.wyClrTgtFbo = 0;
+	performanceMonitor.wyClrTgtTopOvf = 0;
+	for (int i = 0; i < 8; ++i) { performanceMonitor.wyClrTgtTopPhys[i] = 0; performanceMonitor.wyClrTgtTopExt[i] = 0; performanceMonitor.wyClrTgtTopFmt[i] = 0; performanceMonitor.wyClrTgtTopFlags[i] = 0; performanceMonitor.wyClrTgtTopCnt[i] = 0; }
 	for (int i = 0; i < 8; ++i) { performanceMonitor.wyVtxSnapBrkFbo[i] = 0; performanceMonitor.wyVtxSnapBrkExt[i] = 0; performanceMonitor.wyVtxSnapBrkFmt[i] = 0; performanceMonitor.wyVtxSnapBrkCnt[i] = 0; performanceMonitor.wyVtxSnapBrkMixed[i] = 0; performanceMonitor.wyVtxSnapBrkPure[i] = 0; performanceMonitor.wyVtxSnapBrkVert[i] = 0; performanceMonitor.wyVtxSnapBrkUni[i] = 0; performanceMonitor.wyVtxSnapBrkMV[i] = 0; performanceMonitor.wyVtxSnapBrkPU[i] = 0; }
 	performanceMonitor.wyVtxSnapBrkOverflow = 0; performanceMonitor.wyVtxSnapUniPureEvents = 0;
 	performanceMonitor.wyVtxSnapUniStageAligned = 0; performanceMonitor.wyVtxSnapUniStageRange = 0;
