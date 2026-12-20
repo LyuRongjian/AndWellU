@@ -94,6 +94,7 @@ public:
 	// sampler; read-only sampling only needs a refresh when they differ. Allocated only for 720p depth.
 	bool wyD720Tracked{};
 	bool wyD720WriteSeen{};
+	uint64_t wyD720TextureId{}; // unique per texture object; prevents pointer-reuse snapshot key aliasing
 	std::vector<uint64_t> wyD720WriteGen;
 	std::vector<uint64_t> wyD720CleanGen;
 	void wyD720InitTracking();
@@ -103,15 +104,36 @@ public:
 	bool wyD720NoteEvents(); // returns true if engine texture write/update counters advanced since last call
 	uint64 wyD720SeenWriteCounter{};
 	uint64 wyD720SeenUpdateCounter{};
-	// OE382 prototype: independent generation for the read-only depth shadow copy. Kept separate
-	// from the diagnostic clean generation so diagnostic sampling can never mark a shadow clean
-	// without an actual copy.
-	std::vector<uint64_t> wyD720ShadowCleanGen;
+	// OE382 prototype: the depth shadow clean generation lives in each snapshot entry
+	// (AndWellUD720::SnapshotEntry) rather than on the texture, so snapshot A cannot be
+	// mistaken for clean after snapshot B copies. This helper only advances the shared write
+	// generation on unknown engine content events, which dirties every snapshot of this texture.
 	uint64 wyD720ShadowSeenWriteCounter{};
 	uint64 wyD720ShadowSeenUpdateCounter{};
-	bool wyD720ShadowAnyDirty(sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount) const;
-	void wyD720ShadowMarkClean(sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount);
 	bool wyD720ShadowCheckEvents(); // conservative: unknown content event bumps write generation
+	// OE382: overlapping textures can write the same backing memory. Watch their write counters so
+	// any alias write invalidates this texture's depth snapshots instead of silently serving stale data.
+	struct WyD720AliasWatch
+	{
+		const LatteTexture* texture{};
+		uint64 contentWriteCounter{};
+		uint64 writeCounter{};
+		uint64 updateCounter{};
+		bool operator<(const WyD720AliasWatch& o) const
+		{
+			if (texture != o.texture) return texture < o.texture;
+			if (contentWriteCounter != o.contentWriteCounter) return contentWriteCounter < o.contentWriteCounter;
+			if (writeCounter != o.writeCounter) return writeCounter < o.writeCounter;
+			return updateCounter < o.updateCounter;
+		}
+		bool operator==(const WyD720AliasWatch& o) const
+		{
+			return texture == o.texture && contentWriteCounter == o.contentWriteCounter &&
+				writeCounter == o.writeCounter && updateCounter == o.updateCounter;
+		}
+	};
+	std::vector<WyD720AliasWatch> wyD720Aliases;
+	bool wyD720CheckAliases(const LatteTextureSliceMipInfo* sliceEntry);
 private:
 	class VulkanRenderer* m_vkr{};
 

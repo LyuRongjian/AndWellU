@@ -927,6 +927,7 @@ VulkanRenderer::~VulkanRenderer()
 	SubmitCommandBuffer();
 	WaitDeviceIdle();
 	WaitCommandBufferFinished(GetCurrentCommandBufferId());
+	wyD720Shutdown(); // OE382: device is idle; destroy depth-shadow snapshots before memory/device teardown
 	// shut down pipeline save thread
 	m_destructionRequested = true;
 	m_pipeline_cache_semaphore.notify();
@@ -4112,6 +4113,11 @@ void VulkanRenderer::ProcessDestructionQueue()
 		}
 		++it;
 	}
+	// OE382: destroy retired 720p depth-shadow snapshots only after the recording command buffer
+	// that could still reference them has finished.
+	m_wyDeferredSnapshotFree.Drain(m_countCommandBufferFinished, [&](WyD720SnapshotResource* res) {
+		wyD720DestroySnapshotResource(res);
+	});
 	m_spinlockDestructionQueue.unlock();
 }
 
@@ -4418,7 +4424,7 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 	}
 #endif
 	draw_endRenderPass(WyFboBrkClear); // OE381v: vkCmdClearDepthStencilImage must not be inside renderpass
-	if (WyPerf_Depth720DiagEnabled() && hostTexture->isDepth && hostTexture->width == 1280 && hostTexture->height == 720)
+	if (WyPerf_Depth720TrackEnabled() && hostTexture->isDepth && hostTexture->width == 1280 && hostTexture->height == 720)
 	{
 		auto* l_wyTex = (LatteTextureVk*)hostTexture;
 		performanceMonitor.wyD720Clear++;
@@ -4676,7 +4682,7 @@ void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 
 	vkCmdCopyBufferToImage(m_state.currentCommandBuffer, uploadResv.vkBuffer, vkImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, imageRegionCount, imageRegion);
 
-	if (WyPerf_Depth720DiagEnabled() && hostTexture->isDepth && hostTexture->width == 1280 && hostTexture->height == 720)
+	if (WyPerf_Depth720TrackEnabled() && hostTexture->isDepth && hostTexture->width == 1280 && hostTexture->height == 720)
 	{
 		if (!vkTexture->wyD720Tracked)
 			vkTexture->wyD720InitTracking();
@@ -4867,7 +4873,7 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 		}
 	}
 
-	if (WyPerf_Depth720DiagEnabled() && (src->isDepth || dst->isDepth))
+	if (WyPerf_Depth720TrackEnabled() && (src->isDepth || dst->isDepth))
 	{
 		const bool src720 = src->isDepth && src->width == 1280 && src->height == 720;
 		const bool dst720 = dst->isDepth && dst->width == 1280 && dst->height == 720;

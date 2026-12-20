@@ -591,7 +591,8 @@ bool WySnapRunCompareEnabled(); // OE381t: opt-in merged contiguous-page exact s
 // OE381v: per-FBO render-pass break attribution (opt-in, debug.andwellu.fbobreakprof=1)
 bool WyPerf_FboBreakProfEnabled();
 bool WyPerf_Depth720DiagEnabled();
-bool WyPerf_Depth720CopyEnabled(); // OE382 prototype: default off // OE382: opt-in 720p depth split/content-change feasibility counters (default off)
+bool WyPerf_Depth720CopyEnabled(); // OE382 prototype: opt-in via debug.andwellu.depth720copy=1, default off
+bool WyPerf_Depth720TrackEnabled(); // true when either diag or copy needs 720p depth write tracking
 bool WyPerf_VtxWinDiagEnabled(); // OE381y: opt-in vertex window shadow diagnostics (default off)
 void WyPerf_RecordFboBreak(uint8 reason, const void* fbo, uint32 ext, uint32 fmt);
 void WyPerf_AccountSurfaceCopy(uint32 kind, uint32 width, uint32 height);

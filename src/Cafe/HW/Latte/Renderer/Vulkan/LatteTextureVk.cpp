@@ -1,5 +1,6 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include <algorithm>
+#include <atomic>
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureViewVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
@@ -8,6 +9,8 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 	Latte::E_HWTILEMODE tileMode, bool isDepth)
 	: LatteTexture(dim, physAddress, physMipAddress, format, width, height, depth, pitch, mipLevels, swizzle, tileMode, isDepth), m_vkr(vkRenderer)
 {
+	static std::atomic<uint64_t> s_wyD720TextureIdNext{ 1 };
+	wyD720TextureId = s_wyD720TextureIdNext.fetch_add(1, std::memory_order_relaxed);
 	vkObjTex = new VKRObjectTexture();
 
 	VkImageCreateInfo imageInfo{};
@@ -129,43 +132,10 @@ void LatteTextureVk::wyD720InitTracking()
 	const size_t count = (size_t)m_layoutsMips * (size_t)std::max(m_layoutsDepth, 1u);
 	wyD720WriteGen.assign(count, 1); // initially dirty: contents were never observed
 	wyD720CleanGen.assign(count, 0);
-	wyD720ShadowCleanGen.assign(count, 0);
 	wyD720SeenWriteCounter = lastContentWriteEventCounter;
 	wyD720SeenUpdateCounter = lastUpdateEventCounter;
 	wyD720ShadowSeenWriteCounter = lastContentWriteEventCounter;
 	wyD720ShadowSeenUpdateCounter = lastUpdateEventCounter;
-}
-
-bool LatteTextureVk::wyD720ShadowAnyDirty(sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount) const
-{
-	if (!wyD720Tracked || m_layoutsMips == 0 || m_layoutsDepth == 0 || wyD720ShadowCleanGen.size() != wyD720WriteGen.size())
-		return true;
-	const sint32 mipEnd = std::min<sint32>(m_layoutsMips, std::max<sint32>(firstMip, 0) + std::max<sint32>(mipCount, 1));
-	const sint32 sliceEnd = std::min<sint32>(m_layoutsDepth, std::max<sint32>(firstSlice, 0) + std::max<sint32>(sliceCount, 1));
-	for (sint32 m = std::max<sint32>(firstMip, 0); m < mipEnd; ++m)
-		for (sint32 s = std::max<sint32>(firstSlice, 0); s < sliceEnd; ++s)
-		{
-			const size_t idx = (size_t)m * m_layoutsDepth + (size_t)s;
-			if (wyD720ShadowCleanGen[idx] != wyD720WriteGen[idx])
-				return true;
-		}
-	return false;
-}
-
-void LatteTextureVk::wyD720ShadowMarkClean(sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount)
-{
-	if (!wyD720Tracked || m_layoutsMips == 0 || m_layoutsDepth == 0)
-		return;
-	if (wyD720ShadowCleanGen.size() != wyD720WriteGen.size())
-		wyD720ShadowCleanGen.assign(wyD720WriteGen.size(), 0);
-	const sint32 mipEnd = std::min<sint32>(m_layoutsMips, std::max<sint32>(firstMip, 0) + std::max<sint32>(mipCount, 1));
-	const sint32 sliceEnd = std::min<sint32>(m_layoutsDepth, std::max<sint32>(firstSlice, 0) + std::max<sint32>(sliceCount, 1));
-	for (sint32 m = std::max<sint32>(firstMip, 0); m < mipEnd; ++m)
-		for (sint32 s = std::max<sint32>(firstSlice, 0); s < sliceEnd; ++s)
-		{
-			const size_t idx = (size_t)m * m_layoutsDepth + (size_t)s;
-			wyD720ShadowCleanGen[idx] = wyD720WriteGen[idx];
-		}
 }
 
 bool LatteTextureVk::wyD720ShadowCheckEvents()
@@ -179,8 +149,39 @@ bool LatteTextureVk::wyD720ShadowCheckEvents()
 	wyD720ShadowSeenUpdateCounter = lastUpdateEventCounter;
 	if (m_layoutsMips != 0 && m_layoutsDepth != 0 && wyD720WriteGen.size() == (size_t)m_layoutsMips * (size_t)m_layoutsDepth)
 		for (auto& gen : wyD720WriteGen)
-			gen++; // untracked/content event: force a fresh copy
+			gen++; // untracked/content event: force a fresh copy for every snapshot of this texture
 	return true;
+}
+
+bool LatteTextureVk::wyD720CheckAliases(const LatteTextureSliceMipInfo* sliceEntry)
+{
+	std::vector<WyD720AliasWatch> current;
+	if (sliceEntry)
+	{
+		current.reserve(sliceEntry->list_dataOverlap.size());
+		for (const auto& overlap : sliceEntry->list_dataOverlap)
+		{
+			const LatteTexture* alias = overlap.destTexture;
+			if (!alias)
+				continue;
+			WyD720AliasWatch watch{};
+			watch.texture = alias;
+			watch.contentWriteCounter = alias->lastContentWriteEventCounter;
+			watch.writeCounter = alias->lastWriteEventCounter;
+			watch.updateCounter = alias->lastUpdateEventCounter;
+			current.push_back(watch);
+		}
+		std::sort(current.begin(), current.end());
+		current.erase(std::unique(current.begin(), current.end()), current.end());
+	}
+	const bool changed = !(current == wyD720Aliases);
+	if (changed)
+	{
+		wyD720Aliases = std::move(current);
+		if (wyD720Tracked)
+			wyD720MarkWrite(0, m_layoutsMips, 0, m_layoutsDepth); // alias write/list change: force fresh snapshots
+	}
+	return changed;
 }
 
 void LatteTextureVk::wyD720MarkWrite(sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount)
@@ -251,7 +252,7 @@ LatteTextureVk::~LatteTextureVk()
 	cemu_assert_debug(views.empty());
 
 	m_vkr->surfaceCopy_notifyTextureRelease(this);
-
+	m_vkr->wyD720OnTextureDestroyed(this); // OE382: retire per-texture depth shadow snapshots (deferred if in flight)
 	VulkanRenderer::GetInstance()->ReleaseDestructibleObject(vkObjTex);
 	vkObjTex = nullptr;
 }

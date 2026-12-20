@@ -677,7 +677,7 @@ void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint3
 
 	// OE382: the full-screen copy draw writes the destination texture directly, bypassing
 	// draw_setRenderPass; track it as a depth-surface write for the 720p feasibility counters.
-	if (WyPerf_Depth720DiagEnabled() && dstTextureVk && dstTextureVk->isDepth && dstTextureVk->width == 1280 && dstTextureVk->height == 720)
+	if (WyPerf_Depth720TrackEnabled() && dstTextureVk && dstTextureVk->isDepth && dstTextureVk->width == 1280 && dstTextureVk->height == 720)
 	{
 		if (!dstTextureVk->wyD720Tracked)
 			dstTextureVk->wyD720InitTracking();

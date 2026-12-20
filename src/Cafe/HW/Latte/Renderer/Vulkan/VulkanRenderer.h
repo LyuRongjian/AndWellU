@@ -6,12 +6,15 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureViewVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/CachedFBOVk.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyD720ShadowState.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/SwapchainInfoVk.h"
 #include "util/math/vector2.h"
 #include "util/helpers/Semaphore.h"
 #include "util/containers/flat_hash_map.hpp"
 #include "util/containers/robin_hood.h"
+
+struct WyD720SnapshotResource;
 
 struct VkSupportedFormatInfo_t
 {
@@ -301,6 +304,8 @@ public:
 	void ProcessDestructionQueue();
 	// AndWellU: defer freeing a descriptor set that may still be referenced by in-flight command buffers
 	void wyReleaseDescriptorSetLater(VkDescriptorSet descriptorSet);
+	// OE382: retire depth-shadow snapshots owned by a texture being destroyed (deferred if in flight)
+	void wyD720OnTextureDestroyed(LatteTextureVk* texture);
 
 	struct WyDeferredDescriptorSetFree
 	{
@@ -510,8 +515,16 @@ private:
 	// OE382 prototype: live 720p depth texture whose pixel descriptor sample is redirected to an
 	// independent shadow copy for the current draw. Cleared/updated before draw_setRenderPass.
 	LatteTextureVk* m_wyDepthShadowTarget{};
-	bool m_wyPrevDrawUsedDepthShadow{}; // next continued draw must not reuse cleared self-dep state
+	bool m_wyPrevDrawUsedDepthShadow{}; // next continued draw must reapply/bind the shadow
 	bool m_wyForceRecomputeSelfDep{};
+
+	// OE382: per-snapshot depth-shadow bookkeeping (clean generation + lifecycle + LRU eviction)
+	// and GPU resources keyed by snapshot uid. Resources are released after the recording command
+	// buffer finishes so in-flight draws never read a destroyed image/view.
+	AndWellUD720::SnapshotBook m_wyD720SnapshotBook{ 64 };
+	std::map<uint64_t, WyD720SnapshotResource*> m_wyD720SnapshotResources;
+	AndWellUD720::DeferredFreeQueue<WyD720SnapshotResource*> m_wyDeferredSnapshotFree;
+	bool m_wyD720Shutdown{};
 
 	std::unique_ptr<SwapchainInfoVk> m_mainSwapchainInfo{}, m_padSwapchainInfo{};
 	std::atomic_flag m_destroyPadSwapchainNextAcquire{};
@@ -644,6 +657,11 @@ private:
 	VkDescriptorSet wyEnsureMirrorDescriptorSet(VkDescriptorSetInfo* dsInfo); // OE375
 	VkDescriptorSetInfo* draw_getOrCreateDescriptorSet(PipelineInfo* pipeline_info, LatteDecompilerShader* shader);
 	VkDescriptorSet wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex);
+	VkDescriptorSet wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex);
+	VkDescriptorSet wy_resolveDepth720Shadow(VkDescriptorSetInfo* pixelDS);
+	void wyD720RetireSnapshot(uint64_t uid);
+	void wyD720DestroySnapshotResource(WyD720SnapshotResource* res);
+	void wyD720Shutdown();
 	void draw_prepareDescriptorSets(PipelineInfo* pipeline_info, VkDescriptorSetInfo*& vertexDS, VkDescriptorSetInfo*& pixelDS, VkDescriptorSetInfo*& geometryDS);
 	void draw_handleSpecialState5();
 

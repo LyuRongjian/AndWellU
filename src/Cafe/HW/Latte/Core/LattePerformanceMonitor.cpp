@@ -232,12 +232,24 @@ bool WyPerf_Depth720DiagEnabled()
 
 
 // OE382: opt-in narrow 720p depth read-only snapshot prototype (debug.andwellu.depth720copy=1, default off)
+// Correctness: per-snapshot clean generations, texture lifecycle/eviction and continued-draw
+// rebinding are handled by AndWellUD720::SnapshotBook and wy_resolveDepth720Shadow().
 bool WyPerf_Depth720CopyEnabled()
 {
-	// Disabled 2026-12-20 after Copilot review: the depth-shadow prototype still needs per-snapshot
-	// clean versions, continued-draw rebinding and lifecycle fixes. Keep the code compiled for future
-	// work, but never enter the prototype path until those correctness tests pass.
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.depth720copy", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
 	return false;
+#endif
+}
+
+bool WyPerf_Depth720TrackEnabled()
+{
+	return WyPerf_Depth720DiagEnabled() || WyPerf_Depth720CopyEnabled();
 }
 
 
