@@ -608,8 +608,34 @@ bool WyPerf_Depth720TrackEnabled(); // true when either diag or copy needs 720p 
 bool WyPerf_VtxWinDiagEnabled(); // OE381y: opt-in vertex window shadow diagnostics (default off)
 bool WyPerf_VtxBaseDiagEnabled(); // OE383: opt-in vertex base-reuse shadow diagnostics (default off)
 bool WyPerf_ClrBreakProfEnabled(); // OE383: opt-in targeted color-only FBO clear-break counters (default off)
-void WyPerf_ClrProfRecordCall(uint32 fbo, bool isDepth, bool isSelf, uint32 texPhys, uint32 texW, uint32 texH, uint32 texFmt, sint32 sliceIndex, sint32 mipIndex);
-void WyPerf_ClrProfRecordBreak(uint32 fbo, bool isTarget, bool isClrReason);
+class LatteTexture;
+class LatteTextureView;
+// OE383b: diagnostic event categories for post-clear texture use ordering
+enum WyClrProfEvent : uint8
+{
+	WYCLR_EV_SAMPLE = 0,
+	WYCLR_EV_ATTACH = 1,
+	WYCLR_EV_COPY_SRC = 2,
+	WYCLR_EV_COPY_DST = 3,
+	WYCLR_EV_UPLOAD = 4,
+	WYCLR_EV_READBACK = 5,
+	WYCLR_EV_DESTROY = 6,
+	WYCLR_EV_SUBMIT = 7,
+	WYCLR_EV_OTHER = 8,
+	WYCLR_EV_COUNT = 9
+};
+uint32 WyPerf_ClrProfBeginCall(uint32 fbo, bool isDepth, bool isSelf, uint32 texPhys, uint32 texW, uint32 texH, uint32 texFmt, sint32 sliceIndex, sint32 mipIndex, uint8 aliasClass, uint32 rangeStart, uint32 rangeEnd);
+void WyPerf_ClrProfEndCall(uint32 callId);
+void WyPerf_ClrProfRecordBreak(uint32 fbo, bool isTarget, bool isClrReason, uint64 cmdBufId);
+void WyPerf_ClrProfNoopDrawEnd(uint64 cmdBufId);
+void WyPerf_ClrProfSetPassRequestFbo(uint32 fbo);
+void WyPerf_ClrProfPassBegin(uint32 fbo, bool isTarget, uint64 cmdBufId);
+void WyPerf_ClrProfOnDrawBegin(uint64 cmdBufId);
+void WyPerf_ClrProfOnSubmit(uint64 cmdBufId);
+void WyPerf_ClrProfTouchView(LatteTextureView* view, uint8 event, uint64 cmdBufId);
+void WyPerf_ClrProfTouchTexture(LatteTexture* tex, sint32 sliceIndex, sint32 mipIndex, uint8 event, uint64 cmdBufId);
+void WyPerf_ClrProfTouchTextureAll(LatteTexture* tex, uint8 event, uint64 cmdBufId);
+void WyPerf_ClrProfNoteCmdId(uint64 cmdBufId);
 void WyPerf_RecordFboBreak(uint8 reason, const void* fbo, uint32 ext, uint32 fmt);
 void WyPerf_AccountSurfaceCopy(uint32 kind, uint32 width, uint32 height);
 void WyPerf_AccountSelfSnap(uint32 width, uint32 height);

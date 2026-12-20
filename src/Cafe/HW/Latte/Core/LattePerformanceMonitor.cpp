@@ -1,4 +1,5 @@
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
+#include "Cafe/HW/Latte/Core/LatteTexture.h"
 #include "Cafe/HW/Espresso/PPCCpuProf.h" // OE363: [C]/[I] 归因
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
 #include "WindowSystem.h"
@@ -121,13 +122,16 @@ bool WyPerf_ClrBreakProfEnabled()
 #endif
 }
 
-// OE383: per-FBO clear-call <-> actual clr pass-break reconciliation for the 1280x720 color-only FBO.
-// Calls are recorded when WyLogClearBreak sees an active target FBO; breaks are recorded in draw_endRenderPass
-// (reason=clr) and matched to the immediately preceding call on the same FBO. Calls without a break before the
-// next call are counted as noBrk; ambiguous/unresolved ones are counted as unknown (never as safe candidates).
+// OE383b: strict clear-call scope + alias + post-clear event order + shadow-pass diagnostic.
+// Calls get an explicit call id and settle on scope exit; an unfinished call is preserved across
+// 1-second print intervals. Pending deferred clears are tracked per texture/subresource range and
+// resolved by the first subsequent use event (sample/attachment/copy/upload/readback/destroy/submit).
+// The shadow pass simulation models skipping matched target-FBO clear pass breaks and counts every
+// break that would still be needed (including draw_endRenderPass calls that were no-ops in the real path).
 namespace {
 constexpr uint32 kWyClrProfMaxFbo = 4;
 constexpr uint32 kWyClrProfTopN = 6;
+constexpr uint32 kWyClrTrackN = 16;
 
 struct WyClrProfFboSlot
 {
@@ -135,6 +139,10 @@ struct WyClrProfFboSlot
 	uint32 calls{}, colCalls{}, depCalls{}, selfCalls{}, otherCalls{};
 	uint32 nzMip{}, nzSlice{};
 	uint32 matchedClr{}, unmatchedClr{}, noBrk{}, unknown{};
+	uint32 actualBreaks{}, deferredClr{};
+	uint32 aliasOv{}, aliasNo{}, aliasUnk{};
+	uint32 evRes[WYCLR_EV_COUNT]{};
+	uint32 evBrk[WYCLR_EV_COUNT]{};
 	uint32 topPhys[kWyClrProfTopN]{};
 	uint32 topExt[kWyClrProfTopN]{};
 	uint32 topFmt[kWyClrProfTopN]{};
@@ -143,16 +151,64 @@ struct WyClrProfFboSlot
 	uint32 topMatch[kWyClrProfTopN]{};
 	uint32 topNoBrk[kWyClrProfTopN]{};
 	uint32 topUnknown[kWyClrProfTopN]{};
+	uint32 topAliasOv[kWyClrProfTopN]{};
+	uint32 topAliasNo[kWyClrProfTopN]{};
+	uint32 topAliasUnk[kWyClrProfTopN]{};
 	uint32 topOvf{};
+};
+
+struct WyClrActiveCall
+{
+	bool active{};
+	uint32 callId{};
+	uint32 fbo{};
+	uint32 texPhys{}, texExt{}, texFmt{};
+	sint32 slice{}, mip{};
+	uint32 rangeStart{}, rangeEnd{};
+	uint8 isDepth{}, isSelf{}, aliasClass{}; // aliasClass: 0 unknown, 1 non-overlap, 2 overlap
+	uint8 state{}; // 0 unresolved, 1 matched clr break, 2 ambiguous/unexpected break
+};
+
+struct WyClrTrack
+{
+	bool used{};
+	bool pending{};
+	uint32 fbo{};
+	uint32 texPhys{}, texExt{}, texFmt{};
+	sint32 slice{}, mip{};
+	uint32 rangeStart{}, rangeEnd{};
+	uint32 clearCalls{}, pendingCalls{}, resolvedCalls{};
+	uint32 aliasOv{}, aliasNo{}, aliasUnk{};
+	uint32 evRes[WYCLR_EV_COUNT]{};
+	uint32 evBrk[WYCLR_EV_COUNT]{};
+	uint64 firstCmd{}, lastCmd{};
+	uint8 firstEv{ 0xFF }, lastEv{ 0xFF };
+	uint32 unkConfl{};
 };
 
 WyClrProfFboSlot s_wyClrProfSlots[kWyClrProfMaxFbo];
 uint32 s_wyClrProfSlotN = 0;
 uint32 s_wyClrProfFboOvf = 0;
-bool s_wyClrPendActive = false;
-uint32 s_wyClrPendFbo = 0;
-int s_wyClrPendSlot = -1;
-int s_wyClrPendTop = -1;
+WyClrActiveCall s_wyClrActive;
+uint32 s_wyClrNextCallId = 0;
+WyClrTrack s_wyClrTracks[kWyClrTrackN];
+uint32 s_wyClrTrackOvf = 0;
+bool s_wyShadowOpen = false;
+uint32 s_wyShadowFbo = 0;
+uint32 s_wyLastTargetFbo = 0;
+bool s_wyActualTargetOpen = false;
+bool s_wyShadowNeedsReopen = false;
+uint32 s_wyShadowBreaks = 0;
+uint32 s_wyShadowNormal = 0;
+uint32 s_wyShadowFlush = 0;
+uint32 s_wyShadowNoop = 0;
+uint32 s_wyShadowNoopCalls = 0;
+uint32 s_wyShadowNoopSame = 0;
+uint32 s_wyShadowSkippedClr = 0;
+uint32 s_wyShadowNoopCallsTotal = 0;
+uint32 s_wyShadowSkipNoOpen = 0;
+uint32 s_wyPassReqFbo = 0;
+uint64 s_wyClrLastCmd = 0;
 
 WyClrProfFboSlot* WyClrProfFindOrAdd(uint32 fbo)
 {
@@ -170,63 +226,30 @@ WyClrProfFboSlot* WyClrProfFindOrAdd(uint32 fbo)
 	return &l_slot;
 }
 
-void WyClrProfResolvePending(bool asUnknown)
+void WyClrProfSettleActive()
 {
-	if (!s_wyClrPendActive)
+	if (!s_wyClrActive.active)
 		return;
-	WyClrProfFboSlot* l_slot = (s_wyClrPendSlot >= 0) ? &s_wyClrProfSlots[s_wyClrPendSlot] : WyClrProfFindOrAdd(s_wyClrPendFbo);
-	if (l_slot)
-	{
-		if (asUnknown)
-		{
-			l_slot->unknown++;
-			if (s_wyClrPendTop >= 0)
-				l_slot->topUnknown[s_wyClrPendTop]++;
-		}
-		else
-		{
-			l_slot->noBrk++;
-			if (s_wyClrPendTop >= 0)
-				l_slot->topNoBrk[s_wyClrPendTop]++;
-		}
-	}
-	s_wyClrPendActive = false;
-	s_wyClrPendSlot = -1;
-	s_wyClrPendTop = -1;
-}
-
-void WyClrProfResetInterval()
-{
-	if (s_wyClrPendActive)
-		WyClrProfResolvePending(true);
-	memset(s_wyClrProfSlots, 0, sizeof(s_wyClrProfSlots));
-	s_wyClrProfSlotN = 0;
-	s_wyClrProfFboOvf = 0;
-}
-}
-
-void WyPerf_ClrProfRecordCall(uint32 fbo, bool isDepth, bool isSelf, uint32 texPhys, uint32 texW, uint32 texH, uint32 texFmt, sint32 sliceIndex, sint32 mipIndex)
-{
-	if (!WyPerf_ClrBreakProfEnabled())
-		return;
-	// A new call before any break resolved the previous call means that previous one did not end a pass.
-	if (s_wyClrPendActive)
-		WyClrProfResolvePending(false);
-	WyClrProfFboSlot* l_slot = WyClrProfFindOrAdd(fbo);
+	WyClrActiveCall l_call = s_wyClrActive;
+	s_wyClrActive.active = false;
+	s_wyClrActive.state = 0;
+	WyClrProfFboSlot* l_slot = WyClrProfFindOrAdd(l_call.fbo);
 	if (!l_slot)
 		return;
 	l_slot->calls++;
-	if (isDepth) l_slot->depCalls++; else l_slot->colCalls++;
-	if (isSelf) l_slot->selfCalls++; else l_slot->otherCalls++;
-	if (mipIndex != 0) l_slot->nzMip++;
-	if (sliceIndex != 0) l_slot->nzSlice++;
-	const uint32 l_flags = (isSelf ? 1u : 0u) | (isDepth ? 2u : 0u);
-	const uint32 l_ext = ((uint32)texW << 16) | ((uint32)texH & 0xFFFFu);
+	if (l_call.isDepth) l_slot->depCalls++; else l_slot->colCalls++;
+	if (l_call.isSelf) l_slot->selfCalls++; else l_slot->otherCalls++;
+	if (l_call.mip != 0) l_slot->nzMip++;
+	if (l_call.slice != 0) l_slot->nzSlice++;
+	if (l_call.aliasClass == 2) l_slot->aliasOv++;
+	else if (l_call.aliasClass == 1) l_slot->aliasNo++;
+	else l_slot->aliasUnk++;
+	const uint32 l_flags = (l_call.isSelf ? 1u : 0u) | (l_call.isDepth ? 2u : 0u);
 	int l_top = -1;
 	for (uint32 i = 0; i < kWyClrProfTopN; ++i)
 	{
-		if (l_slot->topCalls[i] && l_slot->topPhys[i] == texPhys && l_slot->topExt[i] == l_ext &&
-			l_slot->topFmt[i] == texFmt && l_slot->topFlags[i] == l_flags)
+		if (l_slot->topCalls[i] && l_slot->topPhys[i] == l_call.texPhys && l_slot->topExt[i] == l_call.texExt &&
+			l_slot->topFmt[i] == l_call.texFmt && l_slot->topFlags[i] == l_flags)
 		{
 			l_top = (int)i;
 			break;
@@ -245,52 +268,533 @@ void WyPerf_ClrProfRecordCall(uint32 fbo, bool isDepth, bool isSelf, uint32 texP
 	{
 		if (l_slot->topCalls[l_top] == 0)
 		{
-			l_slot->topPhys[l_top] = texPhys;
-			l_slot->topExt[l_top] = l_ext;
-			l_slot->topFmt[l_top] = texFmt;
+			l_slot->topPhys[l_top] = l_call.texPhys;
+			l_slot->topExt[l_top] = l_call.texExt;
+			l_slot->topFmt[l_top] = l_call.texFmt;
 			l_slot->topFlags[l_top] = l_flags;
 		}
 		l_slot->topCalls[l_top]++;
+		if (l_call.aliasClass == 2) l_slot->topAliasOv[l_top]++;
+		else if (l_call.aliasClass == 1) l_slot->topAliasNo[l_top]++;
+		else l_slot->topAliasUnk[l_top]++;
+		if (l_call.state == 1)
+		{
+			l_slot->matchedClr++;
+			l_slot->topMatch[l_top]++;
+		}
+		else if (l_call.state == 2)
+		{
+			l_slot->unknown++;
+			l_slot->topUnknown[l_top]++;
+		}
+		else
+		{
+			l_slot->noBrk++;
+			l_slot->topNoBrk[l_top]++;
+		}
 	}
 	else
 	{
 		l_slot->topOvf++;
+		if (l_call.state == 1) l_slot->matchedClr++;
+		else if (l_call.state == 2) l_slot->unknown++;
+		else l_slot->noBrk++;
 	}
-	s_wyClrPendActive = true;
-	s_wyClrPendFbo = fbo;
-	s_wyClrPendSlot = (int)(l_slot - s_wyClrProfSlots);
-	s_wyClrPendTop = l_top;
 }
 
-void WyPerf_ClrProfRecordBreak(uint32 fbo, bool isTarget, bool isClrReason)
+WyClrTrack* WyClrProfFindTrack(const WyClrActiveCall& c)
+{
+	for (uint32 i = 0; i < kWyClrTrackN; ++i)
+	{
+		WyClrTrack& t = s_wyClrTracks[i];
+		if (!t.used)
+			continue;
+		if (t.fbo == c.fbo && t.texPhys == c.texPhys && t.texExt == c.texExt && t.texFmt == c.texFmt &&
+			t.slice == c.slice && t.mip == c.mip)
+			return &t;
+	}
+	for (uint32 i = 0; i < kWyClrTrackN; ++i)
+	{
+		if (!s_wyClrTracks[i].used)
+		{
+			WyClrTrack& t = s_wyClrTracks[i];
+			memset(&t, 0, sizeof(t));
+			t.used = true;
+			t.firstEv = 0xFF;
+			t.lastEv = 0xFF;
+			t.fbo = c.fbo;
+			t.texPhys = c.texPhys;
+			t.texExt = c.texExt;
+			t.texFmt = c.texFmt;
+			t.slice = c.slice;
+			t.mip = c.mip;
+			t.rangeStart = c.rangeStart;
+			t.rangeEnd = c.rangeEnd;
+			return &t;
+		}
+	}
+	s_wyClrTrackOvf++;
+	return nullptr;
+}
+
+bool WyClrProfQueueDeferred(const WyClrActiveCall& c)
+{
+	WyClrTrack* l_track = WyClrProfFindTrack(c);
+	if (!l_track)
+		return false;
+	if (l_track->rangeEnd <= l_track->rangeStart && c.rangeEnd > c.rangeStart)
+	{
+		l_track->rangeStart = c.rangeStart;
+		l_track->rangeEnd = c.rangeEnd;
+	}
+	l_track->clearCalls++;
+	l_track->pending = true;
+	l_track->pendingCalls++;
+	if (c.aliasClass == 2) l_track->aliasOv++;
+	else if (c.aliasClass == 1) l_track->aliasNo++;
+	else l_track->aliasUnk++;
+	return true;
+}
+
+static inline bool WyClrRangeOverlap(uint32 a0, uint32 a1, uint32 b0, uint32 b1)
+{
+	return a0 < b1 && b0 < a1;
+}
+
+void WyClrProfResolveTrack(WyClrTrack& t, uint8 event, uint64 cmdBufId, bool unknown)
+{
+	if (!t.pending)
+		return;
+	bool l_brk = false;
+	if (s_wyShadowOpen)
+	{
+		s_wyShadowOpen = false;
+		s_wyShadowFbo = 0;
+		s_wyShadowBreaks++;
+		s_wyShadowFlush++;
+		l_brk = true;
+		if (s_wyActualTargetOpen)
+			s_wyShadowNeedsReopen = true;
+	}
+	const uint32 l_n = t.pendingCalls ? t.pendingCalls : 1;
+	t.pending = false;
+	t.pendingCalls = 0;
+	t.resolvedCalls += l_n;
+	t.evRes[event] += l_n;
+	if (l_brk)
+		t.evBrk[event] += 1;
+	if (t.firstEv == 0xFF)
+	{
+		t.firstEv = event;
+		t.firstCmd = cmdBufId;
+	}
+	t.lastEv = event;
+	t.lastCmd = cmdBufId;
+	if (unknown)
+		t.unkConfl += l_n;
+	if (WyClrProfFboSlot* l_slot = WyClrProfFindOrAdd(t.fbo))
+	{
+		l_slot->evRes[event] += l_n;
+		if (l_brk)
+			l_slot->evBrk[event] += 1;
+	}
+}
+
+bool WyClrProfTrackOverlapsSliceMip(const WyClrTrack& t, LatteTexture* tex, sint32 slice, sint32 mip, bool& unknown)
+{
+	if (!tex)
+	{
+		unknown = true;
+		return false;
+	}
+	if (slice < 0 || mip < 0 || slice >= tex->depth || mip >= tex->mipLevels || !tex->sliceMipInfo)
+	{
+		unknown = true;
+		return tex->physAddress == t.texPhys;
+	}
+	LatteTextureSliceMipInfo* l_smi = tex->GetSliceMipArrayEntry(slice, mip);
+	if (!l_smi || l_smi->addrEnd <= l_smi->addrStart)
+	{
+		unknown = true;
+		return tex->physAddress == t.texPhys;
+	}
+	if (t.rangeEnd <= t.rangeStart)
+	{
+		unknown = true;
+		return tex->physAddress == t.texPhys;
+	}
+	return WyClrRangeOverlap(t.rangeStart, t.rangeEnd, l_smi->addrStart, l_smi->addrEnd);
+}
+
+bool WyClrProfTrackOverlapsView(const WyClrTrack& t, LatteTextureView* view, bool& unknown)
+{
+	if (!view || !view->baseTexture)
+	{
+		unknown = true;
+		return false;
+	}
+	LatteTexture* l_tex = view->baseTexture;
+	if (view->numMip <= 0 || view->numSlice <= 0 || view->firstMip < 0 || view->firstSlice < 0)
+	{
+		unknown = true;
+		return l_tex->physAddress == t.texPhys;
+	}
+	bool l_anyUnknown = false;
+	for (sint32 m = view->firstMip; m < view->firstMip + view->numMip; ++m)
+	{
+		if (m < 0 || m >= l_tex->mipLevels)
+		{
+			l_anyUnknown = true;
+			continue;
+		}
+		const sint32 l_sliceCount = l_tex->Is3DTexture() ? std::max(1, l_tex->depth >> m) : l_tex->depth;
+		for (sint32 s = view->firstSlice; s < view->firstSlice + view->numSlice; ++s)
+		{
+			if (s < 0 || s >= l_sliceCount)
+			{
+				l_anyUnknown = true;
+				continue;
+			}
+			LatteTextureSliceMipInfo* l_smi = l_tex->GetSliceMipArrayEntry(s, m);
+			if (!l_smi || l_smi->addrEnd <= l_smi->addrStart)
+			{
+				l_anyUnknown = true;
+				continue;
+			}
+			if (t.rangeEnd <= t.rangeStart)
+			{
+				if (l_tex->physAddress == t.texPhys)
+					return true;
+				continue;
+			}
+			if (WyClrRangeOverlap(t.rangeStart, t.rangeEnd, l_smi->addrStart, l_smi->addrEnd))
+				return true;
+		}
+	}
+	if (l_anyUnknown)
+	{
+		unknown = true;
+		return true; // unknown view/subresource ranges cannot prove non-overlap
+	}
+	return false;
+}
+
+bool WyClrProfTrackOverlapsTextureAll(const WyClrTrack& t, LatteTexture* tex, bool& unknown)
+{
+	if (!tex)
+	{
+		unknown = true;
+		return false;
+	}
+	if (!tex->sliceMipInfo)
+	{
+		unknown = true;
+		return tex->physAddress == t.texPhys;
+	}
+	bool l_anyUnknown = false;
+	for (sint32 m = 0; m < tex->mipLevels; ++m)
+	{
+		const sint32 l_sliceCount = tex->Is3DTexture() ? std::max(1, tex->depth >> m) : tex->depth;
+		for (sint32 s = 0; s < l_sliceCount; ++s)
+		{
+			LatteTextureSliceMipInfo* l_smi = tex->GetSliceMipArrayEntry(s, m);
+			if (!l_smi || l_smi->addrEnd <= l_smi->addrStart)
+			{
+				l_anyUnknown = true;
+				continue;
+			}
+			if (t.rangeEnd <= t.rangeStart)
+			{
+				if (tex->physAddress == t.texPhys)
+					return true;
+				continue;
+			}
+			if (WyClrRangeOverlap(t.rangeStart, t.rangeEnd, l_smi->addrStart, l_smi->addrEnd))
+				return true;
+		}
+	}
+	if (l_anyUnknown)
+	{
+		unknown = true;
+		return true;
+	}
+	return false;
+}
+
+void WyClrProfResolveAllPending(uint8 event, uint64 cmdBufId)
+{
+	for (uint32 i = 0; i < kWyClrTrackN; ++i)
+		if (s_wyClrTracks[i].used && s_wyClrTracks[i].pending)
+			WyClrProfResolveTrack(s_wyClrTracks[i], event, cmdBufId, false);
+}
+
+void WyClrProfResetInterval()
+{
+	// Preserve active call and pending clear/shadow state across 1-second intervals;
+	// only interval counters are reset so nothing unresolved is lost.
+	memset(s_wyClrProfSlots, 0, sizeof(s_wyClrProfSlots));
+	s_wyClrProfSlotN = 0;
+	s_wyClrProfFboOvf = 0;
+	s_wyShadowBreaks = 0;
+	s_wyShadowNormal = 0;
+	s_wyShadowFlush = 0;
+	s_wyShadowNoop = 0;
+	s_wyShadowNoopCalls = 0;
+	s_wyShadowNoopSame = 0;
+	s_wyShadowSkippedClr = 0;
+	s_wyShadowNoopCallsTotal = 0;
+	s_wyShadowSkipNoOpen = 0;
+}
+}
+
+uint32 WyPerf_ClrProfBeginCall(uint32 fbo, bool isDepth, bool isSelf, uint32 texPhys, uint32 texW, uint32 texH, uint32 texFmt, sint32 sliceIndex, sint32 mipIndex, uint8 aliasClass, uint32 rangeStart, uint32 rangeEnd)
+{
+	if (!WyPerf_ClrBreakProfEnabled())
+		return 0;
+	if (s_wyClrActive.active)
+	{
+		s_wyClrActive.state = 2; // previous call never exited before the next began
+		WyClrProfSettleActive();
+	}
+	uint32 l_id = ++s_wyClrNextCallId;
+	if (l_id == 0)
+		l_id = ++s_wyClrNextCallId;
+	s_wyClrActive = WyClrActiveCall{};
+	s_wyClrActive.active = true;
+	s_wyClrActive.callId = l_id;
+	s_wyClrActive.fbo = fbo;
+	s_wyClrActive.isDepth = isDepth ? 1 : 0;
+	s_wyClrActive.isSelf = isSelf ? 1 : 0;
+	s_wyClrActive.texPhys = texPhys;
+	s_wyClrActive.texExt = ((uint32)texW << 16) | ((uint32)texH & 0xFFFFu);
+	s_wyClrActive.texFmt = texFmt;
+	s_wyClrActive.slice = sliceIndex;
+	s_wyClrActive.mip = mipIndex;
+	s_wyClrActive.rangeStart = rangeStart;
+	s_wyClrActive.rangeEnd = rangeEnd;
+	s_wyClrActive.aliasClass = aliasClass;
+	s_wyClrActive.state = 0;
+	return l_id;
+}
+
+void WyPerf_ClrProfEndCall(uint32 callId)
+{
+	if (!WyPerf_ClrBreakProfEnabled() || callId == 0)
+		return;
+	if (!s_wyClrActive.active || s_wyClrActive.callId != callId)
+		return;
+	WyClrProfSettleActive();
+}
+
+void WyPerf_ClrProfRecordBreak(uint32 fbo, bool isTarget, bool isClrReason, uint64 cmdBufId)
 {
 	if (!WyPerf_ClrBreakProfEnabled())
 		return;
-	if (s_wyClrPendActive)
+	WyClrProfFboSlot* l_slot = isTarget ? WyClrProfFindOrAdd(fbo) : nullptr;
+	if (l_slot)
+		l_slot->actualBreaks++;
+	bool l_matched = false;
+	if (s_wyClrActive.active)
 	{
-		if (isClrReason && s_wyClrPendFbo == fbo)
+		if (s_wyClrActive.state == 0)
 		{
-			WyClrProfFboSlot* l_slot = (s_wyClrPendSlot >= 0) ? &s_wyClrProfSlots[s_wyClrPendSlot] : WyClrProfFindOrAdd(s_wyClrPendFbo);
-			if (l_slot)
+			if (isClrReason && s_wyClrActive.fbo == fbo)
 			{
-				l_slot->matchedClr++;
-				if (s_wyClrPendTop >= 0)
-					l_slot->topMatch[s_wyClrPendTop]++;
+				s_wyClrActive.state = 1;
+				l_matched = true;
 			}
-			s_wyClrPendActive = false;
-			s_wyClrPendSlot = -1;
-			s_wyClrPendTop = -1;
-			return;
+			else
+			{
+				s_wyClrActive.state = 2;
+			}
 		}
-		// The pending call did not produce this break (different FBO or non-clear break): mark it unknown.
-		WyClrProfResolvePending(true);
+		else if (s_wyClrActive.state == 1)
+		{
+			// An extra break inside the same clear call scope makes the match ambiguous.
+			s_wyClrActive.state = 2;
+		}
 	}
-	if (isTarget && isClrReason)
+	bool l_deferred = false;
+	if (l_matched && isTarget && isClrReason)
 	{
-		WyClrProfFboSlot* l_slot = WyClrProfFindOrAdd(fbo);
-		if (l_slot)
-			l_slot->unmatchedClr++;
+		if (WyClrProfQueueDeferred(s_wyClrActive))
+		{
+			l_deferred = true;
+			if (l_slot)
+				l_slot->deferredClr++;
+			s_wyShadowSkippedClr++;
+			if (!s_wyShadowOpen)
+				s_wyShadowSkipNoOpen++;
+		}
 	}
+	if (!l_matched && isTarget && isClrReason && l_slot)
+		l_slot->unmatchedClr++;
+	if (!l_deferred)
+	{
+		if (s_wyShadowOpen)
+		{
+			s_wyShadowOpen = false;
+			s_wyShadowFbo = 0;
+			s_wyShadowBreaks++;
+			s_wyShadowNormal++;
+		}
+	}
+	s_wyActualTargetOpen = false;
+	s_wyShadowNeedsReopen = false;
+	(void)cmdBufId;
+}
+
+void WyPerf_ClrProfNoopDrawEnd(uint64 cmdBufId)
+{
+	if (!WyPerf_ClrBreakProfEnabled())
+		return;
+	(void)cmdBufId;
+	s_wyShadowNoopCallsTotal++;
+	if (!s_wyShadowOpen)
+		return;
+	if (s_wyPassReqFbo != 0 && s_wyPassReqFbo == s_wyShadowFbo)
+	{
+		// This no-op end call came from draw_setRenderPass() for the same FBO that our shadow
+		// target pass belongs to. Under deferred clears the pass would still be active and
+		// draw_setRenderPass() would reuse it without calling draw_endRenderPass.
+		s_wyShadowNoopSame++;
+		return;
+	}
+	s_wyShadowNoopCalls++;
+	s_wyShadowOpen = false;
+	s_wyShadowFbo = 0;
+	s_wyShadowBreaks++;
+	s_wyShadowNoop++;
+	s_wyShadowNeedsReopen = false;
+}
+
+void WyPerf_ClrProfSetPassRequestFbo(uint32 fbo)
+{
+	s_wyPassReqFbo = fbo;
+}
+
+void WyPerf_ClrProfPassBegin(uint32 fbo, bool isTarget, uint64 cmdBufId)
+{
+	if (!WyPerf_ClrBreakProfEnabled())
+		return;
+	(void)cmdBufId;
+	if (isTarget)
+	{
+		s_wyActualTargetOpen = true;
+		s_wyLastTargetFbo = fbo;
+		if (!s_wyShadowOpen)
+		{
+			s_wyShadowOpen = true;
+			s_wyShadowFbo = fbo;
+		}
+		else if (s_wyShadowFbo != fbo)
+		{
+			s_wyShadowBreaks++;
+			s_wyShadowNormal++;
+			s_wyShadowFbo = fbo;
+		}
+		s_wyShadowNeedsReopen = false;
+	}
+	else
+	{
+		s_wyActualTargetOpen = false;
+		if (s_wyShadowOpen)
+		{
+			s_wyShadowOpen = false;
+			s_wyShadowFbo = 0;
+			s_wyShadowBreaks++;
+			s_wyShadowNormal++;
+		}
+		s_wyShadowNeedsReopen = false;
+	}
+}
+
+void WyPerf_ClrProfOnDrawBegin(uint64 cmdBufId)
+{
+	if (!WyPerf_ClrBreakProfEnabled())
+		return;
+	(void)cmdBufId;
+	if (s_wyShadowNeedsReopen && s_wyActualTargetOpen && !s_wyShadowOpen)
+	{
+		s_wyShadowOpen = true;
+		s_wyShadowFbo = s_wyLastTargetFbo;
+		s_wyShadowNeedsReopen = false;
+	}
+}
+
+void WyPerf_ClrProfOnSubmit(uint64 cmdBufId)
+{
+	if (!WyPerf_ClrBreakProfEnabled())
+		return;
+	WyClrProfResolveAllPending(WYCLR_EV_SUBMIT, cmdBufId ? cmdBufId : s_wyClrLastCmd);
+	if (s_wyShadowOpen)
+	{
+		s_wyShadowOpen = false;
+		s_wyShadowFbo = 0;
+		s_wyShadowBreaks++;
+		s_wyShadowFlush++;
+	}
+	s_wyActualTargetOpen = false;
+	s_wyShadowNeedsReopen = false;
+}
+
+void WyPerf_ClrProfTouchView(LatteTextureView* view, uint8 event, uint64 cmdBufId)
+{
+	if (!WyPerf_ClrBreakProfEnabled() || !view)
+		return;
+	if (event >= WYCLR_EV_COUNT)
+		event = WYCLR_EV_OTHER;
+	uint64 l_cmd = cmdBufId ? cmdBufId : s_wyClrLastCmd;
+	for (uint32 i = 0; i < kWyClrTrackN; ++i)
+	{
+		WyClrTrack& t = s_wyClrTracks[i];
+		if (!t.used || !t.pending)
+			continue;
+		bool l_unknown = false;
+		if (WyClrProfTrackOverlapsView(t, view, l_unknown))
+			WyClrProfResolveTrack(t, event, l_cmd, l_unknown);
+	}
+}
+
+void WyPerf_ClrProfTouchTexture(LatteTexture* tex, sint32 sliceIndex, sint32 mipIndex, uint8 event, uint64 cmdBufId)
+{
+	if (!WyPerf_ClrBreakProfEnabled() || !tex)
+		return;
+	if (event >= WYCLR_EV_COUNT)
+		event = WYCLR_EV_OTHER;
+	uint64 l_cmd = cmdBufId ? cmdBufId : s_wyClrLastCmd;
+	for (uint32 i = 0; i < kWyClrTrackN; ++i)
+	{
+		WyClrTrack& t = s_wyClrTracks[i];
+		if (!t.used || !t.pending)
+			continue;
+		bool l_unknown = false;
+		if (WyClrProfTrackOverlapsSliceMip(t, tex, sliceIndex, mipIndex, l_unknown))
+			WyClrProfResolveTrack(t, event, l_cmd, l_unknown);
+	}
+}
+
+void WyPerf_ClrProfTouchTextureAll(LatteTexture* tex, uint8 event, uint64 cmdBufId)
+{
+	if (!WyPerf_ClrBreakProfEnabled() || !tex)
+		return;
+	if (event >= WYCLR_EV_COUNT)
+		event = WYCLR_EV_OTHER;
+	uint64 l_cmd = cmdBufId ? cmdBufId : s_wyClrLastCmd;
+	for (uint32 i = 0; i < kWyClrTrackN; ++i)
+	{
+		WyClrTrack& t = s_wyClrTracks[i];
+		if (!t.used || !t.pending)
+			continue;
+		bool l_unknown = false;
+		if (WyClrProfTrackOverlapsTextureAll(t, tex, l_unknown))
+			WyClrProfResolveTrack(t, event, l_cmd, l_unknown);
+	}
+}
+
+void WyPerf_ClrProfNoteCmdId(uint64 cmdBufId)
+{
+	s_wyClrLastCmd = cmdBufId;
 }
 
 bool WyPerf_VtxSnapMirrorSkipEnabled()
@@ -892,37 +1396,109 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			(unsigned long long)performanceMonitor.wyVtxBaseDiagSavedBytes,
 			(unsigned long long)performanceMonitor.wyVtxBaseDiagAllCopyBytes);
 	}
-	// OE383: per-FBO clear-call <-> actual clr pass-break reconciliation (opt-in clrprof=1)
-	if (s_wyClrProfSlotN != 0)
+	// OE383b: targeted clear-break attribution + alias + post-clear event order + shadow pass (opt-in clrprof=1)
+	if (WyPerf_ClrBreakProfEnabled())
 	{
-		for (uint32 si = 0; si < s_wyClrProfSlotN; ++si)
+		static const char* kWyEvNames[WYCLR_EV_COUNT] = { "smp", "att", "cps", "cpd", "up", "rb", "des", "sub", "oth" };
+		uint32 l_anyPend = 0;
+		uint32 l_pendCalls = 0;
+		uint32 l_trackUnk = 0;
+		for (uint32 i = 0; i < kWyClrTrackN; ++i)
 		{
-			const WyClrProfFboSlot& l_slot = s_wyClrProfSlots[si];
-			char cbBuf[2048];
-			int cbPos = 0;
-			cbBuf[0] = 0;
-			for (uint32 i = 0; i < kWyClrProfTopN; ++i)
+			if (s_wyClrTracks[i].used && s_wyClrTracks[i].pending)
 			{
-				if (l_slot.topCalls[i] == 0)
-					continue;
-				const uint32 l_ext = l_slot.topExt[i];
-				const uint32 l_flags = l_slot.topFlags[i];
-				cbPos += snprintf(cbBuf + cbPos, sizeof(cbBuf) - cbPos, "%s%08x:%ux%u/f%04x:%c:%u:%u/%u/%u/%u",
-					(cbPos ? "," : ""), l_slot.topPhys[i], l_ext >> 16, l_ext & 0xFFFF,
-					l_slot.topFmt[i], (l_flags & 2) ? 'D' : 'C', l_flags & 1,
-					l_slot.topCalls[i], l_slot.topMatch[i], l_slot.topNoBrk[i], l_slot.topUnknown[i]);
-				if (cbPos >= (int)sizeof(cbBuf) - 1)
-					break;
+				l_anyPend++;
+				l_pendCalls += s_wyClrTracks[i].pendingCalls;
 			}
-			const uint32 l_pend = (s_wyClrPendActive && s_wyClrPendSlot == (int)si) ? 1u : 0u;
-			fprintf(f, "[CB] %s fbo=%08x calls=%u col=%u dep=%u self=%u other=%u nzMip=%u nzSl=%u match=%u unmat=%u noBrk=%u unk=%u ovf=%u pend=%u top=%s\n",
-				tbuf, l_slot.fbo, l_slot.calls, l_slot.colCalls, l_slot.depCalls,
-				l_slot.selfCalls, l_slot.otherCalls, l_slot.nzMip, l_slot.nzSlice,
-				l_slot.matchedClr, l_slot.unmatchedClr, l_slot.noBrk, l_slot.unknown,
-				l_slot.topOvf, l_pend, cbBuf);
+			l_trackUnk += s_wyClrTracks[i].unkConfl;
 		}
-		if (s_wyClrProfFboOvf != 0)
-			fprintf(f, "[CB] %s fboOvf=%u\n", tbuf, s_wyClrProfFboOvf);
+		if (s_wyClrProfSlotN != 0 || s_wyClrActive.active || l_anyPend != 0 || s_wyShadowOpen)
+		{
+			if (s_wyClrProfSlotN != 0)
+			{
+				for (uint32 si = 0; si < s_wyClrProfSlotN; ++si)
+				{
+					const WyClrProfFboSlot& l_slot = s_wyClrProfSlots[si];
+					char cbBuf[2048];
+					int cbPos = 0;
+					cbBuf[0] = 0;
+					for (uint32 i = 0; i < kWyClrProfTopN; ++i)
+					{
+						if (l_slot.topCalls[i] == 0)
+							continue;
+						const uint32 l_ext = l_slot.topExt[i];
+						const uint32 l_flags = l_slot.topFlags[i];
+						cbPos += snprintf(cbBuf + cbPos, sizeof(cbBuf) - cbPos, "%s%08x:%ux%u/f%04x:%c:%u:%u/%u/%u/%u:A%u/%u/%u",
+							(cbPos ? "," : ""), l_slot.topPhys[i], l_ext >> 16, l_ext & 0xFFFF,
+							l_slot.topFmt[i], (l_flags & 2) ? 'D' : 'C', l_flags & 1,
+							l_slot.topCalls[i], l_slot.topMatch[i], l_slot.topNoBrk[i], l_slot.topUnknown[i],
+							l_slot.topAliasOv[i], l_slot.topAliasNo[i], l_slot.topAliasUnk[i]);
+						if (cbPos >= (int)sizeof(cbBuf) - 1)
+							break;
+					}
+					char evBuf[512];
+					int evPos = 0;
+					evBuf[0] = 0;
+					for (uint32 ei = 0; ei < WYCLR_EV_COUNT; ++ei)
+					{
+						if (l_slot.evRes[ei] == 0 && l_slot.evBrk[ei] == 0)
+							continue;
+						evPos += snprintf(evBuf + evPos, sizeof(evBuf) - evPos, "%s%s:%u/%u",
+							(evPos ? "," : ""), kWyEvNames[ei], l_slot.evRes[ei], l_slot.evBrk[ei]);
+						if (evPos >= (int)sizeof(evBuf) - 1)
+							break;
+					}
+					const uint32 l_pendCallSlot = (s_wyClrActive.active && s_wyClrActive.fbo == l_slot.fbo) ? 1u : 0u;
+					fprintf(f, "[CB] %s fbo=%08x calls=%u col=%u dep=%u self=%u other=%u nzMip=%u nzSl=%u match=%u unmat=%u noBrk=%u unk=%u ovf=%u actualBrk=%u defer=%u alias=%u/%u/%u ev=%s top=%s\n",
+						tbuf, l_slot.fbo, l_slot.calls, l_slot.colCalls, l_slot.depCalls,
+						l_slot.selfCalls, l_slot.otherCalls, l_slot.nzMip, l_slot.nzSlice,
+						l_slot.matchedClr, l_slot.unmatchedClr, l_slot.noBrk, l_slot.unknown,
+						l_slot.topOvf, l_slot.actualBreaks, l_slot.deferredClr,
+						l_slot.aliasOv, l_slot.aliasNo, l_slot.aliasUnk,
+						evBuf[0] ? evBuf : "none", cbBuf);
+					if (l_pendCallSlot && s_wyClrActive.state == 0)
+					{
+						// active call is intentionally not included until it exits; preserved across intervals
+					}
+				}
+				if (s_wyClrProfFboOvf != 0)
+					fprintf(f, "[CB] %s fboOvf=%u\n", tbuf, s_wyClrProfFboOvf);
+			}
+			fprintf(f, "[CS] %s shadowOpen=%u shadowFbo=%08x actualOpen=%u needReop=%u shadowBrk=%u normal=%u flush=%u noop=%u noopCalls=%u noopSame=%u noopTot=%u skipClr=%u skipNoOpen=%u pendTrack=%u pendCalls=%u trackOvf=%u activeCall=%u activeState=%u lastCmd=%llu\n",
+				tbuf, s_wyShadowOpen ? 1u : 0u, s_wyShadowFbo, s_wyActualTargetOpen ? 1u : 0u,
+				s_wyShadowNeedsReopen ? 1u : 0u, s_wyShadowBreaks, s_wyShadowNormal, s_wyShadowFlush,
+				s_wyShadowNoop, s_wyShadowNoopCalls, s_wyShadowNoopSame, s_wyShadowNoopCallsTotal,
+				s_wyShadowSkippedClr, s_wyShadowSkipNoOpen,
+				l_anyPend, l_pendCalls, s_wyClrTrackOvf, s_wyClrActive.active ? 1u : 0u, s_wyClrActive.state,
+				(unsigned long long)s_wyClrLastCmd);
+			for (uint32 ti = 0; ti < kWyClrTrackN; ++ti)
+			{
+				const WyClrTrack& t = s_wyClrTracks[ti];
+				if (!t.used)
+					continue;
+				char evBuf[512];
+				int evPos = 0;
+				evBuf[0] = 0;
+				for (uint32 ei = 0; ei < WYCLR_EV_COUNT; ++ei)
+				{
+					if (t.evRes[ei] == 0 && t.evBrk[ei] == 0)
+						continue;
+					evPos += snprintf(evBuf + evPos, sizeof(evBuf) - evPos, "%s%s:%u/%u",
+						(evPos ? "," : ""), kWyEvNames[ei], t.evRes[ei], t.evBrk[ei]);
+					if (evPos >= (int)sizeof(evBuf) - 1)
+						break;
+				}
+				fprintf(f, "[CT] %s fbo=%08x key=%08x:%ux%u/f%04x:s%d/m%d range=%08x-%08x calls=%u resolved=%u pend=%u/%u alias=%u/%u/%u ev=%s first=%s@%llu last=%s@%llu unk=%u\n",
+					tbuf, t.fbo, t.texPhys, t.texExt >> 16, t.texExt & 0xFFFF, t.texFmt,
+					(int)t.slice, (int)t.mip, t.rangeStart, t.rangeEnd, t.clearCalls, t.resolvedCalls,
+					t.pending ? 1u : 0u, t.pendingCalls, t.aliasOv, t.aliasNo, t.aliasUnk,
+					evBuf[0] ? evBuf : "none",
+					t.firstEv < WYCLR_EV_COUNT ? kWyEvNames[t.firstEv] : "none", (unsigned long long)t.firstCmd,
+					t.lastEv < WYCLR_EV_COUNT ? kWyEvNames[t.lastEv] : "none", (unsigned long long)t.lastCmd,
+					t.unkConfl);
+			}
+		}
+		(void)l_trackUnk;
 	}
 	// OE381j: snapshot pass-break attribution by FBO (ext/fmt, mixed/pure, vertex/uniform, mixed-vertex/pure-uniform, reopen)
 	if (performanceMonitor.wyVtxSnapPassBreak != 0 || performanceMonitor.wyVtxSnapBrkReopenSame != 0 ||

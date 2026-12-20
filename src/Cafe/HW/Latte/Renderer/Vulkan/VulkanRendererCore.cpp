@@ -2444,6 +2444,25 @@ static bool wyDepRelaxEnabled()
 void VulkanRenderer::draw_setRenderPass()
 {
 	CachedFBOVk* fboVk = m_state.activeFBO;
+	// OE383b: draw sampling conflict ordering + shadow-pass state (opt-in clrprof=1)
+	if (WyPerf_ClrBreakProfEnabled())
+	{
+		const uint64 l_wyClrCmdId = GetCurrentCommandBufferId();
+		WyPerf_ClrProfOnDrawBegin(l_wyClrCmdId);
+		const VkDescriptorSetInfo* l_wyClrDS[3] = { m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS };
+		for (const VkDescriptorSetInfo* l_ds : l_wyClrDS)
+		{
+			if (!l_ds)
+				continue;
+			for (LatteTextureView* l_view : l_ds->list_referencedViews)
+				WyPerf_ClrProfTouchView(l_view, WYCLR_EV_SAMPLE, l_wyClrCmdId);
+			for (const auto& l_tb : l_ds->wyTexBindings)
+				if (l_tb.view)
+					WyPerf_ClrProfTouchView(l_tb.view, WYCLR_EV_SAMPLE, l_wyClrCmdId);
+		}
+		// If a sampling conflict flushed the pending clears above, the draw needs a fresh shadow pass.
+		WyPerf_ClrProfOnDrawBegin(l_wyClrCmdId);
+	}
 	// OE371: 若本 draw 采样的纹理还有延迟 clear 未执行，先结束当前 pass 并补清，保证语义顺序
 #ifdef __ANDROID__
 	wyFlushClearsIfSampled();
@@ -2652,7 +2671,21 @@ void VulkanRenderer::draw_setRenderPass()
 	CachedFBOVk* o59Prev = m_state.activeRenderpassFBO; // OE349o59 (nullptr if an external op already ended it)
 	void* o59LastEnded = s_o59LastEnded;
 	bool l_wyResumeKind = false; // OE366b: 本次 pass 开始是否是 same-FBO 重开/被外部打断后的恢复
+	if (WyPerf_ClrBreakProfEnabled())
+		WyPerf_ClrProfSetPassRequestFbo((uint32)((uintptr_t)fboVk & 0xFFFFFFFFu));
 	draw_endRenderPass((o59Prev == fboVk) ? WyFboBrkSetSame : WyFboBrkSetSwitch); // OE381v
+	if (WyPerf_ClrBreakProfEnabled())
+		WyPerf_ClrProfSetPassRequestFbo(0);
+	// OE383b: attachment use conflicts must flush deferred clears before this new pass starts
+	if (WyPerf_ClrBreakProfEnabled())
+	{
+		const uint64 l_wyClrCmdId = GetCurrentCommandBufferId();
+		for (int i = 0; i < 8; ++i)
+			if (fboVk->colorBuffer[i].texture)
+				WyPerf_ClrProfTouchView(fboVk->colorBuffer[i].texture, WYCLR_EV_ATTACH, l_wyClrCmdId);
+		if (fboVk->depthBuffer.texture)
+			WyPerf_ClrProfTouchView(fboVk->depthBuffer.texture, WYCLR_EV_ATTACH, l_wyClrCmdId);
+	}
 	{
 		if (o59Prev == fboVk)
 			{
@@ -2736,6 +2769,13 @@ void VulkanRenderer::draw_setRenderPass()
 			m_gpuPassTsOpen[l_buf] = -1;
 	}
 
+	if (WyPerf_ClrBreakProfEnabled())
+	{
+		const VkExtent2D l_wyClrExt = fboVk->GetExtend();
+		const bool l_wyClrTarget = (l_wyClrExt.width == 1280 && l_wyClrExt.height == 720 &&
+			fboVk->depthBuffer.texture == nullptr && fboVk->colorBuffer[0].texture != nullptr);
+		WyPerf_ClrProfPassBegin((uint32)((uintptr_t)fboVk & 0xFFFFFFFFu), l_wyClrTarget, GetCurrentCommandBufferId());
+	}
 	if (m_featureControl.deviceExtensions.dynamic_rendering)
 	{
 		vkCmdBeginRenderingKHR(m_state.currentCommandBuffer, fboVk->GetRenderingInfo());
@@ -2912,17 +2952,26 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason)
 		if (nowCmd >= s_o58FsBeginCmd) performanceMonitor.wyFsCmdSum += (uint64)(nowCmd - s_o58FsBeginCmd);
 		s_o58FsOpen = false;
 	}
-	if (!m_state.activeRenderpassFBO)
-		return;
-	// OE383: per-FBO clear call <-> actual clr pass-break reconciliation (opt-in clrprof=1)
 	if (WyPerf_ClrBreakProfEnabled())
 	{
-		auto* l_wyFbo = (CachedFBOVk*)m_state.activeRenderpassFBO;
-		const VkExtent2D l_wyExt = l_wyFbo->GetExtend();
-		const bool l_wyTarget = (l_wyExt.width == 1280 && l_wyExt.height == 720 &&
-			l_wyFbo->depthBuffer.texture == nullptr && l_wyFbo->colorBuffer[0].texture != nullptr);
-		WyPerf_ClrProfRecordBreak((uint32)((uintptr_t)m_state.activeRenderpassFBO & 0xFFFFFFFFu), l_wyTarget, wyReason == WyFboBrkClear);
+		const uint64 l_wyClrCmdId = GetCurrentCommandBufferId();
+		if (m_state.activeRenderpassFBO)
+		{
+			auto* l_wyFbo = (CachedFBOVk*)m_state.activeRenderpassFBO;
+			const VkExtent2D l_wyExt = l_wyFbo->GetExtend();
+			const bool l_wyTarget = (l_wyExt.width == 1280 && l_wyExt.height == 720 &&
+				l_wyFbo->depthBuffer.texture == nullptr && l_wyFbo->colorBuffer[0].texture != nullptr);
+			WyPerf_ClrProfRecordBreak((uint32)((uintptr_t)m_state.activeRenderpassFBO & 0xFFFFFFFFu), l_wyTarget, wyReason == WyFboBrkClear, l_wyClrCmdId);
+		}
+		else
+		{
+			// draw_endRenderPass() was a no-op in the original path; after deferring a clear
+			// the shadow pass may still be open, so this call would reintroduce a break.
+			WyPerf_ClrProfNoopDrawEnd(l_wyClrCmdId);
+		}
 	}
+	if (!m_state.activeRenderpassFBO)
+		return;
 	// OE381v: opt-in per-FBO / per-caller-category render-pass break accounting
 	{
 		const bool l_pdsMatch = (s_wyPDSFbo == (const void*)m_state.activeRenderpassFBO);

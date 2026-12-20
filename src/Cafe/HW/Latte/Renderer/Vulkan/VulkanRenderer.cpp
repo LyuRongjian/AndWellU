@@ -2498,6 +2498,8 @@ void VulkanRenderer::WaitForNextFinishedCommandBuffer()
 void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphore waitSemaphore)
 {
 	draw_endRenderPass(WyFboBrkSubmit); // OE381v
+	if (WyPerf_ClrBreakProfEnabled())
+		WyPerf_ClrProfOnSubmit(GetCurrentCommandBufferId());
 
 	occlusionQuery_notifyEndCommandBuffer();
 
@@ -2652,6 +2654,8 @@ void VulkanRenderer::RequestSubmitOnIdle()
 
 uint64 VulkanRenderer::GetCurrentCommandBufferId() const
 {
+	if (WyPerf_ClrBreakProfEnabled())
+		WyPerf_ClrProfNoteCmdId(m_numSubmittedCmdBuffers);
 	return m_numSubmittedCmdBuffers;
 }
 
@@ -4329,12 +4333,71 @@ bool VulkanRenderer::wyFlushClearsIfSampled()
 	return need;
 }
 
-// OE371: 清屏打断当前 pass 的归因日志（debug.andwellu.clrbreak=1）
-static void WyLogClearBreak(VulkanRenderer* r, CachedFBOVk* fbo, const char* kind, LatteTexture* tex, sint32 sliceIndex, sint32 mipIndex)
+// OE383: 清屏打断当前 pass 的归因日志（debug.andwellu.clrbreak=1）
+static uint8 WyClrProfClassifyAlias(CachedFBOVk* fbo, LatteTexture* tex, sint32 sliceIndex, sint32 mipIndex, uint32& rangeStart, uint32& rangeEnd)
 {
+	rangeStart = 0;
+	rangeEnd = 0;
+	if (!fbo || !tex || sliceIndex < 0 || sliceIndex >= tex->depth || mipIndex < 0 || mipIndex >= tex->mipLevels || !tex->sliceMipInfo)
+		return 0;
+	LatteTextureSliceMipInfo* l_ci = tex->GetSliceMipArrayEntry(sliceIndex, mipIndex);
+	if (!l_ci || l_ci->addrEnd <= l_ci->addrStart)
+		return 0;
+	rangeStart = l_ci->addrStart;
+	rangeEnd = l_ci->addrEnd;
+	auto l_checkView = [&](LatteTextureView* v) -> uint8
+	{
+		if (!v || !v->baseTexture)
+			return 1; // no attachment in this slot
+		LatteTexture* l_bt = v->baseTexture;
+		if (v->numMip <= 0 || v->numSlice <= 0 || v->firstMip < 0 || v->firstSlice < 0)
+			return 0;
+		for (sint32 m = v->firstMip; m < v->firstMip + v->numMip; ++m)
+		{
+			if (m < 0 || m >= l_bt->mipLevels)
+				return 0;
+			const sint32 l_sliceCount = l_bt->Is3DTexture() ? std::max(1, l_bt->depth >> m) : l_bt->depth;
+			for (sint32 s = v->firstSlice; s < v->firstSlice + v->numSlice; ++s)
+			{
+				if (s < 0 || s >= l_sliceCount)
+					return 0;
+				LatteTextureSliceMipInfo* l_ai = l_bt->GetSliceMipArrayEntry(s, m);
+				if (!l_ai || l_ai->addrEnd <= l_ai->addrStart)
+					return 0;
+				if (rangeStart < l_ai->addrEnd && l_ai->addrStart < rangeEnd)
+					return 2;
+			}
+		}
+		return 1;
+	};
+	uint8 l_result = 1;
+	for (int i = 0; i < 8; ++i)
+	{
+		if (!fbo->colorBuffer[i].texture)
+			continue;
+		uint8 l_r = l_checkView(fbo->colorBuffer[i].texture);
+		if (l_r == 2)
+			return 2;
+		if (l_r == 0)
+			l_result = 0;
+	}
+	if (fbo->depthBuffer.texture)
+	{
+		uint8 l_r = l_checkView(fbo->depthBuffer.texture);
+		if (l_r == 2)
+			return 2;
+		if (l_r == 0)
+			l_result = 0;
+	}
+	return l_result;
+}
+
+static uint32 WyLogClearBreak(VulkanRenderer* r, CachedFBOVk* fbo, const char* kind, LatteTexture* tex, sint32 sliceIndex, sint32 mipIndex)
+{
+	uint32 l_callId = 0;
 #ifdef __ANDROID__
 	if (!fbo)
-		return;
+		return 0;
 	bool self = false;
 	const bool profOn = WyPerf_ClrBreakProfEnabled();
 	const VkExtent2D e = fbo->GetExtend();
@@ -4343,17 +4406,25 @@ static void WyLogClearBreak(VulkanRenderer* r, CachedFBOVk* fbo, const char* kin
 		for (int i = 0; i < 8; ++i)
 			if (fbo->colorBuffer[i].texture && fbo->colorBuffer[i].texture->baseTexture == tex) self = true;
 		if (fbo->depthBuffer.texture && fbo->depthBuffer.texture->baseTexture == tex) self = true;
-		// OE383: record target-FBO clear call for per-FBO call<->break reconciliation (independent of clrbreak cap)
-		if (e.width == 1280 && e.height == 720 && fbo->depthBuffer.texture == nullptr && fbo->colorBuffer[0].texture != nullptr)
-			WyPerf_ClrProfRecordCall((uint32)((uintptr_t)fbo & 0xFFFFFFFFu), kind[0] == 'D', self,
-				(uint32)tex->physAddress, (uint32)tex->width, (uint32)tex->height, (uint32)tex->format, sliceIndex, mipIndex);
+		// OE383b: targeted 1280x720 color-only FBO (format split handled per FBO slot)
+		const bool l_target = (e.width == 1280 && e.height == 720 && fbo->depthBuffer.texture == nullptr &&
+			fbo->colorBuffer[0].texture != nullptr);
+		if (l_target)
+		{
+			uint32 l_rangeStart = 0;
+			uint32 l_rangeEnd = 0;
+			const uint8 l_alias = WyClrProfClassifyAlias(fbo, tex, sliceIndex, mipIndex, l_rangeStart, l_rangeEnd);
+			l_callId = WyPerf_ClrProfBeginCall((uint32)((uintptr_t)fbo & 0xFFFFFFFFu), kind[0] == 'D', self,
+				(uint32)tex->physAddress, (uint32)tex->width, (uint32)tex->height, (uint32)tex->format,
+				sliceIndex, mipIndex, l_alias, l_rangeStart, l_rangeEnd);
+		}
 	}
 	static uint32 s_cnt = 0;
 	if (s_cnt >= 160)
-		return;
+		return l_callId;
 	char p[16] = { 0 };
 	if (__system_property_get("debug.andwellu.clrbreak", p) == 0 || p[0] != '1')
-		return;
+		return l_callId;
 	if (!profOn)
 	{
 		for (int i = 0; i < 8; ++i)
@@ -4367,7 +4438,18 @@ static void WyLogClearBreak(VulkanRenderer* r, CachedFBOVk* fbo, const char* kin
 #else
 	(void)r; (void)fbo; (void)kind; (void)tex; (void)sliceIndex; (void)mipIndex;
 #endif
+	return l_callId;
 }
+
+struct WyClrProfCallScope
+{
+	uint32 callId{ 0 };
+	~WyClrProfCallScope()
+	{
+		if (callId != 0)
+			WyPerf_ClrProfEndCall(callId);
+	}
+};
 
 void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex)
 {
@@ -4397,7 +4479,8 @@ void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceI
 void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex, float r, float g, float b, float a)
 {
 	auto vkTexture = (LatteTextureVk*)hostTexture;
-	WyLogClearBreak(this, (CachedFBOVk*)m_state.activeRenderpassFBO, "C", hostTexture, sliceIndex, mipIndex); // OE371
+	WyClrProfCallScope l_wyClrScope;
+	l_wyClrScope.callId = WyLogClearBreak(this, (CachedFBOVk*)m_state.activeRenderpassFBO, "C", hostTexture, sliceIndex, mipIndex); // OE371/383b
 #ifdef __ANDROID__
 	if (!s_wyFlushingClears && !vkTexture->isDepth && WyDeferClearEnabled() && m_state.activeRenderpassFBO && !WyTexIsActiveAttachment(m_state.activeRenderpassFBO, hostTexture) && s_wyPendingClears.size() < 64)
 	{
@@ -4426,7 +4509,8 @@ void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 s
 
 void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 sliceIndex, sint32 mipIndex, bool clearDepth, bool clearStencil, float depthValue, uint32 stencilValue)
 {
-	WyLogClearBreak(this, (CachedFBOVk*)m_state.activeRenderpassFBO, "D", hostTexture, (sint32)sliceIndex, mipIndex); // OE371
+	WyClrProfCallScope l_wyClrScope;
+	l_wyClrScope.callId = WyLogClearBreak(this, (CachedFBOVk*)m_state.activeRenderpassFBO, "D", hostTexture, (sint32)sliceIndex, mipIndex); // OE371/383b
 #ifdef __ANDROID__
 	if (!s_wyFlushingClears && hostTexture->isDepth && WyDeferClearEnabled() && m_state.activeRenderpassFBO && !WyTexIsActiveAttachment(m_state.activeRenderpassFBO, hostTexture) && s_wyPendingClears.size() < 64)
 	{
@@ -4598,6 +4682,8 @@ void VulkanRenderer::debug_noteDepthClearFrame(uint32 physAddress)
 
 void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize)
 {
+	if (WyPerf_ClrBreakProfEnabled())
+		WyPerf_ClrProfTouchTexture(hostTexture, sliceIndex, mipIndex, WYCLR_EV_UPLOAD, GetCurrentCommandBufferId());
 	auto vkTexture = (LatteTextureVk*)hostTexture;
 	auto vkImageObj = vkTexture->GetImageObj();
 	vkImageObj->flagForCurrentCommandBuffer();
@@ -4720,6 +4806,12 @@ void VulkanRenderer::texture_setLatteTexture(LatteTextureView* textureView, uint
 
 void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, sint32 effectiveSrcX, sint32 effectiveSrcY, sint32 srcSlice, LatteTexture* dst, sint32 dstMip, sint32 effectiveDstX, sint32 effectiveDstY, sint32 dstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight, sint32 srcDepth)
 {
+	if (WyPerf_ClrBreakProfEnabled())
+	{
+		const uint64 l_cmdId = GetCurrentCommandBufferId();
+		WyPerf_ClrProfTouchTexture(src, srcSlice, srcMip, WYCLR_EV_COPY_SRC, l_cmdId);
+		WyPerf_ClrProfTouchTexture(dst, dstSlice, dstMip, WYCLR_EV_COPY_DST, l_cmdId);
+	}
 	LatteTextureVk* srcVk = static_cast<LatteTextureVk*>(src);
 	LatteTextureVk* dstVk = static_cast<LatteTextureVk*>(dst);
 
@@ -4920,6 +5012,8 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 
 LatteTextureReadbackInfo* VulkanRenderer::texture_createReadback(LatteTextureView* textureView)
 {
+	if (WyPerf_ClrBreakProfEnabled())
+		WyPerf_ClrProfTouchView(textureView, WYCLR_EV_READBACK, GetCurrentCommandBufferId());
 	auto* result = new LatteTextureReadbackInfoVk(m_logicalDevice, textureView);
 	const uint32 linearImageSize = result->GetImageSize();
 	if (linearImageSize == 0)

@@ -584,6 +584,12 @@ VKRObjectDescriptorSet* VulkanRenderer::surfaceCopy_getOrCreateDescriptorSet(VkC
 
 void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint32 texSrcMip, sint32 texSrcSlice, LatteTextureVk* dstTextureVk, sint32 texDstMip, sint32 texDstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight)
 {
+	if (WyPerf_ClrBreakProfEnabled())
+	{
+		const uint64 l_cmdId = GetCurrentCommandBufferId();
+		WyPerf_ClrProfTouchTexture(srcTextureVk, texSrcSlice, texSrcMip, WYCLR_EV_COPY_SRC, l_cmdId);
+		WyPerf_ClrProfTouchTexture(dstTextureVk, texDstSlice, texDstMip, WYCLR_EV_COPY_DST, l_cmdId);
+	}
 #ifdef __ANDROID__
 	// OE381L: bounded per-frame copy sampling for both surface copy paths (debug.andwellu.copysample=1)
 	if (WyPerf_CopySampleEnabled())
@@ -880,6 +886,12 @@ bool VulkanRenderer::surfaceCopy_viaDcTransfer(LatteTextureVk* srcTextureVk, sin
 {
 	if (!srcTextureVk || !dstTextureVk || effectiveCopyWidth <= 0 || effectiveCopyHeight <= 0)
 		return false;
+	if (WyPerf_ClrBreakProfEnabled())
+	{
+		const uint64 l_cmdId = GetCurrentCommandBufferId();
+		WyPerf_ClrProfTouchTexture(srcTextureVk, texSrcSlice, texSrcMip, WYCLR_EV_COPY_SRC, l_cmdId);
+		WyPerf_ClrProfTouchTexture(dstTextureVk, texDstSlice, texDstMip, WYCLR_EV_COPY_DST, l_cmdId);
+	}
 	if (!srcTextureVk->isDepth || dstTextureVk->isDepth)
 		return false;
 	if (srcTextureVk->GetFormat() != VK_FORMAT_D16_UNORM || dstTextureVk->GetFormat() != VK_FORMAT_R16_UNORM)
@@ -1073,6 +1085,12 @@ bool vkIsBitCompatibleColorDepthFormat(VkFormat format1, VkFormat format2)
 
 void VulkanRenderer::surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* sourceTexture, sint32 srcMip, sint32 srcSlice, LatteTexture* destinationTexture, sint32 dstMip, sint32 dstSlice, sint32 width, sint32 height)
 {
+	if (WyPerf_ClrBreakProfEnabled())
+	{
+		const uint64 l_cmdId = GetCurrentCommandBufferId();
+		WyPerf_ClrProfTouchTexture(sourceTexture, srcSlice, srcMip, WYCLR_EV_COPY_SRC, l_cmdId);
+		WyPerf_ClrProfTouchTexture(destinationTexture, dstSlice, dstMip, WYCLR_EV_COPY_DST, l_cmdId);
+	}
 	// scale copy size to effective size
 	sint32 effectiveCopyWidth = width;
 	sint32 effectiveCopyHeight = height;

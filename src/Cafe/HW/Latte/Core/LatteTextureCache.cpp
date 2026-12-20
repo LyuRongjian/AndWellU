@@ -1,6 +1,7 @@
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteDraw.h"
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Common/cpu_features.h"
 
@@ -326,6 +327,8 @@ bool LatteTC_IsTextureDataOverwritten(LatteTexture* texture)
 
 void LatteTexture_Delete(LatteTexture* texture)
 {
+	if (WyPerf_ClrBreakProfEnabled())
+		WyPerf_ClrProfTouchTextureAll(texture, WYCLR_EV_DESTROY, 0);
 	// AndWellU: track lifecycle of the Isaac atlas surfaces (GPU-only RT content would be lost here)
 	{
 		const uint32 phys = texture->physAddress;
