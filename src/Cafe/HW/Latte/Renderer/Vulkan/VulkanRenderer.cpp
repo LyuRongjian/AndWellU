@@ -24,6 +24,7 @@
 
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
+#include "Cafe/HW/Latte/Core/WyVtxSnapGuard.h"
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
 
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
@@ -6015,6 +6016,7 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 	uint64 l_asmCpuCopyBytes = 0;
 	uint64 l_asmGpuCopyBytes = 0;
 	const bool l_fast = WyPerf_VtxSnapFastEnabled();
+	const bool l_vtxSnapGuard = WyPerf_VtxSnapGuardEnabled();
 	const bool l_baseDiag = WyPerf_VtxBaseDiagEnabled();
 	performanceMonitor.wyVtxSnapLastMirrorOnly = 0;
 	// OE381g: index-off mode keeps the original 2048-slot scan window and performs no map maintenance,
@@ -6996,22 +6998,34 @@ bool VulkanRenderer::wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uin
 	if (snap.size != 0 && l_fast)
 	{
 		const uint32 l_oldInvState = snap.gen != m_wyRingGen ? 0u : (snap.invSeq != m_wyRingInvalidateSeq ? 1u : 2u);
-		const uint64 l_oldKey = ((uint64)snap.cacheOff << 32) | (uint64)snap.size;
-		auto l_oldIt = m_wyRingVtxSnapMap.find(l_oldKey);
-		const bool l_oldIsSlot = l_oldIt != m_wyRingVtxSnapMap.end() && l_oldIt->second == l_slot;
-		if (l_oldIsSlot)
-			m_wyRingVtxSnapMap.erase(l_oldIt);
-		auto l_oldCpuIt = m_wyRingVtxSnapCpuMap.find(l_oldKey);
-		const bool l_oldCpuIsSlot = l_oldCpuIt != m_wyRingVtxSnapCpuMap.end() && l_oldCpuIt->second == l_slot;
-		if (l_oldCpuIsSlot)
-			m_wyRingVtxSnapCpuMap.erase(l_oldCpuIt);
-		if (l_asmProf)
+		const bool l_guardWantSkip = WyVtxSnapGuard::WouldSkipOldKeyLookup(l_vtxSnapGuard, snap.gen, m_wyRingGen);
+		// OE385: diagnostic mode keeps the original lookups so a proposed skip can be verified;
+		// only guard-on + diagnostics-off actually omits the two old-key lookups.
+		if (!l_guardWantSkip || l_asmProf)
 		{
-			const uint32 l_ptrMask = (l_oldIsSlot ? 1u : 0u) | (l_oldCpuIsSlot ? 2u : 0u);
-			performanceMonitor.wyAsmProfPubBucket[l_asmSrc][l_oldKey == l_key ? 1u : 0u]
-				[l_hasMirrorPieces ? 1u : 0u][l_ptrMask]++;
-			performanceMonitor.wyAsmProfPubInvSrc[l_asmSrc][l_oldInvState]++;
-			performanceMonitor.wyAsmProfPubInvPtr[l_asmSrc][l_oldInvState][l_ptrMask]++;
+			const uint64 l_oldKey = ((uint64)snap.cacheOff << 32) | (uint64)snap.size;
+			auto l_oldIt = m_wyRingVtxSnapMap.find(l_oldKey);
+			const bool l_oldIsSlot = l_oldIt != m_wyRingVtxSnapMap.end() && l_oldIt->second == l_slot;
+			if (l_oldIsSlot)
+				m_wyRingVtxSnapMap.erase(l_oldIt);
+			auto l_oldCpuIt = m_wyRingVtxSnapCpuMap.find(l_oldKey);
+			const bool l_oldCpuIsSlot = l_oldCpuIt != m_wyRingVtxSnapCpuMap.end() && l_oldCpuIt->second == l_slot;
+			if (l_oldCpuIsSlot)
+				m_wyRingVtxSnapCpuMap.erase(l_oldCpuIt);
+			if (l_asmProf)
+			{
+				if (l_guardWantSkip)
+				{
+					performanceMonitor.wyAsmGuardSkip[l_asmSrc]++;
+					if (l_oldIsSlot || l_oldCpuIsSlot)
+						performanceMonitor.wyAsmGuardErr[l_asmSrc]++;
+				}
+				const uint32 l_ptrMask = (l_oldIsSlot ? 1u : 0u) | (l_oldCpuIsSlot ? 2u : 0u);
+				performanceMonitor.wyAsmProfPubBucket[l_asmSrc][l_oldKey == l_key ? 1u : 0u]
+					[l_hasMirrorPieces ? 1u : 0u][l_ptrMask]++;
+				performanceMonitor.wyAsmProfPubInvSrc[l_asmSrc][l_oldInvState]++;
+				performanceMonitor.wyAsmProfPubInvPtr[l_asmSrc][l_oldInvState][l_ptrMask]++;
+			}
 		}
 	}
 	else if (l_asmProf && snap.size != 0)

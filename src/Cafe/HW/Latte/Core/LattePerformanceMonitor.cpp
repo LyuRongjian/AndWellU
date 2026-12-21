@@ -70,6 +70,20 @@ bool WyPerf_VtxSnapFastEnabled()
 #endif
 }
 
+// OE385: opt-in publication old-key guard prototype (debug.andwellu.vtxsnapguard=1, default off)
+bool WyPerf_VtxSnapGuardEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.vtxsnapguard", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
 // OE382: opt-in single-record direct vertex-buffer bind (debug.andwellu.vtxsnapbind=1, default off)
 bool WyPerf_VtxSnapDirectBindEnabled()
 {
@@ -4235,6 +4249,9 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			asSrc[0], asSrc[1], asSrc[2]);
 		fprintf(f, "[AM] %s v:%s o:%s u:%s\n", tbuf, asMix[0], asMix[1], asMix[2]);
 			fprintf(f, "[AP] %s v:%s o:%s u:%s\n", tbuf, asPub[0], asPub[1], asPub[2]);
+		fprintf(f, "[AG] %s skip=%u/%u/%u err=%u/%u/%u\n", tbuf,
+			performanceMonitor.wyAsmGuardSkip[0], performanceMonitor.wyAsmGuardSkip[1], performanceMonitor.wyAsmGuardSkip[2],
+			performanceMonitor.wyAsmGuardErr[0], performanceMonitor.wyAsmGuardErr[1], performanceMonitor.wyAsmGuardErr[2]);
 	}
 	// OE383b: targeted clear-break attribution + alias + post-clear event order + shadow pass (opt-in clrprof=1)
 	if (WyPerf_ClrBreakProfEnabled())
@@ -4944,6 +4961,8 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			for (uint32 m = 0; m < 4; ++m)
 				performanceMonitor.wyAsmProfPubInvPtr[s][inv][m] = 0;
 		}
+		performanceMonitor.wyAsmGuardSkip[s] = 0;
+		performanceMonitor.wyAsmGuardErr[s] = 0;
 	}
 	WyCopyAttrPrintAndReset(f, tbuf);
 	WyPerf_CopyShadowPrintAndResetInterval(f, tbuf);

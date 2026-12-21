@@ -391,6 +391,9 @@ typedef struct
 	// invState 0=snap.gen!=current, 1=gen same but invSeq differs, 2=both same; ptrMask same as above.
 	uint32 wyAsmProfPubInvSrc[3][3]{};
 	uint32 wyAsmProfPubInvPtr[3][3][4]{};
+	// OE385: guard validation under vtxasmprof (diagnostic on always runs original lookups)
+	uint32 wyAsmGuardSkip[3]{};
+	uint32 wyAsmGuardErr[3]{};
 	// OE383: opt-in clear-break attribution for 1280x720 color-only FBO is kept as file-static state in LattePerformanceMonitor.cpp
 	// OE381j: snapshot pass-break attribution by active FBO (top8) and reopen outcome
 	uint32 wyVtxSnapBrkFbo[8]{};
@@ -700,6 +703,7 @@ bool WyPerf_WallProfEnabled();
 bool WyPerf_DrawProfEnabled();
 bool WyPerf_VtxSnapFastEnabled();
 bool WyPerf_VtxSnapDirectBindEnabled(); // OE382: opt-in, default off
+bool WyPerf_VtxSnapGuardEnabled(); // OE385: opt-in publication old-key guard prototype (default off)
 bool WyPerf_VtxSnapMirrorSkipEnabled();
 bool WyPerf_VtxSnapMirrorUniEnabled(); // OE381k: opt-in pure-uniform stage direct mirror descriptor
 bool WyPerf_CopySampleEnabled(); // OE381L: bounded per-frame copy sampling log
