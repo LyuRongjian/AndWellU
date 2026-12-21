@@ -273,17 +273,27 @@ void TestGenWrapAndSentinelBoundary()
 		assert(sim.latest[Sim::Key(0x300, 0x10)] == 0);
 	}
 	{
-		// Wrap from 0xFFFFFFFF to 0: GlobalRotate clears maps, guard may skip stale old slots safely.
-		Sim sim(2, true, false);
+		// Wrap from 0xFFFFFFFF to 0 with non-empty old slots: after rotation clears maps,
+		// slot 0 still holds its previous (sentinel-gen) bytes and is reused on the next publication.
+		Sim sim(2, true, true);
 		sim.gen = kInvalidGen;
 		sim.invSeq = 9;
+		sim.Publish(0x100, 0x40, true); // slot 0, gen == 0xFFFFFFFF (guard must not skip: original path)
+		sim.Publish(0x200, 0x40, true); // slot 1, cursor wraps back to 0
+		assert(sim.cursor == 0);
+		assert(sim.slots[0].size == 0x40 && sim.slots[0].gen == kInvalidGen);
 		sim.GlobalRotate();
 		assert(sim.gen == 0);
 		assert(sim.latest.empty() && sim.cpu.empty() && sim.pending.empty());
-		sim.Publish(0x100, 0x40, true);
-		// Put an old-gen slot into slot 1? Slot 1 is untouched/empty; slot 0 valid next cycle.
-		sim.Publish(0x200, 0x40, true);
-		assert(sim.latest.size() == 2 && sim.cpu.size() == 2);
+		assert(sim.slots[0].size == 0x40 && sim.slots[0].gen == kInvalidGen); // old slot still non-empty
+		const uint32_t beforeSkip = sim.guardSkip;
+		sim.Publish(0x300, 0x10, true); // reuses non-empty slot 0 from previous gen -> guard skips
+		assert(sim.guardSkip == beforeSkip + 1);
+		assert(sim.guardErr == 0);
+		assert(sim.slots[0].gen == 0 && sim.slots[0].cacheOff == 0x300 && sim.slots[0].size == 0x10);
+		assert(sim.latest.size() == 1 && sim.cpu.size() == 1);
+		assert(sim.latest.count(Sim::Key(0x300, 0x10)) == 1 && sim.latest.count(Sim::Key(0x100, 0x40)) == 0);
+		assert(sim.cpu.count(Sim::Key(0x300, 0x10)) == 1 && sim.cpu.count(Sim::Key(0x100, 0x40)) == 0);
 	}
 	{
 		// Sentinel boundary while currentGen == sentinel must use original path (helper check).
