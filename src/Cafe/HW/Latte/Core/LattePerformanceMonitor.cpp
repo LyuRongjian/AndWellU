@@ -2758,6 +2758,60 @@ void WyPerf_RecordGpuPassDetail(uint64 ns, const WyGpuPassMeta& m)
 				pm.wyPdFboLowOvf++;
 		}
 	}
+	// OE387: 64+ draw target passes grouped by dominant (VS,PS) pair; each pass counted in one bucket only.
+	if (m.draws >= 64)
+	{
+		pm.wyP64Passes++;
+		pm.wyP64Ns += ns;
+		pm.wyP64Draws += m.draws;
+		if (m.comboOvf)
+		{
+			pm.wyP64ComboOvfCnt++;
+			pm.wyP64ComboOvfNs += ns;
+			pm.wyP64ComboOvfDraws += m.draws;
+		}
+		else if (m.domVS == 0 || m.domPS == 0 || m.domDraws == 0)
+		{
+			pm.wyP64UnkCnt++;
+			pm.wyP64UnkNs += ns;
+			pm.wyP64UnkDraws += m.draws;
+			pm.wyP64UnkDom += m.domDraws;
+		}
+		else
+		{
+			sint32 slot = -1;
+			for (uint32 i = 0; i < pm.wyP64PairN; ++i)
+			{
+				if (pm.wyP64Pair[i].vsHash == m.domVS && pm.wyP64Pair[i].psHash == m.domPS)
+				{
+					slot = (sint32)i;
+					break;
+				}
+			}
+			if (slot < 0 && pm.wyP64PairN < kWyP64PairMax)
+			{
+				slot = (sint32)pm.wyP64PairN++;
+				pm.wyP64Pair[slot] = WyPass64PairGroup{};
+				pm.wyP64Pair[slot].vsHash = m.domVS;
+				pm.wyP64Pair[slot].psHash = m.domPS;
+			}
+			if (slot >= 0)
+			{
+				auto& g = pm.wyP64Pair[slot];
+				g.cnt++;
+				g.ns += ns;
+				g.draws += m.draws;
+				g.domDraws += m.domDraws;
+			}
+			else
+			{
+				pm.wyP64GrpOvfCnt++;
+				pm.wyP64GrpOvfNs += ns;
+				pm.wyP64GrpOvfDraws += m.draws;
+				pm.wyP64GrpOvfDom += m.domDraws;
+			}
+		}
+	}
 }
 
 // OE383e: opt-in switch source->target attribution (debug.andwellu.fboswdiag=1, default off).
@@ -5049,6 +5103,41 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 					pm.wyPdAttOthCnt, (double)(pm.wyPdAttOthNs / 1e6), (unsigned long long)pm.wyPdAttOthDraws,
 					(double)(pm.wyPdAttOthLoad / (1024.0 * 1024.0)), (double)(pm.wyPdAttOthStore / (1024.0 * 1024.0)),
 					(aBuf[0] ? aBuf : "none"));
+			}
+			// OE387: 64+ draw f7a7e passes grouped by dominant (VS,PS) pair
+			{
+				bool used[kWyP64PairMax] = {};
+				char sBuf[4608]; sBuf[0] = 0; int sPos = 0;
+				for (uint32 j = 0; j < pm.wyP64PairN; ++j)
+				{
+					sint32 best = -1;
+					for (uint32 i = 0; i < pm.wyP64PairN; ++i)
+					{
+						if (used[i]) continue;
+						if (best < 0 || pm.wyP64Pair[i].ns > pm.wyP64Pair[best].ns)
+							best = (sint32)i;
+					}
+					if (best < 0 || pm.wyP64Pair[best].ns == 0) break;
+					used[best] = true;
+					const auto& g = pm.wyP64Pair[best];
+					sPos += snprintf(sBuf + sPos, sizeof(sBuf) - sPos,
+						"%s%016llx/%016llx:%u/%.3f:%llu/%llu", (j ? ";" : ""),
+						(unsigned long long)g.vsHash, (unsigned long long)g.psHash,
+						g.cnt, (double)(g.ns / 1e6), (unsigned long long)g.draws, (unsigned long long)g.domDraws);
+					if (sPos >= (int)sizeof(sBuf) - 1) break;
+				}
+				fprintf(f, "[PDS] %s n64=%u ms64=%.3f draws64=%llu unk=%u/%.3f/%llu/%llu ovfC=%u/%.3f/%llu ovfG=%u/%.3f/%llu/%llu top=%s\n",
+					tbuf, pm.wyP64Passes, (double)(pm.wyP64Ns / 1e6), (unsigned long long)pm.wyP64Draws,
+					pm.wyP64UnkCnt, (double)(pm.wyP64UnkNs / 1e6), (unsigned long long)pm.wyP64UnkDraws, (unsigned long long)pm.wyP64UnkDom,
+					pm.wyP64ComboOvfCnt, (double)(pm.wyP64ComboOvfNs / 1e6), (unsigned long long)pm.wyP64ComboOvfDraws,
+					pm.wyP64GrpOvfCnt, (double)(pm.wyP64GrpOvfNs / 1e6), (unsigned long long)pm.wyP64GrpOvfDraws, (unsigned long long)pm.wyP64GrpOvfDom,
+					(sBuf[0] ? sBuf : "none"));
+				pm.wyP64Passes = 0; pm.wyP64Ns = 0; pm.wyP64Draws = 0;
+				pm.wyP64UnkCnt = 0; pm.wyP64UnkNs = 0; pm.wyP64UnkDraws = 0; pm.wyP64UnkDom = 0;
+				pm.wyP64ComboOvfCnt = 0; pm.wyP64ComboOvfNs = 0; pm.wyP64ComboOvfDraws = 0;
+				pm.wyP64GrpOvfCnt = 0; pm.wyP64GrpOvfNs = 0; pm.wyP64GrpOvfDraws = 0; pm.wyP64GrpOvfDom = 0;
+				for (uint32 i = 0; i < kWyP64PairMax; ++i) pm.wyP64Pair[i] = WyPass64PairGroup{};
+				pm.wyP64PairN = 0;
 			}
 			pm.wyPdTargetPass = 0; pm.wyPdTargetOk = 0; pm.wyPdTargetInv = 0;
 			pm.wyPdTargetNoMeta = 0; pm.wyPdTargetQFail = 0; pm.wyPdTargetOvf = 0; pm.wyPdAllOvf = 0;

@@ -148,6 +148,11 @@ static constexpr uint32 kWyPassDetailDrawBuckets = 8;
 static constexpr uint32 kWyPassDetailPipeGroups = 8;
 static constexpr uint32 kWyPassDetailAttGroups = 8;
 static constexpr uint32 kWyPassDetailFboMax = 32;
+// OE387: breakdown of f7a7e passes with >=64 draws by dominant (VS baseHash, PS baseHash) pair.
+// OE387b: first Odin run showed >12 distinct pairs in most 64+ passes, so size the per-pass table
+// generously (128) to avoid classifying nearly every heavy pass as overflow.
+static constexpr uint32 kWyPassDetailComboMax = 128;
+static constexpr uint32 kWyP64PairMax = 32;
 struct WyGpuPassMeta
 {
 	uint64 fboFull{};
@@ -166,10 +171,14 @@ struct WyGpuPassMeta
 	uint32 ext{};
 	uint32 cf{};
 	uint32 df{};
+	uint64 domVS{};      // OE387: dominant (VS baseHash, PS baseHash) within this pass
+	uint64 domPS{};
+	uint32 domDraws{};   // draws belonging to the dominant pair in this pass
 	uint8 depthPresent{};
 	uint8 multiVS{};
 	uint8 multiPS{};
 	uint8 multiPipe{};
+	uint8 comboOvf{};    // OE387: > kWyPassDetailComboMax distinct shader pairs in this pass
 	uint8 valid{};
 };
 struct WyPassDetailPipeGroup
@@ -193,6 +202,15 @@ struct WyPassDetailAttGroup
 	uint32 loadMask{};
 	uint32 storeMask{};
 	uint32 depthPresent{};
+};
+struct WyPass64PairGroup // OE387: 64+ draw f7a7e passes grouped by dominant (VS, PS) hash pair
+{
+	uint64 vsHash{};
+	uint64 psHash{};
+	uint64 ns{};
+	uint64 draws{};
+	uint64 domDraws{};
+	uint32 cnt{};
 };
 static inline bool WyPassDetailIsTarget(uint32 ext, uint32 cf, uint32 df)
 {
@@ -713,6 +731,23 @@ typedef struct
 	uint32 wyPdFboLow[kWyPassDetailFboMax]{};
 	uint32 wyPdFboLowN{};
 	uint32 wyPdFboLowOvf{};
+	// OE387: f7a7e 64+ draw passes, grouped by dominant (VS,PS) shader pair
+	uint32 wyP64Passes{};
+	uint64 wyP64Ns{};
+	uint64 wyP64Draws{};
+	uint32 wyP64UnkCnt{};
+	uint64 wyP64UnkNs{};
+	uint64 wyP64UnkDraws{};
+	uint64 wyP64UnkDom{};
+	uint32 wyP64ComboOvfCnt{};
+	uint64 wyP64ComboOvfNs{};
+	uint64 wyP64ComboOvfDraws{};
+	uint32 wyP64GrpOvfCnt{};
+	uint64 wyP64GrpOvfNs{};
+	uint64 wyP64GrpOvfDraws{};
+	uint64 wyP64GrpOvfDom{};
+	WyPass64PairGroup wyP64Pair[kWyP64PairMax]{};
+	uint32 wyP64PairN{};
 	// OE363: [C]/[I] guest CPU 与 Latte CP idle 归因（debug.andwellu.cpuprof=1 时统计）
 	uint64 wyIdleNs[6]{};		// LatteCP_readU32Deprc idle 循环分项 tsc：[0]=首次读空+Notify+忙等 [1]=HandleOSScreen [2]=HandleTimedVsync [3]=LatteAsyncCommands [4]=yield [5]=第二次读命中返回
 	uint32 wyIdleLoops{};		// idle 循环完整迭代次数

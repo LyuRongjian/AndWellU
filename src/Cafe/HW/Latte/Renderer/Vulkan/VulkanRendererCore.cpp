@@ -37,6 +37,13 @@ static std::atomic<uint64> s_padProbeTimeMs{0};
 static bool s_wyPixelOverrideThisDraw = false;
 static std::atomic<uint32> s_padSurfacePhys{0xF4FF1800};
 
+// OE387: per-pass draw counts by (VS baseHash, PS baseHash) for target f7a7e passes
+struct WyPassComboDraw
+{
+	uint64 vsHash = 0;
+	uint64 psHash = 0;
+	uint32 draws = 0;
+};
 // OE371: 轻量逐 pass 诊断（debug.andwellu.pdrawlog=1 时抓取后续 ~160 个 pass 的 draw 数/顶点/着色器等）
 struct WyPassDrawStat
 {
@@ -54,9 +61,14 @@ struct WyPassDrawStat
 	uint64 scissorArea = 0;
 	uint64 fullArea = 0;
 	uint32 fullDraws = 0;
+	// OE387: shader-pair draw histogram, active only for target f7a7e passes while passdetail=1
+	WyPassComboDraw combos[kWyPassDetailComboMax];
+	uint32 comboN = 0;
+	bool comboOverflow = false;
 };
 static WyPassDrawStat s_wyPDS;
 static bool s_wyPDSRecordAll = false; // OE386: record every draw while passdetail metadata is active
+static bool s_wyPDSComboActive = false; // OE387: target-pass shader-pair tracking active
 static void* s_wyPDSFbo = nullptr;
 static uint32 s_wyPDSExt = 0;
 static uint32 s_wyPDSCF = 0;
@@ -456,6 +468,34 @@ static inline void WyPD_RecordDraw(uint32 count, uint32 hostIndexCount, uint32 p
 	s.scissorArea += area;
 	if (s.fullArea != 0 && area >= s.fullArea)
 		s.fullDraws++;
+	// OE387: count draws per (VS,PS) pair for target f7a7e passes; overflow is retained explicitly
+	if (s_wyPDSComboActive && !s.comboOverflow)
+	{
+		bool l_found = false;
+		for (uint32 i = 0; i < s.comboN; ++i)
+		{
+			if (s.combos[i].vsHash == vsHash && s.combos[i].psHash == psHash)
+			{
+				s.combos[i].draws++;
+				l_found = true;
+				break;
+			}
+		}
+		if (!l_found)
+		{
+			if (s.comboN < kWyPassDetailComboMax)
+			{
+				auto& l_c = s.combos[s.comboN++];
+				l_c.vsHash = vsHash;
+				l_c.psHash = psHash;
+				l_c.draws = 1;
+			}
+			else
+			{
+				s.comboOverflow = true;
+			}
+		}
+	}
 }
 
 // The DRC draw-count heuristic is not enough: many games clear or cover the
@@ -3302,6 +3342,7 @@ void VulkanRenderer::draw_setRenderPass()
 		s_wyPDSCF = (uint32)vkObjRenderPass->GetColorFormat(0);
 		s_wyPDSDF = (uint32)vkObjRenderPass->GetDepthFormat();
 		s_wyPDS.fullArea = (uint64)l_ext2.width * (uint64)l_ext2.height;
+		s_wyPDSComboActive = s_wyPDSRecordAll && WyPassDetailIsTarget(s_wyPDSExt, s_wyPDSCF, s_wyPDSDF);
 	}
 	if (WyPerf_FboSwDiagEnabled())
 	{
@@ -3588,6 +3629,20 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 					l_m.multiPS = s_wyPDS.multiPS ? 1 : 0;
 					l_m.multiPipe = s_wyPDS.multiPipe ? 1 : 0;
 					l_m.scissorArea = s_wyPDS.scissorArea;
+					if (s_wyPDS.comboOverflow)
+					{
+						l_m.comboOvf = 1;
+					}
+					else if (s_wyPDS.comboN > 0)
+					{
+						uint32 l_best = 0;
+						for (uint32 i = 1; i < s_wyPDS.comboN; ++i)
+							if (s_wyPDS.combos[i].draws > s_wyPDS.combos[l_best].draws)
+								l_best = i;
+						l_m.domVS = s_wyPDS.combos[l_best].vsHash;
+						l_m.domPS = s_wyPDS.combos[l_best].psHash;
+						l_m.domDraws = s_wyPDS.combos[l_best].draws;
+					}
 					const VkRenderingInfoKHR* l_ri = l_fbo->GetRenderingInfo();
 					if (l_ri)
 					{
