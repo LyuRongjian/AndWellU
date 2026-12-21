@@ -36,15 +36,42 @@ static uint64 s_wyRecordedAttribBytes = 0;
 
 void LatteBufferCache_WyInvalidateGpuSnapshotWrites(uint32 offset, uint32 size, MPTR exceptAddress)
 {
+	const bool l_wyScanDiag = WySnapScanDiagEnabled(); // OE389: opt-in read-only scan stats
 	if (!size)
+	{
+		if (l_wyScanDiag)
+		{
+			performanceMonitor.wySnapScanCall++;
+			performanceMonitor.wySnapScanSize0++;
+		}
 		return;
+	}
 	const uint64 end = (uint64)offset + size;
 	// No captured interval can start farther back than the maximum snapshot size.
 	const uint32 first = offset > WyMaxAttribSnapshotSize ? offset - WyMaxAttribSnapshotSize : 0;
 	auto it = s_wyGpuAttribIntervals.lower_bound(first);
+	uint64 l_wyScanCnt = 0;
 	while (it != s_wyGpuAttribIntervals.end() && it->first < end)
 	{
 		auto& gpu = s_wyGpuAttribSnapshots.at(it->second);
+		if (l_wyScanDiag)
+		{
+			++l_wyScanCnt;
+			// Preserve the original short-circuit order: exceptAddress first, then
+			// non-except interval-end check, otherwise actual invalidate.
+			if (it->second == exceptAddress)
+			{
+				performanceMonitor.wySnapScanExcept++;
+			}
+			else
+			{
+				const uint64 l_wyIntervalEnd = (uint64)gpu.offset + gpu.uploaded->size;
+				if (l_wyIntervalEnd <= offset)
+					performanceMonitor.wySnapScanEndedBefore++;
+				else
+					performanceMonitor.wySnapScanInv++;
+			}
+		}
 		if (it->second != exceptAddress && offset < (uint64)gpu.offset + gpu.uploaded->size)
 		{
 			gpu.valid = false;
@@ -52,6 +79,32 @@ void LatteBufferCache_WyInvalidateGpuSnapshotWrites(uint32 offset, uint32 size, 
 		}
 		else
 			++it;
+	}
+	if (l_wyScanDiag)
+	{
+		performanceMonitor.wySnapScanCall++;
+		performanceMonitor.wySnapScanScans += l_wyScanCnt;
+		uint32 l_wyScanBkt;
+		if (l_wyScanCnt == 0)
+			l_wyScanBkt = 0;
+		else if (l_wyScanCnt == 1)
+			l_wyScanBkt = 1;
+		else if (l_wyScanCnt <= 4)
+			l_wyScanBkt = 2;
+		else if (l_wyScanCnt <= 8)
+			l_wyScanBkt = 3;
+		else if (l_wyScanCnt <= 16)
+			l_wyScanBkt = 4;
+		else if (l_wyScanCnt <= 32)
+			l_wyScanBkt = 5;
+		else if (l_wyScanCnt <= 64)
+			l_wyScanBkt = 6;
+		else if (l_wyScanCnt <= 128)
+			l_wyScanBkt = 7;
+		else
+			l_wyScanBkt = 8;
+		performanceMonitor.wySnapScanBktCalls[l_wyScanBkt]++;
+		performanceMonitor.wySnapScanBktScans[l_wyScanBkt] += l_wyScanCnt;
 	}
 }
 

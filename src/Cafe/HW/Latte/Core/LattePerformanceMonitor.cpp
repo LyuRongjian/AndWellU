@@ -2505,6 +2505,20 @@ bool WySnapRunCompareEnabled()
 #endif
 }
 
+// OE389: opt-in read-only WyInvalidateGpuSnapshotWrites scan diagnostics (debug.andwellu.snapscanprof=1, default off)
+bool WySnapScanDiagEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.snapscanprof", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
 // OE382: opt-in 1280x720 depth same-FBO split/content-change feasibility counters (debug.andwellu.depth720diag=1)
 bool WyPerf_Depth720DiagEnabled()
 {
@@ -4350,6 +4364,33 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			performanceMonitor.wySnapCmpSzBkt[2][1], performanceMonitor.wySnapCmpSzBkt[3][1],
 			performanceMonitor.wySnapCmpSzBkt[4][1]);
 	}
+	// OE389: WyInvalidateGpuSnapshotWrites read-only scan diagnostics (opt-in via debug.andwellu.snapscanprof=1)
+	if (performanceMonitor.wySnapScanCall != 0)
+	{
+		uint32 bcSum = 0;
+		uint64 bsSum = 0;
+		for (uint32 i = 0; i < kWySnapScanBktN; ++i)
+		{
+			bcSum += performanceMonitor.wySnapScanBktCalls[i];
+			bsSum += performanceMonitor.wySnapScanBktScans[i];
+		}
+		fprintf(f, "[SI] %s call=%u size0=%u nz=%u scans=%llu ex=%u end=%u inv=%u bcSum=%u bsSum=%llu bc=%u/%u/%u/%u/%u/%u/%u/%u/%u bs=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
+			tbuf, performanceMonitor.wySnapScanCall, performanceMonitor.wySnapScanSize0,
+			performanceMonitor.wySnapScanCall - performanceMonitor.wySnapScanSize0,
+			(unsigned long long)performanceMonitor.wySnapScanScans,
+			performanceMonitor.wySnapScanExcept, performanceMonitor.wySnapScanEndedBefore, performanceMonitor.wySnapScanInv,
+			bcSum, (unsigned long long)bsSum,
+			performanceMonitor.wySnapScanBktCalls[0], performanceMonitor.wySnapScanBktCalls[1],
+			performanceMonitor.wySnapScanBktCalls[2], performanceMonitor.wySnapScanBktCalls[3],
+			performanceMonitor.wySnapScanBktCalls[4], performanceMonitor.wySnapScanBktCalls[5],
+			performanceMonitor.wySnapScanBktCalls[6], performanceMonitor.wySnapScanBktCalls[7],
+			performanceMonitor.wySnapScanBktCalls[8],
+			(unsigned long long)performanceMonitor.wySnapScanBktScans[0], (unsigned long long)performanceMonitor.wySnapScanBktScans[1],
+			(unsigned long long)performanceMonitor.wySnapScanBktScans[2], (unsigned long long)performanceMonitor.wySnapScanBktScans[3],
+			(unsigned long long)performanceMonitor.wySnapScanBktScans[4], (unsigned long long)performanceMonitor.wySnapScanBktScans[5],
+			(unsigned long long)performanceMonitor.wySnapScanBktScans[6], (unsigned long long)performanceMonitor.wySnapScanBktScans[7],
+			(unsigned long long)performanceMonitor.wySnapScanBktScans[8]);
+	}
 	// OE375b: ring spill caller attribution.  Each slot is call/hit/open-pass-break.
 	// site0=vertex bind, site1=orphan rebind, site2=uniform fill, site3=uniform scratch,
 	// site4=bufferCache_copy, site6=uniform mirror, site7=other.
@@ -5354,6 +5395,14 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wySnapCmpPages = 0; performanceMonitor.wySnapCmpBytes = 0;
 	performanceMonitor.wySnapCmpMatchPages = 0; performanceMonitor.wySnapCmpMatchRuns = 0;
 	performanceMonitor.wySnapCmpRecheckUnknown = 0;
+	performanceMonitor.wySnapScanCall = 0; performanceMonitor.wySnapScanSize0 = 0;
+	performanceMonitor.wySnapScanScans = 0; performanceMonitor.wySnapScanExcept = 0;
+	performanceMonitor.wySnapScanEndedBefore = 0; performanceMonitor.wySnapScanInv = 0;
+	for (uint32 i = 0; i < kWySnapScanBktN; ++i)
+	{
+		performanceMonitor.wySnapScanBktCalls[i] = 0;
+		performanceMonitor.wySnapScanBktScans[i] = 0;
+	}
 	performanceMonitor.wyFboBrkTot = 0; performanceMonitor.wyFboBrkOverflow = 0; performanceMonitor.wyFboBrkN = 0;
 	for (int i = 0; i < WyFboBrkReasonCount; ++i) performanceMonitor.wyFboBrkCat[i] = 0;
 	performanceMonitor.wySameSplitTot = 0; performanceMonitor.wySameSplitDepthOnly = 0; performanceMonitor.wySameSplitReadOnly = 0;

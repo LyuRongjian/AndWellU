@@ -217,6 +217,8 @@ static inline bool WyPassDetailIsTarget(uint32 ext, uint32 cf, uint32 df)
 	return ext == ((1280u << 16) | 720u) && (cf & 0xFFu) == 0x7Au && (df & 0xFFu) == 0x7Eu;
 }
 
+static constexpr uint32 kWySnapScanBktN = 9; // OE389: 0,1,2-4,5-8,9-16,17-32,33-64,65-128,129+
+
 typedef struct
 {
 	struct
@@ -335,6 +337,15 @@ typedef struct
 	uint64 wySnapCmpFirstPageSum{};
 	uint32 wyBindCnt{}; // OE347: snapshot bind success count
 	uint32 wyRetCnt{}; // OE347: retrieve fallback count
+	// OE389: opt-in read-only WyInvalidateGpuSnapshotWrites scan diagnostics (debug.andwellu.snapscanprof=1)
+	uint32 wySnapScanCall{}; // all calls including size==0
+	uint32 wySnapScanSize0{}; // size==0 early returns, excluded from scan buckets
+	uint64 wySnapScanScans{}; // total interval entries visited by while loop
+	uint32 wySnapScanExcept{}; // short-circuit class 1: it->second == exceptAddress
+	uint32 wySnapScanEndedBefore{}; // short-circuit class 2: non-except and interval end <= offset
+	uint32 wySnapScanInv{}; // short-circuit class 3: actual invalidate condition
+	uint32 wySnapScanBktCalls[kWySnapScanBktN]{}; // buckets: 0,1,2-4,5-8,9-16,17-32,33-64,65-128,129+
+	uint64 wySnapScanBktScans[kWySnapScanBktN]{};
 	// OE349o56: attachment bandwidth accounting (cumulative, diffed per stat cycle)
 	// OE349o64 bufferCache upload volume (cumulative)
 	// OE349o66 ring stats
@@ -851,6 +862,7 @@ bool WyPerf_FastPassTimerEnabled(); // OE381q: opt-in fast-pass per-command timi
 bool WyPerf_DrawFirstTimerEnabled(); // OE381r: opt-in draw_execute_first dcSubStage[0..4] timing (default off)
 bool WySnapCmpDiagEnabled(); // OE381s: opt-in WyTryRecordedSnapshot memcmp diagnostics (default off)
 bool WySnapRunCompareEnabled(); // OE381t: opt-in merged contiguous-page exact snapshot compare (default off)
+bool WySnapScanDiagEnabled(); // OE389: opt-in read-only WyInvalidateGpuSnapshotWrites scan diagnostics (default off)
 bool WyPerf_GpuPassDetailEnabled(); // OE386: opt-in f7a7e pass-detail breakdown (default off, needs gpuprobe=1)
 void WyPerf_RecordGpuPassDetail(uint64 ns, const WyGpuPassMeta& meta);
 
