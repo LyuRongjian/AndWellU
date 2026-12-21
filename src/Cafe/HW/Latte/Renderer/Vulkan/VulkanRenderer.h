@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+struct WyGpuPassMeta;
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
@@ -731,6 +732,7 @@ private:
 	uint32* m_gpuPassTsNum = nullptr;	// [cmdBuf] 已记录 start 时间戳的 pass 数
 	sint32* m_gpuPassTsOpen = nullptr;	// [cmdBuf] 当前打开的 pass 槽位（-1 = 无）
 	uint64* m_gpuPassTsAux = nullptr;	// OE366b: [cmdBuf * kWyGpuPassTsMax] FBO/格式归因 pack
+	WyGpuPassMeta* m_gpuPassTsMeta = nullptr;	// OE386: [cmdBuf * kWyGpuPassTsMax] opt-in f7a7e pass detail (nullptr when disabled)
 	// OE367b: 非 render pass 操作（独立 clear / copyImage）的 GPU 时间探针，结果显示在 [Q]
 	sint32 wyGpuProbeBegin(uint32 id);
 	void wyGpuProbeEnd(sint32 slot);

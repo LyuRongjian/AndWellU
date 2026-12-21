@@ -44,6 +44,10 @@ struct WyPassDrawStat
 	uint64 verts = 0;
 	uint64 vsHash = 0;
 	uint64 psHash = 0;
+	uint64 pipeHash = 0; // OE386: first draw's pipeline stateHash
+	bool multiVS = false;
+	bool multiPS = false;
+	bool multiPipe = false;
 	uint32 prim = 0;
 	uint32 firstCount = 0;
 	uint32 lastCount = 0;
@@ -52,6 +56,7 @@ struct WyPassDrawStat
 	uint32 fullDraws = 0;
 };
 static WyPassDrawStat s_wyPDS;
+static bool s_wyPDSRecordAll = false; // OE386: record every draw while passdetail metadata is active
 static void* s_wyPDSFbo = nullptr;
 static uint32 s_wyPDSExt = 0;
 static uint32 s_wyPDSCF = 0;
@@ -425,17 +430,24 @@ static uint64 PadProbeNowMs()
 }
 
 // OE371: 记录一次成功提交的 draw 到当前 pass 统计
-static inline void WyPD_RecordDraw(uint32 count, uint32 hostIndexCount, uint32 prim, uint64 vsHash, uint64 psHash, const VkRect2D& sc)
+static inline void WyPD_RecordDraw(uint32 count, uint32 hostIndexCount, uint32 prim, uint64 vsHash, uint64 psHash, uint64 pipeHash, const VkRect2D& sc)
 {
-	if (s_wyPDSLeft == 0) // OE372: 未开启 pdrawlog 或采集结束时零开销
+	if (s_wyPDSLeft == 0 && !s_wyPDSRecordAll) // OE372/OE386: 未开启 pdrawlog/passdetail 或采集结束时零开销
 		return;
 	WyPassDrawStat& s = s_wyPDS;
 	if (s.draws == 0)
 	{
 		s.vsHash = vsHash;
 		s.psHash = psHash;
+		s.pipeHash = pipeHash;
 		s.prim = prim;
 		s.firstCount = (hostIndexCount != 0) ? hostIndexCount : count;
+	}
+	else
+	{
+		if (vsHash != s.vsHash) s.multiVS = true;
+		if (psHash != s.psHash) s.multiPS = true;
+		if (pipeHash != s.pipeHash) s.multiPipe = true;
 	}
 	s.lastCount = (hostIndexCount != 0) ? hostIndexCount : count;
 	s.draws++;
@@ -3211,20 +3223,33 @@ void VulkanRenderer::draw_setRenderPass()
 	{
 		const uint32 l_buf = m_commandBufferIndex;
 		const uint32 l_n = m_gpuPassTsNum[l_buf];
+		const VkExtent2D l_ext = fboVk->GetExtend();
+		const uint32 l_extKey = ((uint32)l_ext.width << 16) | ((uint32)l_ext.height & 0xFFFFu);
+		const uint32 l_cf = (uint32)vkObjRenderPass->GetColorFormat(0);
+		const uint32 l_df = (uint32)vkObjRenderPass->GetDepthFormat();
 		if (l_n < kWyGpuPassTsMax)
 		{
-			const VkExtent2D l_ext = fboVk->GetExtend();
-			m_gpuPassTsKey[l_buf * kWyGpuPassTsMax + l_n] = ((uint32)l_ext.width << 16) | (uint32)l_ext.height;
+			m_gpuPassTsKey[l_buf * kWyGpuPassTsMax + l_n] = l_extKey;
 			// OE366b: 记录 FBO 指针低位 + color/depth 格式，用于 [Q] 行按 FBO 归因 GPU 时间
 			m_gpuPassTsAux[l_buf * kWyGpuPassTsMax + l_n] = ((uint64)((uintptr_t)fboVk & 0xFFFFFFFFu)) |
-				((uint64)(uint32)vkObjRenderPass->GetColorFormat(0) << 32) |
-				((uint64)(uint32)vkObjRenderPass->GetDepthFormat() << 40);
+				((uint64)l_cf << 32) |
+				((uint64)l_df << 40);
+			if (m_gpuPassTsMeta) // OE386: clear metadata slot before pass writes it at end
+				m_gpuPassTsMeta[l_buf * kWyGpuPassTsMax + l_n] = WyGpuPassMeta{};
 			vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_gpuPassTsPool, (l_buf * kWyGpuPassTsMax + l_n) * 2);
 			m_gpuPassTsNum[l_buf] = l_n + 1;
 			m_gpuPassTsOpen[l_buf] = (sint32)l_n;
 		}
 		else
+		{
+			if (m_gpuPassTsMeta)
+			{
+				performanceMonitor.wyPdAllOvf++;
+				if (WyPassDetailIsTarget(l_extKey, l_cf, l_df))
+					performanceMonitor.wyPdTargetOvf++;
+			}
 			m_gpuPassTsOpen[l_buf] = -1;
+		}
 	}
 
 	if (WyPerf_ClrBreakProfEnabled())
@@ -3271,6 +3296,7 @@ void VulkanRenderer::draw_setRenderPass()
 	{
 		const VkExtent2D l_ext2 = fboVk->GetExtend();
 		s_wyPDS = WyPassDrawStat();
+		s_wyPDSRecordAll = (m_gpuPassTsMeta != nullptr);
 		s_wyPDSFbo = (void*)fboVk;
 		s_wyPDSExt = ((uint32)l_ext2.width << 16) | ((uint32)l_ext2.height & 0xFFFF);
 		s_wyPDSCF = (uint32)vkObjRenderPass->GetColorFormat(0);
@@ -3534,7 +3560,74 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 		const uint32 l_buf = m_commandBufferIndex;
 		const sint32 l_slot = m_gpuPassTsOpen[l_buf];
 		if (l_slot >= 0)
+		{
 			vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_gpuPassTsPool, (l_buf * kWyGpuPassTsMax + (uint32)l_slot) * 2 + 1);
+			// OE386: capture per-pass metadata directly into this timestamp slot (no GPU query, no later FBO lookup)
+			if (m_gpuPassTsMeta)
+			{
+				WyGpuPassMeta& l_m = m_gpuPassTsMeta[l_buf * kWyGpuPassTsMax + (uint32)l_slot];
+				l_m = WyGpuPassMeta{};
+				CachedFBOVk* l_fbo = (CachedFBOVk*)m_state.activeRenderpassFBO;
+				if (l_fbo)
+				{
+					const VkExtent2D l_ext = l_fbo->GetExtend();
+					VKRObjectRenderPass* l_rp = l_fbo->GetRenderPassObj();
+					l_m.fboFull = (uint64)(uintptr_t)l_fbo;
+					l_m.ext = ((uint32)l_ext.width << 16) | ((uint32)l_ext.height & 0xFFFFu);
+					if (l_rp)
+					{
+						l_m.cf = (uint32)l_rp->GetColorFormat(0);
+						l_m.df = (uint32)l_rp->GetDepthFormat();
+					}
+					l_m.draws = s_wyPDS.draws;
+					l_m.verts = s_wyPDS.verts;
+					l_m.vsHash = s_wyPDS.vsHash;
+					l_m.psHash = s_wyPDS.psHash;
+					l_m.pipeHash = s_wyPDS.pipeHash;
+					l_m.multiVS = s_wyPDS.multiVS ? 1 : 0;
+					l_m.multiPS = s_wyPDS.multiPS ? 1 : 0;
+					l_m.multiPipe = s_wyPDS.multiPipe ? 1 : 0;
+					l_m.scissorArea = s_wyPDS.scissorArea;
+					const VkRenderingInfoKHR* l_ri = l_fbo->GetRenderingInfo();
+					if (l_ri)
+					{
+						uint64 l_area = (uint64)l_ri->renderArea.extent.width * (uint64)l_ri->renderArea.extent.height;
+						if (l_area == 0)
+							l_area = (uint64)l_ext.width * (uint64)l_ext.height;
+						l_m.area = l_area;
+						for (uint32 i = 0; i < l_ri->colorAttachmentCount && i < 8; ++i)
+						{
+							const auto& l_att = l_ri->pColorAttachments[i];
+							if (l_att.imageView == VK_NULL_HANDLE)
+								continue;
+							l_m.colorCount++;
+							const uint32 l_bpp = l_rp ? (uint32)WyVkFormatBpp(l_rp->GetColorFormat(i)) : 4u;
+							const uint64 l_bytes = l_area * (uint64)l_bpp;
+							if (l_att.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) { l_m.loadMask |= (1u << i); l_m.loadBytes += l_bytes; }
+							if (l_att.storeOp == VK_ATTACHMENT_STORE_OP_STORE) { l_m.storeMask |= (1u << i); l_m.storeBytes += l_bytes; }
+						}
+						if (l_ri->pDepthAttachment && l_ri->pDepthAttachment->imageView != VK_NULL_HANDLE)
+						{
+							l_m.depthPresent = 1;
+							const uint32 l_bpp = l_rp ? (uint32)WyVkFormatBpp(l_rp->GetDepthFormat()) : 4u;
+							const uint64 l_bytes = l_area * (uint64)l_bpp;
+							if (l_ri->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) { l_m.loadMask |= (1u << 8); l_m.loadBytes += l_bytes; }
+							if (l_ri->pDepthAttachment->storeOp == VK_ATTACHMENT_STORE_OP_STORE) { l_m.storeMask |= (1u << 8); l_m.storeBytes += l_bytes; }
+						}
+						if (l_ri->pStencilAttachment && l_ri->pStencilAttachment->imageView != VK_NULL_HANDLE)
+						{
+							if (l_ri->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) l_m.loadMask |= (1u << 9);
+							if (l_ri->pStencilAttachment->storeOp == VK_ATTACHMENT_STORE_OP_STORE) l_m.storeMask |= (1u << 9);
+						}
+					}
+					else
+					{
+						l_m.area = (uint64)l_ext.width * (uint64)l_ext.height;
+					}
+					l_m.valid = 1;
+				}
+			}
+		}
 		m_gpuPassTsOpen[l_buf] = -1;
 	}
 	sync_RenderPassStoreTextures(m_state.activeRenderpassFBO);
@@ -4235,7 +4328,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	// OE371: 逐 pass 诊断统计
 	WyPD_RecordDraw(count, hostIndexType != INDEX_TYPE::NONE ? hostIndexCount : 0, (uint32)primitiveMode,
 		pipeline_info->vertexShader ? pipeline_info->vertexShader->baseHash : 0,
-		pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0, m_state.currentScissorRect);
+		pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0,
+		pipeline_info->stateHash, m_state.currentScissorRect);
 	if (l_wyFirstT)
 		performanceMonitor.dcSubStageNs[4] += PPCTimer_getRawTsc() - wyT4; // OE345 descriptor+encode+draw
 	if (l_wyDp)
@@ -4619,7 +4713,8 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	// OE371: 逐 pass 诊断统计
 	WyPD_RecordDraw(count, hostIndexType != INDEX_TYPE::NONE ? hostIndexCount : 0, (uint32)primitiveMode,
 		pipeline_info->vertexShader ? pipeline_info->vertexShader->baseHash : 0,
-		pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0, m_state.currentScissorRect);
+		pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0,
+		pipeline_info->stateHash, m_state.currentScissorRect);
 	if (l_wyDp)
 		performanceMonitor.wyDpContStageNs[9] += PPCTimer_getRawTsc() - l_wyDpT9;
 }

@@ -1890,6 +1890,12 @@ void VulkanRenderer::CreateCommandBuffers()
 			m_gpuPassTsNum = new uint32[l_bufCount]();
 			m_gpuPassTsOpen = new sint32[l_bufCount];
 			for (uint32 i = 0; i < l_bufCount; ++i) m_gpuPassTsOpen[i] = -1;
+			// OE386: opt-in per-pass metadata for target bucket f7a7e; null keeps the off path unchanged.
+			if (WyPerf_GpuPassDetailEnabled())
+			{
+				m_gpuPassTsMeta = new WyGpuPassMeta[l_bufCount * kWyGpuPassTsMax]();
+				cemuLog_log(LogType::Force, "OE386: pass detail enabled (debug.andwellu.passdetail=1)");
+			}
 			cemuLog_log(LogType::Force, "OE369: GPU pass probe enabled (debug.andwellu.gpuprobe=1)");
 		}
 		}
@@ -2386,6 +2392,7 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 					const double l_period = m_gpuTsPeriodNs;
 					const uint32* l_key = m_gpuPassTsKey + m_commandBufferSyncIndex * kWyGpuPassTsMax;
 					const uint64* l_aux = m_gpuPassTsAux + m_commandBufferSyncIndex * kWyGpuPassTsMax;
+					const WyGpuPassMeta* l_meta = m_gpuPassTsMeta ? (m_gpuPassTsMeta + m_commandBufferSyncIndex * kWyGpuPassTsMax) : nullptr;
 					// OE367b: debug.andwellu.passlog=N 时，转储后续 8 个命令缓冲内按执行顺序的全部 pass/探针
 					bool l_wyPassLog = false;
 					{
@@ -2413,9 +2420,23 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 					for (uint32 i = 0; i < l_n; ++i)
 					{
 						performanceMonitor.wyGpuPassTotal++;
+						const bool l_pdTarget = l_meta &&
+							WyPassDetailIsTarget(l_key[i], (uint32)((l_aux[i] >> 32) & 0xFFu), (uint32)((l_aux[i] >> 40) & 0xFFu));
+						if (l_pdTarget)
+						{
+							performanceMonitor.wyPdTargetPass++;
+							if (!l_meta[i].valid)
+								performanceMonitor.wyPdTargetNoMeta++;
+						}
 						if (ts[i * 2 + 1] <= ts[i * 2])
+						{
+							if (l_pdTarget && l_meta[i].valid)
+								performanceMonitor.wyPdTargetInv++;
 							continue;
+						}
 						const uint64 l_ns = (uint64)((double)(ts[i * 2 + 1] - ts[i * 2]) * l_period + 0.5);
+						if (l_pdTarget && l_meta[i].valid)
+							WyPerf_RecordGpuPassDetail(l_ns, l_meta[i]);
 						if (l_wyPassLog && i < 400)
 							cemuLog_log(LogType::Force, "O367P #{} aux={:08x} ext={:08x} us={}", i, (uint32)l_aux[i], l_key[i], (uint32)(l_ns / 1000));
 						sint32 l_slot = -1;
@@ -2454,6 +2475,23 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 								performanceMonitor.wyGpuFboCnt[l_fs]++;
 							}
 						}
+					}
+				}
+				else if (m_gpuPassTsMeta)
+				{
+					// OE386: query result unavailable -> target passes present are unresolved, not silently dropped.
+					const uint32* l_key = m_gpuPassTsKey + m_commandBufferSyncIndex * kWyGpuPassTsMax;
+					const uint64* l_aux = m_gpuPassTsAux + m_commandBufferSyncIndex * kWyGpuPassTsMax;
+					const WyGpuPassMeta* l_meta = m_gpuPassTsMeta + m_commandBufferSyncIndex * kWyGpuPassTsMax;
+					for (uint32 i = 0; i < l_n; ++i)
+					{
+						if (!WyPassDetailIsTarget(l_key[i], (uint32)((l_aux[i] >> 32) & 0xFFu), (uint32)((l_aux[i] >> 40) & 0xFFu)))
+							continue;
+						performanceMonitor.wyPdTargetPass++;
+						if (l_meta[i].valid)
+							performanceMonitor.wyPdTargetQFail++;
+						else
+							performanceMonitor.wyPdTargetNoMeta++;
 					}
 				}
 				m_gpuPassTsNum[m_commandBufferSyncIndex] = 0;
@@ -3731,6 +3769,8 @@ sint32 VulkanRenderer::wyGpuProbeBegin(uint32 id)
 		return -1;
 	m_gpuPassTsKey[l_buf * kWyGpuPassTsMax + l_n] = 0;
 	m_gpuPassTsAux[l_buf * kWyGpuPassTsMax + l_n] = (uint64)id;
+	if (m_gpuPassTsMeta)
+		m_gpuPassTsMeta[l_buf * kWyGpuPassTsMax + l_n] = WyGpuPassMeta{}; // OE386: probe slot has no pass metadata
 	vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_gpuPassTsPool, (l_buf * kWyGpuPassTsMax + l_n) * 2);
 	m_gpuPassTsNum[l_buf] = l_n + 1;
 	return (sint32)l_n;

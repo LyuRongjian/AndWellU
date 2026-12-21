@@ -2584,6 +2584,182 @@ bool WyPerf_CopyShadowEnabled()
 #endif
 }
 
+// OE386: opt-in breakdown of 1280x720/f7a7e GPU pass bucket (debug.andwellu.passdetail=1, default off)
+bool WyPerf_GpuPassDetailEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[16] = { 0 };
+		return __system_property_get("debug.andwellu.passdetail", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+static inline uint32 WyPdDurBucketIndex(uint64 ns)
+{
+	if (ns < 20000) return 0;
+	if (ns < 50000) return 1;
+	if (ns < 100000) return 2;
+	if (ns < 200000) return 3;
+	if (ns < 400000) return 4;
+	if (ns < 800000) return 5;
+	if (ns < 1200000) return 6;
+	if (ns < 1600000) return 7;
+	if (ns < 2000000) return 8;
+	if (ns < 4000000) return 9;
+	if (ns < 8000000) return 10;
+	return 11;
+}
+
+static inline uint32 WyPdDrawBucketIndex(uint32 draws)
+{
+	if (draws == 0) return 0;
+	if (draws == 1) return 1;
+	if (draws <= 3) return 2;
+	if (draws <= 7) return 3;
+	if (draws <= 15) return 4;
+	if (draws <= 31) return 5;
+	if (draws <= 63) return 6;
+	return 7;
+}
+
+void WyPerf_RecordGpuPassDetail(uint64 ns, const WyGpuPassMeta& m)
+{
+	auto& pm = performanceMonitor;
+	if (pm.wyPdTargetOk == 0)
+	{
+		pm.wyPdMinNs = ns;
+		pm.wyPdMaxNs = ns;
+	}
+	else
+	{
+		if (ns < pm.wyPdMinNs) pm.wyPdMinNs = ns;
+		if (ns > pm.wyPdMaxNs) pm.wyPdMaxNs = ns;
+	}
+	pm.wyPdTargetOk++;
+	pm.wyPdNs += ns;
+	pm.wyPdDraws += m.draws;
+	pm.wyPdVerts += m.verts;
+	pm.wyPdArea += m.area;
+	pm.wyPdScissorArea += m.scissorArea;
+	pm.wyPdLoadBytes += m.loadBytes;
+	pm.wyPdStoreBytes += m.storeBytes;
+	const uint32 durBucket = WyPdDurBucketIndex(ns);
+	pm.wyPdDurCnt[durBucket]++;
+	pm.wyPdDurNs[durBucket] += ns;
+	const uint32 drawBucket = WyPdDrawBucketIndex(m.draws);
+	pm.wyPdDrawCnt[drawBucket]++;
+	pm.wyPdDrawNs[drawBucket] += ns;
+	// Pipeline grouping: single-pipeline passes by stateHash; multi-pipeline passes stay separate.
+	if (m.multiPipe || m.multiVS || m.multiPS)
+	{
+		pm.wyPdMultiPipeCnt++;
+		pm.wyPdMultiPipeNs += ns;
+		pm.wyPdMultiPipeDraws += m.draws;
+	}
+	else
+	{
+		pm.wyPdSinglePipeCnt++;
+		pm.wyPdSinglePipeNs += ns;
+		pm.wyPdSinglePipeDraws += m.draws;
+		sint32 slot = -1;
+		for (uint32 i = 0; i < pm.wyPdPipeN; ++i)
+			if (pm.wyPdPipe[i].pipeHash == m.pipeHash) { slot = (sint32)i; break; }
+		if (slot < 0 && pm.wyPdPipeN < kWyPassDetailPipeGroups)
+		{
+			slot = (sint32)pm.wyPdPipeN++;
+			auto& g = pm.wyPdPipe[slot];
+			g = WyPassDetailPipeGroup{};
+			g.pipeHash = m.pipeHash;
+			g.vsHash = m.vsHash;
+			g.psHash = m.psHash;
+		}
+		if (slot >= 0)
+		{
+			pm.wyPdPipe[slot].ns += ns;
+			pm.wyPdPipe[slot].cnt++;
+			pm.wyPdPipe[slot].draws += m.draws;
+		}
+		else
+		{
+			pm.wyPdPipeOthCnt++;
+			pm.wyPdPipeOthNs += ns;
+			pm.wyPdPipeOthDraws += m.draws;
+		}
+	}
+	// Attachment configuration grouping: actual present attachments, actual LOAD/STORE ops, render area.
+	{
+		sint32 slot = -1;
+		for (uint32 i = 0; i < pm.wyPdAttN; ++i)
+		{
+			const auto& g = pm.wyPdAtt[i];
+			if (g.area == (uint32)m.area && g.colorCount == m.colorCount &&
+				g.depthPresent == m.depthPresent && g.loadMask == m.loadMask && g.storeMask == m.storeMask)
+			{
+				slot = (sint32)i;
+				break;
+			}
+		}
+		if (slot < 0 && pm.wyPdAttN < kWyPassDetailAttGroups)
+		{
+			slot = (sint32)pm.wyPdAttN++;
+			auto& g = pm.wyPdAtt[slot];
+			g = WyPassDetailAttGroup{};
+			g.area = (uint32)m.area;
+			g.colorCount = m.colorCount;
+			g.depthPresent = m.depthPresent;
+			g.loadMask = m.loadMask;
+			g.storeMask = m.storeMask;
+		}
+		if (slot >= 0)
+		{
+			auto& g = pm.wyPdAtt[slot];
+			g.ns += ns;
+			g.cnt++;
+			g.draws += m.draws;
+			g.loadBytes += m.loadBytes;
+			g.storeBytes += m.storeBytes;
+		}
+		else
+		{
+			pm.wyPdAttOthCnt++;
+			pm.wyPdAttOthNs += ns;
+			pm.wyPdAttOthDraws += m.draws;
+			pm.wyPdAttOthLoad += m.loadBytes;
+			pm.wyPdAttOthStore += m.storeBytes;
+		}
+	}
+	// Full-pointer vs low32 distinct counts, to expose pointer-low-bit aliasing in [Q].
+	pm.wyPdFboPasses++;
+	{
+		const uint64 full = m.fboFull;
+		bool found = false;
+		for (uint32 i = 0; i < pm.wyPdFboFullN; ++i)
+			if (pm.wyPdFboFull[i] == full) { found = true; break; }
+		if (!found)
+		{
+			if (pm.wyPdFboFullN < kWyPassDetailFboMax)
+				pm.wyPdFboFull[pm.wyPdFboFullN++] = full;
+			else
+				pm.wyPdFboFullOvf++;
+		}
+		const uint32 low = (uint32)full;
+		bool lowFound = false;
+		for (uint32 i = 0; i < pm.wyPdFboLowN; ++i)
+			if (pm.wyPdFboLow[i] == low) { lowFound = true; break; }
+		if (!lowFound)
+		{
+			if (pm.wyPdFboLowN < kWyPassDetailFboMax)
+				pm.wyPdFboLow[pm.wyPdFboLowN++] = low;
+			else
+				pm.wyPdFboLowOvf++;
+		}
+	}
+}
+
 // OE383e: opt-in switch source->target attribution (debug.andwellu.fboswdiag=1, default off).
 // Counts only same reporting window (reset with the 1-second report) and focuses on:
 // - ordered source->target FBO pair counts, including a return to the previous source,
@@ -4790,6 +4966,105 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			fprintf(f, "[Q] %s fboTop=%s\n", tbuf, (qBuf[0] ? qBuf : "none"));
 			performanceMonitor.wyGpuFboN = 0;
 			performanceMonitor.wyGpuFboTotal = 0;
+		}
+		// OE386: opt-in f7a7e pass-bucket breakdown (debug.andwellu.passdetail=1, requires gpuprobe=1)
+		if (WyPerf_GpuPassDetailEnabled())
+		{
+			auto& pm = performanceMonitor;
+			fprintf(f, "[PD] %s tgt=%u ok=%u inv=%u noMeta=%u qfail=%u ovfT=%u ovfAll=%u sum=%.3fms min=%.3fus max=%.3fus draws=%llu verts=%llu area=%llu scissor=%llu loadMB=%.3f storeMB=%.3f fbo=%u/%u/%u/%u/%u\n",
+				tbuf, pm.wyPdTargetPass, pm.wyPdTargetOk, pm.wyPdTargetInv, pm.wyPdTargetNoMeta,
+				pm.wyPdTargetQFail, pm.wyPdTargetOvf, pm.wyPdAllOvf, (double)(pm.wyPdNs / 1e6),
+				(double)(pm.wyPdMinNs / 1e3), (double)(pm.wyPdMaxNs / 1e3),
+				(unsigned long long)pm.wyPdDraws, (unsigned long long)pm.wyPdVerts,
+				(unsigned long long)pm.wyPdArea, (unsigned long long)pm.wyPdScissorArea,
+				(double)(pm.wyPdLoadBytes / (1024.0 * 1024.0)), (double)(pm.wyPdStoreBytes / (1024.0 * 1024.0)),
+				pm.wyPdFboPasses, pm.wyPdFboFullN, pm.wyPdFboLowN, pm.wyPdFboFullOvf, pm.wyPdFboLowOvf);
+			char hBuf[512]; hBuf[0] = 0; int hPos = 0;
+			for (uint32 i = 0; i < kWyPassDetailDurBuckets; ++i)
+			{
+				hPos += snprintf(hBuf + hPos, sizeof(hBuf) - hPos, "%s%u/%.3f",
+					(i ? "," : ""), pm.wyPdDurCnt[i], (double)(pm.wyPdDurNs[i] / 1e6));
+				if (hPos >= (int)sizeof(hBuf) - 1) break;
+			}
+			fprintf(f, "[PDH] %s dur=%s\n", tbuf, hBuf);
+			char dBuf[256]; dBuf[0] = 0; int dPos = 0;
+			for (uint32 i = 0; i < kWyPassDetailDrawBuckets; ++i)
+			{
+				dPos += snprintf(dBuf + dPos, sizeof(dBuf) - dPos, "%s%u/%.3f",
+					(i ? "," : ""), pm.wyPdDrawCnt[i], (double)(pm.wyPdDrawNs[i] / 1e6));
+				if (dPos >= (int)sizeof(dBuf) - 1) break;
+			}
+			fprintf(f, "[PDD] %s draw=%s\n", tbuf, dBuf);
+			{
+				bool used[kWyPassDetailPipeGroups] = {};
+				char pBuf[1400]; pBuf[0] = 0; int pPos = 0;
+				for (int j = 0; j < 4; ++j)
+				{
+					sint32 best = -1;
+					for (uint32 i = 0; i < pm.wyPdPipeN; ++i)
+					{
+						if (used[i]) continue;
+						if (best < 0 || pm.wyPdPipe[i].ns > pm.wyPdPipe[best].ns)
+							best = (sint32)i;
+					}
+					if (best < 0 || pm.wyPdPipe[best].ns == 0) break;
+					used[best] = true;
+					const auto& g = pm.wyPdPipe[best];
+					pPos += snprintf(pBuf + pPos, sizeof(pBuf) - pPos,
+						"%s%016llx/%016llx/%016llx:%u/%.3f:%u", (j ? ";" : ""),
+						(unsigned long long)g.vsHash, (unsigned long long)g.psHash, (unsigned long long)g.pipeHash,
+						g.cnt, (double)(g.ns / 1e6), g.draws);
+					if (pPos >= (int)sizeof(pBuf) - 1) break;
+				}
+				fprintf(f, "[PDP] %s single=%u/%.3f/%llu multi=%u/%.3f/%llu oth=%u/%.3f/%llu top=%s\n",
+					tbuf, pm.wyPdSinglePipeCnt, (double)(pm.wyPdSinglePipeNs / 1e6), (unsigned long long)pm.wyPdSinglePipeDraws,
+					pm.wyPdMultiPipeCnt, (double)(pm.wyPdMultiPipeNs / 1e6), (unsigned long long)pm.wyPdMultiPipeDraws,
+					pm.wyPdPipeOthCnt, (double)(pm.wyPdPipeOthNs / 1e6), (unsigned long long)pm.wyPdPipeOthDraws,
+					(pBuf[0] ? pBuf : "none"));
+			}
+			{
+				bool used[kWyPassDetailAttGroups] = {};
+				char aBuf[1200]; aBuf[0] = 0; int aPos = 0;
+				for (int j = 0; j < 4; ++j)
+				{
+					sint32 best = -1;
+					for (uint32 i = 0; i < pm.wyPdAttN; ++i)
+					{
+						if (used[i]) continue;
+						if (best < 0 || pm.wyPdAtt[i].ns > pm.wyPdAtt[best].ns)
+							best = (sint32)i;
+					}
+					if (best < 0 || pm.wyPdAtt[best].ns == 0) break;
+					used[best] = true;
+					const auto& g = pm.wyPdAtt[best];
+					aPos += snprintf(aBuf + aPos, sizeof(aBuf) - aPos,
+						"%s%u/%u/%u/%x/%x:%u/%.3f:%u/%.3f/%.3f", (j ? ";" : ""),
+						g.area, g.colorCount, g.depthPresent, g.loadMask, g.storeMask,
+						g.cnt, (double)(g.ns / 1e6), g.draws,
+						(double)(g.loadBytes / (1024.0 * 1024.0)), (double)(g.storeBytes / (1024.0 * 1024.0)));
+					if (aPos >= (int)sizeof(aBuf) - 1) break;
+				}
+				fprintf(f, "[PDA] %s loadMB=%.3f storeMB=%.3f oth=%u/%.3f/%llu/%.3f/%.3f top=%s\n",
+					tbuf, (double)(pm.wyPdLoadBytes / (1024.0 * 1024.0)), (double)(pm.wyPdStoreBytes / (1024.0 * 1024.0)),
+					pm.wyPdAttOthCnt, (double)(pm.wyPdAttOthNs / 1e6), (unsigned long long)pm.wyPdAttOthDraws,
+					(double)(pm.wyPdAttOthLoad / (1024.0 * 1024.0)), (double)(pm.wyPdAttOthStore / (1024.0 * 1024.0)),
+					(aBuf[0] ? aBuf : "none"));
+			}
+			pm.wyPdTargetPass = 0; pm.wyPdTargetOk = 0; pm.wyPdTargetInv = 0;
+			pm.wyPdTargetNoMeta = 0; pm.wyPdTargetQFail = 0; pm.wyPdTargetOvf = 0; pm.wyPdAllOvf = 0;
+			pm.wyPdNs = 0; pm.wyPdMinNs = 0; pm.wyPdMaxNs = 0;
+			pm.wyPdDraws = 0; pm.wyPdVerts = 0; pm.wyPdArea = 0; pm.wyPdScissorArea = 0;
+			pm.wyPdLoadBytes = 0; pm.wyPdStoreBytes = 0;
+			for (uint32 i = 0; i < kWyPassDetailDurBuckets; ++i) { pm.wyPdDurCnt[i] = 0; pm.wyPdDurNs[i] = 0; }
+			for (uint32 i = 0; i < kWyPassDetailDrawBuckets; ++i) { pm.wyPdDrawCnt[i] = 0; pm.wyPdDrawNs[i] = 0; }
+			pm.wyPdSinglePipeCnt = 0; pm.wyPdSinglePipeNs = 0; pm.wyPdSinglePipeDraws = 0;
+			pm.wyPdMultiPipeCnt = 0; pm.wyPdMultiPipeNs = 0; pm.wyPdMultiPipeDraws = 0;
+			for (uint32 i = 0; i < kWyPassDetailPipeGroups; ++i) pm.wyPdPipe[i] = WyPassDetailPipeGroup{};
+			pm.wyPdPipeN = 0; pm.wyPdPipeOthCnt = 0; pm.wyPdPipeOthNs = 0; pm.wyPdPipeOthDraws = 0;
+			for (uint32 i = 0; i < kWyPassDetailAttGroups; ++i) pm.wyPdAtt[i] = WyPassDetailAttGroup{};
+			pm.wyPdAttN = 0; pm.wyPdAttOthCnt = 0; pm.wyPdAttOthNs = 0; pm.wyPdAttOthLoad = 0; pm.wyPdAttOthStore = 0; pm.wyPdAttOthDraws = 0;
+			pm.wyPdFboPasses = 0; pm.wyPdFboFullN = 0; pm.wyPdFboFullOvf = 0;
+			pm.wyPdFboLowN = 0; pm.wyPdFboLowOvf = 0;
 		}
 		// OE367b: vkCmdCopyImage 尺寸/格式构成 top8
 		if (performanceMonitor.wyImgCopyN > 0)

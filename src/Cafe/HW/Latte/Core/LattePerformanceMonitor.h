@@ -141,6 +141,64 @@ static constexpr uint32 kWyVtxMixMax = 8; // OE381x: max distinct mixed-gap vert
 static constexpr uint32 kWyVtxWinCfgN = 2; // OE381y2: 1KB/2KB and 2KB/4KB shadow window configs (actual mixed-copy only)
 static constexpr uint32 kWyVtxWinFboTopN = 8;
 
+// OE386: opt-in breakdown of the 1280x720/f7a7e GPU pass bucket (debug.andwellu.passdetail=1,
+// requires debug.andwellu.gpuprobe=1). Reuses the existing pass timestamp pairs; no extra GPU query.
+static constexpr uint32 kWyPassDetailDurBuckets = 12;
+static constexpr uint32 kWyPassDetailDrawBuckets = 8;
+static constexpr uint32 kWyPassDetailPipeGroups = 8;
+static constexpr uint32 kWyPassDetailAttGroups = 8;
+static constexpr uint32 kWyPassDetailFboMax = 32;
+struct WyGpuPassMeta
+{
+	uint64 fboFull{};
+	uint64 vsHash{};
+	uint64 psHash{};
+	uint64 pipeHash{};
+	uint64 verts{};
+	uint64 loadBytes{};
+	uint64 storeBytes{};
+	uint64 area{};
+	uint64 scissorArea{};
+	uint32 draws{};
+	uint32 colorCount{};
+	uint32 loadMask{};   // bit0..7=color, bit8=depth, bit9=stencil (only actual LOAD ops)
+	uint32 storeMask{};  // bit0..7=color, bit8=depth, bit9=stencil (only actual STORE ops)
+	uint32 ext{};
+	uint32 cf{};
+	uint32 df{};
+	uint8 depthPresent{};
+	uint8 multiVS{};
+	uint8 multiPS{};
+	uint8 multiPipe{};
+	uint8 valid{};
+};
+struct WyPassDetailPipeGroup
+{
+	uint64 pipeHash{};
+	uint64 vsHash{};
+	uint64 psHash{};
+	uint64 ns{};
+	uint32 cnt{};
+	uint32 draws{};
+};
+struct WyPassDetailAttGroup
+{
+	uint64 ns{};
+	uint64 loadBytes{};
+	uint64 storeBytes{};
+	uint32 cnt{};
+	uint32 draws{};
+	uint32 area{};
+	uint32 colorCount{};
+	uint32 loadMask{};
+	uint32 storeMask{};
+	uint32 depthPresent{};
+};
+static inline bool WyPassDetailIsTarget(uint32 ext, uint32 cf, uint32 df)
+{
+	return ext == ((1280u << 16) | 720u) && (cf & 0xFFu) == 0x7Au && (df & 0xFFu) == 0x7Eu;
+}
+
 typedef struct
 {
 	struct
@@ -609,6 +667,52 @@ typedef struct
 	uint32 wyGpuFboCnt[24]{};
 	uint32 wyGpuFboN{};
 	uint32 wyGpuFboTotal{};
+	// OE386: target bucket 1280x720/f7a7e pass detail (debug.andwellu.passdetail=1, requires gpuprobe=1)
+	uint32 wyPdTargetPass{};
+	uint32 wyPdTargetOk{};
+	uint32 wyPdTargetInv{};
+	uint32 wyPdTargetNoMeta{};
+	uint32 wyPdTargetQFail{};
+	uint32 wyPdTargetOvf{};
+	uint32 wyPdAllOvf{};
+	uint64 wyPdNs{};
+	uint64 wyPdMinNs{};
+	uint64 wyPdMaxNs{};
+	uint64 wyPdDraws{};
+	uint64 wyPdVerts{};
+	uint64 wyPdArea{};
+	uint64 wyPdScissorArea{};
+	uint64 wyPdLoadBytes{};
+	uint64 wyPdStoreBytes{};
+	uint32 wyPdDurCnt[kWyPassDetailDurBuckets]{};
+	uint64 wyPdDurNs[kWyPassDetailDurBuckets]{};
+	uint32 wyPdDrawCnt[kWyPassDetailDrawBuckets]{};
+	uint64 wyPdDrawNs[kWyPassDetailDrawBuckets]{};
+	uint32 wyPdSinglePipeCnt{};
+	uint64 wyPdSinglePipeNs{};
+	uint64 wyPdSinglePipeDraws{};
+	uint32 wyPdMultiPipeCnt{};
+	uint64 wyPdMultiPipeNs{};
+	uint64 wyPdMultiPipeDraws{};
+	WyPassDetailPipeGroup wyPdPipe[kWyPassDetailPipeGroups]{};
+	uint32 wyPdPipeN{};
+	uint32 wyPdPipeOthCnt{};
+	uint64 wyPdPipeOthNs{};
+	uint64 wyPdPipeOthDraws{};
+	WyPassDetailAttGroup wyPdAtt[kWyPassDetailAttGroups]{};
+	uint32 wyPdAttN{};
+	uint32 wyPdAttOthCnt{};
+	uint64 wyPdAttOthNs{};
+	uint64 wyPdAttOthLoad{};
+	uint64 wyPdAttOthStore{};
+	uint64 wyPdAttOthDraws{};
+	uint32 wyPdFboPasses{};
+	uint64 wyPdFboFull[kWyPassDetailFboMax]{};
+	uint32 wyPdFboFullN{};
+	uint32 wyPdFboFullOvf{};
+	uint32 wyPdFboLow[kWyPassDetailFboMax]{};
+	uint32 wyPdFboLowN{};
+	uint32 wyPdFboLowOvf{};
 	// OE363: [C]/[I] guest CPU 与 Latte CP idle 归因（debug.andwellu.cpuprof=1 时统计）
 	uint64 wyIdleNs[6]{};		// LatteCP_readU32Deprc idle 循环分项 tsc：[0]=首次读空+Notify+忙等 [1]=HandleOSScreen [2]=HandleTimedVsync [3]=LatteAsyncCommands [4]=yield [5]=第二次读命中返回
 	uint32 wyIdleLoops{};		// idle 循环完整迭代次数
@@ -712,6 +816,8 @@ bool WyPerf_FastPassTimerEnabled(); // OE381q: opt-in fast-pass per-command timi
 bool WyPerf_DrawFirstTimerEnabled(); // OE381r: opt-in draw_execute_first dcSubStage[0..4] timing (default off)
 bool WySnapCmpDiagEnabled(); // OE381s: opt-in WyTryRecordedSnapshot memcmp diagnostics (default off)
 bool WySnapRunCompareEnabled(); // OE381t: opt-in merged contiguous-page exact snapshot compare (default off)
+bool WyPerf_GpuPassDetailEnabled(); // OE386: opt-in f7a7e pass-detail breakdown (default off, needs gpuprobe=1)
+void WyPerf_RecordGpuPassDetail(uint64 ns, const WyGpuPassMeta& meta);
 
 // OE381v: per-FBO render-pass break attribution (opt-in, debug.andwellu.fbobreakprof=1)
 bool WyPerf_FboBreakProfEnabled();
