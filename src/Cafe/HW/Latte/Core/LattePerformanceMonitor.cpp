@@ -4390,6 +4390,14 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			(unsigned long long)performanceMonitor.wySnapScanBktScans[4], (unsigned long long)performanceMonitor.wySnapScanBktScans[5],
 			(unsigned long long)performanceMonitor.wySnapScanBktScans[6], (unsigned long long)performanceMonitor.wySnapScanBktScans[7],
 			(unsigned long long)performanceMonitor.wySnapScanBktScans[8]);
+		// OE390: shadow upper-bound diagnostic (read-only, same snapscanprof prop)
+		fprintf(f, "[SB] %s origScans=%llu skip=%llu keep=%llu err=%llu skipPct=%.2f boundMax=%u\n",
+			tbuf, (unsigned long long)performanceMonitor.wySnapScanScans,
+			(unsigned long long)performanceMonitor.wySnapShadowSkipped,
+			(unsigned long long)performanceMonitor.wySnapShadowKept,
+			(unsigned long long)performanceMonitor.wySnapShadowErr,
+			performanceMonitor.wySnapScanScans ? (100.0 * (double)performanceMonitor.wySnapShadowSkipped / (double)performanceMonitor.wySnapScanScans) : 0.0,
+			performanceMonitor.wySnapShadowBoundMax);
 	}
 	// OE375b: ring spill caller attribution.  Each slot is call/hit/open-pass-break.
 	// site0=vertex bind, site1=orphan rebind, site2=uniform fill, site3=uniform scratch,
@@ -5403,6 +5411,8 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		performanceMonitor.wySnapScanBktCalls[i] = 0;
 		performanceMonitor.wySnapScanBktScans[i] = 0;
 	}
+	performanceMonitor.wySnapShadowSkipped = 0; performanceMonitor.wySnapShadowKept = 0;
+	performanceMonitor.wySnapShadowErr = 0; performanceMonitor.wySnapShadowBoundMax = 0;
 	performanceMonitor.wyFboBrkTot = 0; performanceMonitor.wyFboBrkOverflow = 0; performanceMonitor.wyFboBrkN = 0;
 	for (int i = 0; i < WyFboBrkReasonCount; ++i) performanceMonitor.wyFboBrkCat[i] = 0;
 	performanceMonitor.wySameSplitTot = 0; performanceMonitor.wySameSplitDepthOnly = 0; performanceMonitor.wySameSplitReadOnly = 0;

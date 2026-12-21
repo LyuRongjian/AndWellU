@@ -31,6 +31,9 @@ static uint64 s_wyAttribEpoch = 0;
 static std::array<WyPendingAttribSnapshot, 16> s_wyBoundAttribSnapshots{};
 static std::unordered_map<MPTR, WyGpuAttribSnapshot> s_wyGpuAttribSnapshots;
 static std::multimap<uint32, MPTR> s_wyGpuAttribIntervals;
+// OE390: historical max snapshot size inserted since the interval table was last empty/cleared.
+// Initialized to 0 because both statics start empty; only insertion site below updates it; deletes do not shrink.
+static uint32 s_wyGpuAttribMaxInsertedSize = 0;
 static std::map<uintptr_t, WyPendingAttribSnapshot> s_wyRecordedAttribSnapshots;
 static uint64 s_wyRecordedAttribBytes = 0;
 
@@ -49,6 +52,14 @@ void LatteBufferCache_WyInvalidateGpuSnapshotWrites(uint32 offset, uint32 size, 
 	const uint64 end = (uint64)offset + size;
 	// No captured interval can start farther back than the maximum snapshot size.
 	const uint32 first = offset > WyMaxAttribSnapshotSize ? offset - WyMaxAttribSnapshotSize : 0;
+	uint32 l_wyShadowFirst = 0;
+	if (l_wyScanDiag)
+	{
+		const uint32 l_wyShadowBound = std::min<uint32>(s_wyGpuAttribMaxInsertedSize, WyMaxAttribSnapshotSize);
+		l_wyShadowFirst = offset > l_wyShadowBound ? offset - l_wyShadowBound : 0;
+		if (l_wyShadowBound > performanceMonitor.wySnapShadowBoundMax)
+			performanceMonitor.wySnapShadowBoundMax = l_wyShadowBound;
+	}
 	auto it = s_wyGpuAttribIntervals.lower_bound(first);
 	uint64 l_wyScanCnt = 0;
 	while (it != s_wyGpuAttribIntervals.end() && it->first < end)
@@ -59,6 +70,7 @@ void LatteBufferCache_WyInvalidateGpuSnapshotWrites(uint32 offset, uint32 size, 
 			++l_wyScanCnt;
 			// Preserve the original short-circuit order: exceptAddress first, then
 			// non-except interval-end check, otherwise actual invalidate.
+			bool l_wyInvalidates = false;
 			if (it->second == exceptAddress)
 			{
 				performanceMonitor.wySnapScanExcept++;
@@ -69,8 +81,19 @@ void LatteBufferCache_WyInvalidateGpuSnapshotWrites(uint32 offset, uint32 size, 
 				if (l_wyIntervalEnd <= offset)
 					performanceMonitor.wySnapScanEndedBefore++;
 				else
+				{
 					performanceMonitor.wySnapScanInv++;
+					l_wyInvalidates = true;
+				}
 			}
+			if (it->first < l_wyShadowFirst)
+			{
+				performanceMonitor.wySnapShadowSkipped++;
+				if (l_wyInvalidates)
+					performanceMonitor.wySnapShadowErr++;
+			}
+			else
+				performanceMonitor.wySnapShadowKept++;
 		}
 		if (it->second != exceptAddress && offset < (uint64)gpu.offset + gpu.uploaded->size)
 		{
@@ -128,6 +151,7 @@ static void WyResetAttribSnapshots()
 	s_wyBoundAttribSnapshots = {};
 	s_wyGpuAttribIntervals.clear();
 	s_wyGpuAttribSnapshots.clear();
+	s_wyGpuAttribMaxInsertedSize = 0; // OE390: table is empty again; shadow bound restarts from 0
 }
 
 static bool WyAttribSnapshotInputValid(MPTR address, const void* data, uint32 size, uint32 index, const void* command)
@@ -633,6 +657,8 @@ bool LatteBufferCache_WyBindFromSnapshot(uint32 index, MPTR address, uint32 look
 	if (gpu.valid)
 		s_wyGpuAttribIntervals.erase(gpu.interval);
 	gpu.interval = s_wyGpuAttribIntervals.emplace(offset, address);
+	if (WySnapScanDiagEnabled() && size > s_wyGpuAttribMaxInsertedSize)
+		s_wyGpuAttribMaxInsertedSize = size; // OE390: monotonic since clear; never shrinks on erase
 	gpu.uploaded = snapshot;
 	gpu.uploadedGen = g_wyRingGenSerial;
 	gpu.offset = offset;

@@ -346,6 +346,11 @@ typedef struct
 	uint32 wySnapScanInv{}; // short-circuit class 3: actual invalidate condition
 	uint32 wySnapScanBktCalls[kWySnapScanBktN]{}; // buckets: 0,1,2-4,5-8,9-16,17-32,33-64,65-128,129+
 	uint64 wySnapScanBktScans[kWySnapScanBktN]{};
+	// OE390: opt-in shadow upper-bound diagnostic (same snapscanprof prop; read-only, no behavior change)
+	uint64 wySnapShadowSkipped{}; // original scans that shadow first would skip
+	uint64 wySnapShadowKept{}; // original scans that shadow first would still scan
+	uint64 wySnapShadowErr{}; // skipped entries that original condition would invalidate
+	uint32 wySnapShadowBoundMax{}; // max shadow snapshot-size upper bound observed in cycle
 	// OE349o56: attachment bandwidth accounting (cumulative, diffed per stat cycle)
 	// OE349o64 bufferCache upload volume (cumulative)
 	// OE349o66 ring stats
