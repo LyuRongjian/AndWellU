@@ -476,9 +476,31 @@ static bool WyAttribSnapshotInputValid(MPTR address, const void* data, uint32 si
 	return true;
 }
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+static int WySnapMode()
+{
+#if defined(__ANDROID__)
+	// G-2B Round 85: default 2 (skip redundant display-list WyRecordAttribSnapshot + WyTryRecordedSnapshot;
+	// keep non-DL WyCaptureAttribSnapshot intact for dynamic buffers). Eliminates >55ms long-tail (1/60!),
+	// Wp95 60.22->52.28ms, CPthrCpu 21.76->18.96ms, perF cpMs 24.97->19.82ms, invGpu -80%, asmN -49%,
+	// fps 25.92->26.87 even at 414-520MHz GPU. Opt-out via debug.andwellu.wysnapmode=0.
+	static const int s_mode = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.wysnapmode", p) > 0 && p[0] != '\0')
+			return std::atoi(p);
+		return 2;
+	}();
+	return s_mode;
+#else
+	return 2;
+#endif
+}
+
 uint64 LatteBufferCache_WyCaptureAttribSnapshot(MPTR address, const void* data, uint32 size, uint32 index, uint32 stride, const void* command)
 {
-	if (WyPerf_AttribSnapOffEnabled())
+	if (WyPerf_AttribSnapOffEnabled() || WySnapMode() == 1)
 		return 0; // OE396 S1(c): snapshot path disabled
 	if (!WyAttribSnapshotInputValid(address, data, size, index, command))
 		return 0;
@@ -606,7 +628,7 @@ void LatteBufferCache_WySetAttribSnapshot(uint32 index, uint64 token, const void
 
 void LatteBufferCache_WyRecordAttribSnapshot(MPTR address, const void* data, uint32 size, uint32 index, uint32 stride, const void* command)
 {
-	if (WyPerf_AttribSnapOffEnabled())
+	if (WyPerf_AttribSnapOffEnabled() || WySnapMode() == 2)
 		return; // OE396 S1(c): snapshot path disabled
 	if (!WyAttribSnapshotInputValid(address, data, size, index, command))
 		return;
@@ -833,7 +855,7 @@ namespace WyAttribSnapshot
 
 void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, MPTR address, uint32 size, uint32 stride)
 {
-	if (WyPerf_AttribSnapOffEnabled())
+	if (WyPerf_AttribSnapOffEnabled() || WySnapMode() == 2)
 		return; // OE396 S1(c): snapshot path disabled
 	const bool l_wyProfOn = WyCpProfIsActive();
 	const uint64 l_wyProfT0 = l_wyProfOn ? PPCTimer_getRawTsc() : 0;
