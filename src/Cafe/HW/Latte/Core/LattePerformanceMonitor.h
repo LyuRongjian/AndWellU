@@ -1152,7 +1152,7 @@ extern performanceMonitor_t performanceMonitor;
 bool WyCmdPoolEnabled();  // C1: debug.andwellu.cmdpool=1 per-slot command pools (default off)
 bool WyCmdStatsEnabled(); // C1: debug.andwellu.cmdstats=1 diagnostic counters (default off)
 bool WyC2Enabled(); // C2: debug.andwellu.c2=1 zero-semantic ring drop/vertex scratch optimization (default off until accepted)
-bool WyC3AEnabled(); // C3a: debug.andwellu.c3a=1 remove redundant pre-present submit (default off)
+bool WyC3AEnabled(); // C3a: default ON (opt-out via debug.andwellu.c3a=0) remove redundant pre-present submit
 bool WyVtxDirtyEnabled(); // VtxDirty: debug.andwellu.vtxdirty=1 clean vertex command/binding fast path (default off, Android only, needs vtxlazyrec=1)
 bool WyVtxDirtyDiagEnabled(); // VtxDirty diagnostics: debug.andwellu.vtxdirtydiag=1 extra memcmp proof on fast hits (default off)
 void WyPerf_CpThreadCpuTick(); // C1: accumulate current CP thread CPU time into c1CpThrCpuTotalNs (cmdstats only)

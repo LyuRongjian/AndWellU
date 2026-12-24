@@ -143,13 +143,18 @@ bool WyC2Enabled()
 bool WyC3AEnabled()
 {
 #ifdef __ANDROID__
+	// G-2B Round 70: default ON (opt-out via debug.andwellu.c3a=0). Eliminates redundant pre-present
+	// submit (merges into acq's semaphore-free submit): fps 25.92, Wavg 44.92->37.76ms, Wp50 40.27->34.49ms (29.0fps!),
+	// CPthrCpu 25.18->21.76ms, overlay 27.25fps, anchorDc=927 clean.
 	static const bool s_enabled = []() {
 		char p[PROP_VALUE_MAX] = { 0 };
-		return __system_property_get("debug.andwellu.c3a", p) > 0 && p[0] == '1';
+		if (__system_property_get("debug.andwellu.c3a", p) > 0 && p[0] == '0')
+			return false;
+		return true;
 	}();
 	return s_enabled;
 #else
-	return false;
+	return true;
 #endif
 }
 
