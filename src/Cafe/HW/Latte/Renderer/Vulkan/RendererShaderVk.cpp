@@ -42,6 +42,63 @@ bool WySpvB1Enabled()
 	return s_enabled;
 }
 
+// G-2B Round 61 (G38): Replace branched mul_nonIEEE and clampFI32 helpers with direct
+// FMUL/FFMA and clamp (.sat) so Adreno/Mali/PowerVR fuse multiply-adds and keep full wave occupancy.
+// Opt-out via debug.andwellu.fastmul=0.
+static bool WySpvFastMulEnabled()
+{
+	static const bool s_enabled = []() {
+#if defined(__ANDROID__)
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.fastmul", p) > 0 && p[0] == '0')
+			return false;
+#endif
+		return true;
+	}();
+	return s_enabled;
+}
+
+static bool WySpvRewriteFastMath(std::string& src)
+{
+	bool changed = false;
+	const std::string mulOld = "float mul_nonIEEE(float a, float b){ if( a == 0.0 || b == 0.0 ) return 0.0; return a*b; }";
+	const std::string mulNew = "float mul_nonIEEE(float a, float b){ return a*b; }";
+	size_t p = src.find(mulOld);
+	if (p != std::string::npos)
+	{
+		src.replace(p, mulOld.size(), mulNew);
+		changed = true;
+	}
+	const std::string mulOldMix = "float mul_nonIEEE(float a, float b){return mix(0.0, a*b, (a != 0.0) && (b != 0.0));}";
+	p = src.find(mulOldMix);
+	if (p != std::string::npos)
+	{
+		src.replace(p, mulOldMix.size(), mulNew);
+		changed = true;
+	}
+	const std::string clampOld =
+		"int clampFI32(int v)\r\n"
+		"{\r\n"
+		"if( v == 0x7FFFFFFF )\r\n"
+		"\treturn floatBitsToInt(1.0);\r\n"
+		"else if( v == 0xFFFFFFFF )\r\n"
+		"\treturn floatBitsToInt(0.0);\r\n"
+		"return floatBitsToInt(clamp(intBitsToFloat(v), 0.0, 1.0));\r\n"
+		"}";
+	const std::string clampNew =
+		"int clampFI32(int v)\r\n"
+		"{\r\n"
+		"return floatBitsToInt(clamp(intBitsToFloat(v), 0.0, 1.0));\r\n"
+		"}";
+	p = src.find(clampOld);
+	if (p != std::string::npos)
+	{
+		src.replace(p, clampOld.size(), clampNew);
+		changed = true;
+	}
+	return changed;
+}
+
 bool WySpvB2Enabled()
 {
 	static const bool s_enabled = WySpvFlagEnabled("debug.andwellu.spvb2");
@@ -55,6 +112,8 @@ uint64 WySpvCacheFlagSalt()
 		salt ^= 0x9E3779B97F4A7C15ULL;
 	if (WySpvB2Enabled())
 		salt ^= 0xC2B2AE3D27D4EB4FULL;
+	if (WySpvFastMulEnabled())
+		salt ^= 0xA5A55A5A3333CCCCULL;
 	return salt;
 }
 
@@ -403,6 +462,14 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 	{
 		l_compileSource = WySpvInjectEarlyFragmentTests(m_glslCode);
 		cemuLog_log(LogType::Force, "SPVEXP b2 inject ps={:016x} aux={:016x}", m_baseHash, m_auxHash);
+	}
+	if (WySpvFastMulEnabled())
+	{
+		if (l_compileSource.empty())
+			l_compileSource = m_glslCode;
+		static std::atomic<uint32> s_wyFmLog{ 0 };
+		if (WySpvRewriteFastMath(l_compileSource) && s_wyFmLog.fetch_add(1) < 4)
+			cemuLog_log(LogType::Force, "WYFASTMUL rewrite type={} base={:016x}", (int)m_type, m_baseHash);
 	}
 	const std::string& l_source = l_compileSource.empty() ? m_glslCode : l_compileSource;
 
