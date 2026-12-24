@@ -234,24 +234,72 @@ namespace GX2
 				return;
 			s_lastVsyncFrame = l_curF;
 		}
-		// G-2B Round 55 (G35): If this thread already missed the 16.67ms (60Hz) frame deadline
-		// since its previous vsync return, return immediately instead of sleeping another dead
-		// 60Hz quantization tick (avg 8.4ms wasted when running below 60fps).
-		// Preserves exact 60Hz cap for fast menus/games (<16.67ms); opt-out via debug.andwellu.vsynclate=0.
-		static const bool s_wyVsyncLate = []() {
+		// G-2B Round 68 (vsynclate=2 with 30Hz-safe hysteresis): Only yield instead of sleeping
+		// an extra dead 60Hz quantization tick when sustainably slower than 30fps (elapsed >= 35ms
+		// for 3+ consecutive frames; exit below 28ms). Preserves exact 60Hz/30Hz pacing for boot,
+		// menus, and 30fps cutscenes while eliminating the ~8ms dead c1 wait during heavy scenes.
+		// Opt-out via debug.andwellu.vsynclate=0; legacy immediate-return via =1.
+		static const int s_wyVsyncLateMode = []() {
 			char l_p[PROP_VALUE_MAX] = { 0 };
-			if (__system_property_get("debug.andwellu.vsynclate", l_p) > 0 && l_p[0] == '1')
-				return true;
-			return false;
+			if (__system_property_get("debug.andwellu.vsynclate", l_p) > 0)
+			{
+				if (l_p[0] == '0') return 0;
+				if (l_p[0] == '1') return 1;
+			}
+			return 2;
 		}();
 		static thread_local uint64 s_lastVsyncWakeNs = 0;
-		if (s_wyVsyncLate && s_lastVsyncWakeNs != 0)
+		static thread_local uint32 s_consecLate = 0;
+		static thread_local uint32 s_consecFast = 0;
+		static thread_local bool s_lateSkipActive = false;
+		if (s_wyVsyncLateMode > 0 && s_lastVsyncWakeNs != 0)
 		{
 			const uint64 l_nowNs = (uint64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-			if (l_nowNs >= s_lastVsyncWakeNs && (l_nowNs - s_lastVsyncWakeNs) >= 16666666ULL)
+			const uint64 l_elapsed = (l_nowNs >= s_lastVsyncWakeNs) ? (l_nowNs - s_lastVsyncWakeNs) : 0;
+			if (s_wyVsyncLateMode == 1)
 			{
-				s_lastVsyncWakeNs = l_nowNs;
-				return;
+				if (l_elapsed >= 16666666ULL)
+				{
+					s_lastVsyncWakeNs = l_nowNs;
+					return;
+				}
+			}
+			else
+			{
+				if (!s_lateSkipActive)
+				{
+					if (l_elapsed >= 35000000ULL)
+					{
+						if (++s_consecLate >= 3)
+						{
+							s_lateSkipActive = true;
+							s_consecFast = 0;
+						}
+					}
+					else
+					{
+						s_consecLate = 0;
+					}
+				}
+				else if (l_elapsed < 28000000ULL)
+				{
+					if (++s_consecFast >= 3)
+					{
+						s_lateSkipActive = false;
+						s_consecLate = 0;
+						s_consecFast = 0;
+					}
+				}
+				else
+				{
+					s_consecFast = 0;
+				}
+				if (s_lateSkipActive)
+				{
+					s_lastVsyncWakeNs = l_nowNs;
+					coreinit::OSYieldThread();
+					return;
+				}
 			}
 		}
 #endif
@@ -261,7 +309,7 @@ namespace GX2
 		g_vsyncThreadQueue.GetPtr()->queueAndWait(coreinit::OSGetCurrentThread());
 		__OSUnlockScheduler();
 #ifdef __ANDROID__
-		if (s_wyVsyncLate)
+		if (s_wyVsyncLateMode > 0)
 			s_lastVsyncWakeNs = (uint64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 #endif
 		if (wyOn)
