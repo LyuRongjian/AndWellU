@@ -482,17 +482,151 @@ static bool WyAttribSnapshotInputValid(MPTR address, const void* data, uint32 si
 static int WySnapMode()
 {
 #if defined(__ANDROID__)
-	// G-2B Round 88: default 0 (all DL + non-DL snapshots ON). Both wysnapmode=2 (r87) and
-	// wysnapmode=3 (r88, MEM2 >4KB) produced left-side stretched vertex triangles on Pikmin 3.
+	// G-2B Round 90: default 4 (adaptive per-page dirty tracking for DL snapshots).
+	// Modes:
+	//   0 = all DL + non-DL snapshots ON (baseline)
+	//   1 = all snapshots OFF (wysnapoff equivalent)
+	//   2 = skip all DL Record/TryRec (r85/r87: fast but had left-side stretched triangle)
+	//   3 = skip MEM2 >4KB DL Record/TryRec (r88: also had left-side stretched triangle)
+	//   4 = adaptive per-4KB-page dirty tracking: protect MEM1 + any MEM2 page observed modified
+	//       by CPU (Capture/Record change or TryRec memcmp mismatch); skip Record/TryRec on
+	//       verified-static MEM2 pages.
 	static const int s_mode = []() {
 		char p[PROP_VALUE_MAX] = { 0 };
 		if (__system_property_get("debug.andwellu.wysnapmode", p) > 0 && p[0] != '\0')
 			return std::atoi(p);
-		return 0;
+		return 4;
 	}();
 	return s_mode;
 #else
 	return 0;
+#endif
+}
+
+// G-2B Round 90: Adaptive per-4KB-page dirty tracking for MEM2 display-list buffers.
+static constexpr MPTR kWyMem2Base = 0x10000000u;
+static constexpr uint32 kWyMem2Span = 0x80000000u; // 2GB: 0x10000000..0x8FFFFFFF
+static constexpr uint32 kWyDirtyPageShift = 12;    // 4KB guest page
+static constexpr uint32 kWyMem2PageCount = kWyMem2Span >> kWyDirtyPageShift;
+static constexpr uint32 kWyMem2WordCount = kWyMem2PageCount >> 6; // 8192 x u64 = 64KB per bitset
+
+static std::atomic<uint64> s_wyMem2DirtyBits[kWyMem2WordCount]{};
+static std::atomic<uint64> s_wyMem2Seen1Bits[kWyMem2WordCount]{};
+static std::atomic<uint64> s_wyMem2Seen2Bits[kWyMem2WordCount]{};
+static std::atomic<uint64> s_wyMem2StaticBits[kWyMem2WordCount]{};
+
+static std::atomic<uint32> s_wyAdaptDirtyPageCount{ 0 };
+static std::atomic<uint64> s_wyAdaptRecSkip{ 0 };
+static std::atomic<uint64> s_wyAdaptRecRun{ 0 };
+static std::atomic<uint64> s_wyAdaptRecProbe{ 0 };
+static std::atomic<uint64> s_wyAdaptTrySkip{ 0 };
+static std::atomic<uint64> s_wyAdaptTryRun{ 0 };
+
+static inline bool WyIsMem1Range(MPTR address)
+{
+	return address < 0x02000000u || (address >= 0xF4000000u && address < 0xF6000000u);
+}
+
+static inline bool WyGetMem2PageRange(MPTR address, uint32 size, uint32& firstPage, uint32& lastPage)
+{
+	if (size == 0 || address < kWyMem2Base)
+		return false;
+	const uint64 relStart = (uint64)address - kWyMem2Base;
+	const uint64 relEnd = relStart + size;
+	if (relEnd <= relStart || relEnd > kWyMem2Span)
+		return false;
+	firstPage = (uint32)(relStart >> kWyDirtyPageShift);
+	lastPage = (uint32)((relEnd - 1u) >> kWyDirtyPageShift);
+	return firstPage <= lastPage && lastPage < kWyMem2PageCount;
+}
+
+static void WyAdaptMarkDirty(MPTR address, uint32 size, const char* reason)
+{
+	uint32 firstPage = 0, lastPage = 0;
+	if (!WyGetMem2PageRange(address, size, firstPage, lastPage))
+		return;
+	uint32 newlyDirty = 0;
+	for (uint32 p = firstPage; p <= lastPage; ++p)
+	{
+		const uint32 word = p >> 6;
+		const uint64 mask = 1ULL << (p & 63u);
+		const uint64 prev = s_wyMem2DirtyBits[word].fetch_or(mask, std::memory_order_relaxed);
+		if ((prev & mask) == 0)
+		{
+			++newlyDirty;
+			s_wyMem2StaticBits[word].fetch_and(~mask, std::memory_order_relaxed);
+		}
+	}
+	if (newlyDirty > 0)
+	{
+		const uint32 total = s_wyAdaptDirtyPageCount.fetch_add(newlyDirty, std::memory_order_relaxed) + newlyDirty;
+		static std::atomic<uint32> s_logCount{ 0 };
+		if (s_logCount.fetch_add(1, std::memory_order_relaxed) < 24)
+		{
+			cemuLog_log(LogType::Force, "WyAdapt: DIRTY addr={:08x} size={} reason={} +{}pg totalDirtyPg={}",
+				address, size, reason, newlyDirty, total);
+		}
+	}
+}
+
+static void WyAdaptNoteClean(MPTR address, uint32 size)
+{
+	uint32 firstPage = 0, lastPage = 0;
+	if (!WyGetMem2PageRange(address, size, firstPage, lastPage))
+		return;
+	for (uint32 p = firstPage; p <= lastPage; ++p)
+	{
+		const uint32 word = p >> 6;
+		const uint64 mask = 1ULL << (p & 63u);
+		if (s_wyMem2DirtyBits[word].load(std::memory_order_relaxed) & mask)
+			continue;
+		if (s_wyMem2StaticBits[word].load(std::memory_order_relaxed) & mask)
+			continue;
+		if ((s_wyMem2Seen1Bits[word].load(std::memory_order_relaxed) & mask) == 0)
+			s_wyMem2Seen1Bits[word].fetch_or(mask, std::memory_order_relaxed);
+		else if ((s_wyMem2Seen2Bits[word].load(std::memory_order_relaxed) & mask) == 0)
+			s_wyMem2Seen2Bits[word].fetch_or(mask, std::memory_order_relaxed);
+		else
+			s_wyMem2StaticBits[word].fetch_or(mask, std::memory_order_relaxed);
+	}
+}
+
+static inline bool WyAdaptIsRangeStaticAndClean(MPTR address, uint32 size)
+{
+	if (WyIsMem1Range(address))
+		return false;
+	uint32 firstPage = 0, lastPage = 0;
+	if (!WyGetMem2PageRange(address, size, firstPage, lastPage))
+		return false;
+	for (uint32 p = firstPage; p <= lastPage; ++p)
+	{
+		const uint32 word = p >> 6;
+		const uint64 mask = 1ULL << (p & 63u);
+		if (s_wyMem2DirtyBits[word].load(std::memory_order_relaxed) & mask)
+			return false;
+		if ((s_wyMem2StaticBits[word].load(std::memory_order_relaxed) & mask) == 0)
+			return false;
+	}
+	return true;
+}
+
+static inline void WyAdaptMaybeLogStats()
+{
+#if defined(__ANDROID__)
+	static std::atomic<uint64> s_tick{ 0 };
+	const uint64 t = s_tick.fetch_add(1, std::memory_order_relaxed);
+	if ((t & 0xFFFFu) == 0xFFFFu)
+	{
+		const uint64 recSkip = s_wyAdaptRecSkip.load(std::memory_order_relaxed);
+		const uint64 recRun = s_wyAdaptRecRun.load(std::memory_order_relaxed);
+		const uint64 recProbe = s_wyAdaptRecProbe.load(std::memory_order_relaxed);
+		const uint64 trySkip = s_wyAdaptTrySkip.load(std::memory_order_relaxed);
+		const uint64 tryRun = s_wyAdaptTryRun.load(std::memory_order_relaxed);
+		const uint32 dirtyPg = s_wyAdaptDirtyPageCount.load(std::memory_order_relaxed);
+		cemuLog_log(LogType::Force, "WyAdapt STATS: dirtyPg={} recRun={} recSkip={} recProbe={} tryRun={} trySkip={} skipPct={}",
+			dirtyPg, recRun, recSkip, recProbe, tryRun, trySkip,
+			(tryRun + trySkip) ? (uint32)((trySkip * 100ULL) / (tryRun + trySkip)) : 0u);
+	}
 #endif
 }
 
@@ -502,10 +636,9 @@ static inline bool WySkipDlSnapshot(MPTR address, uint32 size)
 	if (m == 2)
 		return true;
 	if (m == 3)
-	{
-		const bool isMem1 = (address < 0x02000000u || (address >= 0xF4000000u && address < 0xF6000000u));
-		return !isMem1 && size > 4096u;
-	}
+		return !WyIsMem1Range(address) && size > 4096u;
+	if (m == 4)
+		return WyAdaptIsRangeStaticAndClean(address, size);
 	return false;
 }
 
@@ -521,6 +654,8 @@ uint64 LatteBufferCache_WyCaptureAttribSnapshot(MPTR address, const void* data, 
 	const uint64 epoch = s_wyAttribEpoch;
 	s_wyAttribSnapshotLock.unlock();
 	auto snapshot = WyAttribSnapshot::Capture(previous, data, size);
+	if (WySnapMode() == 4 && previous && snapshot.get() != previous.get())
+		WyAdaptMarkDirty(address, size, "cap_chg");
 	decltype(s_wyAttribSnapshots) oldSnapshots;
 	std::vector<WyAttribSnapshot::Ref> oldPending;
 	s_wyAttribSnapshotLock.lock();
@@ -639,12 +774,34 @@ void LatteBufferCache_WySetAttribSnapshot(uint32 index, uint64 token, const void
 
 void LatteBufferCache_WyRecordAttribSnapshot(MPTR address, const void* data, uint32 size, uint32 index, uint32 stride, const void* command)
 {
-	if (WyPerf_AttribSnapOffEnabled() || WySkipDlSnapshot(address, size))
+	if (WyPerf_AttribSnapOffEnabled())
 		return; // OE396 S1(c): snapshot path disabled
+	const int l_mode = WySnapMode();
+	if (l_mode == 2 || (l_mode == 3 && !WyIsMem1Range(address) && size > 4096u))
+		return;
+	bool l_isAdaptProbe = false;
+	if (l_mode == 4)
+	{
+		if (WyAdaptIsRangeStaticAndClean(address, size))
+		{
+			static thread_local uint32 tl_probeCtr = 0;
+			if (((++tl_probeCtr) & 0xFFu) != 0)
+			{
+				s_wyAdaptRecSkip.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+			l_isAdaptProbe = true;
+			s_wyAdaptRecProbe.fetch_add(1, std::memory_order_relaxed);
+		}
+		else
+		{
+			s_wyAdaptRecRun.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
 	if (!WyAttribSnapshotInputValid(address, data, size, index, command))
 		return;
 	// OE399 C1: arm write-watch before reading bytes, so any concurrent write during capture bumps the epoch.
-	auto lazyWatch = WyArmLazyRecordWatch(address, data, size);
+	auto lazyWatch = l_isAdaptProbe ? nullptr : WyArmLazyRecordWatch(address, data, size);
 	// OE382: display-list recording used to enqueue a pending token only to consume it immediately.
 	// Capture and record without leaving a pending token behind, keeping the same previous-snapshot
 	// cache, epoch check and recorded-snapshot capacity accounting below. Reaching 4096 entries or
@@ -657,6 +814,10 @@ void LatteBufferCache_WyRecordAttribSnapshot(MPTR address, const void* data, uin
 	const uint64 epoch = s_wyAttribEpoch;
 	s_wyAttribSnapshotLock.unlock();
 	auto snapshot = WyAttribSnapshot::Capture(previous, data, size);
+	if (l_mode == 4 && previous && snapshot.get() != previous.get())
+		WyAdaptMarkDirty(address, size, l_isAdaptProbe ? "rec_probe" : "rec_chg");
+	if (l_isAdaptProbe && (!previous || snapshot.get() == previous.get()))
+		return;
 	decltype(s_wyAttribSnapshots) oldSnapshots;
 	std::vector<std::vector<WyRecFlatSlot>> oldRecorded;
 	WyAttribSnapshot::Ref oldData;
@@ -866,8 +1027,21 @@ namespace WyAttribSnapshot
 
 void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, MPTR address, uint32 size, uint32 stride)
 {
-	if (WyPerf_AttribSnapOffEnabled() || WySkipDlSnapshot(address, size))
+	if (WyPerf_AttribSnapOffEnabled())
 		return; // OE396 S1(c): snapshot path disabled
+	const int l_mode = WySnapMode();
+	if (l_mode == 2 || (l_mode == 3 && !WyIsMem1Range(address) && size > 4096u))
+		return;
+	if (l_mode == 4)
+	{
+		WyAdaptMaybeLogStats();
+		if (WyAdaptIsRangeStaticAndClean(address, size))
+		{
+			s_wyAdaptTrySkip.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		s_wyAdaptTryRun.fetch_add(1, std::memory_order_relaxed);
+	}
 	const bool l_wyProfOn = WyCpProfIsActive();
 	const uint64 l_wyProfT0 = l_wyProfOn ? PPCTimer_getRawTsc() : 0;
 	struct WyTryRecProfGuard
@@ -1039,6 +1213,8 @@ void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, M
 			}
 			if (l_clean)
 			{
+				if (WySnapMode() == 4)
+					WyAdaptNoteClean(address, size);
 				if (l_wyProfOn) WyCpProfAddTryRecStats(1, 0, 0, 0, 0);
 				l_bindSnapFast();
 				return;
@@ -1099,6 +1275,8 @@ void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, M
 			l_wyRunBytes += length;
 			if (std::memcmp(l_wyPageBytes.data(), ram + offset, length) != 0)
 			{
+				if (WySnapMode() == 4)
+					WyAdaptMarkDirty(address, size, "try_mis_run");
 				if (l_wyProfOn) WyCpProfAddTryRecStats(0, 0, 1, 0, l_wyRunBytes);
 				if (l_wyDiag)
 				{
@@ -1142,6 +1320,8 @@ void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, M
 			performanceMonitor.wySnapCmpMatchRuns += l_wyRuns;
 			performanceMonitor.wySnapCmpSzBkt[l_wySzBkt][0]++;
 		}
+		if (WySnapMode() == 4)
+			WyAdaptNoteClean(address, size);
 		if (l_wyProfOn) WyCpProfAddTryRecStats(0, 1, 0, 0, l_wyRunBytes);
 		l_bindSnapFast();
 		return;
@@ -1171,6 +1351,8 @@ void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, M
 		}
 		if (std::memcmp(l_wyPage->bytes.data(), ram + offset, length) != 0)
 		{
+			if (WySnapMode() == 4)
+				WyAdaptMarkDirty(address, size, "try_mis");
 			if (l_wyDiag)
 			{
 				performanceMonitor.wySnapCmpMismatch++;
@@ -1191,6 +1373,8 @@ void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, M
 		performanceMonitor.wySnapCmpMatchRuns += l_wyRuns;
 		performanceMonitor.wySnapCmpSzBkt[l_wySzBkt][0]++;
 	}
+	if (WySnapMode() == 4)
+		WyAdaptNoteClean(address, size);
 	s_wyBoundAttribSnapshots[index] = snapshot;
 }
 
