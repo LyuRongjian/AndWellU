@@ -58,6 +58,48 @@ static bool WySpvFastMulEnabled()
 	return s_enabled;
 }
 
+// G-2B Round 62 (G39): Replace 1.0 / sqrt(x) with native inversesqrt(x) (1-cycle SFU RSQ)
+// and strip redundant isinf() clamp branches after RCP/RSQ/LOG2.
+// Opt-out via debug.andwellu.fastmath2=0.
+static bool WySpvFastMath2Enabled()
+{
+	static const bool s_enabled = []() {
+#if defined(__ANDROID__)
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.fastmath2", p) > 0 && p[0] == '0')
+			return false;
+#endif
+		return true;
+	}();
+	return s_enabled;
+}
+
+static bool WySpvRewriteFastMath2(std::string& src)
+{
+	bool changed = false;
+	auto replaceAll = [&](const char* from, const char* to) {
+		const size_t flen = strlen(from);
+		const size_t tlen = strlen(to);
+		size_t pos = 0;
+		while ((pos = src.find(from, pos)) != std::string::npos)
+		{
+			src.replace(pos, flen, to);
+			pos += tlen;
+			changed = true;
+		}
+	};
+	replaceAll("tempResultf = 1.0 / sqrt(", "tempResultf = inversesqrt(");
+	replaceAll("if (isinf(tempResultf)) tempResultf = uintBitsToFloat((floatBitsToUint(tempResultf) & 0x80000000u) | 0x7f7fffffu);\r\n", "");
+	replaceAll("if( isinf(tempResultf) == true && (floatBitsToInt(tempResultf)&0x80000000) == 0 ) tempResultf = 0.0;\r\n", "");
+	replaceAll("else if( isinf(tempResultf) == true && (floatBitsToInt(tempResultf)&0x80000000) != 0 ) tempResultf = -0.0;\r\n", "");
+	replaceAll("if( isinf(tempResultf) == true && (floatBitsToInt(tempResultf)&0x80000000) != 0 ) tempResultf = -3.40282347E+38F;\r\n", "");
+	replaceAll("else if( isinf(tempResultf) == true && (floatBitsToInt(tempResultf)&0x80000000) == 0 ) tempResultf = 3.40282347E+38F;\r\n", "");
+	replaceAll("if( isinf(tempResultf) == true && (floatBitsToInt(tempResultf)&0x80000000) != 0 ) tempResultf = -0.0;\r\n", "");
+	replaceAll("else if( isinf(tempResultf) == true && (floatBitsToInt(tempResultf)&0x80000000) == 0 ) tempResultf = 0.0;\r\n", "");
+	replaceAll("if( isinf(tempResultf) == true ) tempResultf = -3.40282347E+38F;\r\n", "");
+	return changed;
+}
+
 static bool WySpvRewriteFastMath(std::string& src)
 {
 	bool changed = false;
@@ -114,6 +156,8 @@ uint64 WySpvCacheFlagSalt()
 		salt ^= 0xC2B2AE3D27D4EB4FULL;
 	if (WySpvFastMulEnabled())
 		salt ^= 0xA5A55A5A3333CCCCULL;
+	if (WySpvFastMath2Enabled())
+		salt ^= 0x517CC1B727220A95ULL;
 	return salt;
 }
 
@@ -470,6 +514,14 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 		static std::atomic<uint32> s_wyFmLog{ 0 };
 		if (WySpvRewriteFastMath(l_compileSource) && s_wyFmLog.fetch_add(1) < 4)
 			cemuLog_log(LogType::Force, "WYFASTMUL rewrite type={} base={:016x}", (int)m_type, m_baseHash);
+	}
+	if (WySpvFastMath2Enabled())
+	{
+		if (l_compileSource.empty())
+			l_compileSource = m_glslCode;
+		static std::atomic<uint32> s_wyFm2Log{ 0 };
+		if (WySpvRewriteFastMath2(l_compileSource) && s_wyFm2Log.fetch_add(1) < 4)
+			cemuLog_log(LogType::Force, "WYFASTMATH2 rewrite type={} base={:016x}", (int)m_type, m_baseHash);
 	}
 	const std::string& l_source = l_compileSource.empty() ? m_glslCode : l_compileSource;
 
