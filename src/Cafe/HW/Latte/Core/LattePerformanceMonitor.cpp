@@ -233,6 +233,17 @@ bool WyPerf_DrawDoneProfEnabled()
 #endif
 }
 
+// G-2B Round 76 (lightweight C1 long-tail probe): per-frame c8/c2 individual durations + C1 host CPU delta + CPU IDs.
+static std::atomic<uint64> s_wyC8DursTsc[4]{};
+static std::atomic<uint32> s_wyC8DurIdx{ 0 };
+static std::atomic<uint64> s_wyC2DursTsc[4]{};
+static std::atomic<uint32> s_wyC2DurIdx{ 0 };
+static std::atomic<uint64> s_wyC1CpuNs{ 0 };
+static std::atomic<uint64> s_wyC1WallNs{ 0 };
+static std::atomic<int> s_wyC1LastCpu{ -1 };
+static std::atomic<int> s_wyCpLastCpu{ -1 };
+static std::atomic<uint64> s_wyC6MaxTsc{ 0 };
+
 void WyPerf_WaitProfRecordInterval(uint32 cat, uint64 startTsc, uint64 endTsc, uint32 core)
 {
 	if (cat >= 9 || endTsc <= startTsc)
@@ -240,6 +251,38 @@ void WyPerf_WaitProfRecordInterval(uint32 cat, uint64 startTsc, uint64 endTsc, u
 	if (WyPerf_FrameCorrEnabled())
 		WyPerf_FrameCorrNoteWait(cat, startTsc, endTsc, core);
 	const uint64 tsc = endTsc - startTsc;
+	if (cat == 8)
+	{
+		const uint32 idx = s_wyC8DurIdx.fetch_add(1, std::memory_order_relaxed);
+		if (idx < 4)
+			s_wyC8DursTsc[idx].store(tsc, std::memory_order_relaxed);
+#if defined(__ANDROID__)
+		s_wyCpLastCpu.store(sched_getcpu(), std::memory_order_relaxed);
+#endif
+	}
+	else if (cat == 2)
+	{
+		const uint32 idx = s_wyC2DurIdx.fetch_add(1, std::memory_order_relaxed);
+		if (idx < 4)
+			s_wyC2DursTsc[idx].store(tsc, std::memory_order_relaxed);
+#if defined(__ANDROID__)
+		if (core == 1)
+		{
+			struct timespec tsC{}, tsW{};
+			if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &tsC) == 0 && clock_gettime(CLOCK_MONOTONIC, &tsW) == 0)
+			{
+				s_wyC1CpuNs.store((uint64)tsC.tv_sec * 1000000000ULL + (uint64)tsC.tv_nsec, std::memory_order_relaxed);
+				s_wyC1WallNs.store((uint64)tsW.tv_sec * 1000000000ULL + (uint64)tsW.tv_nsec, std::memory_order_relaxed);
+			}
+			s_wyC1LastCpu.store(sched_getcpu(), std::memory_order_relaxed);
+		}
+#endif
+	}
+	else if (cat == 6 && core == 1)
+	{
+		uint64 prevMax = s_wyC6MaxTsc.load(std::memory_order_relaxed);
+		while (tsc > prevMax && !s_wyC6MaxTsc.compare_exchange_weak(prevMax, tsc, std::memory_order_relaxed)) {}
+	}
 	performanceMonitor.wyWaitTsc[cat].fetch_add(tsc, std::memory_order_relaxed);
 	performanceMonitor.wyWaitCnt[cat].fetch_add(1, std::memory_order_relaxed);
 	if ((cat == 6 || cat == 7) && core < 3)
@@ -5953,6 +5996,28 @@ static void FPSTrace_RecordFrame()
 			s_lastIdleTsc[c] = curT; s_lastIdleCnt[c] = curN;
 		}
 		fprintf(f, "drop=%llu\n", (unsigned long long)performanceMonitor.wyWaitDropped.load(std::memory_order_relaxed));
+		{
+			static uint64 s_prevC1CpuNs = 0, s_prevC1WallNs = 0;
+			const uint32 n8 = std::min<uint32>(s_wyC8DurIdx.exchange(0, std::memory_order_relaxed), 4);
+			const uint32 n2 = std::min<uint32>(s_wyC2DurIdx.exchange(0, std::memory_order_relaxed), 4);
+			const uint64 curC1Cpu = s_wyC1CpuNs.load(std::memory_order_relaxed);
+			const uint64 curC1Wall = s_wyC1WallNs.load(std::memory_order_relaxed);
+			const double c1CpuMs = (s_prevC1CpuNs && curC1Cpu >= s_prevC1CpuNs) ? (double)(curC1Cpu - s_prevC1CpuNs) / 1e6 : 0.0;
+			const double c1WallMs = (s_prevC1WallNs && curC1Wall >= s_prevC1WallNs) ? (double)(curC1Wall - s_prevC1WallNs) / 1e6 : 0.0;
+			s_prevC1CpuNs = curC1Cpu; s_prevC1WallNs = curC1Wall;
+			const double c6MaxMs = toMs(s_wyC6MaxTsc.exchange(0, std::memory_order_relaxed));
+			fprintf(f, "[C1D] %s frame=%u c1Cpu=%.2f c1Wall=%.2f c1Core=%d cpCore=%d c6Max=%.2f c8=[",
+				tbuf, s_waitFrame, c1CpuMs, c1WallMs,
+				s_wyC1LastCpu.load(std::memory_order_relaxed),
+				s_wyCpLastCpu.load(std::memory_order_relaxed),
+				c6MaxMs);
+			for (uint32 i = 0; i < n8; ++i)
+				fprintf(f, "%s%.2f", i ? "," : "", toMs(s_wyC8DursTsc[i].exchange(0, std::memory_order_relaxed)));
+			fprintf(f, "] c2=[");
+			for (uint32 i = 0; i < n2; ++i)
+				fprintf(f, "%s%.2f", i ? "," : "", toMs(s_wyC2DursTsc[i].exchange(0, std::memory_order_relaxed)));
+			fprintf(f, "]\n");
+		}
 		{
 			static uint64 s_lastC1Tsc[9]{};
 			static uint32 s_lastC1Cnt[9]{};
