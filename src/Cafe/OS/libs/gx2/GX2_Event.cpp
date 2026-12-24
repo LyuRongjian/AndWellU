@@ -231,22 +231,7 @@ namespace GX2
 			static thread_local uint32 s_lastVsyncFrame = UINT32_MAX;
 			const uint32 l_curF = LatteGPUState.frameCounter;
 			if (s_lastVsyncFrame == l_curF)
-			{
-				// G-2B Round 78: Prevent bare-return spin-loop (measured 69,654 calls/sec / 4,643 per frame
-				// in while(swap!=flip){GX2GetSwapStatus();GX2WaitForVsync();} causing C1 to burn +40ms CPU!).
-				// Wait on g_flipThreadQueue if a flip is pending (0% CPU, instant wake on flip); else 250us backoff.
-				if (_swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) != _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE))
-				{
-					__OSLockScheduler();
-					g_flipThreadQueue.GetPtr()->queueAndWait(coreinit::OSGetCurrentThread());
-					__OSUnlockScheduler();
-				}
-				else
-				{
-					coreinit::OSSleepTicks(Espresso::TIMER_CLOCK / 4000);
-				}
 				return;
-			}
 			s_lastVsyncFrame = l_curF;
 		}
 		// G-2B Round 68 (vsynclate=2 with 30Hz-safe hysteresis): Only yield instead of sleeping
