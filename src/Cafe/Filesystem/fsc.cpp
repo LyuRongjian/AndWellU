@@ -1,5 +1,7 @@
 #include "Cafe/Filesystem/fsc.h"
 #include "Cafe/Filesystem/FST/fstUtil.h"
+#include <vector>
+#include <cstring>
 
 struct FSCMountPathNode
 {
@@ -604,8 +606,46 @@ bool fsc_isWritable(FSCVirtualFile* fscFile)
  * Read data from file
  * Returns number of bytes successfully read
  */
+#if defined(__ANDROID__)
+// OE399 C1: fscReadData eventually calls read()/ifstream into the caller's buffer. Kernel copy_to_user
+// does not deliver SIGSEGV to a PROT_READ watched page (it returns EFAULT), so block arming/drain
+// in-flight armings and unprotect the destination range before the host read. The process config
+// check keeps the default vtxlazyrec=0 path completely untouched. If unprotecting fails we do not
+// read into a still-protected page: propagate failure (return 0) to the caller.
+extern "C" int WyLazyWatch_BeginHostWrite(uint64_t hostPtr, uint64_t size);
+extern "C" void WyLazyWatch_EndHostWrite();
+extern "C" int WyLazyWatch_IsProcessEnabled();
+static thread_local bool t_fscLastReadHostWriteFailed = false;
+#endif
+
+bool fsc_lastReadHostWriteFailed()
+{
+#if defined(__ANDROID__)
+	return t_fscLastReadHostWriteFailed;
+#else
+	return false;
+#endif
+}
+
 uint32 fsc_readFile(FSCVirtualFile* fscFile, void* buffer, uint32 size)
 {
+#if defined(__ANDROID__)
+	t_fscLastReadHostWriteFailed = false;
+	if (buffer && size && WyLazyWatch_IsProcessEnabled())
+	{
+		if (WyLazyWatch_BeginHostWrite((uint64_t)(uintptr_t)buffer, size) == 0)
+		{
+			// BeginHostWrite is self-balancing on failure (depth released); do not call EndHostWrite.
+			t_fscLastReadHostWriteFailed = true;
+			return 0;
+		}
+		fscEnter();
+		uint32 status = fscFile->fscReadData(buffer, size);
+		fscLeave();
+		WyLazyWatch_EndHostWrite();
+		return status;
+	}
+#endif
 	fscEnter();
 	uint32 fscStatus = fscFile->fscReadData(buffer, size);
 	fscLeave();

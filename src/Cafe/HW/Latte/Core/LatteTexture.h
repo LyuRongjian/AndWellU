@@ -167,6 +167,10 @@ public:
 	// do not modify depth content and must not be treated as writes by the 720p depth diagnostic.
 	uint64 lastContentWriteEventCounter{};
 	uint64 lastUpdateEventCounter;
+	// G-2B Round 54 (G34): deduplicate redundant non-depth alias clears triggered by depth-buffer clears
+	uint64 wyDepthAliasClearEv{ 0 };
+	float wyDepthAliasClearVal{ 0.0f };
+	uint32 wyDepthAliasClearSlice{ 0xFFFFFFFFu };
 	uint32 lastUpdateFrameCounter{};
 	uint32 reloadCount{};
 	// last update (from RAM data)

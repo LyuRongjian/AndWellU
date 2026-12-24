@@ -81,3 +81,8 @@ dependencies/boost/boost/include/
 sync/
 *.log
 
+
+# local diagnostics/build scratch
+.diag/
+.sync_tmp/
+binary_cache/

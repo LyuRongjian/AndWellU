@@ -103,7 +103,7 @@ namespace H264
 				coreCount = 1;
 #ifdef __ANDROID__
 			{
-				char propVal[92]{};
+				char propVal[PROP_VALUE_MAX]{};
 				if (__system_property_get("debug.andwellu.h264cores", propVal) > 0)
 				{
 					const int v = atoi(propVal);
@@ -566,7 +566,7 @@ namespace H264
 		// for it, trailing pipeline frames are handed over at H264DECEnd, and a codec
 		// that produces nothing or cannot be read falls back to software.
 		// debug.andwellu.h264hw=0 forces the software backend.
-		char hwProp[92]{};
+		char hwProp[PROP_VALUE_MAX]{};
 		if (!(__system_property_get("debug.andwellu.h264hw", hwProp) > 0 && atoi(hwProp) == 0))
 		{
 			H264DecoderBackend* mcBackend = CreateMCDecoderBackend();

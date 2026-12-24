@@ -9,6 +9,7 @@ namespace GX2
 	void GX2WaitForVsync();
 	void GX2WaitForFlip();
 	bool GX2DrawDone();
+	bool GX2DrawDoneHLE(uint32 caller); // OE397: S1(b) internal HLE callers tagged for read-only attribution
 
 	enum class GX2CallbackEventType
 	{

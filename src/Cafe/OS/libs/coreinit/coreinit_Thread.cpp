@@ -988,7 +988,7 @@ namespace oe349o36 {
 		// disables sleep collapsing entirely, restoring vanilla sleep pacing.
 		static const bool s_o36Enabled = []()
 		{
-			char v[92]{};
+			char v[PROP_VALUE_MAX]{};
 			if (__system_property_get("debug.andwellu.o36", v) > 0)
 				return atoi(v) != 0;
 			return true;
@@ -1589,7 +1589,7 @@ namespace oe349o36 {
 		{
 			cached = 1;
 #if defined(__ANDROID__)
-			char propVal[92];
+			char propVal[PROP_VALUE_MAX];
 			if (__system_property_get("debug.andwellu.atomicdrv", propVal) > 0 && propVal[0] == '0')
 				cached = 0;
 #endif
@@ -1789,7 +1789,7 @@ namespace oe349o36 {
 	static uint32 oe349o55_QueryIdleWaitUs()
 	{
 #if defined(__ANDROID__)
-		char value[92]{};
+		char value[PROP_VALUE_MAX]{};
 		if (__system_property_get("debug.andwellu.idlewait", value) > 0)
 		{
 			sint32 v = (sint32)atoi(value);
@@ -1809,7 +1809,7 @@ namespace oe349o36 {
 static bool oe349o55d_QueryIdleAlarm()
 {
 #if defined(__ANDROID__)
-	char value[92]{};
+	char value[PROP_VALUE_MAX]{};
 	if (__system_property_get("debug.andwellu.idlealarm", value) > 0)
 		return atoi(value) != 0;
 	return true;
@@ -1884,13 +1884,25 @@ static const bool s_oe349o55dIdleAlarm = oe349o55d_QueryIdleAlarm();
 						}
 					}
 					if (waitUs != 0)
+					{
+						const bool wyOn = WyPerf_WaitProfEnabled() || WyPerf_FrameCorrEnabled();
+						const uint64 wyT0 = wyOn ? PPCTimer_getRawTsc() : 0;
 						g_coreRunQueueThreadCount[coreIndex].waitUntilNonZeroWithTimeoutUs(waitUs);
+						if (wyOn)
+							WyPerf_WaitProfRecordInterval(6, wyT0, PPCTimer_getRawTsc(), (uint32)coreIndex);
+					}
 				}
 			}
 			else
 			{
 				// wait for semaphore (only in multicore mode)
-				g_coreRunQueueThreadCount[t_assignedCoreIndex].waitUntilNonZero();
+				{
+					const bool wyOn = WyPerf_WaitProfEnabled() || WyPerf_FrameCorrEnabled();
+					const uint64 wyT0 = wyOn ? PPCTimer_getRawTsc() : 0;
+					g_coreRunQueueThreadCount[t_assignedCoreIndex].waitUntilNonZero();
+					if (wyOn)
+						WyPerf_WaitProfRecordInterval(7, wyT0, PPCTimer_getRawTsc(), (uint32)t_assignedCoreIndex);
+				}
 				if (!sSchedulerActive.load(std::memory_order::relaxed))
 					Fiber::Switch(*t_schedulerFiber); // switch back to original thread to exit
 			}

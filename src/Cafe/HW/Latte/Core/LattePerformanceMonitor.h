@@ -153,6 +153,13 @@ static constexpr uint32 kWyPassDetailFboMax = 32;
 // generously (128) to avoid classifying nearly every heavy pass as overflow.
 static constexpr uint32 kWyPassDetailComboMax = 128;
 static constexpr uint32 kWyP64PairMax = 32;
+// OE394: opt-in joint grouping for f7a7e passes with 8-15 draws (debug.andwellu.pass815prof=1,
+// requires gpuprobe=1 and passdetail=1). One joint key per pass; unknown and capacity overflow are retained.
+static constexpr uint32 kWyPass815MaxGroups = 64;
+static constexpr uint8 kWyPass815PipeSingle = 0;
+static constexpr uint8 kWyPass815PipeMulti = 1;
+static constexpr uint8 kWyPass815PipeUnknown = 2;
+static constexpr uint8 kWyPass815ReasonUnknown = 0xFF;
 struct WyGpuPassMeta
 {
 	uint64 fboFull{};
@@ -175,11 +182,33 @@ struct WyGpuPassMeta
 	uint64 domPS{};
 	uint32 domDraws{};   // draws belonging to the dominant pair in this pass
 	uint8 depthPresent{};
+	uint8 stencilPresent{}; // OE394: attachment presence; mask alone cannot distinguish absent vs non-LOAD/STORE
+	uint8 attKnown{};       // OE394: 1 when RenderingInfo is present and its attachment presence/LOAD/STORE ops match the actual render pass path
 	uint8 multiVS{};
 	uint8 multiPS{};
 	uint8 multiPipe{};
 	uint8 comboOvf{};    // OE387: > kWyPassDetailComboMax distinct shader pairs in this pass
+	uint8 reason{};      // OE394: WyFboBreakReason passed to draw_endRenderPass (0=Other/default)
 	uint8 valid{};
+};
+struct WyPass815Group
+{
+	uint64 pipeHash{};
+	uint64 vsHash{};
+	uint64 psHash{};
+	uint64 ns{};
+	uint64 draws{};
+	uint32 area{};
+	uint32 loadMask{};
+	uint32 storeMask{};
+	uint32 domDraws{};
+	uint32 cnt{};
+	uint8 colorCount{};
+	uint8 depthPresent{};
+	uint8 stencilPresent{};
+	uint8 attKnown{};
+	uint8 pipeMode{};
+	uint8 reason{};
 };
 struct WyPassDetailPipeGroup
 {
@@ -216,6 +245,79 @@ static inline bool WyPassDetailIsTarget(uint32 ext, uint32 cf, uint32 df)
 {
 	return ext == ((1280u << 16) | 720u) && (cf & 0xFFu) == 0x7Au && (df & 0xFFu) == 0x7Eu;
 }
+
+// OE395: S2 B1 read-only shadow statistics (debug.andwellu.b1shadow=1, requires gpuprobe=1 and passdetail=1).
+// Models attachment LOAD/STORE and adjacent same-FBO pass-merge opportunities without changing any real command.
+static constexpr uint32 kWyB1MaxCmdBuffers = 128; // must cover VulkanRenderer::kCommandBufferPoolSize
+static constexpr uint32 kWyB1MaxPassSlots = 512; // keep equal to VulkanRenderer::kWyGpuPassTsMax
+static constexpr uint32 kWyB1MaxBuckets = 64; // V3: >=64 buckets; overflow still counted as unknown
+static constexpr uint32 kWyB1MaxPendingStores = 96;
+static constexpr uint32 kWyB1MaxSampleRanges = 32; // per-pass sampled physical ranges (V3: all shader bindings; 16 overflowed in PIKMIN3)
+struct LatteTextureView;
+struct WyB1PassRec
+{
+	uint64 fboFull{};
+	uint64 texId[9]{};       // 0..7 color, 8 depth/stencil; baseTexture pointer identity
+	uint64 attBytes[9]{};    // per-attachment bytes (stencil bytes are never counted)
+	uint32 texPhys[9]{};     // physical address used only for conservative alias detection
+	uint32 texShape[9]{};    // firstMip | numMip<<8 | firstSlice<<16 | numSlice<<24
+	uint32 texRangeLo[9]{};  // physical byte range [lo,hi) of the attachment view; V3 alias check
+	uint32 texRangeHi[9]{};
+	uint32 frameId{};        // LatteGPUState.frameCounter at pass record time; V3 cross-submit continuation
+	uint64 loadBytes{};
+	uint64 storeBytes{};
+	uint64 area{};
+	uint64 scissorArea{};
+	uint64 gapClearTex{};
+	uint32 ext{};
+	uint32 cf{};
+	uint32 df{};
+	uint32 loadMask{};       // bit0..7 color, bit8 depth (stencil bit9 excluded by policy)
+	uint32 storeMask{};
+	uint32 draws{};
+	uint32 gapClearSlice{};
+	uint32 gapClearMip{};
+	uint32 gapClearRangeLo{};
+	uint32 gapClearRangeHi{};
+	uint32 texRangeKnownMask{};   // bit a set: texRangeLo/Hi valid
+	uint32 texRangeUnknownMask{}; // bit a set: physical range could not be proven
+	uint8 colorCount{};
+	uint8 depthPresent{};
+	uint8 stencilPresent{};
+	uint8 attKnown{};
+	uint8 aliasRisk{};
+	uint8 reason{};          // WyFboBreakReason that ended this pass
+	uint8 gapReason{};       // reason that ended the previous pass / opened the gap before this pass
+	uint8 gapClearValid{};   // single full-slice/mip clear observed in gap before this pass
+	uint8 gapClearKind{};    // 1=color, 2=depth
+	uint8 gapClearRangeKnown{};
+	uint8 valid{};
+};
+struct WyB1Bucket
+{
+	uint64 fboFull{};
+	uint64 totalNs{};
+	uint64 candNs{};
+	uint64 loadBytes{};
+	uint64 storeBytes{};
+	uint64 loadSaveBytes{};
+	uint64 storeSaveBytes{};
+	uint64 loadClearFoldBytes{};
+	uint64 loadMergeBytes{};
+	uint64 storeDontCareBytes{};
+	uint64 storeMergeBytes{};
+	uint64 maxNs{};
+	uint64 maxCandNs{};
+	uint32 ext{};
+	uint32 cf{};
+	uint32 df{};
+	uint32 passes{};
+	uint32 candPasses{};
+	uint32 mergePairs{};
+	uint32 unk{};
+	uint32 durCnt[12]{};     // upper-bound bins: 50/100/200/500us, 1/2/4/8/16/32/64ms, >=64ms
+	uint32 candDurCnt[12]{};
+};
 
 static constexpr uint32 kWySnapScanBktN = 9; // OE389: 0,1,2-4,5-8,9-16,17-32,33-64,65-128,129+
 
@@ -424,6 +526,44 @@ typedef struct
 	uint64 wyVtxSnapCopyBytes{};	// OE381g: bytes copied from mirror by vkCmdCopyBuffer during snapshot builds
 	uint32 wyVtxSnapMirrorSkip{};	// OE381h: pure-mirror vertex ranges returned to cache bind before build/copy (opt-in)
 	uint32 wyVtxSnapSingleDirect{};	// OE382: vertex range covered by one newest record bound directly without copy
+	uint32 wyCpuShadowGapHit{};		// OE401: mirror gap pieces copied from CPU shadow instead of GPU copy
+	uint32 wyCpuShadowGapMiss{};	// OE401: mirror gap pieces not covered by CPU shadow (GPU copy fallback)
+	uint32 wyCpuShadowBreakSaved{};	// OE401: snapshot builds with active pass and no GPU mirror copy needed
+	uint64 wyCpuShadowBytes{};		// OE401: bytes served from the CPU shadow
+	uint32 wyVtxShadowSrcHit{};	// B-1: record pieces copied from CPU shadow instead of ring mapping
+	uint32 wyVtxShadowSrcFallback{};	// B-1: record pieces falling back to ring-mapping memcpy
+	uint64 wyVtxShadowSrcBytes{};	// B-1: bytes copied CPU-side from shadow for record pieces
+	uint32 wyVtxShadowSrcCoalesce{};	// B-1: full-range rebuilds coalesced into one shadow memcpy
+	uint32 wyVtxShadowDiagCmp{};	// B-1 diag: sampled shadow vs ring byte comparisons
+	uint32 wyVtxShadowDiagUnsafe{};	// B-1 diag: sampled mismatches (must stay 0)
+#if ANDWELLU_ENABLE_RING_SHADOW_INJECT
+	// Inject-build only: read-only cost counters around the periodic 1/64 shadow/ring memcmp.
+	uint64 wyRingShadowSampleMemcmpCalls{};
+	uint64 wyRingShadowSampleMemcmpBytes{};
+	uint64 wyRingShadowSampleMemcmpNs{};
+#endif
+	// B-1R ring-addressed shadow counters
+	uint32 wyRingShadowGpuWrites{};	// GPU ring writes that invalidated shadow bitmap units
+	uint64 wyRingShadowGpuUnits{};	// 256B units cleared by GPU-write invalidation
+	uint32 wyRingShadowGpuBad{};	// GPU-write invalidation left a valid overlapping unit (must stay 0)
+	uint32 wyRingShadowWrapClears{};	// ring region recycles that cleared the region bitmap
+	uint32 wyRingShadowWrapBad{};	// ring region recycle left a valid bit in the recycled region (must stay 0)
+	uint32 wyRingShadowRebuilds{};	// production diag mismatches that rebuilt prior shadow-served pieces
+	uint64 wyRingShadowRebuildPieces{}; // already-written CPU pieces rebuilt from ring/mirror source
+	uint32 wyRingShadowRebuildBad{};	// rebuilt piece differed from its canonical source (must stay 0)
+	uint32 wyRingShadowRecordInvalid{};	// record pieces skipped because rec.shadowValid==0
+	uint32 wyRingShadowBitmapFallback{};	// record pieces skipped because a bitmap unit was invalid
+	uint64 wyRingShadowCpuBytes{};	// bytes mirrored into ring shadow by CPU writes
+	uint32 wyCpuShadowFillHit{};	// OE402-A: uniform fills served CPU-side into ring slot
+	uint32 wyCpuShadowFillScratch{}; // OE402-A: uniform scratch fallbacks served CPU-side
+	uint64 wyCpuShadowFillBytes{};	// OE402-A: bytes copied CPU-side by ring/scratch fills
+	// OE403 V3: standard-Vulkan mutable-format experiment counters (legacy layout counters kept at 0 for log compatibility)
+	uint32 wyOptLayoutTex{};		// legacy: optlayout removed, always 0
+	uint64 wyOptAttachTrans{};		// legacy: optlayout removed, always 0
+	uint64 wyOptSampleTrans{};		// legacy: optlayout removed, always 0
+	uint32 wyOptMutableDropped{};	// textures created without MUTABLE_FORMAT
+	uint32 wyOptMutableCrossFmt{};	// views whose VkFormat differed from a non-mutable base (must stay 0)
+	uint32 wyOptSelfDepUnsafe{};	// shadow mirror guard fail-fast count (must stay 0)
 	// OE383: opt-in shadow diagnostic for vertex-base reuse (debug.andwellu.vtxbasediag=1, default off)
 	uint32 wyVtxBaseDiagTry{};		// eligible base rebuilds after existing capacity checks
 	uint32 wyVtxBaseDiagSampled{};		// eligible rebuilds sampled for byte comparison (1/8)
@@ -533,7 +673,19 @@ typedef struct
 	uint32 wyDcCopyCnt{};		// OE377: depth->color transfer-path copies
 	uint32 wyDcFallCnt{};		// OE377: transfer-path fallbacks (format/size/slot)
 	uint32 wyClearColorCnt{};	// out-of-pass vkCmdClearColorImage
+	uint32 wyClrCRe{};		// G-2C: in-pass vkCmdClearAttachments color clear issued
+	uint32 wyClrCSkip{};		// G-2C: active color clear declined by fast-path guards
+	uint32 wyClrDef{};		// G-2C.2: non-current-FBO clears deferred to pass-preserving FIFO
+	uint32 wyClrDefFl{};		// G-2C.2: deferred clears materialized in FIFO order
+	uint32 wyClrDefGd{};		// G-2C.2: deferred queue guard hits (forced pass end + FIFO flush)
+	uint32 wyClrDefHit{};		// G-2C.3: deferred clears consumed as loadOp=CLEAR
+	uint64 wyClrDefHitBytes{};	// G-2C.3: op-model bytes saved/consumed by loadOp=CLEAR (host-side estimate)
+	uint64 wyAttLoadEstBytes{};	// G-2C.3: op-model estimated attachment load bytes (actual loadOp x bpp x area)
+	uint64 wyAttStoreEstBytes{};	// G-2C.3: op-model estimated attachment store bytes (actual storeOp x bpp x area)
 	uint32 wyClearDepthCnt{};	// in-pass pending depth clear re-issue
+	uint32 wyClrLoadColor{};	// OE400: color clears consumed as dynamic-rendering loadOp=CLEAR
+	uint32 wyClrLoadDepth{};	// OE400: depth/stencil clears consumed as loadOp=CLEAR
+	uint32 wyClrLoadFlushed{};	// OE400: pending attach clears materialized as raw clears
 	// OE367b: texture_copyImageSubData 明细（src/dst 尺寸与格式）
 	uint32 wyImgCopyN{};
 	uint64 wyImgCopyKey[24]{};
@@ -764,6 +916,80 @@ typedef struct
 	uint64 wyP64GrpOvfDom{};
 	WyPass64PairGroup wyP64Pair[kWyP64PairMax]{};
 	uint32 wyP64PairN{};
+	// OE394: f7a7e 8-15 draw joint grouping (debug.andwellu.pass815prof=1, requires gpuprobe+passdetail)
+	uint32 wyP815OkCnt{};
+	uint64 wyP815OkDraws{};
+	uint64 wyP815OkNs{};
+	uint32 wyP815InvCnt{};
+	uint64 wyP815InvDraws{};
+	uint32 wyP815QFailCnt{};
+	uint64 wyP815QFailDraws{};
+	uint32 wyP815UnkCnt{};
+	uint64 wyP815UnkDraws{};
+	uint64 wyP815UnkNs{};
+	uint32 wyP815GrpOvfCnt{};
+	uint64 wyP815GrpOvfDraws{};
+	uint64 wyP815GrpOvfNs{};
+	WyPass815Group wyP815Grp[kWyPass815MaxGroups]{};
+	uint32 wyP815GrpN{};
+	// OE395: S2 B1 read-only shadow statistics (per-second counters, printed as [B1*] lines and reset)
+	uint32 wyB1Frames{};
+	uint32 wyB1Passes{};
+	uint32 wyB1MetaOk{};
+	uint32 wyB1NoMeta{};
+	uint32 wyB1AttUnknown{};
+	uint32 wyB1Overflow{};
+	uint32 wyB1QueryFail{};
+	uint32 wyB1CandPasses{};
+	uint64 wyB1CandNs{};
+	uint32 wyB1CandNoNs{};
+	uint32 wyB1MergePairs{};
+	uint32 wyB1MergeElimPasses{};
+	uint64 wyB1LoadSaveBytes{};
+	uint64 wyB1StoreSaveBytes{};
+	uint64 wyB1LoadClearFoldBytes{};   // G1: LOAD folded from full clear
+	uint64 wyB1LoadMergeBytes{};       // G2: current LOAD saved by merging pass pair
+	uint64 wyB1StoreDontCareBytes{};   // true DONT_CARE: pending STORE killed by later full clear
+	uint64 wyB1StoreMergeBytes{};      // G2: previous STORE saved by merging pass pair
+	uint64 wyB1TotalLoadBytes{};
+	uint64 wyB1TotalStoreBytes{};
+	uint64 wyB1TotalNs{};
+	uint32 wyB1Unknown{};
+	uint32 wyB1UnkPasses{};
+	uint32 wyB1UnkAlias{};
+	uint32 wyB1UnkStencil{};
+	uint32 wyB1UnkSelfDep{};
+	uint32 wyB1UnkNonClearGap{};
+	uint32 wyB1UnkSubregion{};
+	uint32 wyB1UnkCrossFrame{};
+	uint32 wyB1UnkOverwrite{};
+	uint32 wyB1UnkNoDraws{};
+	uint32 wyB1UnkReadbackCopy{};
+	uint32 wyB1UnkRangeUnknown{};      // V3: physical range / clear range / sample range unproven
+	uint32 wyB1UnkSampleOvf{};         // V3: sampled-range list overflow -> conservative unknown
+	uint32 wyB1UnkSampleStore{};       // V3: same pass samples and stores overlapping range
+	uint32 wyB1UnkClearSample{};       // V3: G2 candidate excluded because adjacent pass samples clear target
+	uint32 wyB1CrossSubmitConsumed{};  // V3: same-frame pending STORE consumed across cmdBufs
+	uint32 wyB1CrossCopyConsumed{};    // V3: same-frame pending STORE consumed by copy/readback across cmdBufs
+	uint32 wyB1CrossSubmitStoreResolved{}; // V3: same-frame gap clear killed pending STORE from earlier cmdBuf (not credited here)
+	uint32 wyB1CrossUnknownCleared{};  // V3: pending cleared due to unknown sampling/overflow; NOT confirmed consumed
+	uint32 wyB1UnkPassStoreSkipped{};  // V3: STORE seed skipped because current pass already unknown
+	uint32 wyB1PendOvf{};              // V3: pending-store queue full
+	uint64 wyB1F7Passes{};
+	uint64 wyB1F7Ns{};
+	uint64 wyB1F7CandPasses{};
+	uint64 wyB1F7CandNs{};
+	uint64 wyB1F7MergePairs{};
+	uint64 wyB1F7LoadSaveBytes{};
+	uint64 wyB1F7StoreSaveBytes{};
+	uint64 wyB1F7LoadClearFoldBytes{};
+	uint64 wyB1F7LoadMergeBytes{};
+	uint64 wyB1F7StoreDontCareBytes{};
+	uint64 wyB1F7StoreMergeBytes{};
+	uint64 wyB1F7NoNs{};
+	WyB1Bucket wyB1Buckets[kWyB1MaxBuckets]{};
+	uint32 wyB1BucketN{};
+	uint32 wyB1BucketOvf{};
 	// OE363: [C]/[I] guest CPU 与 Latte CP idle 归因（debug.andwellu.cpuprof=1 时统计）
 	uint64 wyIdleNs[6]{};		// LatteCP_readU32Deprc idle 循环分项 tsc：[0]=首次读空+Notify+忙等 [1]=HandleOSScreen [2]=HandleTimedVsync [3]=LatteAsyncCommands [4]=yield [5]=第二次读命中返回
 	uint32 wyIdleLoops{};		// idle 循环完整迭代次数
@@ -849,9 +1075,109 @@ typedef struct
 	uint64 wyVbResRecScan{};	// record entries scanned by exact fallback in vertex resolves
 	uint64 wyVbAsmSnapScan{};	// snapshot slots examined in assemble
 	uint64 wyVbAsmRecScan{};	// upload record entries scanned in assemble
+	// OE395: opt-in wait/class attribution (debug.andwellu.waitprof=1, default off)
+	// cats: 0=Flip 1=Vsync 2=DrawDone 3=WaitTimeStamp 4=GX2CmdSpace 5=TCL_RBSpace 6=OSIdleMain 7=OSIdleWorker 8=CPIdle
+	std::atomic<uint64> wyWaitTsc[9]{};
+	std::atomic<uint32> wyWaitCnt[9]{};
+	std::atomic<uint64> wyWaitCoreTsc[3][9]{};
+	std::atomic<uint32> wyWaitCoreCnt[3][9]{};
+	std::atomic<uint64> wyWaitCoreIdleTsc[3]{};
+	std::atomic<uint32> wyWaitCoreIdleCnt[3]{};
+	std::atomic<uint64> wyWaitDropped{};
+	// OE397: S1(b) opt-in GX2DrawDone attribution (debug.andwellu.ddprof=1, default off).
+	// All new counters are appended at the very end of performanceMonitor_t to keep prior offsets stable.
+	std::atomic<uint32> wyDdCalls{};
+	std::atomic<uint32> wyDdFullActive{};
+	std::atomic<uint32> wyDdFullEmpty{};
+	std::atomic<uint32> wyDdUnknown{};
+	std::atomic<uint32> wyDdClassCp{};
+	std::atomic<uint32> wyDdClassGpu{};
+	std::atomic<uint32> wyDdClassOther{};
+	std::atomic<uint64> wyDdPreTsc{};
+	std::atomic<uint64> wyDdFlushTsc{};
+	std::atomic<uint64> wyDdWaitTsc{};
+	std::atomic<uint64> wyDdCatchTsc{};
+	std::atomic<uint64> wyDdGpuFenceTsc{};
+	std::atomic<uint64> wyDdRdTsc{};
+	std::atomic<uint64> wyDdQTsc{};
+	std::atomic<uint64> wyDdTailTsc{};
+	// C1: per-slot command pool + diagnostic submit/reset/vertex counters (debug.andwellu.cmdpool / cmdstats, default off)
+	std::atomic<uint32> c1SubTotal{};
+	std::atomic<uint32> c1SubThr{};
+	std::atomic<uint32> c1SubRb{};
+	std::atomic<uint32> c1SubPresent{};
+	std::atomic<uint32> c1SubPrePresent{};
+	std::atomic<uint32> c1SubFlush{};
+	std::atomic<uint32> c1SubIdle{};
+	std::atomic<uint32> c1SubAcq{};
+	std::atomic<uint64> c1SubCpuNs{};
+	std::atomic<uint32> c1ResetCnt{};
+	std::atomic<uint64> c1ResetCpuNs{};
+	std::atomic<uint64> c1QueueCpuNs{};
+	std::atomic<uint64> c1FenceWaitNs{};
+	std::atomic<uint64> c1CpThrCpuTotalNs{};
+	std::atomic<uint32> c1VbBindCalls{};
+	std::atomic<uint32> c1VbBindings{};
+	std::atomic<uint64> c1VbBindBytes{};
+	std::atomic<uint32> c1AsmCalls{};
+	std::atomic<uint32> c1DropCalls{};
+	std::atomic<uint64> c1DropSnapScan{};
+	std::atomic<uint64> c1DropRecScan{};
+	std::atomic<uint32> c1TryRecCalls{};
+	std::atomic<uint32> c1InvGpuCalls{};
+	// C2: read-only hash-compare sample stats (debug.andwellu.cmdstats=1) + drop scan counters
+	std::atomic<uint64> c2HashPages{};
+	std::atomic<uint64> c2HashSame{};
+	std::atomic<uint64> c2HashChanged{};
+	std::atomic<uint64> c2HashBytes{};
+	std::atomic<uint64> c2HashStreamPages{};
+	std::atomic<uint64> c2HashStreamSame{};
+	std::atomic<uint64> c2DropOverlapRecs{};
+	std::atomic<uint64> c2DropIndirectChecks{};
+	// VtxDirty: clean vertex command/binding fast path diagnostics (debug.andwellu.cmdstats=1)
+	std::atomic<uint32> vtxFastCmdCand{};
+	std::atomic<uint32> vtxFastCmdHits{};
+	std::atomic<uint32> vtxFastCand{};
+	std::atomic<uint32> vtxFastHits{};
+	std::atomic<uint32> vtxFastTailMiss{};
+	std::atomic<uint32> vtxFastRingReject{};
+	std::atomic<uint32> vtxFastOwnerSpanReject{};
+	std::atomic<uint64> vtxFastOwnerSpanRejectBytes{};
+	std::atomic<uint32> vtxFastDrawFail{};
+	std::atomic<uint32> vtxFastUnsafe{};
+	std::atomic<uint64> vtxFastOwnerUnits{};
 }performanceMonitor_t;
 
 extern performanceMonitor_t performanceMonitor;
+bool WyCmdPoolEnabled();  // C1: debug.andwellu.cmdpool=1 per-slot command pools (default off)
+bool WyCmdStatsEnabled(); // C1: debug.andwellu.cmdstats=1 diagnostic counters (default off)
+bool WyC2Enabled(); // C2: debug.andwellu.c2=1 zero-semantic ring drop/vertex scratch optimization (default off until accepted)
+bool WyC3AEnabled(); // C3a: debug.andwellu.c3a=1 remove redundant pre-present submit (default off)
+bool WyVtxDirtyEnabled(); // VtxDirty: debug.andwellu.vtxdirty=1 clean vertex command/binding fast path (default off, Android only, needs vtxlazyrec=1)
+bool WyVtxDirtyDiagEnabled(); // VtxDirty diagnostics: debug.andwellu.vtxdirtydiag=1 extra memcmp proof on fast hits (default off)
+void WyPerf_CpThreadCpuTick(); // C1: accumulate current CP thread CPU time into c1CpThrCpuTotalNs (cmdstats only)
+bool WyPerf_WaitProfEnabled();
+bool WyPerf_AttribSnapOffEnabled(); // OE396: S1(c) opt-in disable WyAttribSnapshot path (debug.andwellu.wysnapoff=1, default off)
+// OE397: S1(b) opt-in read-only GX2DrawDone attribution (debug.andwellu.ddprof=1, default off)
+bool WyPerf_DrawDoneProfEnabled();
+uint32 WyPerf_DrawDoneProfOnEmit(uint64 entryTsc, uint64 emitTsc, uint32 caller, uint32 core);
+void WyPerf_DrawDoneProfMarkFlushStart(uint32 seq, uint64 tsc);
+void WyPerf_DrawDoneProfMarkFlushEnd(uint32 seq, uint64 tsc);
+void WyPerf_DrawDoneProfMarkWaitStart(uint32 seq, uint64 tsc);
+void WyPerf_DrawDoneProfFinish(uint32 seq, uint64 waitEndTsc, uint64 tsWait, uint64 eopTsc);
+uint32 WyPerf_DrawDoneProfCpSyncBegin(uint32 rdPending, uint32 qPending);
+void WyPerf_DrawDoneProfCpSyncEnd(uint32 cpSeq, uint64 rdTsc, uint64 qTsc);
+// OE398: S1(a) opt-in same-frame correlation probe (debug.andwellu.framecorr=1, default off)
+bool WyPerf_FrameCorrEnabled();
+uint32 WyPerf_FrameCorrCurrentFrameId();
+void WyPerf_FrameCorrOnSwapEntry(uint64 entryTsc);
+void WyPerf_FrameCorrOnSwapExit(uint64 exitTsc);
+void WyPerf_FrameCorrNoteWait(uint32 cat, uint64 startTsc, uint64 endTsc, uint32 core);
+void WyPerf_FrameCorrOnVulkanSubmit(uint32 cmdBufIndex, uint64 tsc);
+void WyPerf_FrameCorrOnGpuFinished(uint32 cmdBufIndex, uint64 startTick, uint64 endTick, double periodNs, uint64 observedTsc);
+void WyPerf_FrameCorrNotePresentWait(uint32 targetPresentId, uint64 startTsc, uint64 endTsc, sint32 result);
+void WyPerf_FrameCorrNotePresent(uint64 tsc, uint32 presentId);
+void WyPerf_WaitProfRecordInterval(uint32 cat, uint64 startTsc, uint64 endTsc, uint32 core);
 static constexpr uint64 kWyCpuNsInvalid = ~0ULL;
 uint64 WyPerf_GetThreadCpuNs();
 bool WyPerf_WallProfEnabled();
@@ -860,6 +1186,8 @@ bool WyPerf_VtxSnapFastEnabled();
 bool WyPerf_VtxSnapDirectBindEnabled(); // OE382: opt-in, default off
 bool WyPerf_VtxSnapGuardEnabled(); // OE385: opt-in publication old-key guard prototype (default off)
 bool WyPerf_VtxSnapMirrorSkipEnabled();
+bool WyPerf_VtxShadowSrcEnabled(); // B-1R: shadow-sourced rebuild copy (opt-in default off; debug.andwellu.vtxshadowsrc=1 enables; combo-only gain with bcring+full stack)
+bool WyPerf_VtxShadowDiagEnabled(); // B-1 diag: sampled shadow/ring byte compare (debug.andwellu.vtxshadowdiag=1, default off)
 bool WyPerf_VtxSnapMirrorUniEnabled(); // OE381k: opt-in pure-uniform stage direct mirror descriptor
 bool WyPerf_CopySampleEnabled(); // OE381L: bounded per-frame copy sampling log
 bool WyPerf_DepthWrSkipEnabled(); // OE381n: opt-in skip depth/stencil update mark for read-only draws
@@ -867,9 +1195,27 @@ bool WyPerf_FastPassTimerEnabled(); // OE381q: opt-in fast-pass per-command timi
 bool WyPerf_DrawFirstTimerEnabled(); // OE381r: opt-in draw_execute_first dcSubStage[0..4] timing (default off)
 bool WySnapCmpDiagEnabled(); // OE381s: opt-in WyTryRecordedSnapshot memcmp diagnostics (default off)
 bool WySnapRunCompareEnabled(); // OE381t: opt-in merged contiguous-page exact snapshot compare (default off)
+bool WyPerf_VtxLazyRecEnabled(); // OE399 C1: recorded-snapshot replay page-write-watch fast validation (debug.andwellu.vtxlazyrec=1, default off)
 bool WySnapScanDiagEnabled(); // OE389: opt-in read-only WyInvalidateGpuSnapshotWrites scan diagnostics (default off)
 bool WyPerf_GpuPassDetailEnabled(); // OE386: opt-in f7a7e pass-detail breakdown (default off, needs gpuprobe=1)
 void WyPerf_RecordGpuPassDetail(uint64 ns, const WyGpuPassMeta& meta);
+bool WyPerf_Pass815ProfEnabled(); // OE394: opt-in f7a7e 8-15 draw joint grouping (needs gpuprobe=1 and passdetail=1)
+// OE395: S2 B1 read-only shadow stats (debug.andwellu.b1shadow=1, requires gpuprobe=1 and passdetail=1)
+bool WyPerf_B1ShadowEnabled();
+void WyPerf_B1ShadowInit(uint32 cmdBufCount);
+void WyPerf_B1ShadowResetCmdBuf(uint32 buf);
+void WyPerf_B1ShadowClearRecord(uint32 buf, uint32 slot);
+void WyPerf_B1ShadowMarkInPassDepthClear(uint32 buf, uint32 slot);
+void WyPerf_B1ShadowNoteClear(uint64 baseTex, uint32 sliceIndex, uint32 mipIndex, uint8 kind, uint8 full);
+void WyPerf_B1ShadowNoteGapDirty(uint8 reason);
+void WyPerf_B1ShadowOnOverflow();
+void WyPerf_B1ShadowNoteQueryFail(uint32 n);
+void WyPerf_B1ShadowRecordPass(uint32 buf, uint32 slot, const WyB1PassRec& rec);
+uint8 WyPerf_B1TextureViewRange(const LatteTextureView* view, uint32& lo, uint32& hi);
+void WyPerf_B1ShadowNoteSampleView(uint32 buf, uint32 slot, const LatteTextureView* view);
+void WyPerf_B1ShadowAnalyzeCmdBuf(uint32 buf, uint32 n, const uint64* nsArr);
+void WyPerf_B1ShadowNoteFrame();
+void WyPerf_B1ShadowPrintSecond(FILE* f, const char* tbuf);
 
 // OE381v: per-FBO render-pass break attribution (opt-in, debug.andwellu.fbobreakprof=1)
 bool WyPerf_FboBreakProfEnabled();

@@ -1,16 +1,27 @@
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
+#include "Cafe/HW/Latte/Core/WyAttribSnapshot.h"
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
 #include "Cafe/HW/Latte/Core/WyClrShadowState.h"
 #include "Cafe/HW/Latte/Core/WyCopyShadowState.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include "Cafe/HW/Espresso/PPCCpuProf.h" // OE363: [C]/[I] 归因
+#if defined(ANDWELLU_ENABLE_JITMAP_DIAG) && ANDWELLU_ENABLE_JITMAP_DIAG
+#include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h" // OE399: jitmap diagnostic
+#endif
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
 #include "WindowSystem.h"
+#if defined(__ANDROID__)
+extern "C" void WyLazyWatch_GetStats(uint32_t* protectOk, uint32_t* protectFail, uint32_t* faults);
+extern "C" int WyLazyWatch_IsProcessEnabled();
+#endif
 #include "config/ActiveSettings.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include <cstdio>
 #include <chrono>
+#include <string>
 #include <ctime>
+#include <atomic>
+#include <mutex>
 #if defined(__linux__) || defined(__ANDROID__)
 #include <time.h>
 #endif
@@ -34,7 +45,7 @@ bool WyPerf_WallProfEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.wallprof", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -43,11 +54,222 @@ bool WyPerf_WallProfEnabled()
 #endif
 }
 
+// OE395: opt-in lightweight wait attribution + coarse timeline (debug.andwellu.waitprof=1)
+struct WyWaitEventRec
+{
+	uint64 startTsc;
+	uint64 endTsc;
+	uint32 cat;
+	uint32 core;
+};
+static constexpr uint32 kWyWaitEventMax = 4096;
+static WyWaitEventRec s_wyWaitEvents[kWyWaitEventMax]{};
+static std::atomic<uint32> s_wyWaitEventWritten{0};
+static std::atomic<uint32> s_wyWaitEventDropped{0};
+static std::atomic<bool> s_wyWaitEventClosed{false};
+static uint32 s_wyWaitPrintedEvents = 0;
+
+bool WyPerf_WaitProfEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.waitprof", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+// OE396: S1(c) opt-in global off switch for WyAttribSnapshot cache path (debug.andwellu.wysnapoff=1, default off).
+// When enabled, GX2SetAttribBuffer/LatteBufferData fall back exactly to upstream LatteBufferCache_retrieveDataInCache.
+bool WyPerf_AttribSnapOffEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.wysnapoff", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+// C1: opt-in per-slot VkCommandPool path (debug.andwellu.cmdpool=1, default off)
+bool WyCmdPoolEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.cmdpool", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+// C1: opt-in read-only submit/reset/vertex statistics (debug.andwellu.cmdstats=1, default off)
+bool WyCmdStatsEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.cmdstats", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+// C2: zero-semantic ring drop / vertex scratch optimization (debug.andwellu.c2=1, default off)
+bool WyC2Enabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.c2", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+// C3a: opt-in remove redundant pre-present submit (debug.andwellu.c3a=1, default off)
+bool WyC3AEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.c3a", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+// VtxDirty: opt-in clean vertex command/binding fast path (debug.andwellu.vtxdirty=1, default off)
+// Android only, and only meaningful when the recorded-snapshot page-watch path (vtxlazyrec=1)
+// is active and the snapshot path is not disabled.
+bool WyVtxDirtyEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		const bool requested = __system_property_get("debug.andwellu.vtxdirty", p) > 0 && p[0] == '1';
+		return requested && WyPerf_VtxLazyRecEnabled() && !WyPerf_AttribSnapOffEnabled();
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+bool WyVtxDirtyDiagEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.vtxdirtydiag", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+void WyPerf_CpThreadCpuTick()
+{
+	if (!WyCmdStatsEnabled())
+		return;
+	static thread_local uint32 s_tick = 0;
+	if ((++s_tick & 0xFFu) != 0)
+		return;
+	static thread_local uint64 s_prev = 0;
+	const uint64 l_now = WyPerf_GetThreadCpuNs();
+	if (s_prev != 0 && l_now != kWyCpuNsInvalid && l_now >= s_prev)
+		performanceMonitor.c1CpThrCpuTotalNs.fetch_add(l_now - s_prev, std::memory_order_relaxed);
+	s_prev = l_now;
+}
+
+// OE397: S1(b) opt-in GX2DrawDone read-only attribution (debug.andwellu.ddprof=1, default off)
+bool WyPerf_FrameCorrEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.framecorr", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+// OE398: S1(a) same-frame correlation probe (debug.andwellu.framecorr=1, default off)
+bool WyPerf_DrawDoneProfEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		char q[PROP_VALUE_MAX] = { 0 };
+		const bool dd = __system_property_get("debug.andwellu.ddprof", p) > 0 && p[0] == '1';
+		const bool fc = __system_property_get("debug.andwellu.framecorr", q) > 0 && q[0] == '1';
+		return dd || fc;
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+void WyPerf_WaitProfRecordInterval(uint32 cat, uint64 startTsc, uint64 endTsc, uint32 core)
+{
+	if (cat >= 9 || endTsc <= startTsc)
+		return;
+	if (WyPerf_FrameCorrEnabled())
+		WyPerf_FrameCorrNoteWait(cat, startTsc, endTsc, core);
+	const uint64 tsc = endTsc - startTsc;
+	performanceMonitor.wyWaitTsc[cat].fetch_add(tsc, std::memory_order_relaxed);
+	performanceMonitor.wyWaitCnt[cat].fetch_add(1, std::memory_order_relaxed);
+	if ((cat == 6 || cat == 7) && core < 3)
+	{
+		performanceMonitor.wyWaitCoreIdleTsc[core].fetch_add(tsc, std::memory_order_relaxed);
+		performanceMonitor.wyWaitCoreIdleCnt[core].fetch_add(1, std::memory_order_relaxed);
+	}
+	if (core < 3)
+	{
+		performanceMonitor.wyWaitCoreTsc[core][cat].fetch_add(tsc, std::memory_order_relaxed);
+		performanceMonitor.wyWaitCoreCnt[core][cat].fetch_add(1, std::memory_order_relaxed);
+	}
+	if (!s_wyWaitEventClosed.load(std::memory_order_relaxed))
+	{
+		const uint32 idx = s_wyWaitEventWritten.fetch_add(1, std::memory_order_relaxed);
+		if (idx < kWyWaitEventMax)
+		{
+			s_wyWaitEvents[idx].startTsc = startTsc;
+			s_wyWaitEvents[idx].endTsc = endTsc;
+			s_wyWaitEvents[idx].cat = cat;
+			s_wyWaitEvents[idx].core = core;
+		}
+		else
+		{
+			s_wyWaitEventDropped.fetch_add(1, std::memory_order_relaxed);
+			performanceMonitor.wyWaitDropped.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+}
+
 bool WyPerf_DrawProfEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.drawprof", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -61,7 +283,7 @@ bool WyPerf_VtxSnapFastEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.vtxsnapfast", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -75,7 +297,7 @@ bool WyPerf_VtxSnapGuardEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.vtxsnapguard", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -89,7 +311,7 @@ bool WyPerf_VtxSnapDirectBindEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.vtxsnapbind", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -102,8 +324,37 @@ bool WyPerf_VtxWinDiagEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.vtxwindiag", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+// B-1R: CPU-shadow sourced snapshot rebuild copies (opt-in, default off; debug.andwellu.vtxshadowsrc=1 enables)
+// Combo-only gain: effective only when bcring=1 and the full stack (bushadow/c2/vtxlazyrec/...) is enabled.
+bool WyPerf_VtxShadowSrcEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.vtxshadowsrc", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+// B-1 diag: sample 1/8 shadow-sourced record pieces and compare shadow vs ring bytes (must report 0 unsafe)
+bool WyPerf_VtxShadowDiagEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.vtxshadowdiag", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
 #else
@@ -116,7 +367,7 @@ bool WyPerf_VtxBaseDiagEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.vtxbasediag", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -130,7 +381,7 @@ bool WyPerf_VtxMultiDiagEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[32] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.vtxmultidiag", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -144,7 +395,7 @@ bool WyPerf_VtxAsmProfEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[32] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.vtxasmprof", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -158,7 +409,7 @@ bool WyPerf_ClrBreakProfEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.clrprof", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2386,7 +2637,7 @@ bool WyPerf_VtxSnapMirrorSkipEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.vtxsnapmirror", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2399,7 +2650,7 @@ bool WyPerf_VtxSnapMirrorUniEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.vtxsnapmirroruni", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2412,7 +2663,7 @@ bool WyPerf_CopySampleEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.copysample", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2426,7 +2677,7 @@ bool WyPerf_DepthWrSkipEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.depthwrskip", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2440,7 +2691,7 @@ bool WyPerf_FastPassTimerEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.fastpassprof", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2454,7 +2705,7 @@ bool WyPerf_DrawFirstTimerEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.drawfirstprof", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2468,7 +2719,7 @@ bool WyPerf_StageTimingEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.stageprof", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2482,7 +2733,7 @@ bool WySnapCmpDiagEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.snapcmpdiag", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2496,10 +2747,22 @@ bool WySnapRunCompareEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.snaprun", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+// OE399 C1: opt-in recorded-snapshot replay page-write-watch fast validation (debug.andwellu.vtxlazyrec=1, default off)
+bool WyPerf_VtxLazyRecEnabled()
+{
+#ifdef __ANDROID__
+	// C1 safe8: single process-wide cached config value shared with fsc/recv, so two call
+	// sites can never observe different values if the property changes during startup.
+	return WyLazyWatch_IsProcessEnabled() != 0;
 #else
 	return false;
 #endif
@@ -2510,7 +2773,7 @@ bool WySnapScanDiagEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.snapscanprof", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2524,7 +2787,7 @@ bool WyPerf_Depth720DiagEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.depth720diag", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2541,7 +2804,7 @@ bool WyPerf_Depth720CopyEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.depth720copy", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2561,7 +2824,7 @@ bool WyPerf_FboBreakProfEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.fbobreakprof", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2575,7 +2838,7 @@ bool WyPerf_CopyAttrEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.cpyattr", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2589,7 +2852,7 @@ bool WyPerf_CopyShadowEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.cpyshadow", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -2603,13 +2866,1285 @@ bool WyPerf_GpuPassDetailEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.passdetail", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
 #else
 	return false;
 #endif
+}
+
+// OE394: opt-in joint grouping for f7a7e passes with 8-15 draws (debug.andwellu.pass815prof=1,
+// requires gpuprobe=1 and passdetail=1; actual recording is only reachable when timestamp meta exists).
+bool WyPerf_Pass815ProfEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.pass815prof", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+// ============================================================================
+// OE395: S2 B1 read-only shadow statistics (debug.andwellu.b1shadow=1)
+// Requires gpuprobe=1 (pass timestamps) and passdetail=1 (pass metadata/meta slots).
+// Models potential G1 LOAD/STORE elimination and G2 same-FBO pass merge from the
+// actual pass sequence. It never issues or changes GPU commands or state.
+// ============================================================================
+bool WyPerf_B1ShadowEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		char pd[PROP_VALUE_MAX] = { 0 };
+		char gp[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.b1shadow", p) > 0 && p[0] == '1' &&
+			__system_property_get("debug.andwellu.passdetail", pd) > 0 && pd[0] == '1' &&
+			__system_property_get("debug.andwellu.gpuprobe", gp) > 0 && gp[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+namespace {
+struct WyB1GapState
+{
+	uint8 open{};
+	uint8 reason{};
+	uint8 clearValid{};
+	uint8 clearDirty{};
+	uint8 clearMulti{};
+	uint8 clearKind{};
+	uint8 clearRangeKnown{};
+	uint64 clearTex{};
+	uint32 clearSlice{};
+	uint32 clearMip{};
+	uint32 clearRangeLo{};
+	uint32 clearRangeHi{};
+};
+struct WyB1SampleRange
+{
+	uint64 texId{};
+	uint32 lo{};
+	uint32 hi{};
+	uint8 known{};
+	uint8 pad[3]{};
+};
+WyB1PassRec s_wyB1Recs[kWyB1MaxCmdBuffers * kWyB1MaxPassSlots]{};
+uint8 s_wyB1InPassDepthClear[kWyB1MaxCmdBuffers * kWyB1MaxPassSlots]{};
+WyB1SampleRange s_wyB1Samples[kWyB1MaxCmdBuffers * kWyB1MaxPassSlots][kWyB1MaxSampleRanges]{};
+uint8 s_wyB1SampleN[kWyB1MaxCmdBuffers * kWyB1MaxPassSlots]{};
+uint8 s_wyB1SampleOvf[kWyB1MaxCmdBuffers * kWyB1MaxPassSlots]{};
+WyB1GapState s_wyB1Gap{};
+// V3-P1 directed verification B: a copy/readback/query/snapshot gap observed while between
+// recorded passes in a subsequent command buffer (possibly a copy/readback-only buffer) must
+// survive ResetCmdBuf and be attached to the next recorded pass, so pending STOREs are never
+// kept across cross-submit copy/readback.
+uint8 s_wyB1CarryGapReason = 0;
+inline bool WyB1GapMayReadReason(uint8 reason)
+{
+	return reason == WyFboBrkCopy || reason == WyFboBrkReadback || reason == WyFboBrkQuery ||
+		reason == WyFboBrkVtxSnapVertex || reason == WyFboBrkVtxSnapUniform || reason == WyFboBrkSelfSnap;
+}
+uint32 s_wyB1BufCount = 0;
+struct WyB1PendingStore
+{
+	uint64 tex{};
+	uint32 physLo{};
+	uint32 physHi{};
+	uint32 shape{};
+	uint64 bytes{};
+	uint32 pass{};
+	uint32 originBuf{};
+	uint32 frameId{};
+	uint8 rangeKnown{};
+	uint8 valid{};
+	uint8 kind{};
+};
+WyB1PendingStore s_wyB1PendStores[kWyB1MaxPendingStores]{};
+uint32 s_wyB1PendCount = 0;
+
+inline bool WyB1RangeOverlap(uint32 aLo, uint32 aHi, uint32 bLo, uint32 bHi)
+{
+	return aLo < bHi && bLo < aHi;
+}
+
+inline uint32 WyB1PackShape(uint32 firstMip, uint32 numMip, uint32 firstSlice, uint32 numSlice)
+{
+	return (firstMip & 0xFFu) | ((numMip & 0xFFu) << 8) | ((firstSlice & 0xFFu) << 16) | ((numSlice & 0xFFu) << 24);
+}
+
+inline bool WyB1ClearCovers(uint32 shape, uint32 clearSlice, uint32 clearMip)
+{
+	if (shape == 0)
+		return false;
+	const uint32 firstMip = shape & 0xFFu;
+	const uint32 numMip = (shape >> 8) & 0xFFu;
+	const uint32 firstSlice = (shape >> 16) & 0xFFu;
+	const uint32 numSlice = (shape >> 24) & 0xFFu;
+	// A slice/mip clear covers the whole attachment view only for a single-mip, single-slice view.
+	return numMip == 1 && numSlice == 1 && firstMip == clearMip && firstSlice == clearSlice;
+}
+
+inline uint32 WyB1AttIndex(uint32 buf, uint32 slot)
+{
+	return buf * kWyB1MaxPassSlots + slot;
+}
+
+inline uint32 WyB1DurBin(uint64 ns)
+{
+	if (ns < 50000ull) return 0;
+	if (ns < 100000ull) return 1;
+	if (ns < 200000ull) return 2;
+	if (ns < 500000ull) return 3;
+	if (ns < 1000000ull) return 4;
+	if (ns < 2000000ull) return 5;
+	if (ns < 4000000ull) return 6;
+	if (ns < 8000000ull) return 7;
+	if (ns < 16000000ull) return 8;
+	if (ns < 32000000ull) return 9;
+	if (ns < 64000000ull) return 10;
+	return 11;
+}
+
+double WyB1BucketP95Ms(const uint32* cnt, uint32 total, uint64 maxNs)
+{
+	if (total == 0)
+		return 0.0;
+	static const double kUpperMs[12] = { 0.05, 0.10, 0.20, 0.50, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 0.0 };
+	const uint32 l_target = (uint32)(((uint64)total * 95ull + 99ull) / 100ull);
+	uint64 l_acc = 0;
+	for (uint32 b = 0; b < 12; ++b)
+	{
+		l_acc += cnt[b];
+		if (l_acc >= l_target)
+		{
+			const double l_maxMs = (double)maxNs / 1e6;
+			if (b == 11)
+				return l_maxMs;
+			const double l_up = kUpperMs[b];
+			return (l_up < l_maxMs) ? l_up : l_maxMs;
+		}
+	}
+	return (double)maxNs / 1e6;
+}
+}
+
+// V3: compute the physical byte range covered by a texture view's mips/slices.
+uint8 WyPerf_B1TextureViewRange(const LatteTextureView* view, uint32& lo, uint32& hi)
+{
+	lo = 0;
+	hi = 0;
+	if (!view || !view->baseTexture)
+		return 0;
+	LatteTexture* l_bt = view->baseTexture;
+	if (view->numMip <= 0 || view->numSlice <= 0 || view->firstMip < 0 || view->firstSlice < 0 || !l_bt->sliceMipInfo)
+		return 0;
+	bool l_any = false;
+	uint32 l_min = 0xFFFFFFFFu;
+	uint32 l_max = 0;
+	for (sint32 m = view->firstMip; m < view->firstMip + view->numMip; ++m)
+	{
+		if (m < 0 || m >= l_bt->mipLevels)
+			return 0;
+		const sint32 l_sliceCount = l_bt->Is3DTexture() ? (l_bt->depth >> m) : l_bt->depth;
+		if (l_sliceCount < 1)
+			return 0;
+		for (sint32 s = view->firstSlice; s < view->firstSlice + view->numSlice; ++s)
+		{
+			if (s < 0 || s >= l_sliceCount)
+				return 0;
+			LatteTextureSliceMipInfo* l_ai = l_bt->GetSliceMipArrayEntry(s, m);
+			if (!l_ai || l_ai->addrEnd <= l_ai->addrStart)
+				return 0;
+			if (l_ai->addrStart < l_min)
+				l_min = l_ai->addrStart;
+			if (l_ai->addrEnd > l_max)
+				l_max = l_ai->addrEnd;
+			l_any = true;
+		}
+	}
+	if (!l_any || l_max <= l_min)
+		return 0;
+	lo = l_min;
+	hi = l_max;
+	return 1;
+}
+
+void WyPerf_B1ShadowNoteSampleView(uint32 buf, uint32 slot, const LatteTextureView* view)
+{
+	if (!WyPerf_B1ShadowEnabled() || buf >= kWyB1MaxCmdBuffers || slot >= kWyB1MaxPassSlots || !view || !view->baseTexture)
+		return;
+	const uint32 idx = buf * kWyB1MaxPassSlots + slot;
+	uint32 l_lo = 0, l_hi = 0;
+	const uint8 l_known = WyPerf_B1TextureViewRange(view, l_lo, l_hi);
+	const uint64 l_texId = (uint64)(uintptr_t)view->baseTexture;
+	const uint32 l_n = s_wyB1SampleN[idx];
+	for (uint32 i = 0; i < l_n && i < kWyB1MaxSampleRanges; ++i)
+	{
+		const WyB1SampleRange& e = s_wyB1Samples[idx][i];
+		if (e.texId == l_texId && e.lo == l_lo && e.hi == l_hi && e.known == l_known)
+			return;
+	}
+	if (l_n >= kWyB1MaxSampleRanges)
+	{
+		s_wyB1SampleOvf[idx] = 1;
+		return;
+	}
+	WyB1SampleRange& e = s_wyB1Samples[idx][l_n];
+	e.texId = l_texId;
+	e.lo = l_lo;
+	e.hi = l_hi;
+	e.known = l_known;
+	e.pad[0] = e.pad[1] = e.pad[2] = 0;
+	s_wyB1SampleN[idx] = (uint8)(l_n + 1);
+}
+
+void WyPerf_B1ShadowInit(uint32 cmdBufCount)
+{
+	s_wyB1BufCount = cmdBufCount > kWyB1MaxCmdBuffers ? kWyB1MaxCmdBuffers : cmdBufCount;
+	s_wyB1Gap = WyB1GapState{};
+	s_wyB1CarryGapReason = 0;
+	s_wyB1PendCount = 0;
+	for (uint32 i = 0; i < kWyB1MaxPendingStores; ++i)
+		s_wyB1PendStores[i].valid = 0;
+	for (uint32 i = 0; i < kWyB1MaxCmdBuffers * kWyB1MaxPassSlots; ++i)
+	{
+		s_wyB1Recs[i].valid = 0;
+		s_wyB1InPassDepthClear[i] = 0;
+		s_wyB1SampleN[i] = 0;
+		s_wyB1SampleOvf[i] = 0;
+	}
+}
+
+void WyPerf_B1ShadowResetCmdBuf(uint32 buf)
+{
+	if (buf >= kWyB1MaxCmdBuffers)
+		return;
+	s_wyB1Gap = WyB1GapState{};
+	for (uint32 s = 0; s < kWyB1MaxPassSlots; ++s)
+	{
+		const uint32 idx = WyB1AttIndex(buf, s);
+		s_wyB1Recs[idx].valid = 0;
+		s_wyB1InPassDepthClear[idx] = 0;
+		s_wyB1SampleN[idx] = 0;
+		s_wyB1SampleOvf[idx] = 0;
+	}
+}
+
+void WyPerf_B1ShadowClearRecord(uint32 buf, uint32 slot)
+{
+	if (buf >= kWyB1MaxCmdBuffers || slot >= kWyB1MaxPassSlots)
+		return;
+	const uint32 idx = WyB1AttIndex(buf, slot);
+	s_wyB1Recs[idx].valid = 0;
+	s_wyB1InPassDepthClear[idx] = 0;
+	s_wyB1SampleN[idx] = 0;
+	s_wyB1SampleOvf[idx] = 0;
+}
+
+void WyPerf_B1ShadowMarkInPassDepthClear(uint32 buf, uint32 slot)
+{
+	if (buf >= kWyB1MaxCmdBuffers || slot >= kWyB1MaxPassSlots)
+		return;
+	s_wyB1InPassDepthClear[WyB1AttIndex(buf, slot)] = 1;
+}
+
+void WyPerf_B1ShadowNoteClear(uint64 baseTex, uint32 sliceIndex, uint32 mipIndex, uint8 kind, uint8 full)
+{
+	if (!WyPerf_B1ShadowEnabled())
+		return;
+	if (!s_wyB1Gap.open)
+	{
+		s_wyB1Gap.open = 1;
+		s_wyB1Gap.reason = WyFboBrkClear;
+	}
+	if (!full || baseTex == 0)
+	{
+		s_wyB1Gap.clearDirty = 1;
+		s_wyB1Gap.clearValid = 0;
+		s_wyB1Gap.clearRangeKnown = 0;
+		s_wyB1Gap.clearRangeLo = 0;
+		s_wyB1Gap.clearRangeHi = 0;
+		return;
+	}
+	if (s_wyB1Gap.clearValid || s_wyB1Gap.clearMulti)
+	{
+		// More than one full clear in the same gap cannot be safely folded into one pass LOAD.
+		s_wyB1Gap.clearMulti = 1;
+		s_wyB1Gap.clearValid = 0;
+		s_wyB1Gap.clearRangeKnown = 0;
+		s_wyB1Gap.clearRangeLo = 0;
+		s_wyB1Gap.clearRangeHi = 0;
+		return;
+	}
+	s_wyB1Gap.clearValid = 1;
+	s_wyB1Gap.clearTex = baseTex;
+	s_wyB1Gap.clearSlice = sliceIndex;
+	s_wyB1Gap.clearMip = mipIndex;
+	s_wyB1Gap.clearKind = kind;
+	s_wyB1Gap.clearRangeKnown = 0;
+	s_wyB1Gap.clearRangeLo = 0;
+	s_wyB1Gap.clearRangeHi = 0;
+	LatteTexture* l_tex = (LatteTexture*)(uintptr_t)baseTex;
+	if (l_tex && sliceIndex < (uint32)l_tex->depth && mipIndex < (uint32)l_tex->mipLevels && l_tex->sliceMipInfo)
+	{
+		LatteTextureSliceMipInfo* l_ci = l_tex->GetSliceMipArrayEntry((sint32)sliceIndex, (sint32)mipIndex);
+		if (l_ci && l_ci->addrEnd > l_ci->addrStart)
+		{
+			s_wyB1Gap.clearRangeLo = l_ci->addrStart;
+			s_wyB1Gap.clearRangeHi = l_ci->addrEnd;
+			s_wyB1Gap.clearRangeKnown = 1;
+		}
+	}
+}
+
+void WyPerf_B1ShadowNoteGapDirty(uint8 reason)
+{
+	if (!WyPerf_B1ShadowEnabled())
+		return;
+	if (!s_wyB1Gap.open)
+	{
+		// Copy/readback-only command buffers have no recorded pass until a later buffer.
+		// Preserve the real hook's event across ResetCmdBuf; RecordPass consumes it.
+		if (WyB1GapMayReadReason(reason))
+			s_wyB1CarryGapReason = reason;
+		return;
+	}
+	if (reason == WyFboBrkClear || reason == WyFboBrkSetSame || reason == WyFboBrkSetSwitch)
+		return;
+	s_wyB1Gap.reason = reason;
+	s_wyB1Gap.clearDirty = 1;
+	s_wyB1Gap.clearValid = 0;
+	s_wyB1Gap.clearRangeKnown = 0;
+}
+
+void WyPerf_B1ShadowOnOverflow()
+{
+	performanceMonitor.wyB1Overflow++;
+}
+
+void WyPerf_B1ShadowNoteQueryFail(uint32 n)
+{
+	performanceMonitor.wyB1QueryFail += n;
+}
+
+void WyPerf_B1ShadowNoteFrame()
+{
+	if (!WyPerf_B1ShadowEnabled())
+		return;
+	performanceMonitor.wyB1Frames++;
+}
+
+void WyPerf_B1ShadowRecordPass(uint32 buf, uint32 slot, const WyB1PassRec& rec)
+{
+	if (!WyPerf_B1ShadowEnabled())
+		return;
+	if (buf >= kWyB1MaxCmdBuffers || slot >= kWyB1MaxPassSlots)
+	{
+		performanceMonitor.wyB1Overflow++;
+		return;
+	}
+	WyB1PassRec r = rec;
+	if (!s_wyB1Gap.open && s_wyB1CarryGapReason != 0)
+	{
+		s_wyB1Gap = WyB1GapState{};
+		s_wyB1Gap.open = 1;
+		s_wyB1Gap.reason = s_wyB1CarryGapReason;
+	}
+	s_wyB1CarryGapReason = 0;
+	r.gapReason = s_wyB1Gap.open ? s_wyB1Gap.reason : 0;
+	const bool l_gapClearOk = s_wyB1Gap.open && s_wyB1Gap.reason == WyFboBrkClear &&
+		s_wyB1Gap.clearValid && !s_wyB1Gap.clearDirty && !s_wyB1Gap.clearMulti;
+	r.gapClearValid = l_gapClearOk ? 1 : 0;
+	r.gapClearTex = l_gapClearOk ? s_wyB1Gap.clearTex : 0;
+	r.gapClearSlice = l_gapClearOk ? s_wyB1Gap.clearSlice : 0;
+	r.gapClearMip = l_gapClearOk ? s_wyB1Gap.clearMip : 0;
+	r.gapClearKind = l_gapClearOk ? s_wyB1Gap.clearKind : 0;
+	r.gapClearRangeKnown = (l_gapClearOk && s_wyB1Gap.clearRangeKnown) ? 1 : 0;
+	r.gapClearRangeLo = l_gapClearOk ? s_wyB1Gap.clearRangeLo : 0;
+	r.gapClearRangeHi = l_gapClearOk ? s_wyB1Gap.clearRangeHi : 0;
+	r.valid = 1;
+	s_wyB1Recs[WyB1AttIndex(buf, slot)] = r;
+	// The next gap starts as this pass's end reason; any clear/external mark between passes updates it.
+	s_wyB1Gap = WyB1GapState{};
+	s_wyB1Gap.open = 1;
+	s_wyB1Gap.reason = r.reason;
+}
+
+void WyPerf_B1ShadowAnalyzeCmdBuf(uint32 buf, uint32 n, const uint64* nsArr)
+{
+	if (!WyPerf_B1ShadowEnabled() || buf >= kWyB1MaxCmdBuffers || n == 0)
+		return;
+	if (n > kWyB1MaxPassSlots)
+		n = kWyB1MaxPassSlots;
+	auto& pm = performanceMonitor;
+	uint64 loadSave[kWyB1MaxPassSlots]{};
+	uint64 storeSave[kWyB1MaxPassSlots]{};
+	uint64 loadClearFold[kWyB1MaxPassSlots]{};
+	uint64 loadMergeSave[kWyB1MaxPassSlots]{};
+	uint64 storeDontCare[kWyB1MaxPassSlots]{};
+	uint64 storeMergeSave[kWyB1MaxPassSlots]{};
+	uint8 candFlag[kWyB1MaxPassSlots]{};
+	uint8 mergeFlag[kWyB1MaxPassSlots]{};
+	uint8 mergeSecondFlag[kWyB1MaxPassSlots]{};
+	uint8 unkFlag[kWyB1MaxPassSlots]{};
+	// V3: pending STORE queue is persistent across command buffers; frameId disambiguates same-frame submit boundaries.
+	WyB1PendingStore* pend = s_wyB1PendStores;
+	uint32 pendN = s_wyB1PendCount;
+	if (pendN > kWyB1MaxPendingStores)
+		pendN = kWyB1MaxPendingStores;
+	sint32 prevIdx = -1;
+
+	for (uint32 i = 0; i < n; ++i)
+	{
+		const uint32 idx = WyB1AttIndex(buf, i);
+		const WyB1PassRec& r = s_wyB1Recs[idx];
+		if (!r.valid)
+			continue;
+		pm.wyB1Passes++;
+		const bool l_f7 = WyPassDetailIsTarget(r.ext, r.cf, r.df);
+		const bool l_attKnown = r.attKnown != 0;
+		const bool l_alias = r.aliasRisk != 0;
+		bool l_passUnk = false;
+		// V3-P1 fix (four-party agreed): stage this pass's new pending STOREs and commit only if the
+		// entire pass is proven known; never leave an earlier attachment's pending behind when a later
+		// attachment turns the pass unknown.
+		WyB1PendingStore l_stage[9]{};
+		uint32 l_stageN = 0;
+		if (!l_attKnown)
+		{
+			pm.wyB1AttUnknown++;
+			l_passUnk = true;
+		}
+		else
+			pm.wyB1MetaOk++;
+		if (l_alias)
+		{
+			pm.wyB1UnkAlias++;
+			l_passUnk = true;
+		}
+		if (r.draws == 0)
+		{
+			pm.wyB1UnkNoDraws++;
+			l_passUnk = true;
+		}
+		if (r.stencilPresent)
+			pm.wyB1UnkStencil++; // conservative deduction: depth excluded when stencil is attached; stencil bytes never counted
+		const bool l_gapFullClear = r.gapReason == WyFboBrkClear && r.gapClearValid != 0;
+		const uint32 l_sampIdx = idx;
+		const uint32 l_sampN = s_wyB1SampleN[l_sampIdx];
+		const bool l_sampOvf = s_wyB1SampleOvf[l_sampIdx] != 0;
+		bool l_sampleRangeUnk = false;
+		for (uint32 s = 0; s < l_sampN && s < kWyB1MaxSampleRanges; ++s)
+			if (!s_wyB1Samples[l_sampIdx][s].known)
+				l_sampleRangeUnk = true;
+		if (r.texRangeUnknownMask != 0)
+		{
+			pm.wyB1UnkRangeUnknown++;
+			l_passUnk = true;
+		}
+		// V3: pending STORE from an older frame is true cross-frame unknown, not a same-frame submit boundary.
+		for (uint32 p = 0; p < pendN; ++p)
+		{
+			if (pend[p].valid && pend[p].frameId != r.frameId)
+			{
+				pm.wyB1UnkCrossFrame++;
+				pend[p].valid = 0;
+			}
+		}
+		// V3: any shader sampling (all VS/GS/PS bindings) touching a pending STORE physical range consumes it.
+		if (l_sampOvf || l_sampleRangeUnk)
+		{
+			if (l_sampOvf)
+				pm.wyB1UnkSampleOvf++;
+			if (l_sampleRangeUnk)
+				pm.wyB1UnkRangeUnknown++;
+			l_passUnk = true;
+			for (uint32 p = 0; p < pendN; ++p)
+			{
+				if (!pend[p].valid)
+					continue;
+				if (pend[p].originBuf != buf)
+					pm.wyB1CrossUnknownCleared++; // not confirmed consumed: conservative clear due to unknown sampling
+				pend[p].valid = 0;
+			}
+		}
+		else
+		{
+			for (uint32 s = 0; s < l_sampN && s < kWyB1MaxSampleRanges; ++s)
+			{
+				const WyB1SampleRange& l_s = s_wyB1Samples[l_sampIdx][s];
+				if (!l_s.known)
+					continue;
+				for (uint32 p = 0; p < pendN; ++p)
+				{
+					if (!pend[p].valid)
+						continue;
+					bool l_hit = (pend[p].tex != 0 && pend[p].tex == l_s.texId);
+					if (!l_hit && pend[p].rangeKnown && l_s.hi > l_s.lo &&
+						WyB1RangeOverlap(pend[p].physLo, pend[p].physHi, l_s.lo, l_s.hi))
+						l_hit = true;
+					if (!l_hit)
+						continue;
+					if (pend[p].originBuf != buf)
+						pm.wyB1CrossSubmitConsumed++;
+					pend[p].valid = 0;
+				}
+			}
+		}
+		// V3: copy/blit/readback/query or snapshot gaps may touch pending STOREs; conservatively consume them.
+		const bool l_gapMayRead = WyB1GapMayReadReason(r.gapReason);
+		if (l_gapMayRead)
+		{
+			for (uint32 p = 0; p < pendN; ++p)
+			{
+				if (!pend[p].valid)
+					continue;
+				if (pend[p].originBuf != buf)
+					pm.wyB1CrossCopyConsumed++;
+				pend[p].valid = 0;
+			}
+		}
+
+		// A full clear in the gap kills any pending STORE of exactly that attachment (store -> DONT_CARE).
+		if (l_gapFullClear && r.gapClearTex != 0)
+		{
+			if (!r.gapClearRangeKnown)
+			{
+				pm.wyB1UnkRangeUnknown++;
+				l_passUnk = true;
+			}
+			else
+			{
+				for (uint32 p = 0; p < pendN; ++p)
+				{
+					if (!pend[p].valid)
+						continue;
+					if (pend[p].tex != r.gapClearTex || pend[p].kind != r.gapClearKind ||
+						!WyB1ClearCovers(pend[p].shape, r.gapClearSlice, r.gapClearMip))
+						continue;
+					if (!pend[p].rangeKnown ||
+						!WyB1RangeOverlap(pend[p].physLo, pend[p].physHi, r.gapClearRangeLo, r.gapClearRangeHi))
+					{
+						pm.wyB1UnkRangeUnknown++;
+						l_passUnk = true;
+						if (pend[p].originBuf != buf)
+							pm.wyB1CrossUnknownCleared++;
+						pend[p].valid = 0;
+						continue;
+					}
+					if (pend[p].originBuf == buf)
+					{
+						storeSave[pend[p].pass] += pend[p].bytes;
+						storeDontCare[pend[p].pass] += pend[p].bytes;
+						candFlag[pend[p].pass] = 1;
+					}
+					else
+					{
+						pm.wyB1CrossSubmitStoreResolved++;
+					}
+					pend[p].valid = 0;
+				}
+			}
+		}
+
+		bool l_mergedWithPrev = false;
+		if (prevIdx >= 0)
+		{
+			const WyB1PassRec& pr = s_wyB1Recs[WyB1AttIndex(buf, (uint32)prevIdx)];
+			const bool l_sameFbo = pr.fboFull != 0 && pr.fboFull == r.fboFull;
+			bool l_sameAtt = pr.attKnown && r.attKnown && pr.colorCount == r.colorCount &&
+				pr.depthPresent == r.depthPresent && pr.stencilPresent == r.stencilPresent;
+			if (l_sameAtt)
+			{
+				for (uint32 a = 0; a < 9; ++a)
+				{
+					if (pr.texId[a] != r.texId[a] || (pr.texId[a] != 0 && pr.texShape[a] != r.texShape[a]))
+					{
+						l_sameAtt = false;
+						break;
+					}
+				}
+			}
+			if (l_sameFbo && l_sameAtt && r.gapReason == WyFboBrkClear)
+			{
+				bool l_clearIsAttachment = false;
+				bool l_clearRangeUnk = false;
+				if (l_gapFullClear)
+				{
+					if (!r.gapClearRangeKnown)
+						l_clearRangeUnk = true;
+					for (uint32 a = 0; a < 9; ++a)
+					{
+						if (r.texId[a] != 0 && r.texId[a] == r.gapClearTex)
+						{
+							l_clearIsAttachment = true;
+							break;
+						}
+						if (pr.texId[a] != 0 && pr.texId[a] == r.gapClearTex)
+						{
+							l_clearIsAttachment = true;
+							break;
+						}
+						if (r.texId[a] != 0)
+						{
+							if (!((r.texRangeKnownMask >> a) & 1u))
+							{
+								l_clearRangeUnk = true;
+								l_clearIsAttachment = true;
+							}
+							else if (r.gapClearRangeKnown && WyB1RangeOverlap(r.gapClearRangeLo, r.gapClearRangeHi, r.texRangeLo[a], r.texRangeHi[a]))
+								l_clearIsAttachment = true;
+						}
+						if (pr.texId[a] != 0)
+						{
+							if (!((pr.texRangeKnownMask >> a) & 1u))
+							{
+								l_clearRangeUnk = true;
+								l_clearIsAttachment = true;
+							}
+							else if (r.gapClearRangeKnown && WyB1RangeOverlap(r.gapClearRangeLo, r.gapClearRangeHi, pr.texRangeLo[a], pr.texRangeHi[a]))
+								l_clearIsAttachment = true;
+						}
+					}
+					if (l_clearRangeUnk)
+					{
+						pm.wyB1UnkRangeUnknown++;
+						l_passUnk = true;
+					}
+				}
+				if (!l_gapFullClear)
+				{
+					pm.wyB1UnkSubregion++; // clear gap with subregion/multi/unknown target; not counted
+					l_passUnk = true;
+				}
+				else if (l_clearRangeUnk)
+				{
+					// V3: unproven clear/attachment range is unknown, never a merge candidate.
+				}
+				else
+				{
+					bool l_curSamplesClear = false;
+					for (uint32 s = 0; s < l_sampN && s < kWyB1MaxSampleRanges; ++s)
+					{
+						const WyB1SampleRange& l_s = s_wyB1Samples[idx][s];
+						if (!l_s.known)
+						{
+							l_curSamplesClear = true;
+							break;
+						}
+						if (l_s.texId == r.gapClearTex ||
+							(l_s.hi > l_s.lo && WyB1RangeOverlap(l_s.lo, l_s.hi, r.gapClearRangeLo, r.gapClearRangeHi)))
+						{
+							l_curSamplesClear = true;
+							break;
+						}
+					}
+					if (l_curSamplesClear)
+					{
+						pm.wyB1UnkClearSample++;
+						l_passUnk = true;
+					}
+					else if (!l_clearIsAttachment && !l_alias && pr.aliasRisk == 0 &&
+						r.texRangeUnknownMask == 0 && pr.texRangeUnknownMask == 0 &&
+						!l_sampOvf && !l_sampleRangeUnk)
+					{
+						// G2: clear of an unrelated texture broke an otherwise contiguous same-FBO pass pair.
+						// Folding/deferring that clear would allow both passes to merge.
+						pm.wyB1MergePairs++;
+						pm.wyB1MergeElimPasses++;
+						if (l_f7 || WyPassDetailIsTarget(pr.ext, pr.cf, pr.df))
+							pm.wyB1F7MergePairs++;
+						mergeFlag[prevIdx] = 1;
+						mergeFlag[i] = 1;
+						mergeSecondFlag[i] = 1;
+						candFlag[prevIdx] = 1;
+						candFlag[i] = 1;
+						l_mergedWithPrev = true;
+						for (uint32 a = 0; a < 9; ++a)
+						{
+							if (r.texId[a] == 0 || pr.texId[a] != r.texId[a])
+								continue;
+							if (a == 8 && r.stencilPresent)
+								continue;
+							const bool l_prevStore = (a < 8) ? ((pr.storeMask >> a) & 1u) != 0 : ((pr.storeMask >> 8) & 1u) != 0;
+							const bool l_curLoad = (a < 8) ? ((r.loadMask >> a) & 1u) != 0 : ((r.loadMask >> 8) & 1u) != 0;
+							if (l_prevStore && l_curLoad)
+							{
+								storeSave[prevIdx] += pr.attBytes[a];
+								storeMergeSave[prevIdx] += pr.attBytes[a];
+								loadSave[i] += r.attBytes[a];
+								loadMergeSave[i] += r.attBytes[a];
+							}
+						}
+					}
+				}
+			}
+			else if (l_sameFbo && r.gapReason == WyFboBrkSetSame)
+			{
+				pm.wyB1UnkSelfDep++; // same-FBO dependency split is not a merge candidate
+				l_passUnk = true;
+			}
+			else if (l_sameFbo && r.gapReason != WyFboBrkSetSwitch && r.gapReason != WyFboBrkClear)
+			{
+				pm.wyB1UnkNonClearGap++;
+				if (r.gapReason == WyFboBrkCopy || r.gapReason == WyFboBrkReadback || r.gapReason == WyFboBrkQuery)
+					pm.wyB1UnkReadbackCopy++;
+				l_passUnk = true;
+			}
+		}
+
+		// Per-attachment G1 candidates and next-use tracking.
+		for (uint32 a = 0; a < 9; ++a)
+		{
+			const uint64 l_tex = r.texId[a];
+			if (l_tex == 0)
+				continue;
+			bool l_lp = false, l_sp = false;
+			if (a < 8)
+			{
+				l_lp = ((r.loadMask >> a) & 1u) != 0;
+				l_sp = ((r.storeMask >> a) & 1u) != 0;
+			}
+			else
+			{
+				l_lp = ((r.loadMask >> 8) & 1u) != 0;
+				l_sp = ((r.storeMask >> 8) & 1u) != 0;
+			}
+			const bool l_texRangeKnown = ((r.texRangeKnownMask >> a) & 1u) != 0;
+			// Cross-resource physical alias check against pending stores (V3: physical range overlap, unknown => unknown).
+			for (uint32 p = 0; p < pendN; ++p)
+			{
+				if (!pend[p].valid || pend[p].tex == l_tex)
+					continue;
+				if (!l_texRangeKnown || !pend[p].rangeKnown)
+				{
+					pm.wyB1UnkAlias++;
+					l_passUnk = true;
+					pend[p].valid = 0;
+				}
+				else if (WyB1RangeOverlap(pend[p].physLo, pend[p].physHi, r.texRangeLo[a], r.texRangeHi[a]))
+				{
+					pm.wyB1UnkAlias++;
+					l_passUnk = true;
+					pend[p].valid = 0;
+				}
+			}
+			// Earlier attachments of this same pass are staged, not yet in pend: apply the same alias check
+			// so the pass is conservatively marked unknown; all staged entries are dropped at pass end.
+			for (uint32 p = 0; p < l_stageN; ++p)
+			{
+				if (!l_stage[p].valid || l_stage[p].tex == l_tex)
+					continue;
+				if (!l_texRangeKnown || !l_stage[p].rangeKnown)
+				{
+					pm.wyB1UnkAlias++;
+					l_passUnk = true;
+				}
+				else if (WyB1RangeOverlap(l_stage[p].physLo, l_stage[p].physHi, r.texRangeLo[a], r.texRangeHi[a]))
+				{
+					pm.wyB1UnkAlias++;
+					l_passUnk = true;
+				}
+			}
+			if (!l_attKnown || l_alias || r.texRangeUnknownMask != 0 || !l_texRangeKnown)
+				continue;
+			if (a == 8 && r.stencilPresent)
+				continue; // stencil independent channel conservatively excluded
+			const uint64 l_bytes = r.attBytes[a];
+			if (!l_lp && !l_sp)
+				continue;
+			if (l_bytes == 0)
+			{
+				l_passUnk = true;
+				continue;
+			}
+			// LOAD can fold a single full clear in the immediately preceding gap into LOAD_OP_CLEAR.
+			if (l_lp && l_gapFullClear && r.gapClearTex == l_tex &&
+				r.gapClearKind == (a == 8 ? 2u : 1u) &&
+				r.gapClearRangeKnown && l_texRangeKnown &&
+				WyB1RangeOverlap(r.gapClearRangeLo, r.gapClearRangeHi, r.texRangeLo[a], r.texRangeHi[a]) &&
+				WyB1ClearCovers(r.texShape[a], r.gapClearSlice, r.gapClearMip))
+			{
+				loadSave[i] += l_bytes;
+				loadClearFold[i] += l_bytes;
+				candFlag[i] = 1;
+			}
+			// In-pass full-depth clear consumes the pending clear; depth LOAD could become LOAD_OP_CLEAR.
+			if (l_lp && a == 8 && s_wyB1InPassDepthClear[idx] && r.depthPresent && !r.stencilPresent)
+			{
+				loadSave[i] += l_bytes;
+				loadClearFold[i] += l_bytes;
+				candFlag[i] = 1;
+			}
+			// Current attachment use resolves prior pending STORE.
+			for (uint32 p = 0; p < pendN; ++p)
+			{
+				if (!pend[p].valid || pend[p].tex != l_tex)
+					continue;
+				if (l_lp)
+				{
+					if (pend[p].originBuf != buf)
+						pm.wyB1CrossSubmitConsumed++;
+					pend[p].valid = 0; // previous STORE is actually consumed (read/modify-write); not dead
+				}
+				else if (l_sp)
+				{
+					// Full overwrite is not proven from metadata; do not count as DONT_CARE.
+					pm.wyB1UnkOverwrite++;
+					l_passUnk = true;
+					pend[p].valid = 0;
+				}
+				break;
+			}
+			for (uint32 p = 0; p < l_stageN; ++p)
+			{
+				if (!l_stage[p].valid || l_stage[p].tex != l_tex)
+					continue;
+				if (l_lp)
+					l_stage[p].valid = 0; // same-pass store then load/RMW: not an outstanding dead store
+				else if (l_sp)
+				{
+					pm.wyB1UnkOverwrite++;
+					l_passUnk = true;
+					l_stage[p].valid = 0;
+				}
+				break;
+			}
+			if (l_sp && l_passUnk)
+			{
+				// Copilot V3-P1: an already-unknown pass (sample overflow / range unknown / alias / etc.)
+				// must never seed a new pending STORE. Otherwise later clear could credit a DONT_CARE
+				// candidate for a pass whose sampling set is not fully known.
+				pm.wyB1UnkPassStoreSkipped++;
+			}
+			else if (l_sp)
+			{
+				bool l_selfSampled = false;
+				for (uint32 s = 0; s < l_sampN && s < kWyB1MaxSampleRanges; ++s)
+				{
+					const WyB1SampleRange& l_s = s_wyB1Samples[idx][s];
+					if (!l_s.known)
+					{
+						l_selfSampled = true;
+						break;
+					}
+					if (l_s.texId == l_tex ||
+						(l_s.hi > l_s.lo && WyB1RangeOverlap(l_s.lo, l_s.hi, r.texRangeLo[a], r.texRangeHi[a])))
+					{
+						l_selfSampled = true;
+						break;
+					}
+				}
+				if (l_selfSampled)
+				{
+					pm.wyB1UnkSampleStore++;
+					l_passUnk = true;
+				}
+				else
+				{
+					WyB1PendingStore& l_ps = l_stage[l_stageN];
+					l_ps = WyB1PendingStore{};
+					l_ps.tex = l_tex;
+					l_ps.physLo = r.texRangeLo[a];
+					l_ps.physHi = r.texRangeHi[a];
+					l_ps.shape = r.texShape[a];
+					l_ps.bytes = l_bytes;
+					l_ps.pass = i;
+					l_ps.originBuf = buf;
+					l_ps.frameId = r.frameId;
+					l_ps.rangeKnown = l_texRangeKnown ? 1 : 0;
+					l_ps.valid = 1;
+					l_ps.kind = (a == 8 ? 2 : 1);
+					l_stageN++;
+				}
+			}
+		}
+		uint32 l_stageValidN = 0;
+		for (uint32 p = 0; p < l_stageN; ++p)
+			if (l_stage[p].valid)
+				l_stageValidN++;
+		if (!l_passUnk && l_stageValidN > 0)
+		{
+			uint32 l_freeSlots = (pendN < kWyB1MaxPendingStores) ? (kWyB1MaxPendingStores - pendN) : 0;
+			for (uint32 p = 0; p < pendN; ++p)
+				if (!pend[p].valid)
+					l_freeSlots++;
+			if (l_freeSlots < l_stageValidN)
+			{
+				// Four-party V3-P1 fix condition: insufficient capacity makes the WHOLE pass unknown;
+				// no partial commit of staged pending STOREs.
+				pm.wyB1PendOvf++;
+				l_passUnk = true;
+				pm.wyB1UnkPassStoreSkipped += l_stageValidN;
+			}
+			else
+			{
+				for (uint32 p = 0; p < l_stageN; ++p)
+				{
+					if (!l_stage[p].valid)
+						continue;
+					sint32 l_free = -1;
+					for (uint32 q = 0; q < pendN; ++q)
+						if (!pend[q].valid)
+						{
+							l_free = (sint32)q;
+							break;
+						}
+					if (l_free < 0 && pendN < kWyB1MaxPendingStores)
+					{
+						l_free = (sint32)pendN;
+						pendN++;
+					}
+					if (l_free >= 0)
+						pend[l_free] = l_stage[p];
+				}
+			}
+		}
+		else if (l_passUnk && l_stageValidN > 0)
+		{
+			// Later attachment(s) made this pass unknown after earlier STORE attachments were staged:
+			// drop all of them and count skipped per affected STORE attachment.
+			pm.wyB1UnkPassStoreSkipped += l_stageValidN;
+		}
+		if (l_passUnk)
+			unkFlag[i] = 1;
+		prevIdx = (sint32)i;
+		(void)l_mergedWithPrev;
+	}
+
+	// V3: pending STOREs are carried across command buffers; they become true cross-frame unknown only when
+	// a pass with a different frameId is observed (or remain visible as pendingBacklog in [B1K]).
+	s_wyB1PendCount = pendN;
+
+	for (uint32 i = 0; i < n; ++i)
+	{
+		const WyB1PassRec& r = s_wyB1Recs[WyB1AttIndex(buf, i)];
+		if (!r.valid)
+			continue;
+		const uint64 l_ns = nsArr ? nsArr[i] : 0;
+		const bool l_f7 = WyPassDetailIsTarget(r.ext, r.cf, r.df);
+		pm.wyB1TotalLoadBytes += r.loadBytes;
+		pm.wyB1TotalStoreBytes += r.storeBytes;
+		pm.wyB1TotalNs += l_ns;
+		const bool l_cand = candFlag[i] != 0 || mergeFlag[i] != 0;
+		if (candFlag[i])
+		{
+			pm.wyB1LoadSaveBytes += loadSave[i];
+			pm.wyB1StoreSaveBytes += storeSave[i];
+			pm.wyB1LoadClearFoldBytes += loadClearFold[i];
+			pm.wyB1LoadMergeBytes += loadMergeSave[i];
+			pm.wyB1StoreDontCareBytes += storeDontCare[i];
+			pm.wyB1StoreMergeBytes += storeMergeSave[i];
+		}
+		if (l_cand)
+		{
+			pm.wyB1CandPasses++;
+			if (l_ns != 0)
+			{
+				pm.wyB1CandNs += l_ns;
+				if (l_f7)
+					pm.wyB1F7CandNs += l_ns;
+			}
+			else
+			{
+				pm.wyB1CandNoNs++;
+				if (l_f7)
+					pm.wyB1F7NoNs++;
+			}
+			if (l_f7)
+				pm.wyB1F7CandPasses++;
+		}
+		if (l_f7)
+		{
+			pm.wyB1F7Passes++;
+			pm.wyB1F7Ns += l_ns;
+			pm.wyB1F7LoadSaveBytes += loadSave[i];
+			pm.wyB1F7StoreSaveBytes += storeSave[i];
+			pm.wyB1F7LoadClearFoldBytes += loadClearFold[i];
+			pm.wyB1F7LoadMergeBytes += loadMergeSave[i];
+			pm.wyB1F7StoreDontCareBytes += storeDontCare[i];
+			pm.wyB1F7StoreMergeBytes += storeMergeSave[i];
+		}
+		WyB1Bucket* l_b = nullptr;
+		for (uint32 k = 0; k < pm.wyB1BucketN; ++k)
+			if (pm.wyB1Buckets[k].fboFull == r.fboFull)
+			{
+				l_b = &pm.wyB1Buckets[k];
+				break;
+			}
+		if (!l_b && r.fboFull != 0)
+		{
+			if (pm.wyB1BucketN < kWyB1MaxBuckets)
+			{
+				l_b = &pm.wyB1Buckets[pm.wyB1BucketN++];
+				*l_b = WyB1Bucket{};
+				l_b->fboFull = r.fboFull;
+				l_b->ext = r.ext;
+				l_b->cf = r.cf;
+				l_b->df = r.df;
+			}
+			else
+				pm.wyB1BucketOvf++;
+		}
+		if (l_b)
+		{
+			l_b->passes++;
+			l_b->totalNs += l_ns;
+			l_b->loadBytes += r.loadBytes;
+			l_b->storeBytes += r.storeBytes;
+			if (unkFlag[i])
+		{
+			l_b->unk++;
+			pm.wyB1UnkPasses++;
+		}
+		if (l_cand)
+		{
+			l_b->candPasses++;
+			l_b->candNs += l_ns;
+			l_b->loadSaveBytes += loadSave[i];
+			l_b->storeSaveBytes += storeSave[i];
+			l_b->loadClearFoldBytes += loadClearFold[i];
+			l_b->loadMergeBytes += loadMergeSave[i];
+			l_b->storeDontCareBytes += storeDontCare[i];
+			l_b->storeMergeBytes += storeMergeSave[i];
+		}
+		l_b->durCnt[WyB1DurBin(l_ns)]++;
+		if (l_ns > l_b->maxNs)
+			l_b->maxNs = l_ns;
+		if (l_cand)
+		{
+			l_b->candDurCnt[WyB1DurBin(l_ns)]++;
+			if (l_ns > l_b->maxCandNs)
+				l_b->maxCandNs = l_ns;
+		}
+			if (mergeSecondFlag[i])
+				l_b->mergePairs++;
+		}
+	}
+	pm.wyB1Unknown = pm.wyB1AttUnknown + pm.wyB1UnkAlias + pm.wyB1UnkSubregion + pm.wyB1UnkSelfDep +
+		pm.wyB1UnkNonClearGap + pm.wyB1UnkCrossFrame + pm.wyB1UnkOverwrite + pm.wyB1UnkNoDraws +
+		pm.wyB1UnkRangeUnknown + pm.wyB1UnkSampleOvf + pm.wyB1UnkSampleStore + pm.wyB1UnkClearSample +
+		pm.wyB1PendOvf;
+}
+
+void WyPerf_B1ShadowPrintSecond(FILE* f, const char* tbuf)
+{
+	if (!WyPerf_B1ShadowEnabled())
+		return;
+	auto& pm = performanceMonitor;
+	const uint32 l_frames = pm.wyB1Frames > 0 ? pm.wyB1Frames : 1;
+	const double l_invFrames = 1.0 / (double)l_frames;
+	const double l_mb = 1.0 / (1024.0 * 1024.0);
+	uint32 l_pendBacklog = 0;
+	for (uint32 i = 0; i < s_wyB1PendCount && i < kWyB1MaxPendingStores; ++i)
+		if (s_wyB1PendStores[i].valid)
+			l_pendBacklog++;
+	const double l_candMs = (double)(pm.wyB1CandNs / 1e6);
+	const double l_candMsF = l_candMs * l_invFrames;
+	const double l_loadSaveMB = (double)(pm.wyB1LoadSaveBytes * l_mb);
+	const double l_storeSaveMB = (double)(pm.wyB1StoreSaveBytes * l_mb);
+	const double l_loadClearFoldMB = (double)(pm.wyB1LoadClearFoldBytes * l_mb);
+	const double l_loadMergeMB = (double)(pm.wyB1LoadMergeBytes * l_mb);
+	const double l_storeDontCareMB = (double)(pm.wyB1StoreDontCareBytes * l_mb);
+	const double l_storeMergeMB = (double)(pm.wyB1StoreMergeBytes * l_mb);
+	const double l_saveMB = l_loadSaveMB + l_storeSaveMB;
+	fprintf(f, "[B1] %s note=uncal_pass_ts frames=%u passes=%u metaOk=%u attUnk=%u ovf=%u qfail=%u candPass=%u candPassTotalMs=%.3f candPassTotalMsF=%.3f mergePairsCand=%u mergePairsRem=%u mergeElimEst=%u mergeablePasses=%u loadSaveMB=%.3f storeSaveMB=%.3f dontCareMB=%.3f g1LoadFoldMB=%.3f g2LoadMergeMB=%.3f g2StoreMergeMB=%.3f saveMB=%.3f saveMBF=%.3f estSaveMsF=uncal loadMB=%.3f storeMB=%.3f totalMs=%.3f\n",
+		tbuf, l_frames, pm.wyB1Passes, pm.wyB1MetaOk, pm.wyB1AttUnknown, pm.wyB1Overflow, pm.wyB1QueryFail,
+		pm.wyB1CandPasses, l_candMs, l_candMsF,
+		pm.wyB1MergePairs, pm.wyB1MergePairs, pm.wyB1MergeElimPasses, pm.wyB1MergeElimPasses,
+		l_loadSaveMB, l_storeSaveMB, l_storeDontCareMB, l_loadClearFoldMB, l_loadMergeMB, l_storeMergeMB,
+		l_saveMB, l_saveMB * l_invFrames,
+		(double)(pm.wyB1TotalLoadBytes * l_mb), (double)(pm.wyB1TotalStoreBytes * l_mb),
+		(double)(pm.wyB1TotalNs / 1e6));
+	fprintf(f, "[B1F7] %s passes=%llu totalMs=%.3f candPass=%llu candPassTotalMs=%.3f candPassTotalMsF=%.3f candNoNs=%llu mergePairsCand=%llu mergePairsRem=%llu mergeElimEst=%llu loadSaveMB=%.3f storeSaveMB=%.3f dontCareMB=%.3f g1LoadFoldMB=%.3f g2LoadMergeMB=%.3f g2StoreMergeMB=%.3f estSaveMsF=uncal\n",
+		tbuf, (unsigned long long)pm.wyB1F7Passes, (double)(pm.wyB1F7Ns / 1e6),
+		(unsigned long long)pm.wyB1F7CandPasses, (double)(pm.wyB1F7CandNs / 1e6),
+		(double)(pm.wyB1F7CandNs / 1e6 * l_invFrames), (unsigned long long)pm.wyB1F7NoNs,
+		(unsigned long long)pm.wyB1F7MergePairs, (unsigned long long)pm.wyB1F7MergePairs,
+		(unsigned long long)pm.wyB1F7MergePairs,
+		(double)(pm.wyB1F7LoadSaveBytes * l_mb), (double)(pm.wyB1F7StoreSaveBytes * l_mb),
+		(double)(pm.wyB1F7StoreDontCareBytes * l_mb), (double)(pm.wyB1F7LoadClearFoldBytes * l_mb),
+		(double)(pm.wyB1F7LoadMergeBytes * l_mb), (double)(pm.wyB1F7StoreMergeBytes * l_mb));
+	const uint32 l_unkSum = pm.wyB1AttUnknown + pm.wyB1UnkAlias + pm.wyB1UnkSubregion + pm.wyB1UnkSelfDep +
+		pm.wyB1UnkNonClearGap + pm.wyB1UnkCrossFrame + pm.wyB1UnkOverwrite + pm.wyB1UnkNoDraws +
+		pm.wyB1UnkRangeUnknown + pm.wyB1UnkSampleOvf + pm.wyB1UnkSampleStore + pm.wyB1UnkClearSample +
+		pm.wyB1PendOvf;
+	fprintf(f, "[B1K] %s unk=%u unkPasses=%u alias=%u stencilExcluded=%u selfDep=%u nonClearGap=%u rbCopy=%u subregion=%u crossFrame=%u overwrite=%u noDraws=%u candNoNs=%u rangeUnk=%u sampleOvf=%u sampleStore=%u clearSample=%u crossSubmitConsumed=%u crossCopy=%u crossStoreResolved=%u crossUnknownCleared=%u unkPassStoreSkipped=%u pendOvf=%u pendingBacklog=%u bucketOvf=%u\n",
+		tbuf, l_unkSum, pm.wyB1UnkPasses, pm.wyB1UnkAlias, pm.wyB1UnkStencil, pm.wyB1UnkSelfDep,
+		pm.wyB1UnkNonClearGap, pm.wyB1UnkReadbackCopy, pm.wyB1UnkSubregion, pm.wyB1UnkCrossFrame,
+		pm.wyB1UnkOverwrite, pm.wyB1UnkNoDraws, pm.wyB1CandNoNs, pm.wyB1UnkRangeUnknown,
+		pm.wyB1UnkSampleOvf, pm.wyB1UnkSampleStore, pm.wyB1UnkClearSample,
+		pm.wyB1CrossSubmitConsumed, pm.wyB1CrossCopyConsumed, pm.wyB1CrossSubmitStoreResolved,
+		pm.wyB1CrossUnknownCleared, pm.wyB1UnkPassStoreSkipped,
+		pm.wyB1PendOvf, l_pendBacklog, pm.wyB1BucketOvf);
+	fprintf(f, "[B1S] %s mergeablePasses=%u dontCareMB=%.3f g1LoadFoldMB=%.3f g2LoadMergeMB=%.3f g2StoreMergeMB=%.3f unknown=%u mergePairsCand=%u mergePairsRem=%u estSaveMsF=uncal\n",
+		tbuf, pm.wyB1MergeElimPasses, l_storeDontCareMB, l_loadClearFoldMB, l_loadMergeMB, l_storeMergeMB,
+		l_unkSum, pm.wyB1MergePairs, pm.wyB1MergePairs);
+	// Top buckets by candidate pass GPU time upper bound (then total GPU time).
+	{
+		bool used[kWyB1MaxBuckets]{};
+		char bBuf[4096]; bBuf[0] = 0; int bPos = 0;
+		for (uint32 j = 0; j < 8 && j < pm.wyB1BucketN; ++j)
+		{
+			sint32 best = -1;
+			uint64 bestKey = 0, bestTot = 0;
+			for (uint32 k = 0; k < pm.wyB1BucketN; ++k)
+			{
+				if (used[k])
+					continue;
+				const auto& b = pm.wyB1Buckets[k];
+				if (best < 0 || b.candNs > bestKey || (b.candNs == bestKey && b.totalNs > bestTot))
+				{
+					best = (sint32)k;
+					bestKey = b.candNs;
+					bestTot = b.totalNs;
+				}
+			}
+			if (best < 0)
+				break;
+			used[best] = true;
+			const auto& b = pm.wyB1Buckets[best];
+			if (b.passes == 0)
+				continue;
+			bPos += snprintf(bBuf + bPos, sizeof(bBuf) - bPos,
+				"%s%08x/%ux%u/f%02x%02x:p%u,ms%.2f,candP%u,candTotalMs%.2f,candTotalMsF%.2f,mp%u,lsMB%.2f,ssMB%.2f,dcMB%.2f,g1LMB%.2f,g2LMB%.2f,g2SMB%.2f,pLoadMB%.2f,pStoreMB%.2f,unk%u,p95Ms%.2f,maxMs%.2f,candP95Ms%.2f,candMaxMs%.2f",
+				(j ? ";" : ""), (uint32)(b.fboFull & 0xFFFFFFFFu), b.ext >> 16, b.ext & 0xFFFF,
+				b.cf & 0xFF, b.df & 0xFF, b.passes, (double)(b.totalNs / 1e6),
+				b.candPasses, (double)(b.candNs / 1e6), (double)(b.candNs / 1e6 * l_invFrames),
+				b.mergePairs, (double)(b.loadSaveBytes * l_mb), (double)(b.storeSaveBytes * l_mb),
+				(double)(b.storeDontCareBytes * l_mb), (double)(b.loadClearFoldBytes * l_mb),
+				(double)(b.loadMergeBytes * l_mb), (double)(b.storeMergeBytes * l_mb),
+				(double)(b.loadBytes * l_mb), (double)(b.storeBytes * l_mb), b.unk,
+				WyB1BucketP95Ms(b.durCnt, b.passes, b.maxNs), (double)b.maxNs / 1e6,
+				WyB1BucketP95Ms(b.candDurCnt, b.candPasses, b.maxCandNs), (double)b.maxCandNs / 1e6);
+			if (bPos >= (int)sizeof(bBuf) - 1)
+				break;
+		}
+		fprintf(f, "[B1B] %s top=%s\n", tbuf, bBuf[0] ? bBuf : "none");
+	}
+	// reset
+	pm.wyB1Frames = 0; pm.wyB1Passes = 0; pm.wyB1MetaOk = 0; pm.wyB1NoMeta = 0;
+	pm.wyB1AttUnknown = 0; pm.wyB1Overflow = 0; pm.wyB1QueryFail = 0;
+	pm.wyB1CandPasses = 0; pm.wyB1CandNs = 0; pm.wyB1CandNoNs = 0;
+	pm.wyB1MergePairs = 0; pm.wyB1MergeElimPasses = 0;
+	pm.wyB1LoadSaveBytes = 0; pm.wyB1StoreSaveBytes = 0;
+	pm.wyB1LoadClearFoldBytes = 0; pm.wyB1LoadMergeBytes = 0;
+	pm.wyB1StoreDontCareBytes = 0; pm.wyB1StoreMergeBytes = 0;
+	pm.wyB1TotalLoadBytes = 0; pm.wyB1TotalStoreBytes = 0; pm.wyB1TotalNs = 0;
+	pm.wyB1Unknown = 0; pm.wyB1UnkPasses = 0; pm.wyB1UnkAlias = 0; pm.wyB1UnkStencil = 0; pm.wyB1UnkSelfDep = 0;
+	pm.wyB1UnkNonClearGap = 0; pm.wyB1UnkSubregion = 0; pm.wyB1UnkCrossFrame = 0;
+	pm.wyB1UnkOverwrite = 0; pm.wyB1UnkNoDraws = 0; pm.wyB1UnkReadbackCopy = 0;
+	pm.wyB1UnkRangeUnknown = 0; pm.wyB1UnkSampleOvf = 0; pm.wyB1UnkSampleStore = 0; pm.wyB1UnkClearSample = 0;
+	pm.wyB1CrossSubmitConsumed = 0; pm.wyB1CrossCopyConsumed = 0; pm.wyB1CrossSubmitStoreResolved = 0;
+	pm.wyB1CrossUnknownCleared = 0; pm.wyB1UnkPassStoreSkipped = 0;
+	pm.wyB1PendOvf = 0;
+	pm.wyB1F7Passes = 0; pm.wyB1F7Ns = 0; pm.wyB1F7CandPasses = 0; pm.wyB1F7CandNs = 0;
+	pm.wyB1F7MergePairs = 0; pm.wyB1F7LoadSaveBytes = 0; pm.wyB1F7StoreSaveBytes = 0; pm.wyB1F7NoNs = 0;
+	pm.wyB1F7LoadClearFoldBytes = 0; pm.wyB1F7LoadMergeBytes = 0;
+	pm.wyB1F7StoreDontCareBytes = 0; pm.wyB1F7StoreMergeBytes = 0;
+	for (uint32 i = 0; i < kWyB1MaxBuckets; ++i)
+		pm.wyB1Buckets[i] = WyB1Bucket{};
+	pm.wyB1BucketN = 0; pm.wyB1BucketOvf = 0;
+}
+
+static inline bool WyP815SameKey(const WyPass815Group& a, const WyPass815Group& b)
+{
+	return a.pipeHash == b.pipeHash &&
+		a.vsHash == b.vsHash &&
+		a.psHash == b.psHash &&
+		a.area == b.area &&
+		a.loadMask == b.loadMask &&
+		a.storeMask == b.storeMask &&
+		a.domDraws == b.domDraws &&
+		a.colorCount == b.colorCount &&
+		a.depthPresent == b.depthPresent &&
+		a.stencilPresent == b.stencilPresent &&
+		a.attKnown == b.attKnown &&
+		a.pipeMode == b.pipeMode &&
+		a.reason == b.reason;
+}
+
+static void WyPerf_RecordPass815(uint64 ns, const WyGpuPassMeta& m)
+{
+	auto& pm = performanceMonitor;
+	WyPass815Group k{};
+	k.reason = (m.reason > WyFboBrkOther && m.reason < WyFboBrkReasonCount) ? m.reason : kWyPass815ReasonUnknown;
+	k.attKnown = m.attKnown ? 1 : 0;
+	if (k.attKnown)
+	{
+		k.area = (uint32)m.area;
+		k.colorCount = (uint8)(m.colorCount > 255 ? 255 : m.colorCount);
+		k.depthPresent = m.depthPresent ? 1 : 0;
+		k.stencilPresent = m.stencilPresent ? 1 : 0;
+		k.loadMask = m.loadMask & 0x3FFu;
+		k.storeMask = m.storeMask & 0x3FFu;
+	}
+	else
+	{
+		// OE394: keep area (extent fallback) but do not treat zero masks as real attachment operations.
+		k.area = (uint32)m.area;
+	}
+	k.pipeMode = kWyPass815PipeUnknown;
+	if (!m.multiPipe && !m.multiVS && !m.multiPS)
+	{
+		if (m.pipeHash != 0 && m.vsHash != 0 && m.psHash != 0)
+		{
+			k.pipeMode = kWyPass815PipeSingle;
+			k.pipeHash = m.pipeHash;
+			k.vsHash = m.vsHash;
+			k.psHash = m.psHash;
+		}
+	}
+	else if (!m.comboOvf && m.domVS != 0 && m.domPS != 0 && m.domDraws > 0)
+	{
+		k.pipeMode = kWyPass815PipeMulti;
+		k.vsHash = m.domVS;
+		k.psHash = m.domPS;
+		k.domDraws = m.domDraws;
+	}
+	pm.wyP815OkCnt++;
+	pm.wyP815OkDraws += m.draws;
+	pm.wyP815OkNs += ns;
+	const bool l_unknown = (k.attKnown == 0) || (k.pipeMode == kWyPass815PipeUnknown) ||
+		(k.reason == kWyPass815ReasonUnknown);
+	if (l_unknown)
+	{
+		pm.wyP815UnkCnt++;
+		pm.wyP815UnkDraws += m.draws;
+		pm.wyP815UnkNs += ns;
+	}
+	for (uint32 i = 0; i < pm.wyP815GrpN; ++i)
+	{
+		if (WyP815SameKey(pm.wyP815Grp[i], k))
+		{
+			auto& g = pm.wyP815Grp[i];
+			g.ns += ns;
+			g.draws += m.draws;
+			g.cnt++;
+			return;
+		}
+	}
+	if (pm.wyP815GrpN < kWyPass815MaxGroups)
+	{
+		auto& g = pm.wyP815Grp[pm.wyP815GrpN++];
+		g = k;
+		g.ns = ns;
+		g.draws = m.draws;
+		g.cnt = 1;
+		return;
+	}
+	pm.wyP815GrpOvfCnt++;
+	pm.wyP815GrpOvfDraws += m.draws;
+	pm.wyP815GrpOvfNs += ns;
 }
 
 static inline uint32 WyPdDurBucketIndex(uint64 ns)
@@ -2826,6 +4361,9 @@ void WyPerf_RecordGpuPassDetail(uint64 ns, const WyGpuPassMeta& m)
 			}
 		}
 	}
+	// OE394: optional joint grouping for the f7a7e 8-15 draw bucket; off unless pass815prof=1.
+	if (m.draws >= 8 && m.draws <= 15 && WyPerf_Pass815ProfEnabled())
+		WyPerf_RecordPass815(ns, m);
 }
 
 // OE383e: opt-in switch source->target attribution (debug.andwellu.fboswdiag=1, default off).
@@ -3410,7 +4948,7 @@ bool WyPerf_FboSwDiagEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		const bool l_enabled = __system_property_get("debug.andwellu.fboswdiag", p) > 0 && p[0] == '1';
 		if (l_enabled)
 		{
@@ -3929,8 +5467,395 @@ void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c)
 	FPSTrace_AccountIo(t0);
 }
 
+// OE397: S1(b) opt-in GX2DrawDone read-only attribution (debug.andwellu.ddprof=1, default off).
+// Main thread records absolute raw TSC at entry/emit/flush/wait; CP thread records absolute TSC at
+// IT_HLE_SYNC_ASYNC_OPERATIONS arrival/leave; TCL records the CP-side EOP retirement-marker TSC.
+// All fields are written only when the opt-in property is enabled; default path is untouched.
+static constexpr uint32 kWyDdProfRing = 64;
+struct WyDdProfRec
+{
+	std::atomic<uint64> entryTsc{0};
+	std::atomic<uint64> emitTsc{0};
+	std::atomic<uint64> flushStartTsc{0};
+	std::atomic<uint64> flushEndTsc{0};
+	std::atomic<uint64> waitStartTsc{0};
+	std::atomic<uint64> syncTsc{0};
+	std::atomic<uint64> syncDoneTsc{0};
+	std::atomic<uint64> rdTsc{0};
+	std::atomic<uint64> qTsc{0};
+	std::atomic<uint32> rdPending{0};
+	std::atomic<uint32> qPending{0};
+	std::atomic<uint32> caller{0};
+	std::atomic<uint32> core{0};
+	std::atomic<uint32> cpSeq{0xFFFFFFFFu};
+	std::atomic<uint32> cpSeen{0};
+	std::atomic<uint32> frameId{0};
+};
+static WyDdProfRec s_wyDdRecs[kWyDdProfRing];
+static std::atomic<uint32> s_wyDdEmitSeq{0};
+static std::atomic<uint32> s_wyDdCpSeq{0};
+// Buffer [DDC] lines in memory and emit once per frame from FPSTrace_RecordFrame to avoid
+// per-call FUSE/trace I/O inside GX2DrawDone (keeps probe perturbation in the noise band).
+static constexpr uint32 kWyDdPendingMax = 32;
+static char s_wyDdPending[kWyDdPendingMax][512];
+static uint32 s_wyDdPendingN = 0;
+static inline uint64 WyDdDelta(uint64 a, uint64 b) { return a >= b ? (a - b) : 0; }
+
+uint32 WyPerf_DrawDoneProfOnEmit(uint64 entryTsc, uint64 emitTsc, uint32 caller, uint32 core)
+{
+	const uint32 seq = s_wyDdEmitSeq.fetch_add(1, std::memory_order_relaxed);
+	WyDdProfRec& r = s_wyDdRecs[seq & (kWyDdProfRing - 1)];
+	r.entryTsc.store(entryTsc, std::memory_order_relaxed);
+	r.emitTsc.store(emitTsc, std::memory_order_relaxed);
+	r.caller.store(caller, std::memory_order_relaxed);
+	r.core.store(core, std::memory_order_relaxed);
+	r.frameId.store(WyPerf_FrameCorrCurrentFrameId(), std::memory_order_relaxed);
+	r.flushStartTsc.store(0, std::memory_order_relaxed);
+	r.flushEndTsc.store(0, std::memory_order_relaxed);
+	r.waitStartTsc.store(0, std::memory_order_relaxed);
+	r.syncTsc.store(0, std::memory_order_relaxed);
+	r.syncDoneTsc.store(0, std::memory_order_relaxed);
+	r.rdTsc.store(0, std::memory_order_relaxed);
+	r.qTsc.store(0, std::memory_order_relaxed);
+	r.rdPending.store(0, std::memory_order_relaxed);
+	r.qPending.store(0, std::memory_order_relaxed);
+	r.cpSeq.store(0xFFFFFFFFu, std::memory_order_relaxed);
+	r.cpSeen.store(0, std::memory_order_release);
+	return seq;
+}
+
+void WyPerf_DrawDoneProfMarkFlushStart(uint32 seq, uint64 tsc)
+{
+	s_wyDdRecs[seq & (kWyDdProfRing - 1)].flushStartTsc.store(tsc, std::memory_order_relaxed);
+}
+
+void WyPerf_DrawDoneProfMarkFlushEnd(uint32 seq, uint64 tsc)
+{
+	s_wyDdRecs[seq & (kWyDdProfRing - 1)].flushEndTsc.store(tsc, std::memory_order_relaxed);
+}
+
+void WyPerf_DrawDoneProfMarkWaitStart(uint32 seq, uint64 tsc)
+{
+	s_wyDdRecs[seq & (kWyDdProfRing - 1)].waitStartTsc.store(tsc, std::memory_order_relaxed);
+}
+
+uint32 WyPerf_DrawDoneProfCpSyncBegin(uint32 rdPending, uint32 qPending)
+{
+	const uint32 seq = s_wyDdCpSeq.fetch_add(1, std::memory_order_relaxed);
+	WyDdProfRec& r = s_wyDdRecs[seq & (kWyDdProfRing - 1)];
+	r.rdPending.store(rdPending, std::memory_order_relaxed);
+	r.qPending.store(qPending, std::memory_order_relaxed);
+	r.cpSeq.store(seq, std::memory_order_relaxed);
+	r.syncTsc.store(PPCTimer_getRawTsc(), std::memory_order_relaxed);
+	r.cpSeen.store(1, std::memory_order_release);
+	return seq;
+}
+
+void WyPerf_DrawDoneProfCpSyncEnd(uint32 cpSeq, uint64 rdTsc, uint64 qTsc)
+{
+	WyDdProfRec& r = s_wyDdRecs[cpSeq & (kWyDdProfRing - 1)];
+	r.rdTsc.store(rdTsc, std::memory_order_relaxed);
+	r.qTsc.store(qTsc, std::memory_order_relaxed);
+	r.syncDoneTsc.store(PPCTimer_getRawTsc(), std::memory_order_release);
+}
+
+void WyPerf_DrawDoneProfFinish(uint32 seq, uint64 waitEndTsc, uint64 tsWait, uint64 eopTsc)
+{
+	WyDdProfRec& r = s_wyDdRecs[seq & (kWyDdProfRing - 1)];
+	const uint64 entryTsc = r.entryTsc.load(std::memory_order_relaxed);
+	const uint64 emitTsc = r.emitTsc.load(std::memory_order_relaxed);
+	const uint64 flushStartTsc = r.flushStartTsc.load(std::memory_order_relaxed);
+	const uint64 flushEndTsc = r.flushEndTsc.load(std::memory_order_relaxed);
+	const uint64 waitStartTsc = r.waitStartTsc.load(std::memory_order_relaxed);
+	const uint32 cpSeen = r.cpSeen.load(std::memory_order_acquire);
+	const uint32 cpSeq = r.cpSeq.load(std::memory_order_acquire);
+	const uint64 syncTsc = r.syncTsc.load(std::memory_order_acquire);
+	const uint64 syncDoneTsc = r.syncDoneTsc.load(std::memory_order_acquire);
+	const uint64 rdTsc = r.rdTsc.load(std::memory_order_acquire);
+	const uint64 qTsc = r.qTsc.load(std::memory_order_acquire);
+	const uint32 rdPending = r.rdPending.load(std::memory_order_acquire);
+	const uint32 qPending = r.qPending.load(std::memory_order_acquire);
+	const uint32 caller = r.caller.load(std::memory_order_relaxed);
+	const uint32 core = r.core.load(std::memory_order_relaxed);
+	const uint32 ddFrameId = r.frameId.load(std::memory_order_relaxed);
+	const bool linked = (cpSeen != 0) && (cpSeq == seq) && (syncTsc != 0) && (syncDoneTsc != 0) && (eopTsc != 0) && (waitStartTsc != 0) && (waitEndTsc != 0);
+	const uint64 preTsc = WyDdDelta(waitStartTsc, entryTsc);
+	const uint64 flushTsc = WyDdDelta(flushEndTsc, flushStartTsc);
+	const uint64 waitTsc = WyDdDelta(waitEndTsc, waitStartTsc);
+	const uint64 catchTsc = linked ? WyDdDelta(syncTsc, waitStartTsc) : 0;
+	const uint64 gpuFenceTsc = linked ? (rdTsc + qTsc) : 0;
+	const uint64 tailTsc = linked ? WyDdDelta(waitEndTsc, syncDoneTsc) : 0;
+	const char* cls = "unk";
+	uint32 clsId = 3; // 0=cp 1=gpu 2=other 3=unknown
+	if (linked)
+	{
+		if (gpuFenceTsc > 0 && gpuFenceTsc > catchTsc && gpuFenceTsc >= tailTsc)
+		{
+			cls = "gpu"; clsId = 1;
+		}
+		else if (catchTsc >= tailTsc)
+		{
+			cls = "cp"; clsId = 0;
+		}
+		else
+		{
+			cls = "oth"; clsId = 2;
+		}
+	}
+	performanceMonitor.wyDdCalls.fetch_add(1, std::memory_order_relaxed);
+	if (rdPending != 0 || qPending != 0)
+		performanceMonitor.wyDdFullActive.fetch_add(1, std::memory_order_relaxed);
+	else
+		performanceMonitor.wyDdFullEmpty.fetch_add(1, std::memory_order_relaxed);
+	if (clsId == 0) performanceMonitor.wyDdClassCp.fetch_add(1, std::memory_order_relaxed);
+	else if (clsId == 1) performanceMonitor.wyDdClassGpu.fetch_add(1, std::memory_order_relaxed);
+	else if (clsId == 2) performanceMonitor.wyDdClassOther.fetch_add(1, std::memory_order_relaxed);
+	else performanceMonitor.wyDdUnknown.fetch_add(1, std::memory_order_relaxed);
+	performanceMonitor.wyDdPreTsc.fetch_add(preTsc, std::memory_order_relaxed);
+	performanceMonitor.wyDdFlushTsc.fetch_add(flushTsc, std::memory_order_relaxed);
+	performanceMonitor.wyDdWaitTsc.fetch_add(waitTsc, std::memory_order_relaxed);
+	performanceMonitor.wyDdCatchTsc.fetch_add(catchTsc, std::memory_order_relaxed);
+	performanceMonitor.wyDdGpuFenceTsc.fetch_add(gpuFenceTsc, std::memory_order_relaxed);
+	performanceMonitor.wyDdRdTsc.fetch_add(rdTsc, std::memory_order_relaxed);
+	performanceMonitor.wyDdQTsc.fetch_add(qTsc, std::memory_order_relaxed);
+	performanceMonitor.wyDdTailTsc.fetch_add(tailTsc, std::memory_order_relaxed);
+	char tbuf[32];
+	FPSTrace_GetWallclock(tbuf, sizeof(tbuf));
+	const auto toUs = [](uint64 tsc) { return (double)PPCTimer_tscToMicroseconds(tsc); };
+	if (s_wyDdPendingN < kWyDdPendingMax)
+	{
+		char* dst = s_wyDdPending[s_wyDdPendingN++];
+		snprintf(dst, 512, "[DDC] %s frame=%u seq=%u caller=%u core=%u entry=%llu emit=%llu flushSt=%llu flushEn=%llu waitSt=%llu waitEn=%llu sync=%llu syncDone=%llu eop=%llu tsWait=%llu rdP=%u qP=%u preUs=%.1f flushUs=%.1f waitUs=%.1f catchUs=%.1f gpuFenceUs=%.1f rdUs=%.1f qUs=%.1f tailUs=%.1f cls=%s\n",
+			tbuf, ddFrameId, seq, caller, core,
+			(unsigned long long)entryTsc, (unsigned long long)emitTsc,
+			(unsigned long long)flushStartTsc, (unsigned long long)flushEndTsc,
+			(unsigned long long)waitStartTsc, (unsigned long long)waitEndTsc,
+			(unsigned long long)syncTsc, (unsigned long long)syncDoneTsc,
+			(unsigned long long)eopTsc, (unsigned long long)tsWait,
+			rdPending, qPending,
+			toUs(preTsc), toUs(flushTsc), toUs(waitTsc), toUs(catchTsc), toUs(gpuFenceTsc),
+			toUs(rdTsc), toUs(qTsc), toUs(tailTsc), cls);
+	}
+}
+
+// OE398: S1(a) same-frame correlation probe (debug.andwellu.framecorr=1, default off).
+// All CPU-side stamps are raw TSC in one clock domain; Vulkan GPU timestamps are raw GPU ticks with
+// timestampPeriod (a separate clock domain, only duration is comparable; absolute GPU-present offset is unknown).
+static constexpr uint32 kWyFcRing = 32;
+struct WyFcSlot
+{
+	uint32 id = 0;
+	uint64 buildStartTsc = 0; // previous swap exit (post cleanup/frameBegin)
+	uint64 entryTsc = 0;      // this frame's LatteRenderTarget swap entry
+	uint64 exitTsc = 0;       // this frame's swap exit (after post cleanup)
+	uint32 submitCnt = 0;
+	uint32 submitCmd = 0;
+	uint64 submitTsc = 0;
+	uint32 presCnt = 0;
+	uint32 presId = 0;
+	uint64 presTsc = 0;
+	uint32 gpuSeen = 0;
+	uint32 gpuCmd = 0;
+	uint64 gpuStartTick = 0;
+	uint64 gpuEndTick = 0;
+	double gpuPeriodNs = 0.0;
+	uint64 gpuObservedTsc = 0;
+	uint64 gpuAllNs = 0;
+	uint32 gpuAllCnt = 0;
+	uint64 vsyncSt = 0, vsyncEn = 0;
+	uint32 vsyncCnt = 0;
+	uint64 flipSt = 0, flipEn = 0;
+	uint32 flipCnt = 0;
+	uint64 drawWaitTsc = 0;
+	uint32 drawWaitCnt = 0;
+	uint64 cpIdleTsc = 0;
+	uint32 cpIdleCnt = 0;
+	uint64 coreWaitTsc[3] = { 0, 0, 0 };
+	uint32 coreWaitCnt[3] = { 0, 0, 0 };
+	uint64 coreLastEnd[3] = { 0, 0, 0 };
+	uint32 coreLastCat[3] = { 0, 0, 0 };
+	uint32 presWaitCnt = 0;
+	uint64 presWaitSt = 0, presWaitEn = 0;
+	sint32 presWaitResult = 0;
+};
+static WyFcSlot s_wyFcSlots[kWyFcRing];
+static std::atomic<uint32> s_wyFcActiveId{0};
+static std::mutex s_wyFcMutex;
+static uint32 s_wyFcCmdFrame[64]{};
+static uint32 s_wyFcPresentFrame[64]{};
+static constexpr uint32 kWyFcPendingMax = 16;
+static char s_wyFcPending[kWyFcPendingMax][256];
+static uint32 s_wyFcPendingN = 0;
+
+uint32 WyPerf_FrameCorrCurrentFrameId()
+{
+	if (!WyPerf_FrameCorrEnabled())
+		return 0;
+	return s_wyFcActiveId.load(std::memory_order_relaxed);
+}
+
+void WyPerf_FrameCorrOnSwapEntry(uint64 entryTsc)
+{
+	if (!WyPerf_FrameCorrEnabled())
+		return;
+	std::lock_guard<std::mutex> lk(s_wyFcMutex);
+	const uint32 id = s_wyFcActiveId.load(std::memory_order_relaxed);
+	WyFcSlot& s = s_wyFcSlots[id & (kWyFcRing - 1)];
+	if (s.id != id)
+	{
+		s = WyFcSlot();
+		s.id = id;
+	}
+	s.entryTsc = entryTsc;
+}
+
+void WyPerf_FrameCorrOnSwapExit(uint64 exitTsc)
+{
+	if (!WyPerf_FrameCorrEnabled())
+		return;
+	std::lock_guard<std::mutex> lk(s_wyFcMutex);
+	const uint32 id = s_wyFcActiveId.load(std::memory_order_relaxed);
+	WyFcSlot& s = s_wyFcSlots[id & (kWyFcRing - 1)];
+	if (s.id == id)
+		s.exitTsc = exitTsc;
+	const uint32 nextId = id + 1;
+	s_wyFcActiveId.store(nextId, std::memory_order_relaxed);
+	WyFcSlot& ns = s_wyFcSlots[nextId & (kWyFcRing - 1)];
+	ns = WyFcSlot();
+	ns.id = nextId;
+	ns.buildStartTsc = exitTsc;
+}
+
+void WyPerf_FrameCorrNoteWait(uint32 cat, uint64 startTsc, uint64 endTsc, uint32 core)
+{
+	if (!WyPerf_FrameCorrEnabled() || endTsc <= startTsc)
+		return;
+	std::lock_guard<std::mutex> lk(s_wyFcMutex);
+	const uint32 id = s_wyFcActiveId.load(std::memory_order_relaxed);
+	WyFcSlot& s = s_wyFcSlots[id & (kWyFcRing - 1)];
+	if (s.id != id)
+		return;
+	const uint64 d = endTsc - startTsc;
+	if (cat == 8)
+	{
+		s.cpIdleTsc += d; s.cpIdleCnt++;
+	}
+	else if (core < 3)
+	{
+		s.coreWaitTsc[core] += d; s.coreWaitCnt[core]++;
+		s.coreLastEnd[core] = endTsc; s.coreLastCat[core] = cat;
+	}
+	if (cat == 1) { s.vsyncSt = startTsc; s.vsyncEn = endTsc; s.vsyncCnt++; }
+	else if (cat == 0) { s.flipSt = startTsc; s.flipEn = endTsc; s.flipCnt++; }
+	else if (cat == 2) { s.drawWaitTsc += d; s.drawWaitCnt++; }
+}
+
+void WyPerf_FrameCorrOnVulkanSubmit(uint32 cmdBufIndex, uint64 tsc)
+{
+	if (!WyPerf_FrameCorrEnabled())
+		return;
+	std::lock_guard<std::mutex> lk(s_wyFcMutex);
+	const uint32 id = s_wyFcActiveId.load(std::memory_order_relaxed);
+	s_wyFcCmdFrame[cmdBufIndex & 63] = id;
+	WyFcSlot& s = s_wyFcSlots[id & (kWyFcRing - 1)];
+	if (s.id != id)
+		return;
+	s.submitCnt++;
+	s.submitCmd = cmdBufIndex;
+	s.submitTsc = tsc;
+}
+
+void WyPerf_FrameCorrOnGpuFinished(uint32 cmdBufIndex, uint64 startTick, uint64 endTick, double periodNs, uint64 observedTsc)
+{
+	if (!WyPerf_FrameCorrEnabled())
+		return;
+	std::lock_guard<std::mutex> lk(s_wyFcMutex);
+	const uint32 fid = s_wyFcCmdFrame[cmdBufIndex & 63];
+	WyFcSlot& s = s_wyFcSlots[fid & (kWyFcRing - 1)];
+	if (s.id != fid)
+		return;
+	if (endTick > startTick && periodNs > 0.0)
+	{
+		// Sum GPU execution time of every command buffer recorded for this frame (the final
+		// present submit is usually only a small copy/blit; heavy draws are in earlier submits).
+		s.gpuAllNs += (uint64)((double)(endTick - startTick) * periodNs + 0.5);
+		s.gpuAllCnt++;
+	}
+	if (s.submitCmd != cmdBufIndex)
+		return; // only the frame's latest submit (present command buffer) is the present-chain anchor
+	s.gpuSeen = 1;
+	s.gpuCmd = cmdBufIndex;
+	s.gpuStartTick = startTick;
+	s.gpuEndTick = endTick;
+	s.gpuPeriodNs = periodNs;
+	s.gpuObservedTsc = observedTsc;
+}
+
+void WyPerf_FrameCorrNotePresentWait(uint32 targetPresentId, uint64 startTsc, uint64 endTsc, sint32 result)
+{
+	if (!WyPerf_FrameCorrEnabled())
+		return;
+	std::lock_guard<std::mutex> lk(s_wyFcMutex);
+	const uint32 fid = s_wyFcPresentFrame[targetPresentId & 63];
+	WyFcSlot& s = s_wyFcSlots[fid & (kWyFcRing - 1)];
+	if (s.id == fid)
+	{
+		s.presWaitCnt++;
+		s.presWaitSt = startTsc;
+		s.presWaitEn = endTsc;
+		s.presWaitResult = result;
+	}
+	if (s_wyFcPendingN < kWyFcPendingMax)
+	{
+		char* dst = s_wyFcPending[s_wyFcPendingN++];
+		snprintf(dst, 256, "[PW] targetPresId=%u targetFrame=%u st=%llu en=%llu durUs=%.1f result=%d actualPresent=unknown\n",
+			targetPresentId, fid, (unsigned long long)startTsc, (unsigned long long)endTsc,
+			(double)PPCTimer_tscToMicroseconds(endTsc >= startTsc ? endTsc - startTsc : 0), (int)result);
+	}
+}
+
+void WyPerf_FrameCorrNotePresent(uint64 tsc, uint32 presentId)
+{
+	if (!WyPerf_FrameCorrEnabled())
+		return;
+	std::lock_guard<std::mutex> lk(s_wyFcMutex);
+	const uint32 id = s_wyFcActiveId.load(std::memory_order_relaxed);
+	s_wyFcPresentFrame[presentId & 63] = id;
+	WyFcSlot& s = s_wyFcSlots[id & (kWyFcRing - 1)];
+	if (s.id != id)
+		return;
+	s.presCnt++;
+	s.presId = presentId;
+	s.presTsc = tsc;
+}
+
+#if defined(ANDWELLU_ENABLE_JITMAP_DIAG) && ANDWELLU_ENABLE_JITMAP_DIAG && defined(__ANDROID__)
+// OE399: one-shot jitmap diagnostic, triggered at a frame boundary when debug.andwellu.jitmap=1.
+// Compiled out entirely unless the diagnostic build flag is enabled; default builds have zero overhead.
+static void WyPerf_JitMapDiagOnFrameBoundary(FILE* f, uint64_t frameId, const char* tbuf)
+{
+	static bool s_done = false;
+	if (s_done)
+		return;
+	char p[PROP_VALUE_MAX] = { 0 };
+	if (__system_property_get("debug.andwellu.jitmap", p) <= 0 || p[0] != '1')
+		return;
+	s_done = true;
+	auto mapPath = ActiveSettings::GetUserDataPath("jit_map.txt");
+	auto codePath = ActiveSettings::GetUserDataPath("jit_code.bin");
+	const auto t0 = std::chrono::steady_clock::now();
+	PPCRecompilerJitMapStats st{};
+	const bool ok = PPCRecompiler_debugDumpJitMap(mapPath.string().c_str(), codePath.string().c_str(), &st);
+	const double dumpMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	fprintf(f, "[JITMAP] %s frame=%llu ok=%u funcs=%u jumps=%u codeBytes=%llu writeErr=%u dumpMs=%.1f\n",
+		tbuf, (unsigned long long)frameId, ok ? 1u : 0u, st.functionCount, st.jumpCount,
+		(unsigned long long)st.codeBytes, st.writeErrors, dumpMs);
+}
+#endif
+
 static void FPSTrace_RecordFrame()
 {
+	WyPerf_B1ShadowNoteFrame();
 	FILE* f = FPSTrace_Open();
 	if (!f)
 		return;
@@ -3986,6 +5911,152 @@ static void FPSTrace_RecordFrame()
 			wyCpuMs(performanceMonitor.wyFrameCpuNs), wyCpuMs(performanceMonitor.wyFrameCpCpuNs),
 			performanceMonitor.wySwapCnt);
 	}
+	// C1: per-frame actual CP thread CPU time from CLOCK_THREAD_CPUTIME_ID (cmdstats only)
+	if (WyCmdStatsEnabled())
+	{
+		static uint64 s_lastCpCpuTotal = 0;
+		const uint64 l_cur = performanceMonitor.c1CpThrCpuTotalNs.load(std::memory_order_relaxed);
+		const double l_dMs = (s_lastCpCpuTotal != 0 && l_cur >= s_lastCpCpuTotal) ? (double)(l_cur - s_lastCpCpuTotal) / 1000000.0 : 0.0;
+		s_lastCpCpuTotal = l_cur;
+		fprintf(f, "[C1] %s frame=%llu cpThrCpuMs=%.3f\n", tbuf, (unsigned long long)s_frameId, l_dMs);
+	}
+	// OE395: opt-in per-frame wait attribution + first 10 frames of coarse interval trace
+	if (WyPerf_WaitProfEnabled())
+	{
+		static uint64 s_lastWaitTsc[9]{};
+		static uint32 s_lastWaitCnt[9]{};
+		static uint64 s_lastIdleTsc[3]{};
+		static uint32 s_lastIdleCnt[3]{};
+		static uint32 s_waitFrame = 0;
+		const auto toMs = [](uint64 tsc) { return (double)PPCTimer_tscToMicroseconds(tsc) / 1000.0; };
+		fprintf(f, "[WP] %s frame=%u", tbuf, s_waitFrame);
+		for (uint32 c = 0; c < 9; ++c)
+		{
+			const uint64 curT = performanceMonitor.wyWaitTsc[c].load(std::memory_order_relaxed);
+			const uint32 curN = performanceMonitor.wyWaitCnt[c].load(std::memory_order_relaxed);
+			const uint64 dT = curT - s_lastWaitTsc[c];
+			const uint32 dN = curN - s_lastWaitCnt[c];
+			fprintf(f, " c%u=%u/%.2f", c, dN, toMs(dT));
+			s_lastWaitTsc[c] = curT; s_lastWaitCnt[c] = curN;
+		}
+		fprintf(f, " idle=");
+		for (uint32 c = 0; c < 3; ++c)
+		{
+			const uint64 curT = performanceMonitor.wyWaitCoreIdleTsc[c].load(std::memory_order_relaxed);
+			const uint32 curN = performanceMonitor.wyWaitCoreIdleCnt[c].load(std::memory_order_relaxed);
+			fprintf(f, "C%u:%u/%.2f ", c, curN - s_lastIdleCnt[c], toMs(curT - s_lastIdleTsc[c]));
+			s_lastIdleTsc[c] = curT; s_lastIdleCnt[c] = curN;
+		}
+		fprintf(f, "drop=%llu\n", (unsigned long long)performanceMonitor.wyWaitDropped.load(std::memory_order_relaxed));
+		{
+			static uint64 s_lastC1Tsc[9]{};
+			static uint32 s_lastC1Cnt[9]{};
+			fprintf(f, "[WPC] %s frame=%u core1", tbuf, s_waitFrame);
+			for (uint32 c = 0; c < 9; ++c)
+			{
+				const uint64 curT = performanceMonitor.wyWaitCoreTsc[1][c].load(std::memory_order_relaxed);
+				const uint32 curN = performanceMonitor.wyWaitCoreCnt[1][c].load(std::memory_order_relaxed);
+				fprintf(f, " c%u=%u/%.2f", c, curN - s_lastC1Cnt[c], toMs(curT - s_lastC1Tsc[c]));
+				s_lastC1Tsc[c] = curT; s_lastC1Cnt[c] = curN;
+			}
+			fprintf(f, "\n");
+		}
+		if (s_waitFrame < 10)
+		{
+			uint32 written = s_wyWaitEventWritten.load(std::memory_order_relaxed);
+			if (written > kWyWaitEventMax) written = kWyWaitEventMax;
+			for (uint32 i = s_wyWaitPrintedEvents; i < written; ++i)
+			{
+				const WyWaitEventRec& e = s_wyWaitEvents[i];
+				fprintf(f, "[WG] f=%u cat=%u core=%u st=%llu en=%llu durUs=%.1f\n",
+					s_waitFrame, e.cat, e.core, (unsigned long long)e.startTsc, (unsigned long long)e.endTsc,
+					toMs(e.endTsc - e.startTsc) * 1000.0);
+			}
+			if (written > s_wyWaitPrintedEvents) s_wyWaitPrintedEvents = written;
+			if (s_waitFrame == 9) s_wyWaitEventClosed.store(true, std::memory_order_relaxed);
+		}
+		s_waitFrame++;
+	}
+	// OE398: S1(a) same-frame correlation probe dump (debug.andwellu.framecorr=1, default off)
+	if (WyPerf_FrameCorrEnabled())
+	{
+		WyFcSlot pv;
+		bool hasPv = false;
+		{
+			std::lock_guard<std::mutex> lk(s_wyFcMutex);
+			for (uint32 wyI = 0; wyI < s_wyFcPendingN; ++wyI)
+				fputs(s_wyFcPending[wyI], f);
+			s_wyFcPendingN = 0;
+			const uint32 curId = s_wyFcActiveId.load(std::memory_order_relaxed);
+			if (curId > 0)
+			{
+				const uint32 prevId = curId - 1;
+				const WyFcSlot& s = s_wyFcSlots[prevId & (kWyFcRing - 1)];
+				if (s.id == prevId) { pv = s; hasPv = true; }
+			}
+		}
+		if (hasPv)
+		{
+			const auto us = [](uint64 tsc) { return (double)PPCTimer_tscToMicroseconds(tsc); };
+			const double buildMs = (pv.buildStartTsc != 0 && pv.entryTsc >= pv.buildStartTsc) ? us(pv.entryTsc - pv.buildStartTsc) / 1000.0 : -1.0;
+			const double rsSubPresUs = (pv.presTsc != 0 && pv.submitTsc != 0 && pv.presTsc >= pv.submitTsc) ? us(pv.presTsc - pv.submitTsc) : -1.0;
+			const double gpuMs = (pv.gpuSeen && pv.gpuEndTick > pv.gpuStartTick) ? (double)(pv.gpuEndTick - pv.gpuStartTick) * pv.gpuPeriodNs / 1000000.0 : -1.0;
+			const double gpuObsLagMs = (pv.gpuSeen && pv.gpuObservedTsc != 0 && pv.submitTsc != 0 && pv.gpuObservedTsc >= pv.submitTsc) ? us(pv.gpuObservedTsc - pv.submitTsc) / 1000.0 : -1.0;
+			const double vsyncMs = (pv.vsyncCnt && pv.vsyncEn >= pv.vsyncSt) ? us(pv.vsyncEn - pv.vsyncSt) / 1000.0 : 0.0;
+			const double flipMs = (pv.flipCnt && pv.flipEn >= pv.flipSt) ? us(pv.flipEn - pv.flipSt) / 1000.0 : 0.0;
+			fprintf(f, "[FC] %s frame=%u entry=%llu buildSt=%llu buildMs=%.2f exit=%llu submitCnt=%u submitCmd=%u submitTsc=%llu presCnt=%u presId=%u presTsc=%llu rsSubPresUs=%.1f gpuSeen=%u gpuCmd=%u gpuStart=%llu gpuEnd=%llu gpuPeriodNs=%.6f gpuMs=%.2f gpuObsTsc=%llu gpuObsLagMs=%.2f vsyncCnt=%u vsyncMs=%.2f vsyncSt=%llu vsyncEn=%llu flipCnt=%u flipMs=%.2f drawWaitCnt=%u drawWaitMs=%.2f cpIdleCnt=%u cpIdleMs=%.2f c0Cnt=%u c0Ms=%.2f c0Last=%llu c0Cat=%u c1Cnt=%u c1Ms=%.2f c1Last=%llu c1Cat=%u c2Cnt=%u c2Ms=%.2f c2Last=%llu c2Cat=%u gpuAllCnt=%u gpuAllMs=%.2f presWaitCnt=%u presWaitSt=%llu presWaitEn=%llu presWaitRes=%d\n",
+				tbuf, pv.id, (unsigned long long)pv.entryTsc, (unsigned long long)pv.buildStartTsc, buildMs,
+				(unsigned long long)pv.exitTsc, pv.submitCnt, pv.submitCmd, (unsigned long long)pv.submitTsc,
+				pv.presCnt, pv.presId, (unsigned long long)pv.presTsc, rsSubPresUs,
+				pv.gpuSeen, pv.gpuCmd, (unsigned long long)pv.gpuStartTick, (unsigned long long)pv.gpuEndTick, pv.gpuPeriodNs, gpuMs,
+				(unsigned long long)pv.gpuObservedTsc, gpuObsLagMs,
+				pv.vsyncCnt, vsyncMs, (unsigned long long)pv.vsyncSt, (unsigned long long)pv.vsyncEn,
+				pv.flipCnt, flipMs,
+				pv.drawWaitCnt, us(pv.drawWaitTsc) / 1000.0, pv.cpIdleCnt, us(pv.cpIdleTsc) / 1000.0,
+				pv.coreWaitCnt[0], us(pv.coreWaitTsc[0]) / 1000.0, (unsigned long long)pv.coreLastEnd[0], pv.coreLastCat[0],
+				pv.coreWaitCnt[1], us(pv.coreWaitTsc[1]) / 1000.0, (unsigned long long)pv.coreLastEnd[1], pv.coreLastCat[1],
+				pv.coreWaitCnt[2], us(pv.coreWaitTsc[2]) / 1000.0, (unsigned long long)pv.coreLastEnd[2], pv.coreLastCat[2],
+				pv.gpuAllCnt, (double)pv.gpuAllNs / 1000000.0,
+				pv.presWaitCnt, (unsigned long long)pv.presWaitSt, (unsigned long long)pv.presWaitEn, pv.presWaitResult);
+		}
+	}
+	// OE397: S1(b) per-frame GX2DrawDone attribution summary (debug.andwellu.ddprof=1, default off)
+	if (WyPerf_DrawDoneProfEnabled())
+	{
+		for (uint32 wyI = 0; wyI < s_wyDdPendingN; ++wyI)
+			fputs(s_wyDdPending[wyI], f);
+		s_wyDdPendingN = 0;
+		const uint32 calls = performanceMonitor.wyDdCalls.exchange(0, std::memory_order_relaxed);
+		const uint32 active = performanceMonitor.wyDdFullActive.exchange(0, std::memory_order_relaxed);
+		const uint32 empty = performanceMonitor.wyDdFullEmpty.exchange(0, std::memory_order_relaxed);
+		const uint32 unk = performanceMonitor.wyDdUnknown.exchange(0, std::memory_order_relaxed);
+		const uint32 ccCp = performanceMonitor.wyDdClassCp.exchange(0, std::memory_order_relaxed);
+		const uint32 ccGpu = performanceMonitor.wyDdClassGpu.exchange(0, std::memory_order_relaxed);
+		const uint32 ccOth = performanceMonitor.wyDdClassOther.exchange(0, std::memory_order_relaxed);
+		const uint64 preTsc = performanceMonitor.wyDdPreTsc.exchange(0, std::memory_order_relaxed);
+		const uint64 flushTsc = performanceMonitor.wyDdFlushTsc.exchange(0, std::memory_order_relaxed);
+		const uint64 waitTsc = performanceMonitor.wyDdWaitTsc.exchange(0, std::memory_order_relaxed);
+		const uint64 catchTsc = performanceMonitor.wyDdCatchTsc.exchange(0, std::memory_order_relaxed);
+		const uint64 gpuFTsc = performanceMonitor.wyDdGpuFenceTsc.exchange(0, std::memory_order_relaxed);
+		const uint64 rdTsc = performanceMonitor.wyDdRdTsc.exchange(0, std::memory_order_relaxed);
+		const uint64 qTsc = performanceMonitor.wyDdQTsc.exchange(0, std::memory_order_relaxed);
+		const uint64 tailTsc = performanceMonitor.wyDdTailTsc.exchange(0, std::memory_order_relaxed);
+		const auto toMs = [](uint64 tsc) { return (double)PPCTimer_tscToMicroseconds(tsc) / 1000.0; };
+		static uint64 s_wyDdLastMainCpuNs = 0;
+		static bool s_wyDdMainCpuInit = false;
+		double mCpuMs = -1.0;
+		const uint64 curCpuNs = WyPerf_GetThreadCpuNs();
+		if (curCpuNs != kWyCpuNsInvalid)
+		{
+			if (s_wyDdMainCpuInit && curCpuNs >= s_wyDdLastMainCpuNs)
+				mCpuMs = (double)(curCpuNs - s_wyDdLastMainCpuNs) / 1000000.0;
+			s_wyDdLastMainCpuNs = curCpuNs;
+			s_wyDdMainCpuInit = true;
+		}
+		fprintf(f, "[DD] %s frame=%llu calls=%u active=%u empty=%u unk=%u cp=%u gpu=%u oth=%u pre=%.2f flush=%.2f wait=%.2f catch=%.2f gpuF=%.2f rd=%.2f q=%.2f tail=%.2f mCpu=%.2f fc=%u\n",
+			tbuf, (unsigned long long)s_frameId, calls, active, empty, unk, ccCp, ccGpu, ccOth,
+			toMs(preTsc), toMs(flushTsc), toMs(waitTsc), toMs(catchTsc), toMs(gpuFTsc), toMs(rdTsc), toMs(qTsc), toMs(tailTsc), mCpuMs, WyPerf_FrameCorrCurrentFrameId());
+	}
 	// OE349o81: per-FBO histogram of the draws that actually executed this frame
 	fprintf(f, "[H] %s frame=%llu n=%u", tbuf, (unsigned long long)s_frameId, pfN);
 	for (uint32 wyI = 0; wyI < pfN; wyI++)
@@ -4004,6 +6075,9 @@ static void FPSTrace_RecordFrame()
 	pKN=kN; pKV=kV; pK1=k1; pK2=k2; pS5=sp5; pS8=sp8; pFS=frs; pFF=frf;
 	performanceMonitor.wySkMaxN=0; performanceMonitor.wySkMaxPrim=0; performanceMonitor.wySkMaxReason=0;
 	performanceMonitor.wySkMaxVs=0; performanceMonitor.wySkMaxPs=0; performanceMonitor.wySkMaxFbo=nullptr;
+#if defined(ANDWELLU_ENABLE_JITMAP_DIAG) && ANDWELLU_ENABLE_JITMAP_DIAG && defined(__ANDROID__)
+	WyPerf_JitMapDiagOnFrameBoundary(f, s_frameId, tbuf);
+#endif
 	s_frameId++;
 	fflush(f);
 }
@@ -4302,11 +6376,12 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	// OE349o56: cumulative-counter snapshots for per-second diffs
 	static uint64 s_lastBc = 0;
 	static uint32 s_lastBcN = 0;
-	static uint64 s_lastAttL = 0, s_lastAttS = 0, s_lastCpL = 0;
+	static uint64 s_lastAttL = 0, s_lastAttS = 0, s_lastCpL = 0, s_lastAttLE = 0, s_lastAttSE = 0;
 	static uint32 s_lastPass = 0, s_lastCp = 0, s_lastClrC = 0, s_lastClrD = 0;
 	const uint64 curAttL = performanceMonitor.wyAttLoadBytes, curAttS = performanceMonitor.wyAttStoreBytes, curCpL = performanceMonitor.wyCopyAttLoadBytes;
+	const uint64 curAttLE = performanceMonitor.wyAttLoadEstBytes, curAttSE = performanceMonitor.wyAttStoreEstBytes;
 	const uint32 curPass = performanceMonitor.wyPassCnt, curCp = performanceMonitor.wyCopyCnt, curClrC = performanceMonitor.wyClearColorCnt, curClrD = performanceMonitor.wyClearDepthCnt;
-	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f dcA=%.2f dcN=%.2f cmd=%.2f cmdN=%u cmdSet=%.2f cmdIdx=%.2f cmdInd=%.2f cmdFast=%.2f upMB=%.2f upCnt=%u upFull=%u upReuse=%u upRam=%u upEnd=%.2f upAlc=%.2f upMcp=%.2f upFls=%.2f upBr1=%.2f upCpy=%.2f upBr2=%.2f wB=%.2f wR=%.2f wV=%.2f wBM=%u wBC=%u wRC=%u gpu=%.2f pass=%u attL=%.1f attS=%.1f cpN=%u cpL=%.1f clrC=%u clrD=%u rt=%s bcMB=%.1f bcN=%u dyn=%u rz=%u sc=%.3f fpc=%u fpd=%.1f nb=%u fr=%u sw=%u un=%u er=%s upS=%s upB=%s bcOn=%u bcU=%u bcS=%u bcF=%u bcP=%u bcX=%u bcFi=%u bcW=%u sk=%u skP=%u skR=%u skN=%u uMir=%u scEx=%u bcH=%u bcD=%u bcZ=%u bcY=%u clrR=%u clrX=%u fpT=%u dfT=%u\n",
+	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f dcA=%.2f dcN=%.2f cmd=%.2f cmdN=%u cmdSet=%.2f cmdIdx=%.2f cmdInd=%.2f cmdFast=%.2f upMB=%.2f upCnt=%u upFull=%u upReuse=%u upRam=%u upEnd=%.2f upAlc=%.2f upMcp=%.2f upFls=%.2f upBr1=%.2f upCpy=%.2f upBr2=%.2f wB=%.2f wR=%.2f wV=%.2f wBM=%u wBC=%u wRC=%u gpu=%.2f pass=%u attL=%.1f attS=%.1f cpN=%u cpL=%.1f clrC=%u clrD=%u rt=%s bcMB=%.1f bcN=%u dyn=%u rz=%u sc=%.3f fpc=%u fpd=%.1f nb=%u fr=%u sw=%u un=%u er=%s upS=%s upB=%s bcOn=%u bcU=%u bcS=%u bcF=%u bcP=%u bcX=%u bcFi=%u bcW=%u sk=%u skP=%u skR=%u skN=%u uMir=%u scEx=%u bcH=%u bcD=%u bcZ=%u bcY=%u clrR=%u clrX=%u fpT=%u dfT=%u clrLc=%u clrLd=%u clrLf=%u clrCRe=%u clrCSkp=%u clrDef=%u clrDefFl=%u clrDefGd=%u clrHit=%u clrHitMB=%.2f attLE=%.1f attSE=%.1f\n",
 		tbuf, fps, dcFrame, rlps, tlps, shdBindsPerFrame, performanceMonitor.dcFirstCount, performanceMonitor.dcContinuedCount, su, si, sb, sp, sd, sq, sh_, su_, sa, sn, cmdMs, performanceMonitor.cmdParseCount, fSet, fIdx, fInd, fFast, upMB, performanceMonitor.wySnapUploadCnt, performanceMonitor.wySnapUploadFullCnt, performanceMonitor.wySnapReuseCnt, performanceMonitor.wySnapRamCnt, upEnd, upAlc, upMcp, upFls, upBr1, upCpy, upBr2, wB, wR, wV, performanceMonitor.wySnapMissCnt, performanceMonitor.wyBindCnt, performanceMonitor.wyRetCnt, gpuMs,
 		// OE349o56: per-second attachment bandwidth account
 		performanceMonitor.wyPassCnt - s_lastPass, (double)((performanceMonitor.wyAttLoadBytes - s_lastAttL) / (1024.0 * 1024.0)),
@@ -4316,7 +6391,125 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			(double)((performanceMonitor.wyBcBytes - s_lastBc) / (1024.0 * 1024.0)), performanceMonitor.wyBcCnt - s_lastBcN, g_wyDynRender, performanceMonitor.wyResizedPassCnt, (double)performanceMonitor.wyScaleMax, performanceMonitor.wyFsPassCnt,
 			(performanceMonitor.wyFsPassCnt ? (double)performanceMonitor.wyFsCmdSum / (double)performanceMonitor.wyFsPassCnt : 0.0),
 			performanceMonitor.wyNbSameFbo, performanceMonitor.wyNbForced, performanceMonitor.wyNbSwitch, performanceMonitor.wyFboN, erBuf, upSBuf, upBBuf, g_wyRingOn, performanceMonitor.wyRingUp, performanceMonitor.wyRingSpill, performanceMonitor.wyRingFall, performanceMonitor.wyRingPendHi, performanceMonitor.wyRingFlush, performanceMonitor.wyRingFill, performanceMonitor.wyRingWrap, performanceMonitor.wyRingHop, performanceMonitor.wyRingDecline, performanceMonitor.wyBchInflight, performanceMonitor.wyBchSame,
-		performanceMonitor.wySkSecTot, performanceMonitor.wySkSecPipe, performanceMonitor.wySkSecRast, performanceMonitor.wySkSecNoRT, performanceMonitor.wyUniMirror, performanceMonitor.wyRingScratchEx, performanceMonitor.wyClrDRe, performanceMonitor.wyClrDSkip, l_wyFpT ? 1u : 0u, l_wyFirstT ? 1u : 0u);
+		performanceMonitor.wySkSecTot, performanceMonitor.wySkSecPipe, performanceMonitor.wySkSecRast, performanceMonitor.wySkSecNoRT, performanceMonitor.wyUniMirror, performanceMonitor.wyRingScratchEx, performanceMonitor.wyClrDRe, performanceMonitor.wyClrDSkip, l_wyFpT ? 1u : 0u, l_wyFirstT ? 1u : 0u,
+			performanceMonitor.wyClrLoadColor, performanceMonitor.wyClrLoadDepth, performanceMonitor.wyClrLoadFlushed, performanceMonitor.wyClrCRe, performanceMonitor.wyClrCSkip, performanceMonitor.wyClrDef, performanceMonitor.wyClrDefFl, performanceMonitor.wyClrDefGd,
+		performanceMonitor.wyClrDefHit, (double)(performanceMonitor.wyClrDefHitBytes / (1024.0 * 1024.0)),
+		(double)((curAttLE - s_lastAttLE) / (1024.0 * 1024.0)), (double)((curAttSE - s_lastAttSE) / (1024.0 * 1024.0)));
+	// C1: per-second submit/reset/vertex diagnostics (debug.andwellu.cmdstats=1 only)
+	if (WyCmdStatsEnabled())
+	{
+		static uint32 s_lSubTotal = 0, s_lSubThr = 0, s_lSubRb = 0, s_lSubPres = 0, s_lSubPpres = 0, s_lSubFlush = 0, s_lSubIdle = 0, s_lSubAcq = 0, s_lRst = 0;
+		static uint64 s_lSubCpuNs = 0, s_lRstCpuNs = 0, s_lQCpuNs = 0, s_lFenceNs = 0, s_lCpCpuNs = 0;
+		static uint32 s_lVbCalls = 0, s_lVbBinds = 0, s_lAsmCalls = 0, s_lDropCalls = 0, s_lTryRec = 0, s_lInvGpu = 0;
+		static uint64 s_lVbBytes = 0, s_lDropSnap = 0, s_lDropRec = 0;
+		static uint32 s_lVtxCmdCand = 0, s_lVtxCmdHits = 0, s_lVtxCand = 0, s_lVtxHits = 0, s_lVtxTailMiss = 0, s_lVtxRingRej = 0, s_lVtxSpanRej = 0, s_lVtxDrawFail = 0, s_lVtxUnsafe = 0;
+		static uint64 s_lVtxSpanBytes = 0, s_lVtxOwnerUnits = 0;
+		const uint32 l_subTotal = performanceMonitor.c1SubTotal.load(std::memory_order_relaxed);
+		const uint32 l_subThr = performanceMonitor.c1SubThr.load(std::memory_order_relaxed);
+		const uint32 l_subRb = performanceMonitor.c1SubRb.load(std::memory_order_relaxed);
+		const uint32 l_subPres = performanceMonitor.c1SubPresent.load(std::memory_order_relaxed);
+		const uint32 l_subPpres = performanceMonitor.c1SubPrePresent.load(std::memory_order_relaxed);
+		const uint32 l_subFlush = performanceMonitor.c1SubFlush.load(std::memory_order_relaxed);
+		const uint32 l_subIdle = performanceMonitor.c1SubIdle.load(std::memory_order_relaxed);
+		const uint32 l_subAcq = performanceMonitor.c1SubAcq.load(std::memory_order_relaxed);
+		const uint32 l_rst = performanceMonitor.c1ResetCnt.load(std::memory_order_relaxed);
+		const uint64 l_subCpuNs = performanceMonitor.c1SubCpuNs.load(std::memory_order_relaxed);
+		const uint64 l_rstCpuNs = performanceMonitor.c1ResetCpuNs.load(std::memory_order_relaxed);
+		const uint64 l_qCpuNs = performanceMonitor.c1QueueCpuNs.load(std::memory_order_relaxed);
+		const uint64 l_fenceNs = performanceMonitor.c1FenceWaitNs.load(std::memory_order_relaxed);
+		const uint64 l_cpCpuNs = performanceMonitor.c1CpThrCpuTotalNs.load(std::memory_order_relaxed);
+		const uint32 l_vbCalls = performanceMonitor.c1VbBindCalls.load(std::memory_order_relaxed);
+		const uint32 l_vbBinds = performanceMonitor.c1VbBindings.load(std::memory_order_relaxed);
+		const uint64 l_vbBytes = performanceMonitor.c1VbBindBytes.load(std::memory_order_relaxed);
+		const uint32 l_asmCalls = performanceMonitor.c1AsmCalls.load(std::memory_order_relaxed);
+		const uint32 l_dropCalls = performanceMonitor.c1DropCalls.load(std::memory_order_relaxed);
+		const uint64 l_dropSnap = performanceMonitor.c1DropSnapScan.load(std::memory_order_relaxed);
+		const uint64 l_dropRec = performanceMonitor.c1DropRecScan.load(std::memory_order_relaxed);
+		const uint32 l_tryRec = performanceMonitor.c1TryRecCalls.load(std::memory_order_relaxed);
+		const uint32 l_invGpu = performanceMonitor.c1InvGpuCalls.load(std::memory_order_relaxed);
+		const uint32 l_vtxCmdCand = performanceMonitor.vtxFastCmdCand.load(std::memory_order_relaxed);
+		const uint32 l_vtxCmdHits = performanceMonitor.vtxFastCmdHits.load(std::memory_order_relaxed);
+		const uint32 l_vtxCand = performanceMonitor.vtxFastCand.load(std::memory_order_relaxed);
+		const uint32 l_vtxHits = performanceMonitor.vtxFastHits.load(std::memory_order_relaxed);
+		const uint32 l_vtxTailMiss = performanceMonitor.vtxFastTailMiss.load(std::memory_order_relaxed);
+		const uint32 l_vtxRingRej = performanceMonitor.vtxFastRingReject.load(std::memory_order_relaxed);
+		const uint32 l_vtxSpanRej = performanceMonitor.vtxFastOwnerSpanReject.load(std::memory_order_relaxed);
+		const uint32 l_vtxDrawFail = performanceMonitor.vtxFastDrawFail.load(std::memory_order_relaxed);
+		const uint32 l_vtxUnsafe = performanceMonitor.vtxFastUnsafe.load(std::memory_order_relaxed);
+		const uint64 l_vtxSpanBytes = performanceMonitor.vtxFastOwnerSpanRejectBytes.load(std::memory_order_relaxed);
+		const uint64 l_vtxOwnerUnits = performanceMonitor.vtxFastOwnerUnits.load(std::memory_order_relaxed);
+		const uint32 dSub = l_subTotal - s_lSubTotal;
+		const uint32 dThr = l_subThr - s_lSubThr, dRb = l_subRb - s_lSubRb, dPres = l_subPres - s_lSubPres;
+		const uint32 dPpres = l_subPpres - s_lSubPpres, dFlush = l_subFlush - s_lSubFlush, dIdle = l_subIdle - s_lSubIdle;
+		const uint32 dAcq = l_subAcq - s_lSubAcq;
+		const uint32 dOther = (dSub > (dThr + dRb + dPres + dPpres + dFlush + dIdle + dAcq)) ? (dSub - (dThr + dRb + dPres + dPpres + dFlush + dIdle + dAcq)) : 0;
+		const double fDiv = (fps > 1.0) ? fps : 1.0;
+		const double dSubMs = (double)(l_subCpuNs - s_lSubCpuNs) / 1000000.0;
+		const double dRstMs = (double)(l_rstCpuNs - s_lRstCpuNs) / 1000000.0;
+		const double dQMs = (double)(l_qCpuNs - s_lQCpuNs) / 1000000.0;
+		const double dFenceMs = (double)(l_fenceNs - s_lFenceNs) / 1000000.0;
+		const double dCpMs = (double)(l_cpCpuNs - s_lCpCpuNs) / 1000000.0;
+		const uint32 dVtxCmdCand = l_vtxCmdCand - s_lVtxCmdCand;
+		const uint32 dVtxCmdHits = l_vtxCmdHits - s_lVtxCmdHits;
+		const uint32 dVtxCand = l_vtxCand - s_lVtxCand;
+		const uint32 dVtxHits = l_vtxHits - s_lVtxHits;
+		const uint32 dVtxTailMiss = l_vtxTailMiss - s_lVtxTailMiss;
+		const uint32 dVtxRingRej = l_vtxRingRej - s_lVtxRingRej;
+		const uint32 dVtxSpanRej = l_vtxSpanRej - s_lVtxSpanRej;
+		const uint32 dVtxDrawFail = l_vtxDrawFail - s_lVtxDrawFail;
+		const uint32 dVtxUnsafe = l_vtxUnsafe - s_lVtxUnsafe;
+		const double dVtxSpanKB = (double)(l_vtxSpanBytes - s_lVtxSpanBytes) / 1024.0;
+		const uint64 dVtxOwnerUnits = l_vtxOwnerUnits - s_lVtxOwnerUnits;
+		fprintf(f, "[CST] %s sub=%u/%u thr=%u rb=%u pres=%u ppres=%u flush=%u idle=%u acq=%u oth=%u rst=%u subMs=%.2f rstMs=%.2f qMs=%.2f fenceMs=%.2f cpMs=%.2f perF=%.2f/%.2f/%.2f/%.2f/%.2f vbN=%u vbBind=%u vbKB=%.1f asmN=%u dropN=%u dropSnap=%llu dropRec=%llu tryRec=%u invGpu=%u vtxCmdCand=%u vtxCmdHit=%u vtxCand=%u vtxHit=%u vtxHitF=%.2f vtxTailMiss=%u vtxRingRej=%u vtxSpanRej=%u vtxSpanRejF=%.2f vtxSpanKB=%.1f vtxDrawFail=%u vtxUnsafe=%u ownerUnits=%llu ownerUnitsF=%.2f\n",
+			tbuf, dSub, l_subTotal, dThr, dRb, dPres, dPpres, dFlush, dIdle, dAcq, dOther, l_rst - s_lRst,
+			dSubMs, dRstMs, dQMs, dFenceMs, dCpMs,
+			dSubMs / fDiv, dRstMs / fDiv, dQMs / fDiv, dFenceMs / fDiv, dCpMs / fDiv,
+			l_vbCalls - s_lVbCalls, l_vbBinds - s_lVbBinds, (double)(l_vbBytes - s_lVbBytes) / 1024.0,
+			l_asmCalls - s_lAsmCalls, l_dropCalls - s_lDropCalls,
+			(unsigned long long)(l_dropSnap - s_lDropSnap), (unsigned long long)(l_dropRec - s_lDropRec),
+			l_tryRec - s_lTryRec, l_invGpu - s_lInvGpu,
+			dVtxCmdCand, dVtxCmdHits, dVtxCand, dVtxHits, (double)dVtxHits / fDiv, dVtxTailMiss, dVtxRingRej,
+			dVtxSpanRej, (double)dVtxSpanRej / fDiv, dVtxSpanKB, dVtxDrawFail, dVtxUnsafe,
+			(unsigned long long)dVtxOwnerUnits, (double)dVtxOwnerUnits / fDiv);
+		s_lSubTotal = l_subTotal; s_lSubThr = l_subThr; s_lSubRb = l_subRb; s_lSubPres = l_subPres;
+		s_lSubPpres = l_subPpres; s_lSubFlush = l_subFlush; s_lSubIdle = l_subIdle; s_lSubAcq = l_subAcq; s_lRst = l_rst;
+		s_lSubCpuNs = l_subCpuNs; s_lRstCpuNs = l_rstCpuNs; s_lQCpuNs = l_qCpuNs; s_lFenceNs = l_fenceNs; s_lCpCpuNs = l_cpCpuNs;
+		s_lVbCalls = l_vbCalls; s_lVbBinds = l_vbBinds; s_lVbBytes = l_vbBytes; s_lAsmCalls = l_asmCalls;
+		s_lDropCalls = l_dropCalls; s_lDropSnap = l_dropSnap; s_lDropRec = l_dropRec; s_lTryRec = l_tryRec; s_lInvGpu = l_invGpu;
+		s_lVtxCmdCand = l_vtxCmdCand; s_lVtxCmdHits = l_vtxCmdHits; s_lVtxCand = l_vtxCand; s_lVtxHits = l_vtxHits;
+		s_lVtxTailMiss = l_vtxTailMiss; s_lVtxRingRej = l_vtxRingRej; s_lVtxSpanRej = l_vtxSpanRej;
+		s_lVtxDrawFail = l_vtxDrawFail; s_lVtxUnsafe = l_vtxUnsafe; s_lVtxSpanBytes = l_vtxSpanBytes; s_lVtxOwnerUnits = l_vtxOwnerUnits;
+	}
+	// C2: read-only buffer-cache hash comparison and ring drop scan stats (debug.andwellu.cmdstats=1 only)
+	if (WyCmdStatsEnabled())
+	{
+		static uint64 s_lHashPages = 0, s_lHashSame = 0, s_lHashChanged = 0, s_lHashBytes = 0;
+		static uint64 s_lHashStreamPages = 0, s_lHashStreamSame = 0, s_lDropRecs = 0, s_lDropIndChk = 0;
+		const uint64 l_hashPages = performanceMonitor.c2HashPages.load(std::memory_order_relaxed);
+		const uint64 l_hashSame = performanceMonitor.c2HashSame.load(std::memory_order_relaxed);
+		const uint64 l_hashChanged = performanceMonitor.c2HashChanged.load(std::memory_order_relaxed);
+		const uint64 l_hashBytes = performanceMonitor.c2HashBytes.load(std::memory_order_relaxed);
+		const uint64 l_hashStreamPages = performanceMonitor.c2HashStreamPages.load(std::memory_order_relaxed);
+		const uint64 l_hashStreamSame = performanceMonitor.c2HashStreamSame.load(std::memory_order_relaxed);
+		const uint64 l_dropRecs = performanceMonitor.c2DropOverlapRecs.load(std::memory_order_relaxed);
+		const uint64 l_dropIndChk = performanceMonitor.c2DropIndirectChecks.load(std::memory_order_relaxed);
+		const uint64 dHashPages = l_hashPages - s_lHashPages;
+		const uint64 dHashSame = l_hashSame - s_lHashSame;
+		const uint64 dHashChanged = l_hashChanged - s_lHashChanged;
+		const uint64 dHashBytes = l_hashBytes - s_lHashBytes;
+		const uint64 dHashStreamPages = l_hashStreamPages - s_lHashStreamPages;
+		const uint64 dHashStreamSame = l_hashStreamSame - s_lHashStreamSame;
+		const uint64 dDropRecs = l_dropRecs - s_lDropRecs;
+		const uint64 dDropIndChk = l_dropIndChk - s_lDropIndChk;
+		const double l_samePct = dHashPages ? (100.0 * (double)dHashSame / (double)dHashPages) : 0.0;
+		fprintf(f, "[C2] %s bcPages=%llu bcSame=%llu bcChg=%llu bcSamePct=%.2f bcMB=%.2f bcStreamPages=%llu bcStreamSame=%llu dropRecs=%llu dropIndChk=%llu\n",
+			tbuf, (unsigned long long)dHashPages, (unsigned long long)dHashSame, (unsigned long long)dHashChanged, l_samePct,
+			(double)dHashBytes / (1024.0 * 1024.0), (unsigned long long)dHashStreamPages, (unsigned long long)dHashStreamSame,
+			(unsigned long long)dDropRecs, (unsigned long long)dDropIndChk);
+		s_lHashPages = l_hashPages; s_lHashSame = l_hashSame; s_lHashChanged = l_hashChanged; s_lHashBytes = l_hashBytes;
+		s_lHashStreamPages = l_hashStreamPages; s_lHashStreamSame = l_hashStreamSame;
+		s_lDropRecs = l_dropRecs; s_lDropIndChk = l_dropIndChk;
+	}
 	// OE377: per-second depth->color copy path mix (transfer vs copy-shader)
 	{
 		static uint32 s_lastDcX = 0, s_lastDcFall = 0;
@@ -4345,8 +6538,18 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	// OE381s: WyTryRecordedSnapshot memcmp diagnostics (opt-in via debug.andwellu.snapcmpdiag=1)
 	if (performanceMonitor.wySnapCmpCall != 0 || performanceMonitor.wySnapCmpNoSnap != 0 ||
 		performanceMonitor.wySnapCmpMeta != 0 || performanceMonitor.wySnapCmpInacc != 0 ||
-		performanceMonitor.wySnapCmpMatch != 0 || performanceMonitor.wySnapCmpMismatch != 0)
+		performanceMonitor.wySnapCmpMatch != 0 || performanceMonitor.wySnapCmpMismatch != 0 ||
+		WyPerf_VtxLazyRecEnabled())
 	{
+			uint64_t l_lazyClean = 0, l_lazyDirty = 0, l_safeDirty = 0, l_unsafeMiss = 0;
+			uint32_t l_wpOk = 0, l_wpFail = 0, l_wpFault = 0;
+				WyAttribSnapshot::GetLazyWatchDiagCounts(l_lazyClean, l_lazyDirty, l_safeDirty, l_unsafeMiss);
+#if defined(__ANDROID__)
+				WyLazyWatch_GetStats(&l_wpOk, &l_wpFail, &l_wpFault);
+#endif
+			fprintf(f, "[L] %s lazyClean=%llu lazyDirty=%llu diagSafeDirty=%llu diagUnsafeMiss=%llu watchProt=%u watchFail=%u watchFault=%u\n", tbuf,
+				(unsigned long long)l_lazyClean, (unsigned long long)l_lazyDirty,
+				(unsigned long long)l_safeDirty, (unsigned long long)l_unsafeMiss, l_wpOk, l_wpFail, l_wpFault);
 		fprintf(f, "[Z] %s call=%u noSnap=%u meta=%u inacc=%u match=%u mis=%u pages=%u bytes=%llu firstP0/1/2/3/4+=%u/%u/%u/%u/%u firstSum=%llu mPages=%u mRuns=%u rcUnk=%u szMatch=%u/%u/%u/%u/%u szMis=%u/%u/%u/%u/%u\n",
 			tbuf, performanceMonitor.wySnapCmpCall, performanceMonitor.wySnapCmpNoSnap,
 			performanceMonitor.wySnapCmpMeta, performanceMonitor.wySnapCmpInacc,
@@ -4653,7 +6856,9 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		performanceMonitor.wyVtxSnapBrkReopenDiff != 0 || performanceMonitor.wyVtxSnapBrkOther != 0 ||
 		performanceMonitor.wyVtxSnapUniPureEvents != 0 || performanceMonitor.wyUniMirrorDirect != 0 ||
 		performanceMonitor.wyUniMirrorFailAlign != 0 || performanceMonitor.wyUniMirrorFailRange != 0 ||
-		performanceMonitor.wyUniMirrorFailRec != 0 || performanceMonitor.wyUniMirrorFailDs != 0)
+		performanceMonitor.wyUniMirrorFailRec != 0 || performanceMonitor.wyUniMirrorFailDs != 0 ||
+		performanceMonitor.wyCpuShadowGapHit != 0 || performanceMonitor.wyCpuShadowGapMiss != 0 ||
+		performanceMonitor.wyCpuShadowFillHit != 0 || performanceMonitor.wyCpuShadowFillScratch != 0)
 	{
 		char bkBuf[768];
 		bkBuf[0] = 0;
@@ -4673,7 +6878,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				performanceMonitor.wyVtxSnapBrkPU[i]);
 			if (bkPos >= (int)sizeof(bkBuf) - 1) break;
 		}
-		fprintf(f, "[B2] %s brk=%s ovf=%u reopen=%u/%u/%u unipure=%u ual=%u urg=%u uno=%u ucand=%u udir=%u/%u uf=%u/%u/%u/%u\n", tbuf,
+		fprintf(f, "[B2] %s brk=%s ovf=%u reopen=%u/%u/%u unipure=%u ual=%u urg=%u uno=%u ucand=%u udir=%u/%u uf=%u/%u/%u/%u csh=%u/%u/%llu/%u osf=%u/%u/%llu o3=%u/%u/%u/%u/%llu/%llu\n", tbuf,
 			(bkBuf[0] ? bkBuf : "none"), performanceMonitor.wyVtxSnapBrkOverflow,
 			performanceMonitor.wyVtxSnapBrkReopenSame, performanceMonitor.wyVtxSnapBrkReopenDiff,
 			performanceMonitor.wyVtxSnapBrkOther, performanceMonitor.wyVtxSnapUniPureEvents,
@@ -4681,8 +6886,47 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			performanceMonitor.wyVtxSnapUniStageNoRec, performanceMonitor.wyVtxSnapUniStageCand,
 			performanceMonitor.wyUniMirrorDirect, performanceMonitor.wyUniMirrorDirectOpen,
 			performanceMonitor.wyUniMirrorFailAlign, performanceMonitor.wyUniMirrorFailRange,
-			performanceMonitor.wyUniMirrorFailRec, performanceMonitor.wyUniMirrorFailDs);
+			performanceMonitor.wyUniMirrorFailRec, performanceMonitor.wyUniMirrorFailDs,
+			performanceMonitor.wyCpuShadowGapHit, performanceMonitor.wyCpuShadowGapMiss,
+			(unsigned long long)performanceMonitor.wyCpuShadowBytes, performanceMonitor.wyCpuShadowBreakSaved,
+			performanceMonitor.wyCpuShadowFillHit, performanceMonitor.wyCpuShadowFillScratch,
+			(unsigned long long)performanceMonitor.wyCpuShadowFillBytes,
+			performanceMonitor.wyOptLayoutTex, performanceMonitor.wyOptMutableDropped,
+			performanceMonitor.wyOptMutableCrossFmt, performanceMonitor.wyOptSelfDepUnsafe,
+			(unsigned long long)performanceMonitor.wyOptAttachTrans, (unsigned long long)performanceMonitor.wyOptSampleTrans);
 	}
+	if (performanceMonitor.wyVtxShadowSrcHit != 0 || performanceMonitor.wyVtxShadowSrcFallback != 0 ||
+		performanceMonitor.wyVtxShadowSrcBytes != 0 || performanceMonitor.wyVtxShadowSrcCoalesce != 0 ||
+		performanceMonitor.wyVtxShadowDiagCmp != 0 || performanceMonitor.wyVtxShadowDiagUnsafe != 0 ||
+		performanceMonitor.wyRingShadowGpuWrites != 0 || performanceMonitor.wyRingShadowGpuUnits != 0 ||
+		performanceMonitor.wyRingShadowGpuBad != 0 || performanceMonitor.wyRingShadowWrapClears != 0 ||
+		performanceMonitor.wyRingShadowWrapBad != 0 || performanceMonitor.wyRingShadowRebuilds != 0 ||
+		performanceMonitor.wyRingShadowRebuildPieces != 0 || performanceMonitor.wyRingShadowRebuildBad != 0 ||
+		performanceMonitor.wyRingShadowRecordInvalid != 0 || performanceMonitor.wyRingShadowBitmapFallback != 0 ||
+		performanceMonitor.wyRingShadowCpuBytes != 0)
+	{
+		fprintf(f, "[US] %s hit=%u fallback=%u bytes=%llu coalesce=%u cmp=%u unsafe=%u gpuWr=%u gpuUnits=%llu gpuBad=%u wrapClr=%u wrapBad=%u rebuild=%u rbPieces=%llu rbBad=%u recInv=%u bmFb=%u cpuBytes=%llu\n", tbuf,
+			performanceMonitor.wyVtxShadowSrcHit, performanceMonitor.wyVtxShadowSrcFallback,
+			(unsigned long long)performanceMonitor.wyVtxShadowSrcBytes, performanceMonitor.wyVtxShadowSrcCoalesce,
+			performanceMonitor.wyVtxShadowDiagCmp, performanceMonitor.wyVtxShadowDiagUnsafe,
+			performanceMonitor.wyRingShadowGpuWrites, (unsigned long long)performanceMonitor.wyRingShadowGpuUnits,
+			performanceMonitor.wyRingShadowGpuBad, performanceMonitor.wyRingShadowWrapClears,
+			performanceMonitor.wyRingShadowWrapBad, performanceMonitor.wyRingShadowRebuilds,
+			(unsigned long long)performanceMonitor.wyRingShadowRebuildPieces, performanceMonitor.wyRingShadowRebuildBad,
+			performanceMonitor.wyRingShadowRecordInvalid, performanceMonitor.wyRingShadowBitmapFallback,
+			(unsigned long long)performanceMonitor.wyRingShadowCpuBytes);
+	}
+#if ANDWELLU_ENABLE_RING_SHADOW_INJECT
+	// Inject-build only: read-only counters for the sampling memcmp overhead (calls / bytes / CPU ns).
+	if (performanceMonitor.wyRingShadowSampleMemcmpCalls != 0 || performanceMonitor.wyRingShadowSampleMemcmpBytes != 0 ||
+		performanceMonitor.wyRingShadowSampleMemcmpNs != 0)
+	{
+		fprintf(f, "[UQ] %s sampCalls=%llu sampBytes=%llu sampNs=%llu\n", tbuf,
+			(unsigned long long)performanceMonitor.wyRingShadowSampleMemcmpCalls,
+			(unsigned long long)performanceMonitor.wyRingShadowSampleMemcmpBytes,
+			(unsigned long long)performanceMonitor.wyRingShadowSampleMemcmpNs);
+	}
+#endif
 	// OE381v: per-FBO render-pass break attribution by caller category (opt-in debug.andwellu.fbobreakprof=1)
 	if (performanceMonitor.wyFboBrkTot != 0)
 	{
@@ -5188,6 +7432,47 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				for (uint32 i = 0; i < kWyP64PairMax; ++i) pm.wyP64Pair[i] = WyPass64PairGroup{};
 				pm.wyP64PairN = 0;
 			}
+			// OE394: f7a7e 8-15 draw joint grouping (opt-in pass815prof=1; requires gpuprobe+passdetail)
+			if (WyPerf_Pass815ProfEnabled())
+			{
+				const uint32 l_tgt815 = pm.wyP815OkCnt + pm.wyP815InvCnt + pm.wyP815QFailCnt;
+				char hdr[640];
+				snprintf(hdr, sizeof(hdr),
+					"[P815] %s tgt815=%u ok=%u/%llu/%.4fms inv=%u/%llu qfail=%u/%llu unk=%u/%llu/%.4fms ovf=%u/%llu/%.4fms b4=%u/%.4fms pdNoMeta=%u pdInv=%u pdQFail=%u pdOvfSlot=%u pdOvfAll=%u grp=%u groups=",
+					tbuf, l_tgt815, pm.wyP815OkCnt, (unsigned long long)pm.wyP815OkDraws, (double)(pm.wyP815OkNs / 1e6),
+					pm.wyP815InvCnt, (unsigned long long)pm.wyP815InvDraws,
+					pm.wyP815QFailCnt, (unsigned long long)pm.wyP815QFailDraws,
+					pm.wyP815UnkCnt, (unsigned long long)pm.wyP815UnkDraws, (double)(pm.wyP815UnkNs / 1e6),
+					pm.wyP815GrpOvfCnt, (unsigned long long)pm.wyP815GrpOvfDraws, (double)(pm.wyP815GrpOvfNs / 1e6),
+					pm.wyPdDrawCnt[4], (double)(pm.wyPdDrawNs[4] / 1e6),
+					pm.wyPdTargetNoMeta, pm.wyPdTargetInv, pm.wyPdTargetQFail, pm.wyPdTargetOvf, pm.wyPdAllOvf,
+					pm.wyP815GrpN);
+				std::string l_line(hdr);
+				if (pm.wyP815GrpN == 0)
+					l_line += "none";
+				for (uint32 i = 0; i < pm.wyP815GrpN; ++i)
+				{
+					const auto& g = pm.wyP815Grp[i];
+					const char l_mode = (g.pipeMode == kWyPass815PipeSingle) ? 'S' :
+						((g.pipeMode == kWyPass815PipeMulti) ? 'M' : 'U');
+					char l_g[320];
+					snprintf(l_g, sizeof(l_g),
+						"%s%u/%u/%u/%u/%x/%x/%u/%c/%016llx/%016llx/%016llx/%u/%u:%u/%llu/%.4f",
+						(i ? ";" : ""), g.area, (uint32)g.colorCount, (uint32)g.depthPresent, (uint32)g.stencilPresent,
+						g.loadMask, g.storeMask, (uint32)g.attKnown, l_mode,
+						(unsigned long long)g.pipeHash, (unsigned long long)g.vsHash, (unsigned long long)g.psHash,
+						g.domDraws, (uint32)g.reason, g.cnt, (unsigned long long)g.draws, (double)(g.ns / 1e6));
+					l_line += l_g;
+				}
+				fprintf(f, "%s\n", l_line.c_str());
+				pm.wyP815OkCnt = 0; pm.wyP815OkDraws = 0; pm.wyP815OkNs = 0;
+				pm.wyP815InvCnt = 0; pm.wyP815InvDraws = 0;
+				pm.wyP815QFailCnt = 0; pm.wyP815QFailDraws = 0;
+				pm.wyP815UnkCnt = 0; pm.wyP815UnkDraws = 0; pm.wyP815UnkNs = 0;
+				pm.wyP815GrpOvfCnt = 0; pm.wyP815GrpOvfDraws = 0; pm.wyP815GrpOvfNs = 0;
+				for (uint32 i = 0; i < kWyPass815MaxGroups; ++i) pm.wyP815Grp[i] = WyPass815Group{};
+				pm.wyP815GrpN = 0;
+			}
 			pm.wyPdTargetPass = 0; pm.wyPdTargetOk = 0; pm.wyPdTargetInv = 0;
 			pm.wyPdTargetNoMeta = 0; pm.wyPdTargetQFail = 0; pm.wyPdTargetOvf = 0; pm.wyPdAllOvf = 0;
 			pm.wyPdNs = 0; pm.wyPdMinNs = 0; pm.wyPdMaxNs = 0;
@@ -5204,6 +7489,8 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			pm.wyPdFboPasses = 0; pm.wyPdFboFullN = 0; pm.wyPdFboFullOvf = 0;
 			pm.wyPdFboLowN = 0; pm.wyPdFboLowOvf = 0;
 		}
+		// OE395: S2 B1 shadow stats (read-only; requires passdetail=1 and gpuprobe=1)
+		WyPerf_B1ShadowPrintSecond(f, tbuf);
 		// OE367b: vkCmdCopyImage 尺寸/格式构成 top8
 		if (performanceMonitor.wyImgCopyN > 0)
 		{
@@ -5323,7 +7610,8 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		performanceMonitor.wyVbAsmSnapScan = 0; performanceMonitor.wyVbAsmRecScan = 0;
 	}
 	performanceMonitor.wySkSecTot = 0; performanceMonitor.wySkSecPipe = 0; performanceMonitor.wySkSecRast = 0; performanceMonitor.wySkSecNoRT = 0;
-	performanceMonitor.wyRingUp = 0; performanceMonitor.wyRingFlush = 0; performanceMonitor.wyRingFlushItems = 0; performanceMonitor.wyRingPendHi = 0; performanceMonitor.wyRingSpill = 0; performanceMonitor.wyRingFall = 0; performanceMonitor.wyRingFill = 0; performanceMonitor.wyRingWrap = 0; performanceMonitor.wyRingHop = 0; performanceMonitor.wyRingDecline = 0; performanceMonitor.wyUniMirror = 0; performanceMonitor.wyRingScratchEx = 0; performanceMonitor.wyBchInflight = 0; performanceMonitor.wyBchSame = 0; performanceMonitor.wyClrDRe = 0; performanceMonitor.wyClrDSkip = 0;
+	performanceMonitor.wyRingUp = 0; performanceMonitor.wyRingFlush = 0; performanceMonitor.wyRingFlushItems = 0; performanceMonitor.wyRingPendHi = 0; performanceMonitor.wyRingSpill = 0; performanceMonitor.wyRingFall = 0; performanceMonitor.wyRingFill = 0; performanceMonitor.wyRingWrap = 0; performanceMonitor.wyRingHop = 0; performanceMonitor.wyRingDecline = 0; performanceMonitor.wyUniMirror = 0; performanceMonitor.wyRingScratchEx = 0; performanceMonitor.wyBchInflight = 0; performanceMonitor.wyBchSame = 0; performanceMonitor.wyClrDRe = 0; performanceMonitor.wyClrDSkip = 0; performanceMonitor.wyClrCRe = 0; performanceMonitor.wyClrCSkip = 0; performanceMonitor.wyClrDef = 0; performanceMonitor.wyClrDefFl = 0; performanceMonitor.wyClrDefGd = 0;
+	performanceMonitor.wyClrDefHit = 0; performanceMonitor.wyClrDefHitBytes = 0;
 	for (int i = 0; i < 8; ++i) { performanceMonitor.wySpillCall[i] = 0; performanceMonitor.wySpillHit[i] = 0; performanceMonitor.wySpillBreak[i] = 0; }
 	performanceMonitor.wyVtxSnapTry = 0; performanceMonitor.wyVtxSnapCover = 0; performanceMonitor.wyVtxSnapOk = 0; performanceMonitor.wyVtxSnapHit = 0; performanceMonitor.wyVtxSnapFail = 0; performanceMonitor.wyVtxSnapBytes = 0;
 	performanceMonitor.wyVtxSnapPromoted = 0; performanceMonitor.wyVtxSnapBaseFast = 0; performanceMonitor.wyVtxSnapBaseCpuMap = 0; performanceMonitor.wyVtxSnapBaseScan = 0; performanceMonitor.wyVtxSnapMapMiss = 0;
@@ -5388,6 +7676,20 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wyUniMirrorDirect = 0; performanceMonitor.wyUniMirrorDirectOpen = 0;
 	performanceMonitor.wyUniMirrorFailAlign = 0; performanceMonitor.wyUniMirrorFailRange = 0;
 	performanceMonitor.wyUniMirrorFailRec = 0; performanceMonitor.wyUniMirrorFailDs = 0;
+	performanceMonitor.wyCpuShadowGapHit = 0; performanceMonitor.wyCpuShadowGapMiss = 0;
+	performanceMonitor.wyCpuShadowBytes = 0; performanceMonitor.wyCpuShadowBreakSaved = 0;
+	performanceMonitor.wyCpuShadowFillHit = 0; performanceMonitor.wyCpuShadowFillScratch = 0; performanceMonitor.wyCpuShadowFillBytes = 0;
+performanceMonitor.wyVtxShadowSrcHit = 0; performanceMonitor.wyVtxShadowSrcFallback = 0; performanceMonitor.wyVtxShadowSrcBytes = 0;
+performanceMonitor.wyVtxShadowSrcCoalesce = 0; performanceMonitor.wyVtxShadowDiagCmp = 0; performanceMonitor.wyVtxShadowDiagUnsafe = 0;
+performanceMonitor.wyRingShadowGpuWrites = 0; performanceMonitor.wyRingShadowGpuUnits = 0;
+performanceMonitor.wyRingShadowGpuBad = 0; performanceMonitor.wyRingShadowWrapClears = 0; performanceMonitor.wyRingShadowWrapBad = 0;
+performanceMonitor.wyRingShadowRebuilds = 0; performanceMonitor.wyRingShadowRebuildPieces = 0; performanceMonitor.wyRingShadowRebuildBad = 0;
+performanceMonitor.wyRingShadowRecordInvalid = 0; performanceMonitor.wyRingShadowBitmapFallback = 0;
+performanceMonitor.wyRingShadowCpuBytes = 0;
+#if ANDWELLU_ENABLE_RING_SHADOW_INJECT
+	performanceMonitor.wyRingShadowSampleMemcmpCalls = 0; performanceMonitor.wyRingShadowSampleMemcmpBytes = 0; performanceMonitor.wyRingShadowSampleMemcmpNs = 0;
+#endif
+	performanceMonitor.wyOptAttachTrans = 0; performanceMonitor.wyOptSampleTrans = 0; performanceMonitor.wyOptMutableCrossFmt = 0; performanceMonitor.wyOptSelfDepUnsafe = 0;
 	performanceMonitor.wyAliasSyncN = 0;
 	performanceMonitor.wyAliasSkipN = 0;
 	performanceMonitor.wyAliasEvReadOnly = 0; performanceMonitor.wyAliasEvWrite = 0;
@@ -5472,7 +7774,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wySnapCmpFirstPageSum = 0;
 	performanceMonitor.wyVtxSnapBrkReopenSame = 0; performanceMonitor.wyVtxSnapBrkReopenDiff = 0; performanceMonitor.wyVtxSnapBrkOther = 0;
 	s_lastBc = performanceMonitor.wyBcBytes; s_lastBcN = performanceMonitor.wyBcCnt;
-	s_lastAttL = curAttL; s_lastAttS = curAttS; s_lastCpL = curCpL;
+	s_lastAttL = curAttL; s_lastAttS = curAttS; s_lastCpL = curCpL; s_lastAttLE = curAttLE; s_lastAttSE = curAttSE;
 	s_lastPass = curPass; s_lastCp = curCp; s_lastClrC = curClrC; s_lastClrD = curClrD;
 	performanceMonitor.wyResizedPassCnt = 0; performanceMonitor.wyScaleMax = 0.0f;
 	performanceMonitor.wyFsPassCnt = 0; performanceMonitor.wyFsCmdSum = 0;

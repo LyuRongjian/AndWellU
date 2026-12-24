@@ -6,6 +6,9 @@
 #include "Cafe/HW/Latte/Core/LatteTiming.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
+#if BOOST_PLAT_ANDROID
+#include <sys/system_properties.h>
+#endif
 
 SwapchainInfoVk::SwapchainInfoVk(bool mainWindow, Vector2i size) : mainWindow(mainWindow), m_desiredExtent(size)
 {
@@ -59,8 +62,16 @@ void SwapchainInfoVk::Create()
 	m_surfaceFormat = ChooseSurfaceFormat(details.formats);
 	m_actualExtent = ChooseSwapExtent(details.capabilities);
 
-	// use at least two swapchain images. fewer than that causes problems on some drivers
-	uint32_t image_count = std::max(2u, details.capabilities.minImageCount);
+	// use at least two swapchain images (three when g2b_swap3=1 is explicitly opted in)
+	uint32_t desired_min = 2u;
+#if BOOST_PLAT_ANDROID
+	{
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.g2b_swap3", p) > 0 && p[0] == '1')
+			desired_min = 3u;
+	}
+#endif
+	uint32_t image_count = std::max(desired_min, details.capabilities.minImageCount);
 	if(details.capabilities.maxImageCount > 0)
 		image_count = std::min(image_count, details.capabilities.maxImageCount);
 	if(image_count < 2)
@@ -252,6 +263,8 @@ VkSemaphore SwapchainInfoVk::ConsumeAcquireSemaphore()
 
 bool SwapchainInfoVk::AcquireImage()
 {
+	// the CPU wait for the previous acquire may have been deferred to here (no-op if already waited)
+	WaitAvailableFence();
 	ResetAvailableFence();
 
 	VkSemaphore acquireSemaphore = m_acquireSemaphores[m_acquireIndex];

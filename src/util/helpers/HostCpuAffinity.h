@@ -18,10 +18,12 @@ namespace WyHostAffinity
 {
 	inline void PinCurrentThreadToBigCores(int slot)
 	{
-		// OE372: 默认关闭，需 debug.andwellu.bigpin=1 显式启用（避免默认固定核心与 UI/合成竞争）
+		// G-2B Round 27: default ON (opt-out via debug.andwellu.bigpin=0); proven -8.9ms/f CP CPU and -25.7% cpMs on Odin.
 		static const bool s_enabled = []() {
-			char l_prop[8] = { 0 };
-			return __system_property_get("debug.andwellu.bigpin", l_prop) > 0 && l_prop[0] == '1';
+			char l_prop[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.bigpin", l_prop) > 0 && l_prop[0] == '0')
+				return false;
+			return true;
 		}();
 		if (!s_enabled)
 			return;
@@ -61,7 +63,14 @@ namespace WyHostAffinity
 		int l_cpu = -1;
 		if (slot < 0)
 		{
-			for (int i = 0; i < l_nBig; ++i)
+			static const int s_maxBig = []() {
+				char l_prop[PROP_VALUE_MAX] = { 0 };
+				if (__system_property_get("debug.andwellu.bigpin_max", l_prop) > 0 && l_prop[0] != '\0')
+					return std::atoi(l_prop);
+				return 0;
+			}();
+			const int l_useBig = (s_maxBig > 0 && s_maxBig < l_nBig) ? s_maxBig : l_nBig;
+			for (int i = 0; i < l_useBig; ++i)
 				l_mask |= 1UL << l_big[i];
 		}
 		else

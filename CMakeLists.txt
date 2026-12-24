@@ -33,6 +33,12 @@ add_compile_definitions($<$<AND:$<CONFIG:Debug>,$<NOT:$<BOOL:${CEMU_NO_DEBUG_ASS
 option(ANDWELLU_ENABLE_JIT_PROFILE "Enable the JIT diagnostic instrumentation (branch probes in generated code, jit_profile.txt dump thread). Compile-time only; 1 restores the diagnostic build" OFF)
 add_compile_definitions(ANDWELLU_ENABLE_JIT_PROFILE=$<BOOL:${ANDWELLU_ENABLE_JIT_PROFILE}>)
 
+option(ANDWELLU_ENABLE_JITMAP_DIAG "Enable one-shot jitmap diagnostic dump (default OFF, compile-time eliminated)" OFF)
+add_compile_definitions(ANDWELLU_ENABLE_JITMAP_DIAG=$<BOOL:${ANDWELLU_ENABLE_JITMAP_DIAG}>)
+
+option(ANDWELLU_ENABLE_RING_SHADOW_INJECT "Enable B-1R ring-shadow fault-injection hooks (poison/missclear/allocfail) for diagnostic builds only; compile-time eliminated when OFF" OFF)
+add_compile_definitions(ANDWELLU_ENABLE_RING_SHADOW_INJECT=$<BOOL:${ANDWELLU_ENABLE_RING_SHADOW_INJECT}>)
+
 add_definitions(-DEMULATOR_VERSION_MAJOR=${EMULATOR_VERSION_MAJOR})
 add_definitions(-DEMULATOR_VERSION_MINOR=${EMULATOR_VERSION_MINOR})
 add_definitions(-DEMULATOR_VERSION_PATCH=${EMULATOR_VERSION_PATCH})

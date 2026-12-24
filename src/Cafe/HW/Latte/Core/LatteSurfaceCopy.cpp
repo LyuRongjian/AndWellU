@@ -3,6 +3,7 @@
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
 #include "Cafe/HW/Latte/Core/LatteSurfaceCopy.h"
+#include <sys/system_properties.h>
 
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h" // OE365: 拷贝归因计数
@@ -152,7 +153,7 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
 			{
 #ifdef __ANDROID__
 				static const bool s_wyCopyDiag3 = []() {
-					char l_cp[8] = { 0 };
+					char l_cp[PROP_VALUE_MAX] = { 0 };
 					return __system_property_get("debug.andwellu.copylog", l_cp) > 0 && l_cp[0] == '1';
 				}();
 				if (s_wyCopyDiag3)

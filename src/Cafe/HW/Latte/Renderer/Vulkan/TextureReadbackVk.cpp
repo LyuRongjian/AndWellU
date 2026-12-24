@@ -55,6 +55,8 @@ void LatteTextureReadbackInfoVk::StartTransfer()
 	}
 
 	const auto renderer = VulkanRenderer::GetInstance();
+	renderer->wyG2BAnyPendingOverlapsTexture(baseTexture, "readback");
+	renderer->wyFlushAttachClears(5, baseTexture);
 	renderer->draw_endRenderPass(WyFboBrkReadback); // OE381v
 
 	renderer->barrier_image<VulkanRenderer::ANY_TRANSFER | VulkanRenderer::IMAGE_WRITE, VulkanRenderer::TRANSFER_READ>(baseTexture, region.imageSubresource, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);

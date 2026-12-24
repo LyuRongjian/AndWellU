@@ -152,6 +152,11 @@ void LatteTextureReadback_Initate(LatteTextureView* textureView, uint32 origin)
 	}
 }
 
+uint32 LatteTextureReadback_GetPendingCount()
+{
+	return (uint32)(sTextureScheduledReadbacks.size() + sTextureActiveReadbackQueue.size());
+}
+
 void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish)
 {
 	if (forceFinish)

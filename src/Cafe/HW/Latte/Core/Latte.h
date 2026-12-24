@@ -77,6 +77,7 @@ struct LatteDrawcallContext
 	bool isFirst{}; // first _execute() in current sequence
 	// these are only valid if isFirst is false:
 	mutable uint32 vertexBufferDirtyMask{}; // mask of vertex buffer indices which have been modified since last draw execute
+	uint32 vertexBufferCleanMask{}; // VtxDirty: vertex buffer indices whose command snapshot/binding was proven reusable (dirty overrides clean)
 	uint32 vsUniformBufferDirtyMask{}; // mask of uniform buffer indices which have been modified (changed address or size) since last draw execute
 	uint32 psUniformBufferDirtyMask{};
 	uint32 gsUniformBufferDirtyMask{};
@@ -148,6 +149,7 @@ void LatteTextureReadback_StartTransfer(LatteTextureView* textureView);
 bool LatteTextureReadback_Update(bool forceStart = false);
 void LatteTextureReadback_NotifyTextureDeletion(LatteTexture* texture);
 void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish);
+uint32 LatteTextureReadback_GetPendingCount(); // OE397: S1(b) read-only GX2DrawDone attribution
 bool LatteTextureReadback_ReadbackToLinearBlocking(LatteTextureView* sourceView, uint8* dstPtr, uint32 dstWidth, uint32 dstHeight, uint32 dstPitch);
 
 // query
@@ -157,6 +159,7 @@ void LatteQuery_BeginOcclusionQuery(MPTR queryMPTR);
 void LatteQuery_EndOcclusionQuery(MPTR queryMPTR);
 void LatteQuery_UpdateFinishedQueries();
 void LatteQuery_UpdateFinishedQueriesForceFinishAll();
+uint32 LatteQuery_GetPendingCount(); // OE397: S1(b) read-only GX2DrawDone attribution
 void LatteQuery_CancelActiveGPU7Queries();
 
 // streamout
@@ -177,7 +180,7 @@ void LatteCP_ProcessRingbuffer();
 
 // buffer cache
 
-void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 instanceCount, uint32 attribBufferDirtyMask, uint32 vsUniformBufferDirtyMask, uint32 psUniformBufferDirtyMask, uint32 gsUniformBufferDirtyMask, uint8& stageUniformModifiedMask, bool isIncremental = false);
+void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 instanceCount, uint32 attribBufferDirtyMask, uint32 vsUniformBufferDirtyMask, uint32 psUniformBufferDirtyMask, uint32 gsUniformBufferDirtyMask, uint8& stageUniformModifiedMask, bool isIncremental = false, uint32 attribBufferCleanMask = 0);
 bool LatteBufferCache_LoadRemappedUniforms(struct LatteDecompilerShader* shader, float* uniformData, bool aluConstDirty, uint32 uniformBufferDirtyMask);
 
 void LatteRenderTarget_updateViewport();

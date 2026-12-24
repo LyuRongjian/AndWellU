@@ -24,6 +24,35 @@
 
 void LatteCP_DebugPrintCmdBuffer(uint32be* bufferPtr, uint32 size);
 
+// OE397: S1(b) CP-side timing of IT_HLE_SYNC_ASYNC_OPERATIONS (only when debug.andwellu.ddprof=1)
+static void WyDdProf_ForceAsyncOps()
+{
+	const bool wyOn = WyPerf_DrawDoneProfEnabled();
+	uint32 wySeq = 0;
+	uint64 wyRdTsc = 0, wyQTsc = 0;
+	if (wyOn)
+	{
+		const uint32 rdP = LatteTextureReadback_GetPendingCount();
+		const uint32 qP = LatteQuery_GetPendingCount();
+		wySeq = WyPerf_DrawDoneProfCpSyncBegin(rdP, qP);
+	}
+	uint64 t0 = wyOn ? PPCTimer_getRawTsc() : 0;
+	LatteTextureReadback_UpdateFinishedTransfers(true);
+	if (wyOn)
+	{
+		const uint64 t1 = PPCTimer_getRawTsc();
+		wyRdTsc = t1 - t0;
+		t0 = t1;
+	}
+	LatteQuery_UpdateFinishedQueriesForceFinishAll();
+	if (wyOn)
+	{
+		const uint64 t2 = PPCTimer_getRawTsc();
+		wyQTsc = t2 - t0;
+		WyPerf_DrawDoneProfCpSyncEnd(wySeq, wyRdTsc, wyQTsc);
+	}
+}
+
 #define CP_TIMER_RECHECK	1024
 
 //#define LATTE_CP_LOGGING
@@ -34,6 +63,8 @@ typedef uint32be* LatteCMDPtr;
 
 static uint32 LatteCP_WySetAttribSnapshot(LatteCMDPtr data, uint32 nWords, LatteCMDPtr bufferStart)
 {
+	if (WyPerf_AttribSnapOffEnabled())
+		return UINT32_MAX; // OE396 S1(c): snapshot path disabled
 	if (nWords != 3)
 	{
 		cemuLog_log(LogType::Force, "WySnap: invalid snapshot packet size {}", nWords);
@@ -67,6 +98,8 @@ static uint32 LatteCP_WySetAttribSnapshot(LatteCMDPtr data, uint32 nWords, Latte
 
 static void LatteCP_WyTryRecordedAttribSnapshot(LatteCMDPtr data, uint32 nWords)
 {
+	if (WyPerf_AttribSnapOffEnabled())
+		return; // OE396 S1(c): snapshot path disabled
 	if (nWords != 8)
 		return;
 	const uint32 reg = data[0];
@@ -79,6 +112,28 @@ static void LatteCP_WyTryRecordedAttribSnapshot(LatteCMDPtr data, uint32 nWords)
 		return;
 	LatteBufferCache_WyTryRecordedSnapshot((reg - 0x8c0) / 7, data - 1,
 		(uint32)data[1], (uint32)data[2] + 1, stride);
+}
+
+// VtxDirty: parse a display-list single-slot IT_SET_RESOURCE vertex packet.
+// Same packet shape accepted by the recorded-snapshot path above.
+static bool LatteCP_WyParseVertexSlotPacket(LatteCMDPtr data, uint32 nWords, uint32& indexOut,
+	MPTR& addressOut, uint32& sizeOut, uint32& strideOut)
+{
+	if (nWords != 8)
+		return false;
+	const uint32 reg = (uint32)data[0];
+	if (reg < 0x8c0 || reg >= 0x8c0 + 16 * 7 || (reg - 0x8c0) % 7 != 0)
+		return false;
+	const uint32 strideWord = (uint32)data[3];
+	const uint32 stride = (strideWord >> 11) & 0xFFFF;
+	if (strideWord != stride << 11 || (uint32)data[4] != 0 || (uint32)data[5] != 0 ||
+		(uint32)data[6] != 0 || (uint32)data[7] != 0xC0000000)
+		return false;
+	indexOut = (reg - 0x8c0) / 7;
+	addressOut = (uint32)data[1];
+	sizeOut = (uint32)data[2] + 1;
+	strideOut = stride;
+	return true;
 }
 
 void LatteThread_HandleOSScreen();
@@ -106,6 +161,7 @@ public:
 		m_drawPassActive = true;
 		m_drawcallContext.isFirst = true;
 		m_drawcallContext.vertexBufferDirtyMask = 0;
+		m_drawcallContext.vertexBufferCleanMask = 0;
 		m_drawcallContext.vsUniformBufferDirtyMask = 0;
 		m_drawcallContext.psUniformBufferDirtyMask = 0;
 		m_drawcallContext.gsUniformBufferDirtyMask = 0;
@@ -137,6 +193,7 @@ public:
 			performanceMonitor.cycle[performanceMonitor.cycleIndex].fastDrawCallCounter++;
 		m_drawcallContext.isFirst = false;
 		m_drawcallContext.vertexBufferDirtyMask = 0;
+		m_drawcallContext.vertexBufferCleanMask = 0;
 		m_drawcallContext.vsUniformBufferDirtyMask = 0;
 		m_drawcallContext.psUniformBufferDirtyMask = 0;
 		m_drawcallContext.gsUniformBufferDirtyMask = 0;
@@ -152,7 +209,13 @@ public:
 
 	void MarkVertexBufferDirty(uint32 index)
 	{
-		m_drawcallContext.vertexBufferDirtyMask |= (1<<index);
+		m_drawcallContext.vertexBufferDirtyMask |= (1u<<index);
+		m_drawcallContext.vertexBufferCleanMask &= ~(1u<<index);
+	}
+
+	void MarkVertexBufferClean(uint32 index)
+	{
+		m_drawcallContext.vertexBufferCleanMask |= (1u<<index);
 	}
 
 	void MarkVSAluConstantsDirty()
@@ -220,6 +283,8 @@ void LatteCP_signalEnterWait()
 */
 uint32 LatteCP_readU32Deprc()
 {
+	const bool wyWaitProfOn = WyPerf_WaitProfEnabled() || WyPerf_FrameCorrEnabled();
+	uint64 wyCpIdleT0 = 0;
 	// no display list active
 	while (true)
 	{
@@ -230,7 +295,13 @@ uint32 LatteCP_readU32Deprc()
 		uint32 wyRingSeq = TCL::TCLGetRingChangeCounter();
 		uint32 cmdWord;
 		if ( TCL::TCLGPUReadRBWord(cmdWord) )
+		{
+			if (wyWaitProfOn && wyCpIdleT0 != 0)
+				WyPerf_WaitProfRecordInterval(8, wyCpIdleT0, PPCTimer_getRawTsc(), 0xFF);
 			return cmdWord;
+		}
+		if (wyWaitProfOn && wyCpIdleT0 == 0)
+			wyCpIdleT0 = PPCTimer_getRawTsc();
 
 		g_renderer->NotifyLatteCommandProcessorIdle(); // let the renderer know in case it wants to flush any commands
 		performanceMonitor.gpuTime_idleTime.beginMeasuring();
@@ -257,6 +328,8 @@ uint32 LatteCP_readU32Deprc()
 		{
 			if (wyProfOn)
 				performanceMonitor.wyIdleNs[5] += PPCTimer_getRawTsc() - wyProfT; // 第二次读命中返回
+			if (wyWaitProfOn && wyCpIdleT0 != 0)
+				WyPerf_WaitProfRecordInterval(8, wyCpIdleT0, PPCTimer_getRawTsc(), 0xFF);
 			// OE378: close the idle timer before the early return (previously this path leaked the interval)
 			performanceMonitor.gpuTime_idleTime.endMeasuring();
 			return cmdWord;
@@ -306,8 +379,28 @@ void LatteCP_skipWords(uint32 wordsToSkip)
 	}
 }
 
+extern bool WyCpProfIsActive();
+extern void WyCpProfAddSurfSyncNs(uint64 ns);
+extern void WyCpProfAddCpRegNs(uint64 ns);
+extern void WyCpProfAddCpIndNs(uint64 ns);
+extern void WyCpProfAddCpDrwNs(uint64 ns);
+
 LatteCMDPtr LatteCP_itSurfaceSync(LatteCMDPtr cmd)
 {
+	const bool l_wyProfOn = WyCpProfIsActive();
+	const uint64 l_wyProfT0 = l_wyProfOn ? PPCTimer_getRawTsc() : 0;
+	struct WySurfSyncProfGuard
+	{
+		uint64 t0;
+		bool on;
+		~WySurfSyncProfGuard()
+		{
+			if (!on) return;
+			const uint64 t1 = PPCTimer_getRawTsc();
+			if (t1 >= t0)
+				WyCpProfAddSurfSyncNs(t1 - t0);
+		}
+	} l_wyProfGuard{ l_wyProfT0, l_wyProfOn };
 	WyHleTimer wyHleT(6); // OE350b
 	Latte::E_COHER_CNTL invalidationFlags = static_cast<Latte::E_COHER_CNTL>(LatteReadCMD());
 	uint32 size = LatteReadCMD() << 8;
@@ -463,12 +556,7 @@ LatteCMDPtr LatteCP_itSetRegistersGeneric(LatteCMDPtr cmd, uint32 nWords)
 		}
 		else
 		{
-			sint32 i = 0;
-			while (i < nWords)
-			{
-				outputReg[i] = cmd[i];
-				i++;
-			}
+			std::memcpy(outputReg, cmd, (size_t)nWords * sizeof(uint32));
 			cmd += nWords;
 		}
 	}
@@ -716,6 +804,8 @@ LatteCMDPtr LatteCP_itEventWriteEOP(LatteCMDPtr cmd, uint32 nWords)
 	{
 		// todo - timestamp interrupt
 	}
+	if (WyPerf_DrawDoneProfEnabled())
+		TCL::TCLRecordMarkerCompletion(((uint64)word4 << 32) | word3);
 	TCL::TCLGPUNotifyNewRetirementTimestamp();
 	return cmd;
 }
@@ -1085,7 +1175,7 @@ LatteCMDPtr LatteCP_itHLESwapScanBuffer(LatteCMDPtr cmd, uint32 nWords)
 #ifdef __ANDROID__
 		// OE372: 默认关闭，需 debug.andwellu.flipnow=1 显式开启（改变 guest flip 时序，待统一事件语义）
 		static const bool s_flipNow = []() {
-			char l_p[8] = { 0 };
+			char l_p[PROP_VALUE_MAX] = { 0 };
 			return __system_property_get("debug.andwellu.flipnow", l_p) > 0 && l_p[0] == '1';
 		}();
 		l_flipNow = s_flipNow;
@@ -1213,6 +1303,49 @@ void LatteCP_processCommandBuffer_continuousDrawPass_impl(DrawPassContext& drawP
 				case IT_SET_RESOURCE: // attribute buffers, uniform buffers or texture units
 				{
 					wyCaseTimer wyCT(wyTSet, l_wyFastTiming); // OE349a
+					bool l_wyVtxFastConsumed = false;
+					if (WyVtxDirtyEnabled())
+					{
+						uint32 l_wySlot = 0;
+						MPTR l_wyAddr = 0;
+						uint32 l_wySize = 0, l_wyStride = 0;
+						if (LatteCP_WyParseVertexSlotPacket(cmdData, nWords, l_wySlot, l_wyAddr, l_wySize, l_wyStride))
+						{
+							if (WyCmdStatsEnabled())
+								performanceMonitor.vtxFastCmdCand.fetch_add(1, std::memory_order_relaxed);
+							const bool l_wyNextIsHle = (cmd < cmdEnd && (uint32)*cmd == pm4HeaderType3(IT_HLE_SET_ATTRIB_SNAPSHOT, 3));
+							// Skipping the generic setter is only exact if the seven context registers already hold
+							// the packet values and every programmed state-shadow slot already holds the same word.
+							bool l_wyRegsMatch = true;
+							const uint32 l_wyRegBase = mmSQ_VTX_ATTRIBUTE_BLOCK_START + l_wySlot * 7;
+							for (uint32 k = 0; k < 7; ++k)
+							{
+								const uint32 l_wyWord = (uint32)cmdData[k + 1];
+								if (LatteGPUState.contextRegister[l_wyRegBase + k] != l_wyWord)
+								{
+									l_wyRegsMatch = false;
+									break;
+								}
+								const MPTR l_wyShadowAddr = LatteGPUState.contextRegisterShadowAddr[l_wyRegBase + k];
+								if (l_wyShadowAddr != 0 &&
+									*(volatile uint32*)(memory_base + l_wyShadowAddr) != _swapEndianU32(l_wyWord))
+								{
+									l_wyRegsMatch = false;
+									break;
+								}
+							}
+							if (!l_wyNextIsHle && l_wyRegsMatch &&
+								LatteBufferCache_WyFastMatchRecordedSnapshot(l_wySlot, cmdData - 1, l_wyAddr, l_wySize, l_wyStride))
+							{
+								drawPassCtx.MarkVertexBufferClean(l_wySlot);
+								l_wyVtxFastConsumed = true;
+								if (WyCmdStatsEnabled())
+									performanceMonitor.vtxFastCmdHits.fetch_add(1, std::memory_order_relaxed);
+							}
+						}
+					}
+					if (!l_wyVtxFastConsumed)
+					{
 					LatteBufferCache_WyInvalidateAttribSnapshots((uint32)cmdData[0], nWords - 1);
 					LatteCP_itSetRegistersGeneric2<LATTE_REG_BASE_RESOURCE>(cmdData, nWords, [&drawPassCtx](uint32 registerStart, uint32 registerEnd, bool regValuesChanged)
 						{
@@ -1265,6 +1398,7 @@ void LatteCP_processCommandBuffer_continuousDrawPass_impl(DrawPassContext& drawP
 					{
 						drawPassCtx.PushCurrentCommandQueuePos(cmd, cmdStart, cmdEnd);
 						return;
+					}
 					}
 					break;
 				}
@@ -1425,7 +1559,10 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 				break;
 				case IT_SET_RESOURCE:
 				{
-					LatteBufferCache_WyInvalidateAttribSnapshots((uint32)cmdData[0], nWords - 1);
+					const uint32 l_resOff = (uint32)cmdData[0];
+					const uint32 l_resCnt = nWords - 1u;
+					if (l_resOff < (0x8c0u + 16u * 7u) && (l_resOff + l_resCnt) > 0x8c0u)
+						LatteBufferCache_WyInvalidateAttribSnapshots(l_resOff, l_resCnt);
 					LatteCP_itSetRegistersGeneric<LATTE_REG_BASE_RESOURCE>(cmdData, nWords);
 					if (cmd >= cmdEnd || (uint32)*cmd != pm4HeaderType3(IT_HLE_SET_ATTRIB_SNAPSHOT, 3))
 						LatteCP_WyTryRecordedAttribSnapshot(cmdData, nWords);
@@ -1640,8 +1777,7 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 				}
 				case IT_HLE_SYNC_ASYNC_OPERATIONS:
 				{
-					LatteTextureReadback_UpdateFinishedTransfers(true);
-					LatteQuery_UpdateFinishedQueriesForceFinishAll();
+					WyDdProf_ForceAsyncOps();
 					break;
 				}
 				default:
@@ -1717,6 +1853,7 @@ void LatteCP_ProcessRingbuffer()
 	uint32be tmpBuffer[128];
 	while (true)
 	{
+		WyPerf_CpThreadCpuTick();
 		uint32 itHeader = LatteCP_readU32Deprc();
 		uint32 itHeaderType = (itHeader >> 30) & 3;
 		wyCmdParse::Timer wyCmdTimer((itHeaderType == 3) ? ((itHeader >> 8) & 0xFF) : 0xFF); // OE346/350: after blocking read, measures parse+execute only
@@ -1983,8 +2120,7 @@ void LatteCP_ProcessRingbuffer()
 			case IT_HLE_SYNC_ASYNC_OPERATIONS:
 			{
 				//LatteCP_skipWords<LatteCP_readU32Deprc>(nWords);
-				LatteTextureReadback_UpdateFinishedTransfers(true);
-				LatteQuery_UpdateFinishedQueriesForceFinishAll();
+				WyDdProf_ForceAsyncOps();
 				break;
 			}
 			default:

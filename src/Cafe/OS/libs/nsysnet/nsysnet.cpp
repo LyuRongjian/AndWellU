@@ -10,6 +10,49 @@
 #if BOOST_OS_UNIX
 #include <netinet/tcp.h>
 #endif
+#if defined(__ANDROID__)
+#include <cerrno>
+extern "C" int WyLazyWatch_BeginHostWrite(uint64_t hostPtr, uint64_t size);
+extern "C" void WyLazyWatch_EndHostWrite();
+extern "C" int WyLazyWatch_IsProcessEnabled();
+#endif
+
+#if defined(__ANDROID__)
+// OE399 C1: recv/recvfrom write directly into guest memory (kernel copy_to_user). A PROT_READ watched
+// page would make the syscall fail with EFAULT without a SIGSEGV, so unprotect+bracket around the call.
+// Default vtxlazyrec=0 path forwards directly. If unprotecting fails, propagate an error instead of
+// writing into a still-protected page.
+static sint32 WyGuardedRecv(int s, void* buf, size_t len, int flags)
+{
+	if (!buf || len == 0 || !WyLazyWatch_IsProcessEnabled())
+		return recv(s, buf, len, flags);
+	if (WyLazyWatch_BeginHostWrite((uint64_t)(uintptr_t)buf, len) == 0)
+	{
+		errno = EACCES;
+		return -1;
+	}
+	sint32 r = recv(s, buf, len, flags);
+	WyLazyWatch_EndHostWrite();
+	return r;
+}
+
+static sint32 WyGuardedRecvFrom(int s, void* buf, size_t len, int flags, struct sockaddr* from, socklen_t* fromLen)
+{
+	if (!buf || len == 0 || !WyLazyWatch_IsProcessEnabled())
+		return recvfrom(s, buf, len, flags, from, fromLen);
+	if (WyLazyWatch_BeginHostWrite((uint64_t)(uintptr_t)buf, len) == 0)
+	{
+		errno = EACCES;
+		return -1;
+	}
+	sint32 r = recvfrom(s, buf, len, flags, from, fromLen);
+	WyLazyWatch_EndHostWrite();
+	return r;
+}
+#else
+static sint32 WyGuardedRecv(int s, void* buf, size_t len, int flags) { return recv(s, buf, len, flags); }
+static sint32 WyGuardedRecvFrom(int s, void* buf, size_t len, int flags, struct sockaddr* from, socklen_t* fromLen) { return recvfrom(s, buf, len, flags, from, fromLen); }
+#endif
 
 #define WU_AF_INET			2
 
@@ -74,6 +117,7 @@
 #define WU_SO_ECONNRESET	0x0008
 #define WU_SO_ENOTCONN		0x0009
 #define WU_SO_EINVAL		0x000B
+#define WU_SO_ERROR		0x0029
 #define WU_SO_EINPROGRESS	0x0016
 #define WU_SO_EAFNOSUPPORT  0x0021
 
@@ -157,6 +201,13 @@ sint32 _translateError(sint32 returnCode, sint32 wsaError, sint32 mode = _ERROR_
 		break;
 	case WSAEINPROGRESS:
 		_setSockError(WU_SO_EINPROGRESS);
+		break;
+	case WSAEACCES:
+		// C1 safe9: WyGuardedRecv/RecvFrom return -1 with errno=EACCES if the host-write
+		// protection bracket refuses to unprotect the destination. InterNiche's nsysnet
+		// error space has no SO_EACCES (0x000D is SO_EPIPE); map to the confirmed generic
+		// WU_SO_ERROR (0x0029, Wii U 114-3041) instead of the unhandled 99999 sentinel.
+		_setSockError(WU_SO_ERROR);
 		break;
 	case WSAECONNABORTED:
 		debug_printf("WSAECONNABORTED\n");
@@ -1084,7 +1135,7 @@ void nsysnetExport_recv(PPCInterpreter_t* hCPU)
 		_setSocketSendRecvNonBlockingMode(vs->s, requestIsNonBlocking);
 	}
 	// receive
-	sint32 hr = recv(vs->s, msg, len, hostFlags);
+	sint32 hr = WyGuardedRecv(vs->s, msg, len, hostFlags);
 	_translateError(hr <= 0 ? -1 : 0, GETLASTERR);
 	if (requestIsNonBlocking != vs->isNonBlocking)
 		_setSocketSendRecvNonBlockingMode(vs->s, vs->isNonBlocking);
@@ -1656,10 +1707,16 @@ void nsysnetExport_recvfrom(PPCInterpreter_t* hCPU)
 			if (FD_ISSET(vs->s, &fd_read))
 			{
 				// data available
-				r = recvfrom(vs->s, msg, len, hostFlags, &fromAddrHost, &fromLenHost);
+				r = WyGuardedRecvFrom(vs->s, msg, len, hostFlags, &fromAddrHost, &fromLenHost);
 				wsaError = GETLASTERR;
 				if (r < 0)
-					cemu_assert_debug(false);
+				{
+					// C1 safe14: include BeginHostWrite failure (errno=EACCES) in guest error mapping;
+					// do not return -1 with stale success error or touch guest fromAddr/fromLen.
+					_translateError(-1, wsaError);
+					osLib_returnFromFunction(hCPU, -1);
+					return;
+				}
 				cemuLog_logDebug(LogType::Force, "recvfrom returned {} bytes", r);
 
 				// fromAddr and fromLen can be NULL
@@ -1697,7 +1754,7 @@ void nsysnetExport_recvfrom(PPCInterpreter_t* hCPU)
 		_setSocketSendRecvNonBlockingMode(vs->s, true);
 		while (true)
 		{
-			r = recvfrom(vs->s, msg, len, hostFlags, &fromAddrHost, &fromLenHost);
+			r = WyGuardedRecvFrom(vs->s, msg, len, hostFlags, &fromAddrHost, &fromLenHost);
 			wsaError = GETLASTERR;
 			if (r < 0)
 			{
@@ -1773,8 +1830,8 @@ void nsysnetExport_recvfrom_ex(PPCInterpreter_t* hCPU)
 	if (vs->isNonBlocking)
 		requestIsNonBlocking = vs->isNonBlocking;
 
-	socklen_t fromLenHost = *fromLen;
 	sockaddr fromAddrHost;
+	socklen_t fromLenHost = fromLen ? (socklen_t)*fromLen : (socklen_t)sizeof(fromAddrHost);
 	sint32 wsaError = 0;
 
 	while (true)
@@ -1811,15 +1868,22 @@ void nsysnetExport_recvfrom_ex(PPCInterpreter_t* hCPU)
 			if (FD_ISSET(vs->s, &fd_read))
 			{
 				// data available
-				r = recvfrom(vs->s, msg, len, hostFlags, &fromAddrHost, &fromLenHost);
+				r = WyGuardedRecvFrom(vs->s, msg, len, hostFlags, &fromAddrHost, &fromLenHost);
 				wsaError = GETLASTERR;
 				if (r < 0)
 				{
-					cemu_assert_debug(false);
+					// C1 safe14: map BeginHostWrite failure (EACCES -> WU_SO_ERROR) and avoid
+					// overwriting guest sockaddr/fromLen when recvfrom did not produce data.
+					_translateError(-1, wsaError);
+					osLib_returnFromFunction(hCPU, -1);
+					return;
 				}
-				*fromLen = fromLenHost;
-				fromAddr->sa_family = _swapEndianU16(fromAddrHost.sa_family);
-				memcpy(fromAddr->sa_data, fromAddrHost.sa_data, 14);
+				// fromAddr and fromLen can be NULL
+				if (fromAddr && fromLen) {
+					*fromLen = fromLenHost;
+					fromAddr->sa_family = _swapEndianU16(fromAddrHost.sa_family);
+					memcpy(fromAddr->sa_data, fromAddrHost.sa_data, 14);
+				}
 
 				_setSockError(0);
 				osLib_returnFromFunction(hCPU, r);
@@ -2336,3 +2400,4 @@ namespace nsysnet
 		return &s_COSnsysnetModule;
 	}
 }
+

@@ -131,7 +131,7 @@ int Latte_ThreadEntry()
 {
 	SetThreadName("LatteThread");
 #if defined(__ANDROID__)
-	WyHostAffinity::PinCurrentThreadToBigCores(-1); // OE368: 渲染/CP 线程允许在大核簇内调度
+	WyHostAffinity::PinCurrentThreadToBigCores(-1); // OE368: 渲染/CP 线程允许在大核簇内调度 (r26 -1 优于 r28 单核 3)
 #endif
 	sint32 w,h;
 	WindowSystem::GetWindowPhysSize(w,h);

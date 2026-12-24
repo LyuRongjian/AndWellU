@@ -173,7 +173,7 @@ namespace GX2
 		LatteGPUState.gx2InitCalled--;
 		if (LatteGPUState.gx2InitCalled != 0)
 			return;
-		GX2DrawDone();
+		GX2::GX2DrawDoneHLE(1); // OE397: internal HLE caller tag
 		GX2Shutdown_commandBufferPool();
 		cemuLog_log(LogType::Force, "GX2 shutdown");
 	}
@@ -196,7 +196,7 @@ namespace GX2
 	void GX2ResetGPU(uint32 ukn)
 	{
 		cemuLog_log(LogType::Force, "GX2ResetGPU()"); // always log this
-		GX2::GX2DrawDone();
+		GX2::GX2DrawDoneHLE(1); // OE397: internal HLE caller tag
 	}
 
 	void GX2SetTVBuffer(void* imageBuffePtr, uint32 imageBufferSize, E_TVRES tvResolutionMode, uint32 _surfaceFormat, E_TVBUFFERMODE bufferMode)

@@ -21,6 +21,10 @@ public:
 	VkFormat GetFormat() const { return vkObjTex->m_format; }
 	VkImageAspectFlags GetImageAspect() const { return vkObjTex->m_imageAspect; }
 	VkImageLayout GetDefaultLayout() const { return m_defaultLayout; }
+	// Legacy aliases retained for existing call sites; both resolve to the default layout.
+	VkImageLayout GetAttachmentLayout() const { return m_defaultLayout; }
+	VkImageLayout GetSampledLayout() const { return m_defaultLayout; }
+	bool WyOptMutableDropped() const { return m_wyOptMutableDropped; }
 
 	VkImageLayout GetImageLayout(VkImageSubresource& subresource)
 	{
@@ -55,10 +59,12 @@ public:
 	{
 		cemu_assert_debug(subresource.mipLevel < m_layoutsMips);
 		cemu_assert_debug(subresource.arrayLayer < m_layoutsDepth);
-		if (Is3DTexture())
-			m_layouts[subresource.mipLevel] = newLayout;
-		else
-			m_layouts[subresource.mipLevel * m_layoutsDepth + subresource.arrayLayer] = newLayout;
+		VkImageLayout& slot = Is3DTexture() ? m_layouts[subresource.mipLevel] : m_layouts[subresource.mipLevel * m_layoutsDepth + subresource.arrayLayer];
+		if (slot == VK_IMAGE_LAYOUT_UNDEFINED && newLayout != VK_IMAGE_LAYOUT_UNDEFINED && m_wyUndefinedSubresourceCount > 0)
+			--m_wyUndefinedSubresourceCount;
+		else if (slot != VK_IMAGE_LAYOUT_UNDEFINED && newLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+			++m_wyUndefinedSubresourceCount;
+		slot = newLayout;
 	}
 
 	void SetImageLayout(VkImageSubresourceRange& subresource, VkImageLayout newLayout)
@@ -67,18 +73,39 @@ public:
 		cemu_assert_debug(subresource.baseArrayLayer < m_layoutsDepth);
 		cemu_assert_debug(subresource.levelCount == 1);
 		if (Is3DTexture())
-			m_layouts[subresource.baseMipLevel] = newLayout;
+		{
+			VkImageLayout& slot = m_layouts[subresource.baseMipLevel];
+			if (slot == VK_IMAGE_LAYOUT_UNDEFINED && newLayout != VK_IMAGE_LAYOUT_UNDEFINED && m_wyUndefinedSubresourceCount > 0)
+				--m_wyUndefinedSubresourceCount;
+			else if (slot != VK_IMAGE_LAYOUT_UNDEFINED && newLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+				++m_wyUndefinedSubresourceCount;
+			slot = newLayout;
+		}
 		else
 		{
-			for(uint32 i=0; i<subresource.layerCount; i++)
-				m_layouts[subresource.baseMipLevel * m_layoutsDepth + subresource.baseArrayLayer + i] = newLayout;
+			const uint32 baseIdx = subresource.baseMipLevel * m_layoutsDepth + subresource.baseArrayLayer;
+			for (uint32 i = 0; i < subresource.layerCount; i++)
+			{
+				VkImageLayout& slot = m_layouts[baseIdx + i];
+				if (slot == VK_IMAGE_LAYOUT_UNDEFINED && newLayout != VK_IMAGE_LAYOUT_UNDEFINED && m_wyUndefinedSubresourceCount > 0)
+					--m_wyUndefinedSubresourceCount;
+				else if (slot != VK_IMAGE_LAYOUT_UNDEFINED && newLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+					++m_wyUndefinedSubresourceCount;
+				slot = newLayout;
+			}
 		}
 	}
+
+	bool HasAnyUndefinedLayout() const { return m_wyUndefinedSubresourceCount != 0; }
 
 protected:
 	LatteTextureView* CreateView(Latte::E_DIM dim, Latte::E_GX2SURFFMT format, sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount) override;
 
 public:
+	// G-2C.3: actual VkImage creation extent/sample count, used to prove whole-mip clear consumption.
+	uint32 m_wyImageExtentW{};
+	uint32 m_wyImageExtentH{};
+	uint32 m_wyImageSamples{};
 	uint64 m_vkFlushIndex{}; // used to track read-write dependencies within the same renderpass
 
 	uint64 m_vkFlushIndex_read{};
@@ -139,7 +166,9 @@ private:
 
 	VKRObjectTexture* vkObjTex{};
 	VkImageLayout m_defaultLayout{ VK_IMAGE_LAYOUT_GENERAL }; // the targetted long term layout of the texture. Can be either VK_IMAGE_LAYOUT_GENERAL or VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT for potential rendertargets if supported
+	bool m_wyOptMutableDropped{}; // OE403 V3: created without MUTABLE_FORMAT (debug.andwellu.optmutable=1)
 	std::vector<VkImageLayout> m_layouts;
 	uint32 m_layoutsMips;
 	uint32 m_layoutsDepth;
+	uint32 m_wyUndefinedSubresourceCount{ 0 };
 };

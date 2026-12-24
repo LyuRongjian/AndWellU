@@ -16,6 +16,16 @@ namespace WyAttribSnapshot
 		std::array<uint8_t, PageSize> bytes;
 	};
 	static_assert(sizeof(Page) == PageSize);
+	// OE399 C1: page-write-watch epochs for display-list recorded snapshots.
+	// While a watched page stays PROT_READ with the same epoch as at record time, its RAM bytes are
+	// unchanged and the recorded snapshot is still an exact match (no per-replay byte compare needed).
+	struct WatchEpochs
+	{
+		uintptr_t hostBase{};
+		uint32_t hostPageSize{};
+		std::vector<uint32_t> epochs;
+	};
+
 	struct Data
 	{
 		size_t size;
@@ -30,6 +40,9 @@ namespace WyAttribSnapshot
 		Page storage;
 	};
 	using Ref = std::shared_ptr<const Data>;
+
+	// OE399 C1 temporary validation counters (watch fast-path clean/dirty decisions, plus diag disagreements).
+	void GetLazyWatchDiagCounts(uint64_t& lazyClean, uint64_t& lazyDirty, uint64_t& diagSafeDirty, uint64_t& diagUnsafeMiss);
 
 	inline Ref Capture(const Ref& previous, const void* input, size_t size)
 	{

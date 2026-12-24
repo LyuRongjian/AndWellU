@@ -31,6 +31,10 @@ void LatteBufferCache_WyCopyRecordedSnapshots(const void* source, const void* de
 void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, MPTR address, uint32 size, uint32 stride);
 void LatteBufferCache_WyInvalidateGpuSnapshotWrites(uint32 offset, uint32 size, MPTR exceptAddress = MPTR_NULL);
 bool LatteBufferCache_WyBindFromSnapshot(uint32 index, MPTR physAddress, uint32 lookupRangeSize, uint32* bindOffsetOut);
+// VtxDirty: command-side recorded-snapshot proof and draw-side clean binding proof.
+bool LatteBufferCache_WyFastMatchRecordedSnapshot(uint32 index, const void* command, MPTR address, uint32 size, uint32 stride);
+bool LatteBufferCache_WyFastBindFromSnapshot(uint32 index, MPTR physAddress, uint32 fixedBufferSize, uint32 stride, uint32& cacheOffsetOut);
+bool LatteBufferCache_WyFastRangeInfo(MPTR physAddress, uint32 size, uint32& cacheOffsetOut, bool& streamoutOut);
 uint32 LatteBufferCache_WyUploadSnapshot(MPTR physAddress, uint32 size, const void* snapshotData);
 // OE381y: verify a Vulkan buffer-cache byte range lies inside one live BufferCacheNode allocation.
 bool LatteBufferCache_WyGetCacheAllocationIdentity(uint32 cacheOffset, uint32 size, uint64& outIdentity);

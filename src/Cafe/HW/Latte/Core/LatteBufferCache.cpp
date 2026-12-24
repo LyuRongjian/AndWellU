@@ -1033,6 +1033,8 @@ public:
 		sint32 uploadPageBegin = -1;
 		CachePageInfo* pageInfo = m_pageInfo.data() + basePageIndex;
 		const bool l_wyStageTiming = WyPerf_StageTimingEnabled();
+		const bool l_c2stats = WyCmdStatsEnabled();
+		uint64 l_c2Pages = 0, l_c2Same = 0, l_c2Chg = 0, l_c2StreamPages = 0, l_c2StreamSame = 0;
 		uint64 wyH0 = l_wyStageTiming ? PPCTimer_getRawTsc() : 0; // OE345
 		for (sint32 i = 0; i < numPages; i++)
 		{
@@ -1048,6 +1050,13 @@ public:
 				}
 				// check if hash changed
 				uint64 pageHash = hashPage(pagePtr);
+				if (l_c2stats)
+				{
+					++l_c2Pages;
+					++l_c2StreamPages;
+					if (pageInfo->hash == pageHash) { ++l_c2Same; ++l_c2StreamSame; }
+					else ++l_c2Chg;
+				}
 				if (pageInfo->hash != pageHash)
 				{
 					pageInfo->hash = pageHash;
@@ -1063,6 +1072,12 @@ public:
 
 			uint64 pageHash = hashPage(pagePtr);
 			pagePtr += CACHE_PAGE_SIZE;
+			if (l_c2stats)
+			{
+				++l_c2Pages;
+				if (pageInfo->hash == pageHash) ++l_c2Same;
+				else ++l_c2Chg;
+			}
 			if (pageInfo->hash != pageHash)
 			{
 				if (uploadPageBegin == -1)
@@ -1083,6 +1098,15 @@ public:
 		}
 		if (l_wyStageTiming)
 			performanceMonitor.dcSubStageNs[6] += PPCTimer_getRawTsc() - wyH0; // OE345 hash scan (incl uploadPages)
+		if (l_c2stats)
+		{
+			performanceMonitor.c2HashPages.fetch_add(l_c2Pages, std::memory_order_relaxed);
+			performanceMonitor.c2HashSame.fetch_add(l_c2Same, std::memory_order_relaxed);
+			performanceMonitor.c2HashChanged.fetch_add(l_c2Chg, std::memory_order_relaxed);
+			performanceMonitor.c2HashBytes.fetch_add(l_c2Pages * (uint64)CACHE_PAGE_SIZE, std::memory_order_relaxed);
+			performanceMonitor.c2HashStreamPages.fetch_add(l_c2StreamPages, std::memory_order_relaxed);
+			performanceMonitor.c2HashStreamSame.fetch_add(l_c2StreamSame, std::memory_order_relaxed);
+		}
 		if (uploadPageBegin != -1)
 		{
 			if (uploadData)
@@ -1126,7 +1150,7 @@ public:
 				m_invalidationRangeBegin = uploadEnd;
 				checkAndSyncModifications(uploadBegin, uploadEnd, true);
 			}
-			if (uploadEnd == m_invalidationRangeEnd)
+			else if (uploadEnd == m_invalidationRangeEnd)
 			{
 				m_invalidationRangeEnd = uploadBegin;
 				checkAndSyncModifications(uploadBegin, uploadEnd, true);
@@ -1595,19 +1619,40 @@ IntervalTree<MPTR, BufferCacheNode> g_gpuBufferCache;
 std::vector<BufferCacheNode*> s_gpuCacheQueryResult; // keep vector for query results around to reduce runtime allocations
 std::vector<uint32> BufferCacheNode::g_deallocateQueue;
 
+// G-2B Round 6: direct-mapped L1 cache for g_gpuBufferCache.GetRange() (invalidated on any tree topology change)
+static uint64 g_wyBufCacheTopoGen = 1;
+static constexpr uint32 kWyBufCacheL1Size = 512;
+struct WyBufCacheL1Entry
+{
+	uint64 gen{ 0 };
+	BufferCacheNode* node{ nullptr };
+};
+static WyBufCacheL1Entry s_wyBufCacheL1[kWyBufCacheL1Size]{};
+
 void LatteBufferCache_removeSingleNodeFromTree(BufferCacheNode* node)
 {
 	g_gpuBufferCache.RemoveRange(node->GetRangeBegin(), node->GetRangeEnd());
+	++g_wyBufCacheTopoGen;
 }
 
 BufferCacheNode* LatteBufferCache_reserveRange(MPTR physAddress, uint32 size)
 {
+	const uint32 l_slot = ((physAddress >> 10) ^ (physAddress >> 16)) & (kWyBufCacheL1Size - 1u);
+	WyBufCacheL1Entry& l_e = s_wyBufCacheL1[l_slot];
+	if (l_e.gen == g_wyBufCacheTopoGen && l_e.node &&
+		physAddress >= l_e.node->GetRangeBegin() && (uint64)physAddress + (uint64)size <= (uint64)l_e.node->GetRangeEnd())
+		return l_e.node;
+
 	MPTR rangeStart = physAddress - (physAddress % CACHE_PAGE_SIZE);
 	MPTR rangeEnd = (physAddress + size + CACHE_PAGE_SIZE_M1) & ~CACHE_PAGE_SIZE_M1;
 
 	BufferCacheNode* range = g_gpuBufferCache.GetRange(physAddress);
 	if (range && physAddress >= range->GetRangeBegin() && (physAddress+size) <= range->GetRangeEnd())
+	{
+		l_e.gen = g_wyBufCacheTopoGen;
+		l_e.node = range;
 		return range;
+	}
 	// no containing range found, we need to create a range and potentially merge with any overlapping ranges
 	g_gpuBufferCache.GetOverlappingRanges(rangeStart, rangeEnd, s_gpuCacheQueryResult);
 	if (s_gpuCacheQueryResult.empty())
@@ -1615,6 +1660,9 @@ BufferCacheNode* LatteBufferCache_reserveRange(MPTR physAddress, uint32 size)
 		// no overlaps we can just create a new blank range
 		BufferCacheNode* newRange = BufferCacheNode::Create(rangeStart, rangeEnd, s_gpuCacheQueryResult);
 		g_gpuBufferCache.AddRange(rangeStart, rangeEnd, newRange);
+		++g_wyBufCacheTopoGen;
+		l_e.gen = g_wyBufCacheTopoGen;
+		l_e.node = newRange;
 		return newRange;
 	}
 	else
@@ -1626,8 +1674,26 @@ BufferCacheNode* LatteBufferCache_reserveRange(MPTR physAddress, uint32 size)
 			g_gpuBufferCache.RemoveRange(it->GetRangeBegin(), it->GetRangeEnd()); // remove from interval tree, BufferCacheNode::Create below will delete the range objects
 		BufferCacheNode* newRange = BufferCacheNode::Create(mergedRangeStart, mergedRangeEnd, s_gpuCacheQueryResult);
 		g_gpuBufferCache.AddRange(mergedRangeStart, mergedRangeEnd, newRange);
+		++g_wyBufCacheTopoGen;
+		l_e.gen = g_wyBufCacheTopoGen;
+		l_e.node = newRange;
 		return newRange;
 	}
+}
+
+// VtxDirty: read-only peek at an existing cache range. Does not allocate or upload.
+// Returns false if no single existing node covers the whole [physAddress, physAddress+size) range.
+bool LatteBufferCache_WyFastRangeInfo(MPTR physAddress, uint32 size, uint32& cacheOffsetOut, bool& streamoutOut)
+{
+	if (size == 0)
+		return false;
+	BufferCacheNode* range = g_gpuBufferCache.GetRange(physAddress);
+	if (!range || physAddress < range->GetRangeBegin() || (uint64)physAddress + (uint64)size > (uint64)range->GetRangeEnd())
+		return false;
+	cacheOffsetOut = range->getBufferOffset(physAddress);
+	streamoutOut = range->HasStreamoutData();
+	range->flagInUse();
+	return true;
 }
 
 uint32 LatteBufferCache_retrieveDataInCache(MPTR physAddress, uint32 size)
@@ -1664,11 +1730,28 @@ void LatteBufferCache_invalidate(MPTR physAddress, uint32 size)
 		return;
 	if ((physAddress+size) < physAddress)
 		return;
+	const uint32 l_slot = ((physAddress >> 10) ^ (physAddress >> 16)) & (kWyBufCacheL1Size - 1u);
+	WyBufCacheL1Entry& l_e = s_wyBufCacheL1[l_slot];
+	if (l_e.gen == g_wyBufCacheTopoGen && l_e.node &&
+		physAddress >= l_e.node->GetRangeBegin() && (uint64)physAddress + (uint64)size <= (uint64)l_e.node->GetRangeEnd())
+	{
+		l_e.node->invalidate(physAddress, physAddress + size);
+		return;
+	}
 	g_gpuBufferCache.GetOverlappingRanges(physAddress, physAddress+size, s_gpuCacheQueryResult);
 	for (auto& range : s_gpuCacheQueryResult)
 	{
 		cemu_assert_debug(physAddress < range->GetRangeEnd() && (physAddress + size) > range->GetRangeBegin());
 		range->invalidate(physAddress, physAddress + size);
+	}
+	if (s_gpuCacheQueryResult.size() == 1)
+	{
+		BufferCacheNode* only = s_gpuCacheQueryResult[0];
+		if (physAddress >= only->GetRangeBegin() && (uint64)physAddress + (uint64)size <= (uint64)only->GetRangeEnd())
+		{
+			l_e.gen = g_wyBufCacheTopoGen;
+			l_e.node = only;
+		}
 	}
 }
 
@@ -1865,6 +1948,7 @@ void LatteBufferCache_incrementalCleanup()
 	if (range->GetFrameAge() >= evictionFrameAge)
 	{
 		g_gpuBufferCache.RemoveRange(range->GetRangeBegin(), range->GetRangeEnd());
+		++g_wyBufCacheTopoGen;
 		delete range;
 	}
 }
@@ -1929,6 +2013,8 @@ static uint64 wyHashPage(uint8* mem)
 // upload snapshot data into the cache buffer without consulting RAM (which may hold overwritten arena data)
 uint32 LatteBufferCache_WyUploadSnapshot(MPTR physAddress, uint32 size, const void* snapshotData)
 {
+	if (WyPerf_AttribSnapOffEnabled())
+		return 0; // OE396 S1(c): snapshot path disabled
 	auto range = LatteBufferCache_reserveRange(physAddress, size);
 	range->flagInUse();
 	// OE320 probe: which upload branch actually feeds the GPU for the Isaac vertex arena

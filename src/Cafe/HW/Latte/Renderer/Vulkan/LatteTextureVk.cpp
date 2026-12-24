@@ -56,12 +56,28 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 	vkObjTex->m_imageAspect = texFormatInfo.vkImageAspect;
 	m_isAlternateFormat = texFormatInfo.isAlternateFormat;
 	
+	const bool l_colorAttachmentCapable = (isDepth == false && !texFormatInfo.isCompressed && texFormatInfo.vkImageFormat != VK_FORMAT_R4G4_UNORM_PACK8);
 	if (isDepth == false && texFormatInfo.isCompressed)
 	{
 		imageInfo.flags |= VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
 	}
+	// OE403 optmutable is restricted to plain 2D single-mip/single-layer textures.
+	const bool l_wySingle2DResource = (dim == Latte::E_DIM::DIM_2D && mipLevels == 1 && effectiveBaseDepth == 1);
+	// OE403 optmutable: GX2 texture views in this renderer keep the base GX2 format
+	// (LatteTexture_CanTextureBeRepresentedAsView rejects format-changing aliases) and
+	// GetTextureFormatInfoVK maps that GX2 format to one VkFormat independent of dimension,
+	// so a cross-VkFormat view cannot be created through the normal texture tracking paths.
+	// Keep MUTABLE_FORMAT on compressed images and non-attachment targets to stay conservative.
 	if (isDepth == false)
-		imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+	{
+		if (WyOptMutableEnabled() && l_colorAttachmentCapable && l_wySingle2DResource)
+		{
+			m_wyOptMutableDropped = true;
+			performanceMonitor.wyOptMutableDropped++;
+		}
+		else
+			imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+	}
 
 	if (isDepth)
 	{
@@ -69,7 +85,7 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 	}
 	else
 	{
-		if(Latte::IsCompressedFormat(format) == false && texFormatInfo.vkImageFormat != VK_FORMAT_R4G4_UNORM_PACK8) // Vulkan's R4G4 cant be used as a color attachment
+		if (l_colorAttachmentCapable)
 			imageInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	}
 
@@ -77,6 +93,10 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 	{
 		imageInfo.usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
 		m_defaultLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+	}
+	else if (m_vkr->UseG2BOptLayout())
+	{
+		m_defaultLayout = isDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	}
 
 	if (dim == Latte::E_DIM::DIM_2D)
@@ -96,6 +116,9 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 		cemu_assert_unimplemented();
 	}
 
+	m_wyImageExtentW = (uint32)imageInfo.extent.width;
+	m_wyImageExtentH = (uint32)imageInfo.extent.height;
+	m_wyImageSamples = (uint32)imageInfo.samples;
 	if (vkCreateImage(m_vkr->GetLogicalDevice(), &imageInfo, nullptr, &vkObjTex->m_image) != VK_SUCCESS)
 		m_vkr->UnrecoverableError("Failed to create texture image");
 	
@@ -113,6 +136,10 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 
 	vkObjTex->m_flags = imageInfo.flags;
 	vkObjTex->m_format = imageInfo.format;
+	G2B::ImageCreate((uint64_t)(uintptr_t)vkObjTex->m_image, (uint32_t)dim, (uint32_t)format, (uint32_t)imageInfo.format,
+		(uint32_t)imageInfo.extent.width, (uint32_t)imageInfo.extent.height, (uint32_t)imageInfo.extent.depth,
+		imageInfo.mipLevels, imageInfo.arrayLayers, (uint32_t)imageInfo.samples, (uint32_t)imageInfo.tiling,
+		imageInfo.usage, imageInfo.flags, isDepth ? 1u : 0u, texFormatInfo.isCompressed ? 1u : 0u, (uint32_t)physAddress, (uint32_t)pitch);
 
 	// init layout array
 	m_layoutsMips = std::max(mipLevels, 1u); // todo - use effective mip count
@@ -121,6 +148,7 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 		m_layouts.resize(m_layoutsMips, VK_IMAGE_LAYOUT_UNDEFINED); // one per mip
 	else
 		m_layouts.resize(m_layoutsMips * m_layoutsDepth, VK_IMAGE_LAYOUT_UNDEFINED); // one per layer per mip
+	m_wyUndefinedSubresourceCount = (uint32)m_layouts.size();
 	if (isDepth && effectiveBaseWidth == 1280 && effectiveBaseHeight == 720)
 		wyD720InitTracking();
 }
@@ -256,6 +284,10 @@ LatteTextureVk::~LatteTextureVk()
 		WyPerf_CopyShadowOnTextureDestroyed(this, 0);
 	m_vkr->surfaceCopy_notifyTextureRelease(this);
 	m_vkr->wyD720OnTextureDestroyed(this); // OE382: retire per-texture depth shadow snapshots (deferred if in flight)
+	m_vkr->wyG2BGuardBeforeDestroy(this);
+	m_vkr->wyDiscardPendingClears(this);
+	if (vkObjTex)
+		G2B::ImageDestroy((uint64_t)(uintptr_t)vkObjTex->m_image);
 	VulkanRenderer::GetInstance()->ReleaseDestructibleObject(vkObjTex);
 	vkObjTex = nullptr;
 }

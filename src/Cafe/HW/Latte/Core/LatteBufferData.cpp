@@ -225,12 +225,13 @@ void LatteBufferCache_ProcessQueues()
 }
 
 // upload vertex and uniform buffers and update bindings
-void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 instanceCount, uint32 attribBufferDirtyMask, uint32 vsUniformBufferDirtyMask, uint32 psUniformBufferDirtyMask, uint32 gsUniformBufferDirtyMask, uint8& stageUniformModifiedMask, bool isIncremental)
+void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 instanceCount, uint32 attribBufferDirtyMask, uint32 vsUniformBufferDirtyMask, uint32 psUniformBufferDirtyMask, uint32 gsUniformBufferDirtyMask, uint8& stageUniformModifiedMask, bool isIncremental, uint32 attribBufferCleanMask)
 {
 	LatteFetchShader* parsedFetchShader = LatteSHRC_GetActiveFetchShader();
 	cemu_assert_debug(parsedFetchShader);
 	uint32 maxInstance = baseInstance + instanceCount - 1;
 	const bool l_wyStageTiming = WyPerf_StageTimingEnabled();
+	const bool l_wyCmdStats = WyCmdStatsEnabled();
 
 	// todo - vertex attribute offsets may eventually be allowed to change between incremental draws, we should set the attrib dirty bits in that case
 	if (isIncremental)
@@ -238,14 +239,17 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 		// dont process flush queue and dont process deallocations yet, we are in the middle of a sequence of drawcalls that (most likely) reuse previous bindings
 		uint32 maxInstance = baseInstance + instanceCount - 1;
 		bool hasBufferChange = attribBufferDirtyMask != 0;
+		attribBufferCleanMask &= ~attribBufferDirtyMask; // dirty always overrides clean
 		if ( maxVtxIndex > s_vtxStateMaxIndex )
 		{
 			attribBufferDirtyMask = 0xFFFFFFFF;
+			attribBufferCleanMask = 0;
 			s_vtxStateMaxIndex = maxVtxIndex;
 		}
 		if ( maxInstance > s_vtxStateMaxInstance )
 		{
 			attribBufferDirtyMask = 0xFFFFFFFF;
+			attribBufferCleanMask = 0;
 			s_vtxStateMaxInstance = maxInstance;
 		}
 		if (hasBufferChange)
@@ -262,12 +266,16 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 			performanceMonitor.dcSubStageNs[5] += PPCTimer_getRawTsc() - wyQ0;
 		s_vtxStateMaxIndex = maxVtxIndex;
 		s_vtxStateMaxInstance = maxInstance;
+		attribBufferCleanMask = 0;
 	}
 	attribBufferDirtyMask &= parsedFetchShader->attributeBufferMask;
+	attribBufferCleanMask &= parsedFetchShader->attributeBufferMask;
+	attribBufferCleanMask &= ~attribBufferDirtyMask;
+	const uint32 processMask = attribBufferDirtyMask | attribBufferCleanMask;
 
-	// sync and bind dirty vertex buffers
+	// sync and bind dirty vertex buffers (clean candidates are proven individually, otherwise they fall back to the original path)
 	uint64 wyA0 = l_wyStageTiming ? PPCTimer_getRawTsc() : 0; // OE346
-	if (attribBufferDirtyMask != 0)
+	if (processMask != 0)
 	{
 		uint32* __restrict bufferRegStartPtr = LatteGPUState.contextRegister + mmSQ_VTX_ATTRIBUTE_BLOCK_START;
 
@@ -278,17 +286,18 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 		for (auto& bufferGroup : parsedFetchShader->bufferGroups)
 		{
 			uint32 bufferIndex = bufferGroup.attributeBufferIndex;
-			if ((attribBufferDirtyMask&(1<<bufferIndex)) == 0)
+			if ((processMask&(1u<<bufferIndex)) == 0)
 				continue;
 			uint32* __restrict bufferRegs = bufferRegStartPtr + bufferIndex * 7;
 			MPTR bufferAddress = bufferRegs[0];
 			uint32 bufferStride = (bufferRegs[2] >> 11) & 0xFFFF;
+			bindBufferArray[bindBufferArraySize].index = bufferIndex;
 			bindBufferArray[bindBufferArraySize].stride = bufferStride;
+			bindBufferArray[bindBufferArraySize].guestAddress = bufferAddress;
 			// todo - respect buffer max size
 
 			if (bufferAddress == MPTR_NULL) [[unlikely]]
 			{
-				bindBufferArray[bindBufferArraySize].index = bufferIndex;
 				bindBufferArray[bindBufferArraySize].bindOffset = 0;
 				bindBufferArray[bindBufferArraySize].bindSize = 0;
 				bindBufferArraySize++;
@@ -306,6 +315,28 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 			uint32 lookupRangeSize = fixedBufferSize;
 			if ( lookupRangeSize == 0 )
 				lookupRangeSize = 1;
+
+			// VtxDirty: clean command packet -> prove snapshot/watch and the existing ring binding,
+			// then skip both the snapshot bind and buffer_bindVertexBuffers entirely.
+			if ((attribBufferDirtyMask & (1u << bufferIndex)) == 0)
+			{
+				if (l_wyCmdStats)
+					performanceMonitor.vtxFastCand.fetch_add(1, std::memory_order_relaxed);
+				uint32 wyFastCacheOffset = 0;
+				const bool wyFastCacheOk = WyVtxDirtyEnabled() &&
+					LatteBufferCache_WyFastBindFromSnapshot(bufferIndex, bufferAddress, fixedBufferSize, bufferStride, wyFastCacheOffset);
+				const bool wyFastBindingOk = wyFastCacheOk &&
+					g_renderer->buffer_wyVertexBindingStillValid(bufferIndex, wyFastCacheOffset, fixedBufferSize, bufferAddress, bufferStride);
+				if (wyFastBindingOk)
+				{
+					if (l_wyCmdStats)
+						performanceMonitor.vtxFastHits.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				if (l_wyCmdStats)
+					performanceMonitor.vtxFastDrawFail.fetch_add(1, std::memory_order_relaxed);
+				// fall through to the original snapshot/RAM bind path below
+			}
 
 #if BOOST_OS_MACOS && defined(ENABLE_VULKAN)
 			if(bufferStride % 4 != 0)
@@ -326,7 +357,8 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 			// buffer may already have been overwritten by the game's arena reuse before consumption
 			// OE345: uploads deduped per frame inside the snapshot bind path
 			uint32 bindOffset;
-			if (!LatteBufferCache_WyBindFromSnapshot(bufferIndex, bufferAddress, lookupRangeSize, &bindOffset))
+			// OE396 S1(c): when wysnapoff=1 bypass Wy snapshot binding entirely and use exact upstream cache path
+			if (WyPerf_AttribSnapOffEnabled() || !LatteBufferCache_WyBindFromSnapshot(bufferIndex, bufferAddress, lookupRangeSize, &bindOffset))
 			{
 				uint64 wyR1 = l_wyStageTiming ? PPCTimer_getRawTsc() : 0; // OE347
 				bindOffset = LatteBufferCache_retrieveDataInCache(bufferAddress, lookupRangeSize);
@@ -339,14 +371,14 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 				performanceMonitor.wyBindCnt++; // OE347
 			}
 			performanceMonitor.dcSubStageNs[19] += 0; // OE347 (wyBind+retrieve per-call kept in 17/18)
-			bindBufferArray[bindBufferArraySize].index = bufferIndex;
 			bindBufferArray[bindBufferArraySize].bindOffset = bindOffset;
 			bindBufferArray[bindBufferArraySize].bindSize = fixedBufferSize;
 			bindBufferArraySize++;
 		}
 		// update vertex buffer bindings
 		uint64 wyV0 = l_wyStageTiming ? PPCTimer_getRawTsc() : 0; // OE347
-		g_renderer->buffer_bindVertexBuffers({bindBufferArray, bindBufferArraySize});
+		if (bindBufferArraySize > 0)
+			g_renderer->buffer_bindVertexBuffers({bindBufferArray, bindBufferArraySize});
 		if (l_wyStageTiming)
 			performanceMonitor.dcSubStageNs[20] += PPCTimer_getRawTsc() - wyV0; // OE347 bindVertexBuffers
 	}

@@ -31,6 +31,8 @@ fun getGitHash(): String? = "git log --format=%h -1".runCommand()?.trim()
 
 val versionMajor: Int? = System.getenv("EMULATOR_VERSION_MAJOR")?.toIntOrNull()
 val versionMinor: Int? = System.getenv("EMULATOR_VERSION_MINOR")?.toIntOrNull()
+val andwelluJitmapDiag: Boolean = (project.findProperty("andwelluJitmapDiag") as String?) == "1"
+val andwelluRingShadowInject: Boolean = (project.findProperty("andwelluRingShadowInject") as String?) == "1"
 
 fun getVersionName(): String {
     if (versionMajor != null && versionMinor != null)
@@ -114,7 +116,10 @@ android {
                     // Inject -O2 via Cemu's CEMU_CXX_FLAGS mechanism; last -O flag wins, so
                     // this overrides the -O0 that CMAKE_CXX_FLAGS_DEBUG appends, while keeping
                     // the Debug build type (debug applicationId unchanged).
-                    "-DCEMU_CXX_FLAGS=-O2",
+                    // G-2B Round 24 (G17): upgrade native Debug compile flags from -O2 to -O3 + ThinLTO/IPO
+                    // while keeping Debug build type (debuggable / run-as logs intact).
+                    "-DCEMU_CXX_FLAGS=-O3",
+                    "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_DEBUG=ON",
                     // OE347: release-equivalent asserts. -O2 exposed latent scheduler-lock
                     // invariant violations (cemu_assert_debug -> SIGTRAP); upstream Release
                     // builds run without these asserts, so align with that behavior.
@@ -129,7 +134,11 @@ android {
                     "-DENABLE_NSYSHID_LIBUSB=OFF",
                     "-DENABLE_LIBUSB=OFF",
                     "-DENABLE_WAYLAND=OFF",
+                    "-DANDWELLU_ENABLE_RING_SHADOW_INJECT=${if (andwelluRingShadowInject) "ON" else "OFF"}",
                 )
+                if (andwelluJitmapDiag) {
+                    arguments.add("-DANDWELLU_ENABLE_JITMAP_DIAG=ON")
+                }
                 if (versionMajor != null && versionMinor != null) {
                     arguments.addAll(
                         arrayOf(

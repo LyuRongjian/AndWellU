@@ -9,6 +9,10 @@
 
 #include "Cafe/GraphicPack/GraphicPack2.h"
 
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+
 
 struct TexMemOccupancyEntry
 {
@@ -173,11 +177,21 @@ void LatteTexture_Invalidate(uint32 physAddr, uint32 size)
 {
 	if (size == 0xFFFFFFFF)
 		return; // full cache invalidation for all textures is too expensive, so for now lets ignore it. Most likely games don't use this anyway when they are modifying a single texture
-	std::vector<LatteTexture*> textures;
-	LatteTC_LookupTexturesByPhysAddr(physAddr, textures);
-	uint32 invalidationVal = LatteGPUState.frameCounter - 1;
-	for (LatteTexture* texture : textures)
-		texture->lastDataUpdateFrameCounter = invalidationVal;
+	// G-2B Round 6: walk occupancy bucket directly without per-call heap vector allocation (~600 calls/frame).
+	const uint32 invalidationVal = LatteGPUState.frameCounter - 1;
+	loopItrMemOccupancyBuckets(physAddr, physAddr + 1)
+	{
+		const auto& bucket = list_texMemOccupancyBucket[bucketIndex];
+		for (size_t i = 0; i < bucket.size(); i++)
+		{
+			if (bucket[i].addrStart == physAddr)
+			{
+				LatteTexture* tex = bucket[i].sliceMipInfo->texture;
+				if (tex->physAddress == physAddr)
+					tex->lastDataUpdateFrameCounter = invalidationVal;
+			}
+		}
+	}
 }
 
 // calculate the actually accessed data range
@@ -363,7 +377,7 @@ void LatteTexture_CopySlice(LatteTexture* srcTexture, sint32 srcSlice, sint32 sr
 	// OE370/OE372: D16->R16 同址高频拷贝诊断（debug.andwellu.copylog=1，需重启；默认零开销）
 #ifdef __ANDROID__
 	static const bool s_wyCopyDiag = []() {
-		char l_cp[8] = { 0 };
+		char l_cp[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.copylog", l_cp) > 0 && l_cp[0] == '1';
 	}();
 	if (s_wyCopyDiag && srcTexture->isDepth && !dstTexture->isDepth && srcTexture->format == dstTexture->format && width >= 640 && height >= 360)
@@ -392,7 +406,7 @@ void LatteTexture_CopySlice(LatteTexture* srcTexture, sint32 srcSlice, sint32 sr
 	{
 #ifdef __ANDROID__
 		static const bool s_wyCopyDiag2 = []() {
-			char l_cp[8] = { 0 };
+			char l_cp[PROP_VALUE_MAX] = { 0 };
 			return __system_property_get("debug.andwellu.copylog", l_cp) > 0 && l_cp[0] == '1';
 		}();
 		if (s_wyCopyDiag2)
@@ -1526,6 +1540,24 @@ LatteTexture::LatteTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddre
 			}
 		}
 	}
+	#ifdef __ANDROID__
+	// OE-A2 diagnostic only: opt-in 720->540 internal main-screen RT area A/B (GamePad textures are not 1280x720)
+	if (dim == Latte::E_DIM::DIM_2D && width == 1280 && height == 720 && !this->overwriteInfo.hasResolutionOverwrite &&
+		(format == Latte::E_GX2SURFFMT::R11_G11_B10_FLOAT || format == Latte::E_GX2SURFFMT::D32_FLOAT))
+	{
+		static const bool s_wyRt540Diag = []() {
+			char p[PROP_VALUE_MAX] = { 0 };
+			return __system_property_get("debug.andwellu.rt540diag", p) > 0 && p[0] == '1';
+		}();
+		if (s_wyRt540Diag)
+		{
+			this->overwriteInfo.hasResolutionOverwrite = true;
+			this->overwriteInfo.width = 960;
+			this->overwriteInfo.height = 540;
+			this->overwriteInfo.depth = depth;
+		}
+	}
+#endif
 	this->enableReadback = LatteTexture_ShouldEnableReadback(physAddress, format, tileMode, width, height, depth, mipLevels, isDepth);
 
 	// calculate number of potential mip levels (from effective size)

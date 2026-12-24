@@ -28,6 +28,15 @@ public:
 		return m_vkrObjRenderPass;
 	}
 
+	// OE400: lazily cached render-pass/framebuffer pair with loadOp=CLEAR for the attachments
+	// selected by clearMask (bits 0..7 colour slots, bit 8 depth, bit 9 stencil).
+	struct WyRenderPassVariant
+	{
+		VKRObjectRenderPass* renderPass{};
+		VKRObjectFramebuffer* framebuffer{};
+	};
+	WyRenderPassVariant* GetWyRenderPassVariant(uint32 clearMask);
+
 	// for KHR_dynamic_rendering
 	VkRenderingInfoKHR* GetRenderingInfo()
 	{
@@ -50,6 +59,9 @@ public:
 	}
 
 	[[nodiscard]] const VkExtent2D& GetExtend() const { return m_extend;}
+
+	VKRObjectTextureView* GetWyColorBufferImageView(uint32 index) { return GetColorBufferImageView(index); }
+	VKRObjectTextureView* GetWyDepthStencilBufferImageView(bool& hasStencil) { return GetDepthStencilBufferImageView(hasStencil); }
 
 	struct RendertargetSelfDependencyMask
 	{
@@ -88,6 +100,15 @@ private:
 	VkDevice m_device;
 	VKRObjectRenderPass* m_vkrObjRenderPass{};
 	VKRObjectFramebuffer* m_vkrObjFramebuffer{};
+	static constexpr uint32 kWyInlineVariantCount = 4;
+	struct WyInlineVariantEntry
+	{
+		uint32 mask{ 0 };
+		WyRenderPassVariant* variant{ nullptr };
+	};
+	WyInlineVariantEntry m_wyInlineVariants[kWyInlineVariantCount]{};
+	uint32 m_wyInlineVariantCount{ 0 };
+	std::unordered_map<uint32, WyRenderPassVariant> m_wyRenderPassVariants;
 
 	VkExtent2D m_extend;
 

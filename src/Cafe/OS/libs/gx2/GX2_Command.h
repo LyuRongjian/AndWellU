@@ -91,6 +91,8 @@ namespace GX2
 	uint64 GX2GetLastSubmittedTimeStamp();
 	uint64 GX2GetRetiredTimeStamp();
 	bool GX2WaitTimeStamp(uint64 tsWait);
+	// OE395: waitprof-aware internal entry; cat 2=DrawDone, 3=direct WaitTimeStamp, 4=GX2 command pool wait
+	bool GX2WaitTimeStampInternal(uint64 tsWait, uint32 waitCat);
 
 	void GX2BeginDisplayList(MEMPTR<void> displayListAddr, uint32 size);
 	void GX2BeginDisplayListEx(MEMPTR<void> displayListAddr, uint32 size, bool profiling);

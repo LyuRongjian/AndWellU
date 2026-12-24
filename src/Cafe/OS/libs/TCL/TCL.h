@@ -18,6 +18,11 @@ namespace TCL
 	int TCLWaitTimestamp(TCLTimestampId id, uint64 waitTs, uint64 timeout);
 	int TCLSubmitToRing(uint32be* cmd, uint32 cmdLen, betype<TCLSubmissionFlag>* controlFlags, uint64be* timestampValueOut);
 
+	// OE397: S1(b) opt-in read-only GX2DrawDone attribution (debug.andwellu.ddprof=1).
+	// Records the CP-side TSC at which the EOP retirement marker for a submission is processed.
+	void TCLRecordMarkerCompletion(uint64 markerValue);
+	uint64 TCLGetMarkerCompletionTsc(uint64 markerValue);
+
 	// called from Latte code
 	bool TCLGPUReadRBWord(uint32& cmdWord);
 	void TCLGPUNotifyNewRetirementTimestamp();

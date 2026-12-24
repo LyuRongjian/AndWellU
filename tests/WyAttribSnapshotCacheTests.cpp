@@ -35,6 +35,8 @@ enum class LogType { Force };
 template<class... T> void cemuLog_log(LogType, const char*, T...) {}
 uint64 PPCTimer_getRawTsc() { return 0; }
 bool WySnapCmpDiagEnabled() { return true; }
+bool WyVtxDirtyEnabled() { return false; }
+bool WyVtxDirtyDiagEnabled() { return false; }
 bool g_wyTestSnapRun = false;
 bool WySnapRunCompareEnabled() { return g_wyTestSnapRun; }
 bool WyPerf_StageTimingEnabled() { return false; }
@@ -46,6 +48,7 @@ struct {
 	uint64 wySnapCmpBytes{}, wySnapCmpFirstPageSum{};
 	uint32 wySnapCmpMatchPages{}, wySnapCmpMatchRuns{}, wySnapCmpRecheckUnknown{};
 	uint32 wySnapCmpSzBkt[5][2]{}, wySnapCmpFirstBkt[5]{};
+	uint32 vtxFastTailMiss{}, vtxFastUnsafe{};
 } performanceMonitor;
 
 uint32 reservedSize;
@@ -60,6 +63,9 @@ Range* LatteBufferCache_reserveRange(MPTR, uint32 size) {
 	static Range range;
 	reservedSize = size;
 	return &range;
+}
+bool LatteBufferCache_WyFastRangeInfo(MPTR, uint32, uint32&, bool&) {
+	return false;
 }
 struct Renderer {
 	struct BufferCacheUploadPart { const uint8* data; uint32 size; };

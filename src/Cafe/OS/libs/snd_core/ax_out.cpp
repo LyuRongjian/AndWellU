@@ -549,7 +549,7 @@ namespace snd_core
 					// live logspam toggle: refresh the gate once per second so the firehose
 					// can be turned on mid-run exactly when a freeze starts
 					{
-						char v[92]{};
+						char v[PROP_VALUE_MAX]{};
 						if (__system_property_get("debug.andwellu.logspam", v) > 0)
 							cemuLog_spamEnabled.store((uint32)atoi(v));
 					}

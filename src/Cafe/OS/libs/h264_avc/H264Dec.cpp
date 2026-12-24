@@ -913,7 +913,7 @@ namespace o35 {
 			int vpacingMode = 2;
 #if defined(__ANDROID__)
 				{
-					char pv[16]{};
+					char pv[PROP_VALUE_MAX]{};
 					if (__system_property_get("debug.andwellu.vpacing", pv) > 0)
 						vpacingMode = atoi(pv);
 				}

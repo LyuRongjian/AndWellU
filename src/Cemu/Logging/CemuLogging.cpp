@@ -172,7 +172,7 @@ void cemuLog_createLogFile(bool triggeredByCrash)
 #if BOOST_PLAT_ANDROID
 	// OE350c: debug.andwellu.logspam=1 re-enables the high-frequency OE349 debug logs
 	{
-		char spamProp[92] = { 0 };
+		char spamProp[PROP_VALUE_MAX] = { 0 };
 		if (__system_property_get("debug.andwellu.logspam", spamProp) > 0)
 			cemuLog_spamEnabled.store((uint32)atoi(spamProp), std::memory_order::relaxed);
 	}

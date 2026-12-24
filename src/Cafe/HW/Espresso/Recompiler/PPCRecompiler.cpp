@@ -9,6 +9,7 @@
 #include "Cafe/HW/MMU/MMU.h" // OE349o7
 #include <map> // OE349o8
 #include <cstdio> // OE349o7
+#include <unordered_set>
 #include "config/ActiveSettings.h"
 #include "config/LaunchSettings.h"
 #include "Common/ExceptionHandler/ExceptionHandler.h"
@@ -674,6 +675,135 @@ bool PPCRecompiler_debugFindFunctionByHostPC(void* hostPC, uint32* ppcAddrOut, u
 	});
 	return found;
 }
+
+#if defined(ANDWELLU_ENABLE_JITMAP_DIAG) && ANDWELLU_ENABLE_JITMAP_DIAG
+// OE399: one-shot jitmap diagnostic. Copies function metadata under recompilerSpinlock into local
+// storage, releases the lock, then writes jit_map.txt + jit_code.bin. Only compiled into diagnostic builds.
+bool PPCRecompiler_debugDumpJitMap(const char* mapPath, const char* codePath, PPCRecompilerJitMapStats* outStats)
+{
+	if (outStats)
+		*outStats = PPCRecompilerJitMapStats{};
+	if (!mapPath || !codePath || !s_ppcRecompilerState.initialized.load(std::memory_order_acquire))
+		return false;
+
+	struct JitMapFuncSnap
+	{
+		uint32 rangeStart;
+		uint32 rangeEnd;
+		uint32 ppcAddress;
+		uint32 ppcSize;
+		uint64 hostBase;
+		uint64 hostUsed;
+		uint64 hostMax;
+		uint32 firstJump;
+		uint32 jumpCount;
+	};
+	struct JitMapJumpSnap
+	{
+		uint32 ppcAddr;
+		uint64 hostEntry;
+	};
+	std::vector<JitMapFuncSnap> funcs;
+	std::vector<JitMapJumpSnap> jumps;
+
+	// First short pass: estimate counts so local vectors can be reserved before taking the lock again.
+	uint32 estCount = 0;
+	s_ppcRecompilerState.recompilerSpinlock.lock();
+	s_ppcRecompilerState.functionStorage.findRanges(0, 0xFFFFFFFF, [&estCount](uint32, uint32, PPCRecFunction_t* func)
+	{
+		if (func)
+			estCount++;
+	});
+	s_ppcRecompilerState.recompilerSpinlock.unlock();
+
+	funcs.reserve((size_t)estCount + 1024);
+	jumps.reserve(((size_t)estCount + 1024) * 2);
+	std::unordered_set<PPCRecFunction_t*> seenFuncs;
+	seenFuncs.reserve((size_t)estCount * 2 + 1024);
+
+	s_ppcRecompilerState.recompilerSpinlock.lock();
+	s_ppcRecompilerState.functionStorage.findRanges(0, 0xFFFFFFFF, [&](uint32 start, uint32 end, PPCRecFunction_t* func)
+	{
+		if (!func)
+			return;
+		if (!seenFuncs.insert(func).second)
+			return; // function may have multiple registered ranges; keep one record per function
+		JitMapFuncSnap fs{};
+		fs.rangeStart = start;
+		fs.rangeEnd = end;
+		fs.ppcAddress = func->ppcAddress;
+		fs.ppcSize = func->ppcSize;
+		fs.hostBase = (uint64)(uintptr_t)func->x86Code;
+		fs.hostMax = (uint64)func->x86Size;
+		fs.hostUsed = (uint64)func->x86UsedSize;
+		if (fs.hostUsed > fs.hostMax)
+			fs.hostUsed = fs.hostMax;
+		fs.firstJump = (uint32)jumps.size();
+		for (const auto& je : func->jumpTableEntries)
+		{
+			if (jumps.size() <= 0xFFFFFFFFull)
+				jumps.push_back(JitMapJumpSnap{ (uint32)je.ppcAddr, (uint64)(uintptr_t)je.hostEntrypoint });
+		}
+		fs.jumpCount = (uint32)jumps.size() - fs.firstJump;
+		funcs.push_back(fs);
+	});
+	s_ppcRecompilerState.recompilerSpinlock.unlock();
+
+	uint64 totalCodeBytes = 0;
+	for (const auto& fs : funcs)
+		totalCodeBytes += fs.hostUsed;
+
+	FILE* mapFile = fopen(mapPath, "wb");
+	if (!mapFile)
+		return false;
+	FILE* codeFile = fopen(codePath, "wb");
+	if (!codeFile)
+	{
+		fclose(mapFile);
+		return false;
+	}
+
+	// Files are written without holding recompilerSpinlock. Current recompiler never frees emitted
+	// x86Code memory, so hostBase reads stay valid; metadata was already snapshotted under the lock.
+	uint32 writeErrors = 0;
+	fprintf(mapFile, "# JITMAP v1 funcs=%u jumps=%u codeBytes=%llu hostSizeFields=base,used,max\n",
+		(uint32)funcs.size(), (uint32)jumps.size(), (unsigned long long)totalCodeBytes);
+	uint64 codeOff = 0;
+	for (size_t i = 0; i < funcs.size(); i++)
+	{
+		const auto& fs = funcs[i];
+		fprintf(mapFile, "F idx=%u range=[%08x,%08x) ppcFunc=%08x ppcSize=%x hostBase=0x%llx hostUsed=0x%llx hostMax=0x%llx codeOff=0x%llx jcnt=%u\n",
+			(uint32)i, fs.rangeStart, fs.rangeEnd, fs.ppcAddress, fs.ppcSize,
+			(unsigned long long)fs.hostBase, (unsigned long long)fs.hostUsed, (unsigned long long)fs.hostMax,
+			(unsigned long long)codeOff, fs.jumpCount);
+		if (fs.hostBase && fs.hostUsed)
+		{
+			const size_t n = (size_t)fs.hostUsed;
+			if (fwrite((const void*)(uintptr_t)fs.hostBase, 1, n, codeFile) != n)
+				writeErrors++;
+			codeOff += (uint64)n;
+		}
+		for (uint32 j = 0; j < fs.jumpCount; j++)
+		{
+			const auto& js = jumps[fs.firstJump + j];
+			fprintf(mapFile, "J idx=%u ppc=%08x host=0x%llx\n", (uint32)i, js.ppcAddr, (unsigned long long)js.hostEntry);
+		}
+	}
+	if (fclose(codeFile) != 0)
+		writeErrors++;
+	if (fclose(mapFile) != 0)
+		writeErrors++;
+
+	if (outStats)
+	{
+		outStats->functionCount = (uint32)funcs.size();
+		outStats->jumpCount = (uint32)jumps.size();
+		outStats->codeBytes = codeOff;
+		outStats->writeErrors = writeErrors;
+	}
+	return writeErrors == 0;
+}
+#endif
 
 void PPCRecompiler_deleteFunction(PPCRecFunction_t* func)
 {

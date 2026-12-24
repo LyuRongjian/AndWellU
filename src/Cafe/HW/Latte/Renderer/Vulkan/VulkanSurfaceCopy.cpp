@@ -562,7 +562,7 @@ VKRObjectDescriptorSet* VulkanRenderer::surfaceCopy_getOrCreateDescriptorSet(VkC
 
 	descriptorImageInfo.sampler = vkObjImageView->m_textureDefaultSampler[0];
 	descriptorImageInfo.imageView = vkObjImageView->m_textureImageView;
-	descriptorImageInfo.imageLayout = state.sourceTexture->GetDefaultLayout();
+	descriptorImageInfo.imageLayout = state.sourceTexture->GetSampledLayout();
 
 	VkWriteDescriptorSet write_descriptor{};
 	write_descriptor.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -637,7 +637,7 @@ void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint3
 	}
 	// OE376c: depth<->color conversion attribution (debug.andwellu.copylog=1, bounded log, zero cost when off)
 	static const bool s_wyScDiag = []() {
-		char l_p[8] = { 0 };
+		char l_p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.copylog", l_p) > 0 && l_p[0] == '1';
 	}();
 	if (s_wyScDiag)
@@ -803,8 +803,8 @@ void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint3
 
 	cemu_assert_debug(srcTextureVk->GetImageObj()->m_image != dstTextureVk->GetImageObj()->m_image);
 
-	barrier_image<SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ>(srcTextureVk, srcImageSubresource, srcTextureVk->GetDefaultLayout()); // wait for any modifying operations on source image to complete
-	barrier_image<SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_WRITE>(dstTextureVk, dstImageSubresource, dstTextureVk->GetDefaultLayout()); // wait for any operations on destination image to complete
+	barrier_image<SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ>(srcTextureVk, srcImageSubresource, srcTextureVk->GetSampledLayout()); // wait for any modifying operations on source image to complete
+	barrier_image<SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_WRITE>(dstTextureVk, dstImageSubresource, dstTextureVk->GetAttachmentLayout()); // wait for any operations on destination image to complete
 
 	
 	if (WyPerf_CopyShadowEnabled())
@@ -821,6 +821,7 @@ void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint3
 
 	vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
 		copySurfacePipelineInfo->vkObjPipeline->m_pipelineLayout, 0, 1, &vkObjDescriptorSet->descriptorSet, 0, nullptr);
+	m_state.invalidateDescriptorSetCache();
 	vkObjDescriptorSet->flagForCurrentCommandBuffer();
 
 	vkCmdDraw(m_state.currentCommandBuffer, 6, 1, 0, 0);
@@ -829,8 +830,8 @@ void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint3
 		WyPerf_CopyShadowOnPassEnd(s_wyCopyShadowRawPassKey, WyFboBrkSetSwitch, nullptr, false, GetCurrentCommandBufferId());
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
-	barrier_image<SYNC_OP::IMAGE_READ, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(srcTextureVk, srcImageSubresource, srcTextureVk->GetDefaultLayout()); // wait for drawcall to complete before any other operations on the source image
-	barrier_image<SYNC_OP::IMAGE_WRITE, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(dstTextureVk, dstImageSubresource, dstTextureVk->GetDefaultLayout()); // wait for drawcall to complete before any other operations on the destination image
+	barrier_image<SYNC_OP::IMAGE_READ, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(srcTextureVk, srcImageSubresource, srcTextureVk->GetSampledLayout()); // wait for drawcall to complete before any other operations on the source image
+	barrier_image<SYNC_OP::IMAGE_WRITE, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(dstTextureVk, dstImageSubresource, dstTextureVk->GetSampledLayout()); // wait for drawcall to complete before any other operations on the destination image
 
 	// restore viewport and scissor box
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
@@ -1075,8 +1076,8 @@ bool VulkanRenderer::surfaceCopy_viaDcTransfer(LatteTextureVk* srcTextureVk, sin
 	wyGpuProbeEnd(l_probe);
 
 	// Restore the textures to their default layouts so normal sampling/rendering can resume.
-	barrier_image<SYNC_OP::TRANSFER_READ, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(srcTextureVk, srcSub, srcTextureVk->GetDefaultLayout());
-	barrier_image<SYNC_OP::TRANSFER_WRITE, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(dstTextureVk, dstSub, dstTextureVk->GetDefaultLayout());
+	barrier_image<SYNC_OP::TRANSFER_READ, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(srcTextureVk, srcSub, srcTextureVk->GetSampledLayout());
+	barrier_image<SYNC_OP::TRANSFER_WRITE, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(dstTextureVk, dstSub, dstTextureVk->GetSampledLayout());
 
 	performanceMonitor.wyDcCopyCnt++;
 	LatteTexture_TrackTextureGPUWrite(dstTextureVk, texDstSlice, texDstMip, LatteTexture_getNextUpdateEventCounter());
@@ -1159,7 +1160,7 @@ void VulkanRenderer::surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* s
 #ifdef __ANDROID__
 		// OE372: 默认关闭，需 debug.andwellu.rawdc=1 显式启用（stencil/格式/别名合法性尚未验证）
 		static const bool s_wyRawDC = []() {
-			char p[16] = { 0 };
+			char p[PROP_VALUE_MAX] = { 0 };
 			return __system_property_get("debug.andwellu.rawdc", p) > 0 && p[0] == '1';
 		}();
 #else
@@ -1178,7 +1179,7 @@ void VulkanRenderer::surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* s
 	{
 #ifdef __ANDROID__
 		static const bool s_wyDcTransfer = []() {
-			char p[16] = { 0 };
+			char p[PROP_VALUE_MAX] = { 0 };
 			return __system_property_get("debug.andwellu.dctransfer", p) > 0 && p[0] == '1';
 		}();
 #else

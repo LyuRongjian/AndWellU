@@ -44,10 +44,65 @@ CachedFBOVk::~CachedFBOVk()
 	while (!m_usedByPipelines.empty())
 		delete m_usedByPipelines[0];
 	auto vkr = VulkanRenderer::GetInstance();
+	for (auto& it : m_wyRenderPassVariants)
+	{
+		vkr->ReleaseDestructibleObject(it.second.framebuffer);
+		vkr->ReleaseDestructibleObject(it.second.renderPass);
+	}
+	m_wyRenderPassVariants.clear();
 	vkr->ReleaseDestructibleObject(m_vkrObjFramebuffer);
 	m_vkrObjFramebuffer = nullptr;
 	vkr->ReleaseDestructibleObject(m_vkrObjRenderPass);
 	m_vkrObjRenderPass = nullptr;
+}
+
+CachedFBOVk::WyRenderPassVariant* CachedFBOVk::GetWyRenderPassVariant(uint32 clearMask)
+{
+	for (uint32 i = 0; i < m_wyInlineVariantCount; ++i)
+	{
+		if (m_wyInlineVariants[i].mask == clearMask)
+			return m_wyInlineVariants[i].variant;
+	}
+	auto it = m_wyRenderPassVariants.find(clearMask);
+	if (it != m_wyRenderPassVariants.end())
+		return &it->second;
+	VKRObjectRenderPass::AttachmentInfo_t attachmentInfo{};
+	for (int i = 0; i < 8; ++i)
+	{
+		auto textureViewVk = (LatteTextureViewVk*)colorBuffer[i].texture;
+		if (!textureViewVk)
+			continue;
+		attachmentInfo.colorAttachment[i].viewObj = textureViewVk->GetIdentityView();
+		attachmentInfo.colorAttachment[i].format = textureViewVk->GetFormat();
+	}
+	if (depthBuffer.texture)
+	{
+		LatteTextureViewVk* depthTexVk = static_cast<LatteTextureViewVk*>(depthBuffer.texture);
+		attachmentInfo.depthAttachment.viewObj = depthTexVk->GetIdentityView();
+		attachmentInfo.depthAttachment.format = depthTexVk->GetFormat();
+		attachmentInfo.depthAttachment.hasStencil = depthTexVk->baseTexture->hasStencil;
+	}
+	auto* rp = new VKRObjectRenderPass(attachmentInfo, Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS, clearMask);
+	std::array<VKRObjectTextureView*, 9> imageViews{};
+	int imageViewIndex = 0;
+	for (uint32 i = 0; i < 8; ++i)
+	{
+		VKRObjectTextureView* cbView = GetColorBufferImageView(i);
+		if (cbView)
+			imageViews[imageViewIndex++] = cbView;
+	}
+	bool hasStencil = false;
+	VKRObjectTextureView* depthView = GetDepthStencilBufferImageView(hasStencil);
+	if (depthView)
+		imageViews[imageViewIndex++] = depthView;
+	auto* fb = new VKRObjectFramebuffer(rp, std::span<VKRObjectTextureView*>(imageViews.data(), imageViewIndex), m_size);
+	auto result = m_wyRenderPassVariants.emplace(clearMask, WyRenderPassVariant{ rp, fb });
+	WyRenderPassVariant* ptr = &result.first->second;
+	if (m_wyInlineVariantCount < kWyInlineVariantCount)
+	{
+		m_wyInlineVariants[m_wyInlineVariantCount++] = { clearMask, ptr };
+	}
+	return ptr;
 }
 
 VKRObjectTextureView* CachedFBOVk::GetColorBufferImageView(uint32 index)
@@ -127,7 +182,7 @@ void CachedFBOVk::InitDynamicRenderingData()
 		}
 		else
 		{
-			m_vkColorAttachments[i].imageLayout = static_cast<LatteTextureVk*>(buffer.texture->baseTexture)->GetDefaultLayout();
+			m_vkColorAttachments[i].imageLayout = static_cast<LatteTextureVk*>(buffer.texture->baseTexture)->GetAttachmentLayout();
 			m_vkColorAttachments[i].imageView = cbView->m_textureImageView;
 		}
 	}
@@ -171,8 +226,8 @@ void CachedFBOVk::InitDynamicRenderingData()
 	if (depthStencilView)
 	{
 		auto depthTexVk = static_cast<LatteTextureVk*>(depthBuffer.texture->baseTexture);
-		m_vkDepthAttachment.imageLayout = depthTexVk->GetDefaultLayout();
-		m_vkStencilAttachment.imageLayout = depthTexVk->GetDefaultLayout();
+		m_vkDepthAttachment.imageLayout = depthTexVk->GetAttachmentLayout();
+		m_vkStencilAttachment.imageLayout = depthTexVk->GetAttachmentLayout();
 		m_vkDepthAttachment.imageView = depthStencilView->m_textureImageView;
 		m_vkDepthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 		m_vkDepthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -199,6 +254,13 @@ static uint32 s_selfDependencyCheckIndex = 1;
 
 CachedFBOVk::RendertargetSelfDependencyMask CachedFBOVk::CheckForSelfDependency(VkDescriptorSetInfo* vsDS, VkDescriptorSetInfo* gsDS, VkDescriptorSetInfo* psDS) const
 {
+	// G-2B Round 6: fast-exit before touching FBO attachment cache lines when no stage samples any FBO candidate
+	const bool vsHasCand = (vsDS != nullptr && !vsDS->list_fboCandidates.empty());
+	const bool gsHasCand = (gsDS != nullptr && !gsDS->list_fboCandidates.empty());
+	const bool psHasCand = (psDS != nullptr && !psDS->list_fboCandidates.empty());
+	if (!vsHasCand && !gsHasCand && !psHasCand)
+		return {};
+
 	s_selfDependencyCheckIndex++;
 	const uint32 curColIndex = s_selfDependencyCheckIndex;
 	for (auto& colorAttachment : colorBuffer)
@@ -236,14 +298,11 @@ CachedFBOVk::RendertargetSelfDependencyMask CachedFBOVk::CheckForSelfDependency(
 	auto getSelfDependencyMask = [curColIndex, this](VkDescriptorSetInfo* ds) -> VkImageAspectFlags
 	{
 		VkImageAspectFlags aspectMask = 0;
-		if (!ds)
+		if (!ds || ds->list_fboCandidates.empty())
 			return aspectMask;
 		for (auto* sampledView : ds->list_referencedViews)
 		{
 			if (!sampledView || !sampledView->baseTexture)
-				continue;
-			// 快速过滤：baseTexture 不是当前 FBO 附件
-			if (ds->list_fboCandidates.empty())
 				continue;
 			LatteTextureVk* vkTex = static_cast<LatteTextureVk*>(sampledView->baseTexture);
 			if (vkTex->m_selfDependencyCheckIndex != curColIndex)
@@ -270,9 +329,9 @@ CachedFBOVk::RendertargetSelfDependencyMask CachedFBOVk::CheckForSelfDependency(
 	};
 
 	RendertargetSelfDependencyMask selfDepInfo{};
-	VkImageAspectFlags vertexAspectFlags = getSelfDependencyMask(vsDS);
-	VkImageAspectFlags geometryAspectFlags = getSelfDependencyMask(gsDS);
-	VkImageAspectFlags pixelAspectFlags = getSelfDependencyMask(psDS);
+	VkImageAspectFlags vertexAspectFlags = vsHasCand ? getSelfDependencyMask(vsDS) : 0;
+	VkImageAspectFlags geometryAspectFlags = gsHasCand ? getSelfDependencyMask(gsDS) : 0;
+	VkImageAspectFlags pixelAspectFlags = psHasCand ? getSelfDependencyMask(psDS) : 0;
 	selfDepInfo.aspectMaskFlags = vertexAspectFlags | geometryAspectFlags | pixelAspectFlags;
 	selfDepInfo.hasNonPixelSelfDependency = (vertexAspectFlags | geometryAspectFlags) != 0;
 	return selfDepInfo;

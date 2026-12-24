@@ -16,6 +16,7 @@ void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c); // OE349p9
 #include "GX2_Shader.h"
 #include "GX2_Misc.h"
 #include "OS/libs/coreinit/coreinit_MEM.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h" // OE395 waitprof
 
 namespace GX2
 {
@@ -134,7 +135,7 @@ namespace GX2
 		uint64 submissionTimeStamp = _lastSubmissionTime.load();
 		if (retiredTimeStamp > submissionTimeStamp)
 			retiredTimeStamp = submissionTimeStamp;
-		GX2WaitTimeStamp(retiredTimeStamp);
+		GX2WaitTimeStampInternal(retiredTimeStamp, 4);
 	}
 
 	void GX2Command_SetupCoreCommandBuffer(uint32be* buffer, uint32 sizeInU32s, bool isDisplayList)
@@ -335,11 +336,20 @@ namespace GX2
 		return ts;
 	}
 
-	bool GX2WaitTimeStamp(uint64 tsWait)
+	bool GX2WaitTimeStampInternal(uint64 tsWait, uint32 waitCat)
 	{
+		const bool wyOn = WyPerf_WaitProfEnabled() || WyPerf_FrameCorrEnabled();
+		const uint64 wyT0 = wyOn ? PPCTimer_getRawTsc() : 0;
 		// handle GPU timeout here? But for now we timeout after 60 seconds
 		TCL::TCLWaitTimestamp(TCL::TCLTimestampId::TIMESTAMP_LAST_BUFFER_RETIRED, tsWait, Espresso::TIMER_CLOCK * 60);
+		if (wyOn)
+			WyPerf_WaitProfRecordInterval(waitCat, wyT0, PPCTimer_getRawTsc(), PPCInterpreter_getCoreIndex(PPCInterpreter_getCurrentInstance()));
 		return true;
+	}
+
+	bool GX2WaitTimeStamp(uint64 tsWait)
+	{
+		return GX2WaitTimeStampInternal(tsWait, 3);
 	}
 
 	/*
@@ -477,7 +487,7 @@ namespace GX2
 		{
 			GX2ReserveCmdSpace(dwordCount);
 			uint32 coreIndex = PPCInterpreter_getCurrentCoreIndex();
-			if (s_perCoreCBState[coreIndex].currentWritePtr)
+			if (s_perCoreCBState[coreIndex].currentWritePtr && !WyPerf_AttribSnapOffEnabled())
 				LatteBufferCache_WyCopyRecordedSnapshots(displayListDWords, s_perCoreCBState[coreIndex].currentWritePtr, dwordCount * 4);
 			gx2WriteGather_submitU32AsLEArray(displayListDWords, dwordCount);
 		}

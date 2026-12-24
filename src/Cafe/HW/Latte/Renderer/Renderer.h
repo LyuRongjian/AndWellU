@@ -160,9 +160,17 @@ public:
 		uint16 stride;
 		uint32 bindOffset;
 		uint32 bindSize;
+		uint32 guestAddress;
 	};
 
 	virtual void buffer_bindVertexBuffers(std::span<BindBufferParam> bindings) = 0;
+	// VtxDirty: prove the previously bound vertex binding is still current for this whole range.
+	// Non-Vulkan renderers keep the conservative false default.
+	virtual bool buffer_wyVertexBindingStillValid(uint32 index, uint32 cacheOffset, uint32 fixedBufferSize, uint32 guestAddress, uint32 stride)
+	{
+		(void)index; (void)cacheOffset; (void)fixedBufferSize; (void)guestAddress; (void)stride;
+		return false;
+	}
 	virtual void buffer_bindUniformBuffer(LatteConst::ShaderType shaderType, uint32 bufferIndex, uint32 offset, uint32 size) = 0;
 
 	// shader

@@ -70,6 +70,22 @@ LatteTextureViewVk::LatteTextureViewVk(VkDevice device, LatteTextureVk* texture,
 	}
 	else
 		m_format = texture->GetFormat();
+	// OE403 V3.2: never silently reinterpret a cross-format view with the base format (that changes
+	// channel/sRGB/uint semantics). All normal GX2 view paths enforce format == base GX2 format and
+	// GetTextureFormatInfoVK maps one GX2 format to one VkFormat independently of dimension, so this
+	// mismatch is an invariant violation rather than a valid request. Disable optmutable for future
+	// textures and fail this view creation instead of emitting either illegal Vulkan or wrong pixels.
+	if (m_format != texture->GetFormat() && texture->WyOptMutableDropped())
+	{
+		performanceMonitor.wyOptMutableCrossFmt++;
+		static std::atomic<uint32> s_crossFmtLogs{ 0 };
+		const uint32 n = s_crossFmtLogs.fetch_add(1);
+		if (n < 8 || (n % 1000) == 0)
+			cemuLog_log(LogType::Force, "OE403: optmutable cross-format view rejected baseFmt={} requestedFmt={} gx2fmt={:04x} #{}",
+				(int)texture->GetFormat(), (int)m_format, (uint32)format, n);
+		WyOptMutableDisableRuntime();
+		throw std::runtime_error("OE403: cross-format view on an optmutable image without MUTABLE_FORMAT");
+	}
 	m_uniqueId = VulkanRenderer::GetInstance()->GenUniqueId();
 }
 
@@ -124,6 +140,9 @@ VKRObjectTextureView* LatteTextureViewVk::CreateView(VkComponentSwizzle r, VkCom
 	VkImageView view;
 	if (vkCreateImageView(m_device, &viewInfo, nullptr, &view) != VK_SUCCESS)
 		throw std::runtime_error("failed to create texture image view!");
+	G2B::ViewCreate((uint64_t)(uintptr_t)view, (uint64_t)(uintptr_t)viewInfo.image, (uint32_t)viewInfo.viewType,
+		(uint32_t)viewInfo.format, viewInfo.subresourceRange.aspectMask, viewInfo.subresourceRange.baseMipLevel,
+		viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.baseArrayLayer, viewInfo.subresourceRange.layerCount);
 
 	return new VKRObjectTextureView(GetBaseImage()->GetImageObj(), view);
 }

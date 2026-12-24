@@ -72,7 +72,7 @@ class EmulationActivity : AppCompatActivity() {
     private lateinit var inputManager: InputDelegateManager
     private var processInputEvents = true
 
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         GamepadInputSource.emitMotion(event)
 
         if (GamepadInputSource.hasMotionSubscribers) {
@@ -83,7 +83,7 @@ class EmulationActivity : AppCompatActivity() {
             return true
         }
 
-        return super.onGenericMotionEvent(event)
+        return super.dispatchGenericMotionEvent(event)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

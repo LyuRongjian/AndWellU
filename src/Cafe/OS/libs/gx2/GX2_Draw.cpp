@@ -10,6 +10,7 @@
 #include "GX2_Command.h"
 #include "GX2_Draw.h"
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h" // OE396 S1(c) wysnapoff
 #include <atomic>
 
 namespace GX2
@@ -17,15 +18,20 @@ namespace GX2
 	void GX2SetAttribBuffer(uint32 bufferIndex, uint32 sizeInBytes, uint32 stride, void* data)
 	{
 		const bool isDisplayList = GX2GetDisplayListWriteStatus();
-		GX2ReserveCmdSpace(isDisplayList ? 9 : 13);
+		const bool wySnapOff = WyPerf_AttribSnapOffEnabled(); // OE396 S1(c): opt-in exact upstream fallback
+		GX2ReserveCmdSpace(isDisplayList ? 9 : (wySnapOff ? 9 : 13));
 		MPTR physicalAddress = memory_virtualToPhysical(memory_getVirtualOffsetFromPointer(data));
 		// Display lists keep their guest-visible size; replay validates recorded bytes against RAM.
-		const uint64 snapshotToken = isDisplayList ? 0 :
-			LatteBufferCache_WyCaptureAttribSnapshot(physicalAddress, memory_getPointerFromPhysicalOffset(physicalAddress),
-				sizeInBytes, bufferIndex, stride & 0xFFFF, s_perCoreCBState[PPCInterpreter_getCurrentCoreIndex()].currentWritePtr);
-		if (isDisplayList)
-			LatteBufferCache_WyRecordAttribSnapshot(physicalAddress, memory_getPointerFromPhysicalOffset(physicalAddress),
-				sizeInBytes, bufferIndex, stride & 0xFFFF, s_perCoreCBState[PPCInterpreter_getCurrentCoreIndex()].currentWritePtr);
+		uint64 snapshotToken = 0;
+		if (!wySnapOff)
+		{
+			if (!isDisplayList)
+				snapshotToken = LatteBufferCache_WyCaptureAttribSnapshot(physicalAddress, memory_getPointerFromPhysicalOffset(physicalAddress),
+					sizeInBytes, bufferIndex, stride & 0xFFFF, s_perCoreCBState[PPCInterpreter_getCurrentCoreIndex()].currentWritePtr);
+			else
+				LatteBufferCache_WyRecordAttribSnapshot(physicalAddress, memory_getPointerFromPhysicalOffset(physicalAddress),
+					sizeInBytes, bufferIndex, stride & 0xFFFF, s_perCoreCBState[PPCInterpreter_getCurrentCoreIndex()].currentWritePtr);
+		}
 		// AndWellU: trace attrib buffer setups, compare against registers seen at draw time
 		// OE320: count only bufferIndex==0 calls and raise the cap from 60000 to 600000 -
 		// the old cap was exhausted during menu load, hiding all in-room setups (the compose
@@ -41,7 +47,7 @@ namespace GX2
 			0, // ukn
 			0, // ukn
 			0xC0000000); // ukn
-		if (!isDisplayList)
+		if (!isDisplayList && !wySnapOff)
 			gx2WriteGather_submit(pm4HeaderType3(IT_HLE_SET_ATTRIB_SNAPSHOT, 3),
 				bufferIndex, (uint32)snapshotToken, (uint32)(snapshotToken >> 32));
 	}

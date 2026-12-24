@@ -105,6 +105,11 @@ void LatteQuery_UpdateFinishedQueries()
 	}
 }
 
+uint32 LatteQuery_GetPendingCount()
+{
+	return (uint32)(list_queriesInFlight.size() + list_activeGX2Queries2.size() + (_currentlyActiveRendererQuery ? 1 : 0));
+}
+
 void LatteQuery_UpdateFinishedQueriesForceFinishAll()
 {
 	cemu_assert_debug(_currentlyActiveRendererQuery == nullptr);

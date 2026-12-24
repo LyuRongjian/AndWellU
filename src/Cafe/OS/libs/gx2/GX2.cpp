@@ -61,7 +61,7 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 		isPokken = true;
 
 	if (isPokken)
-		GX2::GX2DrawDone();
+		GX2::GX2DrawDoneHLE(2); // OE397: internal HLE caller tag (Pokken swap path)
 
 	GX2::GX2ReserveCmdSpace(5+2);
 

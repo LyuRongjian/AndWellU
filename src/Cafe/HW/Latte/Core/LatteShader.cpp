@@ -1085,6 +1085,16 @@ struct ShaderStateDirectHash
 std::vector<uint64> s_shaderStateCacheKeys;
 size_t s_shaderStateCacheCleanupIndex = 0;
 robin_hood::unordered_flat_map<uint64, ShaderStateInfo, ShaderStateDirectHash> s_shaderStateCache;
+// G-2B Round 6: direct-mapped L1 cache for s_shaderStateCache (invalidated on any insert or erase)
+static uint64 s_shaderStateCacheGen = 1;
+static constexpr uint32 kWyShaderStateL1Size = 64;
+struct WyShaderStateL1Entry
+{
+	uint64 gen{ 0 };
+	uint64 key{ 0 };
+	ShaderStateInfo* info{ nullptr };
+};
+static WyShaderStateL1Entry s_wyShaderStateL1[kWyShaderStateL1Size]{};
 // also benchmarked here but didn't perform better or only marginally better and not worth pulling in an extra library:
 // jg::dense_hash_map<uint64, ShaderStateInfo, FPHDirectHash>
 // folly::F14FastMap<uint64, ShaderStateInfo, FPHDirectHash>
@@ -1132,6 +1142,7 @@ void LatteSHRC_RemoveShaderStateCacheEntryByKey(uint64 key)
 			std::erase(auxVariant.geometryShader->m_shaderStateCacheKeys, key);
 	}
 	s_shaderStateCache.erase(it);
+	++s_shaderStateCacheGen;
 	--g_shaderStateCacheSetCount;
 }
 
@@ -1260,11 +1271,25 @@ void LatteSHRC_UpdateActiveShaders()
 	LatteGPUState.activeShaderHasError = false;
 
 	ShaderStateInfo* shaderStateInfo = nullptr;
-
-	auto it = s_shaderStateCache.find(h);
-	if (it != s_shaderStateCache.end())
+	const uint32 l_l1Slot = (uint32)((h ^ (h >> 11) ^ (h >> 23)) & (kWyShaderStateL1Size - 1u));
+	WyShaderStateL1Entry& l_l1 = s_wyShaderStateL1[l_l1Slot];
+	if (l_l1.gen == s_shaderStateCacheGen && l_l1.key == h && l_l1.info != nullptr)
 	{
-		shaderStateInfo = &it->second;
+		shaderStateInfo = l_l1.info;
+	}
+	else
+	{
+		auto it = s_shaderStateCache.find(h);
+		if (it != s_shaderStateCache.end())
+		{
+			shaderStateInfo = &it->second;
+			l_l1.gen = s_shaderStateCacheGen;
+			l_l1.key = h;
+			l_l1.info = shaderStateInfo;
+		}
+	}
+	if (shaderStateInfo != nullptr)
+	{
 		shaderStateInfo->lastAccessFrameCount = LatteGPUState.frameCounter;
 		uint64 combinedAuxHash = CalcCombinedAuxHash(shaderStateInfo->fetchShader, shaderStateInfo->vertexShader, shaderStateInfo->pixelShader);
 		if (shaderStateInfo->combinedAuxHash == combinedAuxHash) [[likely]]
@@ -1311,6 +1336,7 @@ void LatteSHRC_UpdateActiveShaders()
 	{
 		// create base entry
 		shaderStateInfo = &s_shaderStateCache[h];
+		++s_shaderStateCacheGen;
 		s_shaderStateCacheKeys.emplace_back(h);
 		shaderStateInfo->shaderError = shaderError;
 		shaderStateInfo->fetchShader = fetchShader;

@@ -7,6 +7,11 @@
 #include "util/helpers/Semaphore.h"
 #include "util/helpers/fspinlock.h"
 
+// OE405 scheme B (default off): isolated SPIR-V B1/B2 experiment flags and cache salt
+bool WySpvB1Enabled();
+bool WySpvB2Enabled();
+uint64 WySpvCacheFlagSalt();
+
 class RendererShaderVk : public RendererShader
 {
 	friend class VulkanRenderer;

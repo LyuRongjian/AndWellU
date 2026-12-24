@@ -9,9 +9,104 @@
 #include <glslang/Public/ShaderLang.h>
 #include <glslang/SPIRV/GlslangToSpv.h>
 #include "util/helpers/helpers.h"
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 bool s_isLoadingShadersVk{ false };
 class FileCache* s_spirvCache{nullptr};
+
+static bool WySpvFlagEnabled(const char* propName)
+{
+#if defined(__ANDROID__)
+	char p[PROP_VALUE_MAX] = { 0 };
+	return __system_property_get(propName, p) > 0 && p[0] == '1';
+#else
+	(void)propName;
+	return false;
+#endif
+}
+
+bool WySpvB1Enabled()
+{
+	// G-2B Round 57: default ON (opt-out via debug.andwellu.spvb1=0). Disables glslang optimizeSize
+	// so SPIR-V uses full speed optimizations (-2.68ms/f WYGPUPROF at 596MHz, Wp95 58.21ms on Odin).
+	static const bool s_enabled = []() {
+#if defined(__ANDROID__)
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.spvb1", p) > 0 && p[0] == '0')
+			return false;
+#endif
+		return true;
+	}();
+	return s_enabled;
+}
+
+bool WySpvB2Enabled()
+{
+	static const bool s_enabled = WySpvFlagEnabled("debug.andwellu.spvb2");
+	return s_enabled;
+}
+
+uint64 WySpvCacheFlagSalt()
+{
+	uint64 salt = 0;
+	if (WySpvB1Enabled())
+		salt ^= 0x9E3779B97F4A7C15ULL;
+	if (WySpvB2Enabled())
+		salt ^= 0xC2B2AE3D27D4EB4FULL;
+	return salt;
+}
+
+static bool WySpvInvEnabled()
+{
+#if defined(__ANDROID__)
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.spvinv", p) > 0 && p[0] == '1';
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+static bool WySpvSourceUnsafeForEarly(const std::string& src)
+{
+	return src.find("discard") != std::string::npos ||
+		src.find("gl_FragDepth") != std::string::npos ||
+		src.find("gl_SampleMask") != std::string::npos ||
+		src.find("imageStore") != std::string::npos ||
+		src.find("sb_buffer[") != std::string::npos ||
+		src.find("sb0[") != std::string::npos ||
+		src.find("sb1[") != std::string::npos;
+}
+
+static std::string WySpvInjectEarlyFragmentTests(const std::string& src)
+{
+	size_t insertPos = src.find('\n');
+	if (insertPos == std::string::npos)
+		return src;
+	insertPos += 1;
+	size_t scan = insertPos;
+	while (scan < src.size())
+	{
+		size_t eol = src.find('\n', scan);
+		if (eol == std::string::npos)
+			break;
+		size_t p = scan;
+		while (p < eol && (src[p] == ' ' || src[p] == '\t' || src[p] == '\r'))
+			p++;
+		bool isVersionOrExt = src.compare(p, 8, "#version") == 0 || src.compare(p, 10, "#extension") == 0;
+		if (!isVersionOrExt)
+			break;
+		insertPos = eol + 1;
+		scan = insertPos;
+	}
+	std::string out = src;
+	out.insert(insertPos, "layout(early_fragment_tests) in;\r\n");
+	return out;
+}
 
 extern std::atomic_int g_compiled_shaders_total;
 extern std::atomic_int g_compiled_shaders_async;
@@ -268,12 +363,31 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 {
 	const bool compileWithDebugInfo = ((VulkanRenderer*)g_renderer.get())->IsTracingToolEnabled();
 
+	// OE404 read-only SPIR-V inventory (debug.andwellu.spvinv=1, default off): log PS source traits
+	const bool l_fragUnsafe = (m_type == ShaderType::kFragment) ? WySpvSourceUnsafeForEarly(m_glslCode) : false;
+	if (m_type == ShaderType::kFragment && WySpvInvEnabled())
+	{
+		const bool l_discard = m_glslCode.find("discard") != std::string::npos;
+		const bool l_fragDepth = m_glslCode.find("gl_FragDepth") != std::string::npos;
+		const bool l_imageStore = m_glslCode.find("imageStore") != std::string::npos;
+		const bool l_ssbo = m_glslCode.find("sb_buffer[") != std::string::npos || m_glslCode.find("sb0[") != std::string::npos || m_glslCode.find("sb1[") != std::string::npos;
+		cemuLog_log(LogType::Force, "SPVINV ps={:016x} aux={:016x} discard={} fragdepth={} imagestore={} ssbo={} earlysafe={}",
+			m_baseHash, m_auxHash, l_discard ? 1 : 0, l_fragDepth ? 1 : 0, l_imageStore ? 1 : 0, l_ssbo ? 1 : 0,
+			(!l_fragUnsafe) ? 1 : 0);
+	}
+
 	// try to retrieve SPIR-V module from cache
 	if (s_isLoadingShadersVk && (m_isGameShader && !m_isGfxPackShader) && s_spirvCache && !compileWithDebugInfo)
 	{
 		cemu_assert_debug(m_baseHash != 0);
 		uint64 h1, h2;
 		GenerateShaderPrecompiledCacheFilename(m_type, m_baseHash, m_auxHash, h1, h2);
+		const uint64 l_cacheSalt = WySpvCacheFlagSalt();
+		if (l_cacheSalt != 0)
+		{
+			h1 ^= l_cacheSalt;
+			h2 ^= (l_cacheSalt * 0x9E3779B97F4A7C15ULL) ^ (l_cacheSalt >> 7);
+		}
 		std::vector<uint8> cacheFileData;
 		if (s_spirvCache->GetFile({ h1, h2 }, cacheFileData))
 		{
@@ -283,6 +397,14 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 			return;
 		}
 	}
+
+	std::string l_compileSource;
+	if (m_type == ShaderType::kFragment && WySpvB2Enabled() && !l_fragUnsafe)
+	{
+		l_compileSource = WySpvInjectEarlyFragmentTests(m_glslCode);
+		cemuLog_log(LogType::Force, "SPVEXP b2 inject ps={:016x} aux={:016x}", m_baseHash, m_auxHash);
+	}
+	const std::string& l_source = l_compileSource.empty() ? m_glslCode : l_compileSource;
 
 	EShLanguage state;
 	switch (GetType())
@@ -301,7 +423,7 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 	}
 
 	glslang::TShader Shader(state);
-	const char* cstr = m_glslCode.c_str();
+	const char* cstr = l_source.c_str();
 	Shader.setStrings(&cstr, 1);
 	Shader.setEnvInput(glslang::EShSourceGlsl, state, glslang::EShClientVulkan, 100);
 	Shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetClientVersion::EShTargetVulkan_1_1);
@@ -355,14 +477,15 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 	glslang::SpvOptions spvOptions;
 	spvOptions.disableOptimizer = false;
 	spvOptions.validate = false;
-	spvOptions.optimizeSize = true;
+	spvOptions.optimizeSize = !WySpvB1Enabled();
+	spvOptions.stripDebugInfo = !compileWithDebugInfo;
 	if (compileWithDebugInfo)
 	{
 		spvOptions.generateDebugInfo = true;
 		spvOptions.emitNonSemanticShaderDebugInfo = true;
 		spvOptions.emitNonSemanticShaderDebugSource = true;
 
-		Shader.addSourceText(m_glslCode.c_str(), (uint32)m_glslCode.size());
+		Shader.addSourceText(l_source.c_str(), (uint32)l_source.size());
 		Shader.setSourceFile(fmt::format("shader_{:016x}_{:016x}.glsl", m_baseHash, m_auxHash).c_str());
 	}
 
@@ -378,6 +501,12 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 	{
 		uint64 h1, h2;
 		GenerateShaderPrecompiledCacheFilename(m_type, m_baseHash, m_auxHash, h1, h2);
+		const uint64 l_cacheSalt = WySpvCacheFlagSalt();
+		if (l_cacheSalt != 0)
+		{
+			h1 ^= l_cacheSalt;
+			h2 ^= (l_cacheSalt * 0x9E3779B97F4A7C15ULL) ^ (l_cacheSalt >> 7);
+		}
 		s_spirvCache->AddFile({ h1, h2 }, (const uint8*)spirvBuffer.data(), spirvBuffer.size() * sizeof(uint32));
 	}
 
@@ -439,6 +568,7 @@ void RendererShaderVk::ShaderCacheLoading_begin(uint64 cacheTitleId)
 	uint32 spirvCacheMagic = GeneratePrecompiledCacheId();
 	const std::string cacheFilename = fmt::format("{:016x}_spirv.bin", cacheTitleId);
 	const fs::path cachePath = ActiveSettings::GetCachePath("shaderCache/precompiled/{}", cacheFilename);
+	cemuLog_log(LogType::Force, "SPVEXP b1={} b2={}", WySpvB1Enabled() ? 1 : 0, WySpvB2Enabled() ? 1 : 0);
 	s_spirvCache = FileCache::Open(cachePath, true, spirvCacheMagic);
 	if (s_spirvCache == nullptr)
 		cemuLog_log(LogType::Force, "Unable to open SPIR-V cache {}", cacheFilename);

@@ -103,7 +103,7 @@ void LatteTiming_EnableDisplayLockedVSync()
 	static int cached = -1;
 	if (cached < 0)
 	{
-		char propVal[92];
+		char propVal[PROP_VALUE_MAX];
 		cached = 0;
 		if (__system_property_get("debug.andwellu.vsyncdriver", propVal) > 0)
 			cached = (std::atoi(propVal) != 0) ? 1 : 0;
@@ -119,7 +119,7 @@ static bool WyVsyncPacerEnabled()
 	static int cached = -1;
 	if (cached < 0)
 	{
-		char propVal[92];
+		char propVal[PROP_VALUE_MAX];
 		// OE350p25: default ON. Cross-platform panel comparison (PC Cemu ddagrab vs Android
 		// screenrecord, same 60fps diff pipeline) showed the realtime sections of the MH3G
 		// opening present at irregular cadence on Android (content changes 40+/s, 1v up to

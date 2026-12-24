@@ -68,6 +68,8 @@ struct WyPassDrawStat
 };
 static WyPassDrawStat s_wyPDS;
 static bool s_wyPDSRecordAll = false; // OE386: record every draw while passdetail metadata is active
+static uint32 s_wyF4f6SampleHits = 0; // G-2B Round 46: 1-shot f=6402 check whether f4f61800 is sampled
+static bool s_wyF4f6SumPrinted = false;
 static bool s_wyPDSComboActive = false; // OE387: target-pass shader-pair tracking active
 static void* s_wyPDSFbo = nullptr;
 static uint32 s_wyPDSExt = 0;
@@ -754,25 +756,47 @@ PipelineInfo* VulkanRenderer::draw_getCachedPipeline()
 	// todo - optimize m_pipeline_info_cache away and store directly in vk vertex shader
 	const auto fetchShader = LatteSHRC_GetActiveFetchShader();
 	const auto vertexShader = LatteSHRC_GetActiveVertexShader();
-	const auto it = m_pipeline_info_cache.find(vertexShader->baseHash);
-	if (it == m_pipeline_info_cache.cend())
-		return nullptr;
-
 	const auto geometryShader = LatteSHRC_GetActiveGeometryShader();
 	const auto pixelShader = LatteSHRC_GetActivePixelShader();
 	auto cachedFboVk = (CachedFBOVk*)m_state.activeFBO;
 
+	const uint64 vsHash = vertexShader->baseHash;
 	const uint64 stateHash = draw_calculateGraphicsPipelineHash(fetchShader, vertexShader, geometryShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew);
+
+	const bool l_cpuFast = WyG2BCpuFastEnabled();
+	const uint32 l_slot = (uint32)((stateHash ^ (vsHash >> 16)) & (kWyPipelineL1Size - 1));
+	if (l_cpuFast)
+	{
+		auto& l_e = m_wyPipelineL1[l_slot];
+		if (l_e.info && l_e.vsHash == vsHash && l_e.stateHash == stateHash)
+			return l_e.info;
+	}
+
+	const auto it = m_pipeline_info_cache.find(vsHash);
+	if (it == m_pipeline_info_cache.cend())
+		return nullptr;
 
 	const auto innerit = it->second.find(stateHash);
 	if (innerit == it->second.cend())
 		return nullptr;
 
+	if (l_cpuFast)
+	{
+		auto& l_e = m_wyPipelineL1[l_slot];
+		l_e.vsHash = vsHash;
+		l_e.stateHash = stateHash;
+		l_e.info = innerit->second;
+	}
 	return innerit->second;
 }
 
 void VulkanRenderer::unregisterGraphicsPipeline(PipelineInfo* pipelineInfo)
 {
+	for (uint32 i = 0; i < kWyPipelineL1Size; ++i)
+	{
+		if (m_wyPipelineL1[i].info == pipelineInfo)
+			m_wyPipelineL1[i].info = nullptr;
+	}
 	bool removedFromCache = false;
 	for (auto& topMapItr : m_pipeline_info_cache)
 	{
@@ -1161,16 +1185,8 @@ bool VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderSta
 						l_rangeOk = false;
 						break;
 					}
-					for (const auto& l_rec : m_wyRingRecs)
-					{
-						if (l_rec.len != 0 && l_rec.gen == m_wyRingGen &&
-							(uint64)l_rec.cacheOff < (uint64)l_raw + l_sz &&
-							(uint64)l_raw < (uint64)l_rec.cacheOff + l_rec.len)
-						{
-							l_recHit = true;
-							break;
-						}
-					}
+					if (wyRingRangeOverlapsLiveRecord(l_raw, l_sz))
+						l_recHit = true;
 					if (l_recHit)
 						break;
 				}
@@ -1217,9 +1233,10 @@ bool VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderSta
 					// into a ring snapshot CPU-side, avoiding the mirror->ring fill copy (and its render
 					// pass break) that wyRingFillUniform() would need.
 					uint32 l_snapOff = 0;
+					uint32 l_snapSlotU = 0xFFFFFFFFu;
 					// OE375c9: a snapshot offset goes directly into a dynamic uniform offset; unlike
 					// wyRingResolveUniform this path must also satisfy the device alignment requirement.
-					const bool l_asmOkU = wyRingAssembleVertexRange(l_off, l_size, l_snapOff, false, 2);
+					const bool l_asmOkU = wyRingAssembleVertexRange(l_off, l_size, l_snapOff, false, 2, &l_snapSlotU);
 					if (WyPerf_DrawProfEnabled() && performanceMonitor.wyVtxSnapLastMirrorOnly != 0)
 					{
 						// OE381j: pure-mirror uniform event reached the assembler. Estimate whether this whole
@@ -1256,6 +1273,7 @@ bool VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderSta
 					if (l_asmOkU &&
 						(((VkDeviceSize)l_snapOff & m_featureControl.limits.calcUniformBufferAlignmentM1) == 0))
 					{
+						wyRingCacheUniformSnapL1(l_off, l_size, l_snapOff, l_snapSlotU);
 						l_off = l_snapOff;
 					}
 					else
@@ -1385,10 +1403,31 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 {
 	const uint64 stateHash = GetDescriptorSetStateHash(shader);
 	cemu_assert_debug(shader->shaderType == LatteConst::ShaderType::Vertex || shader->shaderType == LatteConst::ShaderType::Pixel || shader->shaderType == LatteConst::ShaderType::Geometry);
+	const bool l_cpuFast = WyG2BCpuFastEnabled();
+	const uint8 l_st = (uint8)shader->shaderType;
+	const uint32 l_dsSlot = (uint32)((stateHash ^ ((uint64)(uintptr_t)pipeline_info >> 4) ^ ((uint64)l_st * 0x9E3779B97F4A7C15ULL)) & (kWyDescSetL1Size - 1));
+	if (l_cpuFast)
+	{
+		auto& l_e = m_wyDescSetL1[l_dsSlot];
+		if (l_e.ds && l_e.pipeline == pipeline_info && l_e.stateHash == stateHash && l_e.shaderType == l_st)
+		{
+			if (WyPerf_DrawProfEnabled())
+				performanceMonitor.wyDpDescHit++;
+			return l_e.ds;
+		}
+	}
 	auto& ds_cache = pipeline_info->GetDescriptorSetCache(shader->shaderType);
 	const auto it = ds_cache.find(stateHash);
 	if (it != ds_cache.cend())
 	{
+		if (l_cpuFast)
+		{
+			auto& l_e = m_wyDescSetL1[l_dsSlot];
+			l_e.pipeline = pipeline_info;
+			l_e.stateHash = stateHash;
+			l_e.shaderType = l_st;
+			l_e.ds = it->second;
+		}
 		if (WyPerf_DrawProfEnabled())
 			performanceMonitor.wyDpDescHit++;
 		return it->second;
@@ -1444,6 +1483,7 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 	if (WyPerf_DrawProfEnabled())
 		performanceMonitor.wyDpDescAlloc++;
 	vkObjDS->descriptorSet = result;
+	G2B::DsAlloc((uint64_t)(uintptr_t)result, (uint32_t)shader->shaderType);
 
 	sint32 textureCount = shader->resourceMapping.getTextureCount();
 
@@ -1477,19 +1517,20 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 			UNREACHABLE;
 		}
 
+		const VkImageLayout l_nullLayout = UseG2BOptLayout() ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
 		auto textureView = m_state.boundTexture[hostTextureUnit];
 		if (!textureView)
 		{
 			if (textureDim == Latte::E_DIM::DIM_1D)
 			{
-				info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+				info.imageLayout = l_nullLayout;
 				info.imageView = nullTexture1D.view;
 				info.sampler = nullTexture1D.sampler;
 				textureArray.emplace_back(info);
 			}
 			else
 			{
-				info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+				info.imageLayout = l_nullLayout;
 				info.imageView = nullTexture2D.view;
 				info.sampler = nullTexture2D.sampler;
 				textureArray.emplace_back(info);
@@ -1501,7 +1542,7 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 		if (textureDim == Latte::E_DIM::DIM_1D && (textureView->dim != Latte::E_DIM::DIM_1D))
 		{
 			// should be 1D
-			info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			info.imageLayout = l_nullLayout;
 			info.imageView = nullTexture1D.view;
 			info.sampler = nullTexture1D.sampler;
 			textureArray.emplace_back(info);
@@ -1512,7 +1553,7 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 		{
 			// should be 2D
 			// is GPU7 fine with 2D access to a 2D_ARRAY texture?
-			info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			info.imageLayout = l_nullLayout;
 			info.imageView = nullTexture2D.view;
 			info.sampler = nullTexture2D.sampler;
 			textureArray.emplace_back(info);
@@ -1528,7 +1569,7 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 		LatteTextureVk* baseTexture = static_cast<LatteTextureVk*>(textureView->baseTexture);
 		wyTexBases[i] = baseTexture;
 		wyTexViews[i] = static_cast<LatteTextureViewVk*>(textureView);
-		info.imageLayout = baseTexture->GetDefaultLayout();
+		info.imageLayout = baseTexture->GetSampledLayout();
 		// get texture register word 0
 		uint32 word4 = LatteGPUState.contextRegister[texUnitRegIndex + 4];
 		wyTexSwizzles[i] = word4 & 0x0FFF0000;
@@ -1839,7 +1880,10 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 	for (auto& w : descriptorWrites)
 		dsInfo->wyBindings.push_back(w.dstBinding);
 	if (!descriptorWrites.empty())
+	{
 		vkUpdateDescriptorSets(m_logicalDevice, (uint32)descriptorWrites.size(), descriptorWrites.data(), 0, nullptr);
+		G2B::DsUpdate((uint64_t)(uintptr_t)result, (uint32_t)descriptorWrites.size(), 0);
+	}
 
 	ds_cache[stateHash] = dsInfo;
 
@@ -1872,7 +1916,7 @@ namespace AndWellUSelfFeedback
 	{
 #ifdef __ANDROID__
 		static const bool s_enabled = []() {
-			char p[16] = { 0 };
+			char p[PROP_VALUE_MAX] = { 0 };
 			if (__system_property_get("debug.andwellu.selfsnap", p) > 0 && p[0] == '0')
 				return false;
 			return true;
@@ -1945,11 +1989,17 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 	using namespace AndWellUSelfFeedback;
 	if (!pixelDS || !targetTex || !AndWellUSelfFeedback::IsEnabled() || !WyPerf_Depth720CopyEnabled())
 		return VK_NULL_HANDLE;
+	// OE403 V3.2: this shadow path barriers/copies DEPTH_BIT only, which is valid only for a
+	// depth-only target; combined depth/stencil targets stay on the conservative non-shadow path.
+	if (targetTex->hasStencil || (targetTex->GetImageAspect() & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != VK_IMAGE_ASPECT_DEPTH_BIT)
+		return VK_NULL_HANDLE;
 
-	const uint32 targetW = targetTex->width;
-	const uint32 targetH = targetTex->height;
+	sint32 l_effW = 0, l_effH = 0;
+	targetTex->GetEffectiveSize(l_effW, l_effH, 0);
+	const uint32 targetW = (uint32)std::max(1, l_effW);
+	const uint32 targetH = (uint32)std::max(1, l_effH);
 	const VkFormat targetFormat = targetTex->GetFormat();
-	if (targetW == 0 || targetH == 0 || targetFormat == VK_FORMAT_UNDEFINED)
+	if (targetW != 1280 || targetH != 720 || targetFormat == VK_FORMAT_UNDEFINED)
 		return VK_NULL_HANDLE;
 	VkFormatProperties l_fmtProps{};
 	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, targetFormat, &l_fmtProps);
@@ -2042,6 +2092,9 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 			delete res;
 			return VK_NULL_HANDLE;
 		}
+		G2B::ImageCreate((uint64_t)(uintptr_t)res->image, (uint32_t)Latte::E_DIM::DIM_2D, 0, (uint32_t)targetFormat,
+			(uint32_t)targetW, (uint32_t)targetH, 1, 1, 1, 1, (uint32_t)VK_IMAGE_TILING_OPTIMAL,
+			(uint32_t)(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT), 0, 1, 0, 0, 0);
 		VkMemoryRequirements memRequirements{};
 		vkGetImageMemoryRequirements(m_logicalDevice, res->image, &memRequirements);
 		uint32 memIndex = 0;
@@ -2080,6 +2133,8 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 			delete res;
 			return VK_NULL_HANDLE;
 		}
+		G2B::ViewCreate((uint64_t)(uintptr_t)res->view, (uint64_t)(uintptr_t)res->image,
+			(uint32_t)VK_IMAGE_VIEW_TYPE_2D, (uint32_t)targetFormat, (uint32_t)VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1);
 		res->layout = VK_IMAGE_LAYOUT_UNDEFINED;
 		m_wyD720SnapshotResources.emplace(l_snapUid, res);
 		l_createdResource = true;
@@ -2089,7 +2144,8 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 	// Build (or rebuild) the shadow descriptor set that binds this snapshot for the self-sampled units.
 	// wyShadowSnapKey stores the snapshot uid for depth, so a recreated/evicted snapshot can never
 	// reuse a stale descriptor set that still points at the old VkImageView.
-	if (pixelDS->wyShadowDS == VK_NULL_HANDLE || pixelDS->wyShadowTarget != targetTex || pixelDS->wyShadowSnapKey != l_snapUid)
+	if (pixelDS->wyShadowDS == VK_NULL_HANDLE || pixelDS->wyShadowTarget != targetTex || pixelDS->wyShadowSnapKey != l_snapUid ||
+		(pixelDS->wyMirrorDS != VK_NULL_HANDLE && pixelDS->wyShadowMirrorDS == VK_NULL_HANDLE))
 	{
 		pixelDS->wyShadowSnapKey = l_snapUid;
 		if (pixelDS->wyShadowDS != VK_NULL_HANDLE)
@@ -2114,6 +2170,7 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 			VkDescriptorSet shadow = VK_NULL_HANDLE;
 			if (vkAllocateDescriptorSets(m_logicalDevice, &allocInfo, &shadow) != VK_SUCCESS)
 				return VK_NULL_HANDLE;
+			G2B::DsAlloc((uint64_t)(uintptr_t)shadow, (uint32_t)LatteConst::ShaderType::Pixel);
 			std::vector<VkCopyDescriptorSet> copies;
 			copies.reserve(pixelDS->wyBindings.size());
 			for (uint32 b : pixelDS->wyBindings)
@@ -2131,6 +2188,7 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 			}
 			if (!copies.empty())
 				vkUpdateDescriptorSets(m_logicalDevice, 0, nullptr, (uint32)copies.size(), copies.data());
+				G2B::DsUpdate((uint64_t)(uintptr_t)shadow, 0, (uint32_t)copies.size());
 			std::vector<VkDescriptorImageInfo> overriddenInfos;
 			std::vector<uint32> overriddenBindings;
 			for (auto& tb : pixelDS->wyTexBindings)
@@ -2139,7 +2197,7 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 					continue;
 				VkDescriptorImageInfo ii = tb.imageInfo;
 				ii.imageView = res->view;
-				ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+				ii.imageLayout = targetTex->GetSampledLayout();
 				overriddenInfos.push_back(ii);
 				overriddenBindings.push_back(tb.binding);
 			}
@@ -2158,6 +2216,7 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 					writes[i].pImageInfo = &overriddenInfos[i];
 				}
 				vkUpdateDescriptorSets(m_logicalDevice, (uint32)writes.size(), writes.data(), 0, nullptr);
+				G2B::DsUpdate((uint64_t)(uintptr_t)shadow, (uint32_t)writes.size(), 0);
 			}
 			return shadow;
 		};
@@ -2207,20 +2266,35 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 	region.srcSubresource = layer;
 	region.dstSubresource = layer;
 	region.extent = { targetW, targetH, 1 };
-	vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, res->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-	barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::TRANSFER_READ>(res->image, snapRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-	res->layout = VK_IMAGE_LAYOUT_GENERAL;
+	G2B::Copy((uint64_t)(uintptr_t)srcImageObj->m_image, (uint64_t)(uintptr_t)res->image,
+		(uint32_t)srcImageObj->m_format, (uint32_t)srcImageObj->m_format, targetW, targetH, targetW, targetH,
+		0, 0, 0, 0, targetW, targetH, 0, 0, 0, 0, "SelfSnapD720");
+		vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, res->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	const VkImageLayout l_d720RestLayout = targetTex->GetSampledLayout();
+	barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::TRANSFER_READ>(res->image, snapRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, l_d720RestLayout);
+	res->layout = l_d720RestLayout;
 	barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(targetTex, layer, targetTex->GetDefaultLayout());
 	m_wyD720SnapshotBook.MarkClean(l_snapKey, l_snapUid, l_currentGen);
 	performanceMonitor.wyD720ShadowCopy++;
 	{
 		VkMemoryBarrier mb{};
 		mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
-		mb.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
-		if (WyPerf_CopyShadowEnabled())
-			WyPerf_CopyShadowOnBarrier(0);
-		vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+		if (WyG2BNarrowBarrierEnabled())
+		{
+			mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+			if (WyPerf_CopyShadowEnabled())
+				WyPerf_CopyShadowOnBarrier(0);
+			vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+		}
+		else
+		{
+			mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+			mb.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+			if (WyPerf_CopyShadowEnabled())
+				WyPerf_CopyShadowOnBarrier(0);
+			vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+		}
 	}
 	return pixelDS->wyShadowDS;
 }
@@ -2252,8 +2326,10 @@ VkDescriptorSet VulkanRenderer::wy_resolveDepth720Shadow(VkDescriptorSetInfo* pi
 		l_elig.isDepth = depthTex->isDepth;
 		l_elig.vkFormat = (uint32_t)depthTex->GetFormat();
 		l_elig.hasStencil = depthTex->hasStencil;
-		l_elig.width = depthTex->width;
-		l_elig.height = depthTex->height;
+		sint32 l_effW = 0, l_effH = 0;
+		depthTex->GetEffectiveSize(l_effW, l_effH, 0);
+		l_elig.width = (uint32_t)std::max(1, l_effW);
+		l_elig.height = (uint32_t)std::max(1, l_effH);
 		l_elig.mipLevels = depthTex->mipLevels;
 		l_elig.depth = depthTex->depth;
 		l_elig.is2D = depthTex->dim == Latte::E_DIM::DIM_2D;
@@ -2312,10 +2388,12 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		return wy_getDepth720SnapshotDS(pixelDS, targetTex); // OE382: separate per-snapshot depth-shadow path
 	if (pixelDS->wyBindings.empty() || pixelDS->wyTexBindings.empty())
 		return VK_NULL_HANDLE;
-	const uint32 targetW = targetTex->width;
-	const uint32 targetH = targetTex->height;
+	sint32 l_effW = 0, l_effH = 0;
+	targetTex->GetEffectiveSize(l_effW, l_effH, 0);
+	const uint32 targetW = (uint32)std::max(1, l_effW);
+	const uint32 targetH = (uint32)std::max(1, l_effH);
 	const VkFormat targetFormat = targetTex->GetFormat();
-	if (targetW == 0 || targetH == 0 || targetFormat == VK_FORMAT_UNDEFINED)
+	if (targetFormat == VK_FORMAT_UNDEFINED)
 		return VK_NULL_HANDLE;
 	const VkImageAspectFlags targetAspect = targetTex->isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
 	if (targetTex->isDepth)
@@ -2397,6 +2475,9 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			delete snap;
 			return VK_NULL_HANDLE;
 		}
+		G2B::ImageCreate((uint64_t)(uintptr_t)snap->image, (uint32_t)Latte::E_DIM::DIM_2D, 0, (uint32_t)targetFormat,
+			(uint32_t)targetW, (uint32_t)targetH, 1, 1, 1, 1, (uint32_t)VK_IMAGE_TILING_OPTIMAL,
+			(uint32_t)(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT), 0, targetTex->isDepth ? 1u : 0u, 0, 0, 0);
 		VkMemoryRequirements memRequirements{};
 		vkGetImageMemoryRequirements(m_logicalDevice, snap->image, &memRequirements);
 		uint32 memIndex = 0;
@@ -2436,6 +2517,8 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			delete snap;
 			return VK_NULL_HANDLE;
 		}
+		G2B::ViewCreate((uint64_t)(uintptr_t)snap->view, (uint64_t)(uintptr_t)snap->image,
+			(uint32_t)VK_IMAGE_VIEW_TYPE_2D, (uint32_t)targetFormat, (uint32_t)targetAspect, 0, 1, 0, 1);
 		snap->width = targetW;
 		snap->height = targetH;
 		snap->format = targetFormat;
@@ -2472,6 +2555,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			VkDescriptorSet shadow = VK_NULL_HANDLE;
 			if (vkAllocateDescriptorSets(m_logicalDevice, &allocInfo, &shadow) != VK_SUCCESS)
 				return VK_NULL_HANDLE;
+			G2B::DsAlloc((uint64_t)(uintptr_t)shadow, (uint32_t)LatteConst::ShaderType::Pixel);
 			std::vector<VkCopyDescriptorSet> copies;
 			copies.reserve(pixelDS->wyBindings.size());
 			for (uint32 b : pixelDS->wyBindings)
@@ -2489,6 +2573,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			}
 			if (!copies.empty())
 				vkUpdateDescriptorSets(m_logicalDevice, 0, nullptr, (uint32)copies.size(), copies.data());
+				G2B::DsUpdate((uint64_t)(uintptr_t)shadow, 0, (uint32_t)copies.size());
 			// override the sampled bindings that point at the self-sampled target
 			std::vector<VkDescriptorImageInfo> overriddenInfos;
 			std::vector<uint32> overriddenBindings;
@@ -2498,7 +2583,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 					continue;
 				VkDescriptorImageInfo ii = tb.imageInfo;
 				ii.imageView = snap->view;
-				ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+				ii.imageLayout = targetTex->GetSampledLayout();
 				overriddenInfos.push_back(ii);
 				overriddenBindings.push_back(tb.binding);
 			}
@@ -2517,6 +2602,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 					writes[i].pImageInfo = &overriddenInfos[i];
 				}
 				vkUpdateDescriptorSets(m_logicalDevice, (uint32)writes.size(), writes.data(), 0, nullptr);
+				G2B::DsUpdate((uint64_t)(uintptr_t)shadow, (uint32_t)writes.size(), 0);
 			}
 			return shadow;
 		};
@@ -2556,17 +2642,94 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 	snapRange.levelCount = 1;
 	snapRange.baseArrayLayer = 0;
 	snapRange.layerCount = 1;
-	barrier_image<SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER | SYNC_OP::IMAGE_READ, SYNC_OP::ANY_TRANSFER>(targetTex, layer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-	barrier_image<SYNC_OP::ANY_TRANSFER | SYNC_OP::IMAGE_READ, SYNC_OP::ANY_TRANSFER>(snap->image, snapRange, snap->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	// G-2B Round 13 (G8): batch pre-copy barriers into 1 vkCmdPipelineBarrier, transition snap->image
+	// from VK_IMAGE_LAYOUT_UNDEFINED (100% overwritten, avoids UBWC decompression on TBDR GPUs),
+	// batch post-copy barriers into 1 vkCmdPipelineBarrier, and drop the redundant trailing global memory barrier.
+	const VkImageLayout l_snapRestLayout = targetTex->GetSampledLayout();
+	const VkImageLayout l_tgtCurLayout = targetTex->GetImageLayout(snapRange);
+	const VkImageLayout l_tgtDefLayout = targetTex->GetDefaultLayout();
+	const bool l_tgtIsDepth = (targetAspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+	const VkPipelineStageFlags l_attStage = l_tgtIsDepth
+		? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)
+		: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	const VkAccessFlags l_attWrite = l_tgtIsDepth
+		? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+		: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	const VkAccessFlags l_attRead = l_tgtIsDepth
+		? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+		: VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+	{
+		VkImageMemoryBarrier pre[2]{};
+		pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		pre[0].image = srcImageObj->m_image;
+		pre[0].subresourceRange = snapRange;
+		pre[0].oldLayout = l_tgtCurLayout;
+		pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		pre[0].srcAccessMask = l_attWrite | VK_ACCESS_TRANSFER_WRITE_BIT;
+		pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
+		pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		pre[1].image = snap->image;
+		pre[1].subresourceRange = snapRange;
+		pre[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		pre[1].srcAccessMask = 0; // prior shader/transfer reads only need execution dependency before overwrite
+		pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+
+		if (WyPerf_CopyShadowEnabled())
+			WyPerf_CopyShadowOnBarrier(0);
+		vkCmdPipelineBarrier(cmdBuf,
+			l_attStage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT,
+			0, 0, nullptr, 0, nullptr, 2, pre);
+		targetTex->SetImageLayout(snapRange, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	}
 	VkImageCopy region{};
 	region.srcSubresource = layer;
 	region.dstSubresource = layer;
 	region.extent = { targetW, targetH, 1 };
+	G2B::Copy((uint64_t)(uintptr_t)srcImageObj->m_image, (uint64_t)(uintptr_t)snap->image,
+		(uint32_t)srcImageObj->m_format, (uint32_t)snap->format, targetW, targetH, targetW, targetH,
+		0, 0, 0, 0, targetW, targetH, 0, 0, 0, 0, "SelfSnap");
+	const sint32 l_wySnapProbe = wyGpuProbeBegin(0xFE000003u);
 	vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-	barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::TRANSFER_READ>(snap->image, snapRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-	snap->layout = VK_IMAGE_LAYOUT_GENERAL;
-	barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(targetTex, layer, targetTex->GetDefaultLayout());
-	// make the snapshot copy visible to all later shader reads in this command buffer
+	wyGpuProbeEnd(l_wySnapProbe);
+	{
+		VkImageMemoryBarrier post[2]{};
+		post[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		post[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		post[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		post[0].image = snap->image;
+		post[0].subresourceRange = snapRange;
+		post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		post[0].newLayout = l_snapRestLayout;
+		post[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		post[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+
+		post[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		post[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		post[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		post[1].image = srcImageObj->m_image;
+		post[1].subresourceRange = snapRange;
+		post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		post[1].newLayout = l_tgtDefLayout;
+		post[1].srcAccessMask = 0; // src was only read by TRANSFER_READ
+		post[1].dstAccessMask = l_attRead | l_attWrite | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+
+		if (WyPerf_CopyShadowEnabled())
+			WyPerf_CopyShadowOnBarrier(0);
+		vkCmdPipelineBarrier(cmdBuf,
+			VK_PIPELINE_STAGE_TRANSFER_BIT,
+			l_attStage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			0, 0, nullptr, 0, nullptr, 2, post);
+		snap->layout = l_snapRestLayout;
+		targetTex->SetImageLayout(snapRange, l_tgtDefLayout);
+	}
+	if (!WyG2BNarrowBarrierEnabled())
 	{
 		VkMemoryBarrier mb{};
 		mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -2587,7 +2750,73 @@ void VulkanRenderer::SurfaceSync(Latte::E_COHER_CNTL coher, MPTR address, uint32
 
 void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass)
 {
+	// G-2B optimal layout: batch-transition any newly created sampled subresources from UNDEFINED
+	// to their resting optimal layout once (zero steady-state barriers; only outside a render pass).
+	if (!withinFeedbackLoopRenderPass && m_state.activeRenderpassFBO == nullptr && UseG2BOptLayout())
+	{
+		std::vector<VkImageMemoryBarrier> l_initBarriers;
+		const VkDescriptorSetInfo* l_dsList[3] = { m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS };
+		for (const VkDescriptorSetInfo* l_ds : l_dsList)
+		{
+			if (!l_ds)
+				continue;
+			for (LatteTextureView* l_view : l_ds->list_referencedViews)
+			{
+				if (!l_view || !l_view->baseTexture)
+					continue;
+				auto* l_texVk = static_cast<LatteTextureVk*>(l_view->baseTexture);
+				if (!l_texVk->HasAnyUndefinedLayout())
+					continue;
+				const VkImageLayout l_dstLayout = l_texVk->GetDefaultLayout();
+				const VkImageAspectFlags l_aspect = l_texVk->GetImageAspect();
+				const sint32 l_mEnd = std::min<sint32>(l_view->firstMip + std::max<sint32>(l_view->numMip, 1), (sint32)std::max<sint32>(l_texVk->mipLevels, 1));
+				const sint32 l_sBegin = l_texVk->Is3DTexture() ? 0 : l_view->firstSlice;
+				const sint32 l_sEnd = l_texVk->Is3DTexture() ? 1 : std::min<sint32>(l_view->firstSlice + std::max<sint32>(l_view->numSlice, 1), (sint32)std::max<sint32>(l_texVk->depth, 1));
+				for (sint32 m = std::max<sint32>(l_view->firstMip, 0); m < l_mEnd; ++m)
+				{
+					for (sint32 s = std::max<sint32>(l_sBegin, 0); s < l_sEnd; ++s)
+					{
+						VkImageSubresourceRange l_sr{};
+						l_sr.aspectMask = l_aspect;
+						l_sr.baseMipLevel = (uint32)m;
+						l_sr.levelCount = 1;
+						l_sr.baseArrayLayer = (uint32)s;
+						l_sr.layerCount = 1;
+						const VkImageLayout l_cur = l_texVk->GetImageLayout(l_sr);
+						if (l_cur == VK_IMAGE_LAYOUT_UNDEFINED)
+						{
+							VkImageMemoryBarrier b{};
+							b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+							b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+							b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+							b.image = l_texVk->GetImageObj()->m_image;
+							b.subresourceRange = l_sr;
+							b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+							b.newLayout = l_dstLayout;
+							b.srcAccessMask = 0;
+							b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+							l_initBarriers.push_back(b);
+							l_texVk->SetImageLayout(l_sr, l_dstLayout);
+						}
+					}
+				}
+			}
+		}
+		if (!l_initBarriers.empty())
+		{
+			vkCmdPipelineBarrier(m_state.currentCommandBuffer,
+				VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+				VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+				0, 0, nullptr, 0, nullptr, (uint32)l_initBarriers.size(), l_initBarriers.data());
+		}
+	}
+
 	bool writeFlushRequired = withinFeedbackLoopRenderPass;
+	bool l_vsRead = false;
+	bool l_gsRead = false;
+	bool l_psRead = false;
+	bool l_srcColor = false;
+	bool l_srcDepth = false;
 
 	if (m_state.activeVertexDS)
 	{
@@ -2597,6 +2826,8 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 			if (tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
 			{
 				writeFlushRequired = true;
+				l_vsRead = true;
+				if (tex->isDepth) l_srcDepth = true; else l_srcColor = true;
 				if (WyPerf_FboSwDiagEnabled())
 					WyPerf_FboSwTopoInputBarrierTrigger((uint64)(uintptr_t)tex, (uint64)(uintptr_t)tex->GetImageObj(), 0);
 			}
@@ -2610,6 +2841,8 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 			if (tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
 			{
 				writeFlushRequired = true;
+				l_gsRead = true;
+				if (tex->isDepth) l_srcDepth = true; else l_srcColor = true;
 				if (WyPerf_FboSwDiagEnabled())
 					WyPerf_FboSwTopoInputBarrierTrigger((uint64)(uintptr_t)tex, (uint64)(uintptr_t)tex->GetImageObj(), 1);
 			}
@@ -2625,6 +2858,8 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 			if (tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
 			{
 				writeFlushRequired = true;
+				l_psRead = true;
+				if (tex->isDepth) l_srcDepth = true; else l_srcColor = true;
 				if (WyPerf_FboSwDiagEnabled())
 					WyPerf_FboSwTopoInputBarrierTrigger((uint64)(uintptr_t)tex, (uint64)(uintptr_t)tex->GetImageObj(), 2);
 			}
@@ -2648,11 +2883,27 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		VkPipelineStageFlags dstStage = 0;
 
 		// src
-		srcStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-		memoryBarrier.srcAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		if (WyG2BNarrowBarrierEnabled() && !withinFeedbackLoopRenderPass && (l_srcColor || l_srcDepth))
+		{
+			if (l_srcColor)
+			{
+				srcStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+				memoryBarrier.srcAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+			}
+			if (l_srcDepth)
+			{
+				srcStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+				memoryBarrier.srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+			}
+		}
+		else
+		{
+			srcStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+			memoryBarrier.srcAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 
-		srcStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-		memoryBarrier.srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+			srcStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+			memoryBarrier.srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		}
 
 		if (withinFeedbackLoopRenderPass)
 		{
@@ -2663,6 +2914,22 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 			dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 			memoryBarrier.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 		}
+		else if (WyG2BNarrowBarrierEnabled())
+		{
+			// G-2B narrow barrier: keep attachment stages (so currentFlushIndex++ stays sound for WAW)
+			// and only block VERTEX_SHADER / GEOMETRY_SHADER when VS/GS actually sampled a written RT.
+			// Allows Adreno/Mali/PowerVR TBDR binning & vertex shading of pass N+1 to overlap pass N fragment work.
+			dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+			if (l_psRead || (!l_vsRead && !l_gsRead))
+				dstStage |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+			if (l_vsRead)
+				dstStage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+			if (l_gsRead)
+				dstStage |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+			memoryBarrier.dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+				VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+				VK_ACCESS_SHADER_READ_BIT;
+		}
 		else
 		{
 			// dst
@@ -2672,6 +2939,8 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 			dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 			memoryBarrier.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 		}
+		(void)l_srcColor;
+		(void)l_srcDepth;
 
 		VkDependencyFlags dependencyFlags = withinFeedbackLoopRenderPass ? VK_DEPENDENCY_BY_REGION_BIT : 0;
 		if (WyPerf_CopyShadowEnabled())
@@ -2688,7 +2957,67 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 
 void VulkanRenderer::sync_RenderPassLoadTextures(CachedFBOVk* fboVk)
 {
+	// G-2B optimal layout: ensure every attachment subresource has transitioned out of UNDEFINED
+	// into its resting layout (SHADER_READ_ONLY_OPTIMAL / DEPTH_STENCIL_READ_ONLY_OPTIMAL) once
+	// before vkCmdBeginRenderPass expects that initialLayout. Zero barriers/frame in steady state.
+	if (UseG2BOptLayout() && fboVk)
+	{
+		std::vector<VkImageMemoryBarrier> l_initBarriers;
+		auto l_checkView = [&](LatteTextureView* l_view) {
+			if (!l_view || !l_view->baseTexture)
+				return;
+			auto* l_texVk = static_cast<LatteTextureVk*>(l_view->baseTexture);
+			if (!l_texVk->HasAnyUndefinedLayout())
+				return;
+			const VkImageLayout l_dstLayout = l_texVk->GetDefaultLayout();
+			const VkImageAspectFlags l_aspect = l_texVk->GetImageAspect();
+			const sint32 l_mEnd = std::min<sint32>(l_view->firstMip + std::max<sint32>(l_view->numMip, 1), (sint32)std::max<sint32>(l_texVk->mipLevels, 1));
+			const sint32 l_sBegin = l_texVk->Is3DTexture() ? 0 : l_view->firstSlice;
+			const sint32 l_sEnd = l_texVk->Is3DTexture() ? 1 : std::min<sint32>(l_view->firstSlice + std::max<sint32>(l_view->numSlice, 1), (sint32)std::max<sint32>(l_texVk->depth, 1));
+			for (sint32 m = std::max<sint32>(l_view->firstMip, 0); m < l_mEnd; ++m)
+			{
+				for (sint32 s = std::max<sint32>(l_sBegin, 0); s < l_sEnd; ++s)
+				{
+					VkImageSubresourceRange l_sr{};
+					l_sr.aspectMask = l_aspect;
+					l_sr.baseMipLevel = (uint32)m;
+					l_sr.levelCount = 1;
+					l_sr.baseArrayLayer = (uint32)s;
+					l_sr.layerCount = 1;
+					if (l_texVk->GetImageLayout(l_sr) == VK_IMAGE_LAYOUT_UNDEFINED)
+					{
+						VkImageMemoryBarrier b{};
+						b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+						b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+						b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+						b.image = l_texVk->GetImageObj()->m_image;
+						b.subresourceRange = l_sr;
+						b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+						b.newLayout = l_dstLayout;
+						b.srcAccessMask = 0;
+						b.dstAccessMask = l_texVk->isDepth
+							? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT)
+							: (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+						l_initBarriers.push_back(b);
+						l_texVk->SetImageLayout(l_sr, l_dstLayout);
+					}
+				}
+			}
+		};
+		for (int i = 0; i < 8; ++i)
+			l_checkView(fboVk->colorBuffer[i].texture);
+		l_checkView(fboVk->depthBuffer.texture);
+		if (!l_initBarriers.empty())
+		{
+			vkCmdPipelineBarrier(m_state.currentCommandBuffer,
+				VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+				0, 0, nullptr, 0, nullptr, (uint32)l_initBarriers.size(), l_initBarriers.data());
+		}
+	}
+
 	bool readFlushRequired = false;
+	bool l_hadRead = false;
 	// always called after draw_inputTexturesChanged()
 	for (auto& tex : fboVk->GetTextures())
 	{
@@ -2701,7 +3030,10 @@ void VulkanRenderer::sync_RenderPassLoadTextures(CachedFBOVk* fboVk)
 		texVk->m_vkFlushIndex_write = m_state.currentFlushIndex;
 		// todo - also check for write-before-write ?
 		if (texVk->m_vkFlushIndex_read == m_state.currentFlushIndex)
+		{
 			readFlushRequired = true;
+			l_hadRead = true;
+		}
 	}
 	// barrier here
 	if (readFlushRequired)
@@ -2721,12 +3053,25 @@ void VulkanRenderer::sync_RenderPassLoadTextures(CachedFBOVk* fboVk)
 		srcStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 		memoryBarrier.srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
-		// dst
-		dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-		memoryBarrier.dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+		if (WyG2BNarrowBarrierEnabled())
+		{
+			// G-2B narrow barrier: FBO load only synchronizes attachment WAW/WAR; do not stall
+			// VERTEX_SHADER / GEOMETRY_SHADER / FRAGMENT_SHADER of the incoming pass.
+			if (l_hadRead)
+				srcStage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+			dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+			memoryBarrier.dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+				VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		}
+		else
+		{
+			// dst
+			dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+			memoryBarrier.dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 
-		dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-		memoryBarrier.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+			dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+			memoryBarrier.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+		}
 
 		if (WyPerf_CopyShadowEnabled())
 			WyPerf_CopyShadowOnBarrier(GetCurrentCommandBufferId());
@@ -2779,7 +3124,98 @@ void VulkanRenderer::draw_prepareDescriptorSets(PipelineInfo* pipeline_info, VkD
 void VulkanRenderer::draw_updateVkBlendConstants()
 {
 	uint32* blendColorConstant = LatteGPUState.contextRegister + Latte::REGADDR::CB_BLEND_RED;
+	if (WyG2BCpuFastEnabled())
+	{
+		if (m_state.prevBlendConstantsValid &&
+			m_state.prevBlendConstantsU32[0] == blendColorConstant[0] &&
+			m_state.prevBlendConstantsU32[1] == blendColorConstant[1] &&
+			m_state.prevBlendConstantsU32[2] == blendColorConstant[2] &&
+			m_state.prevBlendConstantsU32[3] == blendColorConstant[3])
+			return;
+		m_state.prevBlendConstantsValid = true;
+		m_state.prevBlendConstantsU32[0] = blendColorConstant[0];
+		m_state.prevBlendConstantsU32[1] = blendColorConstant[1];
+		m_state.prevBlendConstantsU32[2] = blendColorConstant[2];
+		m_state.prevBlendConstantsU32[3] = blendColorConstant[3];
+	}
 	vkCmdSetBlendConstants(m_state.currentCommandBuffer, (const float*)blendColorConstant);
+}
+
+void VulkanRenderer::draw_bindDescriptorSetStage(VkPipelineLayout layout, uint32 setIdx, VkDescriptorSet set, uint32 dynCount, const uint32* dynOffsets)
+{
+	if (!WyG2BCpuFastEnabled() || setIdx >= 3 || dynCount > 17)
+	{
+		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, setIdx, 1, &set, dynCount, dynOffsets);
+		m_state.invalidateDescriptorSetCache();
+		return;
+	}
+	if (m_state.boundDescPipelineLayout != layout)
+	{
+		m_state.invalidateDescriptorSetCache();
+		m_state.boundDescPipelineLayout = layout;
+	}
+	auto& slot = m_state.boundDescSets[setIdx];
+	if (slot.set == set && slot.dynCount == dynCount &&
+		(dynCount == 0 || std::memcmp(slot.dynOffsets, dynOffsets, dynCount * sizeof(uint32)) == 0))
+		return;
+	vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, setIdx, 1, &set, dynCount, dynOffsets);
+	slot.set = set;
+	slot.dynCount = dynCount;
+	if (dynCount > 0)
+		std::memcpy(slot.dynOffsets, dynOffsets, dynCount * sizeof(uint32));
+}
+
+void VulkanRenderer::draw_bindDescriptorSetsVSPS(VkPipelineLayout layout, VkDescriptorSet vsSet, uint32 vsDynCount, VkDescriptorSet psSet, uint32 psDynCount, const uint32* combinedDynOffsets)
+{
+	if (!WyG2BCpuFastEnabled() || vsDynCount > 17 || psDynCount > 17)
+	{
+		VkDescriptorSet dsArray[2] = { vsSet, psSet };
+		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, dsArray, vsDynCount + psDynCount, combinedDynOffsets);
+		m_state.invalidateDescriptorSetCache();
+		return;
+	}
+	if (m_state.boundDescPipelineLayout != layout)
+	{
+		m_state.invalidateDescriptorSetCache();
+		m_state.boundDescPipelineLayout = layout;
+	}
+	auto& vsSlot = m_state.boundDescSets[0];
+	auto& psSlot = m_state.boundDescSets[1];
+	const bool vsSame = (vsSlot.set == vsSet && vsSlot.dynCount == vsDynCount &&
+		(vsDynCount == 0 || std::memcmp(vsSlot.dynOffsets, combinedDynOffsets, vsDynCount * sizeof(uint32)) == 0));
+	const bool psSame = (psSlot.set == psSet && psSlot.dynCount == psDynCount &&
+		(psDynCount == 0 || std::memcmp(psSlot.dynOffsets, combinedDynOffsets + vsDynCount, psDynCount * sizeof(uint32)) == 0));
+	if (vsSame && psSame)
+		return;
+	if (!vsSame && !psSame)
+	{
+		VkDescriptorSet dsArray[2] = { vsSet, psSet };
+		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, dsArray, vsDynCount + psDynCount, combinedDynOffsets);
+		vsSlot.set = vsSet;
+		vsSlot.dynCount = vsDynCount;
+		if (vsDynCount > 0)
+			std::memcpy(vsSlot.dynOffsets, combinedDynOffsets, vsDynCount * sizeof(uint32));
+		psSlot.set = psSet;
+		psSlot.dynCount = psDynCount;
+		if (psDynCount > 0)
+			std::memcpy(psSlot.dynOffsets, combinedDynOffsets + vsDynCount, psDynCount * sizeof(uint32));
+	}
+	else if (!vsSame)
+	{
+		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &vsSet, vsDynCount, combinedDynOffsets);
+		vsSlot.set = vsSet;
+		vsSlot.dynCount = vsDynCount;
+		if (vsDynCount > 0)
+			std::memcpy(vsSlot.dynOffsets, combinedDynOffsets, vsDynCount * sizeof(uint32));
+	}
+	else
+	{
+		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &psSet, psDynCount, combinedDynOffsets + vsDynCount);
+		psSlot.set = psSet;
+		psSlot.dynCount = psDynCount;
+		if (psDynCount > 0)
+			std::memcpy(psSlot.dynOffsets, combinedDynOffsets + vsDynCount, psDynCount * sizeof(uint32));
+	}
 }
 
 void VulkanRenderer::draw_updateDepthBias(bool forceUpdate)
@@ -2866,7 +3302,7 @@ static bool wyDepRelaxEnabled()
 {
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
-		char p[16] = { 0 };
+		char p[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.depskip", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
@@ -3136,8 +3572,38 @@ void VulkanRenderer::draw_setRenderPass()
 			l_cbRelax, wyDrawWritesDepth, l_cbDepthSampledAspect, l_cbWouldBarrier);
 	}
 
-	if (!overridePassReuse && m_state.activeRenderpassFBO == fboVk)
+	auto wyFboHasPendingAttachClear = [&]() -> bool {
+		if (!fboVk || !wyHasAnyPendingAttachClear())
+			return false;
+		for (int i = 0; i < 8; ++i)
+			if (fboVk->colorBuffer[i].texture && wyHasPendingAttachClear(fboVk->colorBuffer[i].texture->baseTexture))
+				return true;
+		if (fboVk->depthBuffer.texture && wyHasPendingAttachClear(fboVk->depthBuffer.texture->baseTexture))
+			return true;
+		return false;
+	};
+	const bool l_wyPendingAttachOnFbo = wyFboHasPendingAttachClear();
+	if (!overridePassReuse && !l_wyPendingAttachOnFbo && m_state.activeRenderpassFBO == fboVk)
 	{
+		if (WyPerf_B1ShadowEnabled())
+		{
+			const uint32 l_b1Buf = m_commandBufferIndex;
+			const sint32 l_b1Slot = l_b1Buf < kWyB1MaxCmdBuffers ? m_gpuPassTsOpen[l_b1Buf] : -1;
+			if (l_b1Slot >= 0)
+			{
+				const VkDescriptorSetInfo* l_b1DS[3] = { m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS };
+				for (const VkDescriptorSetInfo* l_ds : l_b1DS)
+				{
+					if (!l_ds)
+						continue;
+					for (LatteTextureView* l_view : l_ds->list_referencedViews)
+						WyPerf_B1ShadowNoteSampleView(l_b1Buf, (uint32)l_b1Slot, l_view);
+					for (const auto& l_tb : l_ds->wyTexBindings)
+						if (l_tb.view)
+							WyPerf_B1ShadowNoteSampleView(l_b1Buf, (uint32)l_b1Slot, l_tb.view);
+				}
+			}
+		}
 		if (m_state.descriptorSetsChanged || feedbackLoopHandlesSelfDependency)
 			sync_inputTexturesChanged(feedbackLoopHandlesSelfDependency);
 		if (UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.GetAspectMask() != m_state.feedbackLoopImageAspect)
@@ -3162,6 +3628,8 @@ void VulkanRenderer::draw_setRenderPass()
 			l_wyD720MarkAttachmentWrite();
 			s_wyPassDepthTouched = true;
 		}
+		if (wyG2BPassMergeEnabled())
+			wyG2BPassNoteSampled();
 		return;
 	}
 	CachedFBOVk* o59Prev = m_state.activeRenderpassFBO; // OE349o59 (nullptr if an external op already ended it)
@@ -3259,7 +3727,7 @@ void VulkanRenderer::draw_setRenderPass()
 		WyPerf_FboSwTopoSyncEnd();
 
 	// OE361: 新 pass 开始前写 GPU begin 时间戳，并记下该 pass 的 RT 尺寸分桶
-	if (m_gpuPassTsPool)
+	if (m_gpuPassTsPool && m_gpuPassTsActive && m_gpuPassTsActive[m_commandBufferIndex])
 	{
 		const uint32 l_buf = m_commandBufferIndex;
 		const uint32 l_n = m_gpuPassTsNum[l_buf];
@@ -3275,7 +3743,11 @@ void VulkanRenderer::draw_setRenderPass()
 				((uint64)l_cf << 32) |
 				((uint64)l_df << 40);
 			if (m_gpuPassTsMeta) // OE386: clear metadata slot before pass writes it at end
+			{
 				m_gpuPassTsMeta[l_buf * kWyGpuPassTsMax + l_n] = WyGpuPassMeta{};
+				if (WyPerf_B1ShadowEnabled())
+					WyPerf_B1ShadowClearRecord(l_buf, l_n);
+			}
 			vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_gpuPassTsPool, (l_buf * kWyGpuPassTsMax + l_n) * 2);
 			m_gpuPassTsNum[l_buf] = l_n + 1;
 			m_gpuPassTsOpen[l_buf] = (sint32)l_n;
@@ -3288,13 +3760,35 @@ void VulkanRenderer::draw_setRenderPass()
 				if (WyPassDetailIsTarget(l_extKey, l_cf, l_df))
 					performanceMonitor.wyPdTargetOvf++;
 			}
-			m_gpuPassTsOpen[l_buf] = -1;
+			if (WyPerf_B1ShadowEnabled())
+			WyPerf_B1ShadowOnOverflow();
+				m_gpuPassTsOpen[l_buf] = -1;
+			}
 		}
-	}
+		// V3: record every shader-sampled view (VS/GS/PS descriptors) for pending-STORE consumption tracking.
+		if (WyPerf_B1ShadowEnabled())
+		{
+			const uint32 l_b1Buf = m_commandBufferIndex;
+			const sint32 l_b1Slot = l_b1Buf < kWyB1MaxCmdBuffers ? m_gpuPassTsOpen[l_b1Buf] : -1;
+			if (l_b1Slot >= 0)
+			{
+				const VkDescriptorSetInfo* l_b1DS[3] = { m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS };
+				for (const VkDescriptorSetInfo* l_ds : l_b1DS)
+				{
+					if (!l_ds)
+						continue;
+					for (LatteTextureView* l_view : l_ds->list_referencedViews)
+						WyPerf_B1ShadowNoteSampleView(l_b1Buf, (uint32)l_b1Slot, l_view);
+					for (const auto& l_tb : l_ds->wyTexBindings)
+						if (l_tb.view)
+							WyPerf_B1ShadowNoteSampleView(l_b1Buf, (uint32)l_b1Slot, l_tb.view);
+				}
+			}
+		}
 
-	if (WyPerf_ClrBreakProfEnabled())
-	{
-		const VkExtent2D l_wyClrExt = fboVk->GetExtend();
+		if (WyPerf_ClrBreakProfEnabled())
+		{
+			const VkExtent2D l_wyClrExt = fboVk->GetExtend();
 		const bool l_wyClrTarget = (l_wyClrExt.width == 1280 && l_wyClrExt.height == 720 &&
 			fboVk->depthBuffer.texture == nullptr && fboVk->colorBuffer[0].texture != nullptr);
 		WyPerf_ClrProfPassBegin((uint32)((uintptr_t)fboVk & 0xFFFFFFFFu), (uint64)(uintptr_t)fboVk, l_wyClrTarget, GetCurrentCommandBufferId());
@@ -3302,27 +3796,460 @@ void VulkanRenderer::draw_setRenderPass()
 	// OE383i: count every real render-pass begin reached in this process (dynamic or legacy)
 	if (WyPerf_CopyShadowEnabled())
 		WyPerf_CopyShadowOnActualPassBegin((uint64)(uintptr_t)fboVk, GetCurrentCommandBufferId());
-	if (m_featureControl.deviceExtensions.dynamic_rendering)
+	// OE400: honour pending clears as loadOp=CLEAR on this exact pass instead of a separate
+	// transfer clear + attachment LOAD. Only whole 2D single-slice/mip textures are ever
+	// deferred, so a matching view covers the complete attachment.
+	auto l_isWholeView = [](LatteTextureView* v) -> bool {
+		return v && v->numSlice == 1 && v->firstMip == 0 && v->numMip == 1;
+	};
+	for (int i = 0; i < 8; ++i)
 	{
-		vkCmdBeginRenderingKHR(m_state.currentCommandBuffer, fboVk->GetRenderingInfo());
+		LatteTextureView* v = fboVk->colorBuffer[i].texture;
+		if (v && wyHasPendingAttachClear(v->baseTexture) && !l_isWholeView(v))
+			wyFlushAttachClears(6, v->baseTexture);
 	}
-	else
 	{
-		VkRenderPass renderPass = vkObjRenderPass->m_renderPass;
-		VkFramebuffer framebuffer = vkObjFramebuffer->m_frameBuffer;
-		VkExtent2D extend = fboVk->GetExtend();
-
-		VkRenderPassBeginInfo renderPassInfo{};
-		renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-		renderPassInfo.renderPass = renderPass;
-		renderPassInfo.framebuffer = framebuffer;
-		renderPassInfo.renderArea.offset = { 0, 0 };
-		renderPassInfo.renderArea.extent = extend;
-		renderPassInfo.clearValueCount = 0;
-		vkCmdBeginRenderPass(m_state.currentCommandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+		LatteTextureView* dv = fboVk->depthBuffer.texture;
+		if (dv && wyHasPendingAttachClear(dv->baseTexture) && !l_isWholeView(dv))
+			wyFlushAttachClears(6, dv->baseTexture);
 	}
+	auto l_g2bPassBegin = [&](VkRenderPass l_rp, VkFramebuffer l_fb, const char* l_mode, uint32_t l_mask, bool l_dyn,
+			const VkRenderingAttachmentInfoKHR* l_colInfo, uint32_t l_colorCap, const VkRenderingAttachmentInfoKHR* l_depInfo)
+		{
+			if (!G2B::Enabled())
+				return;
+			const VkExtent2D l_ext = fboVk->GetExtend();
+			G2B::Att l_ca[8]{};
+			uint32_t l_nc = 0;
+			for (uint32_t i = 0; i < 8; ++i)
+			{
+				LatteTextureView* tv = fboVk->colorBuffer[i].texture;
+				if (!tv)
+					continue;
+				auto* iv = fboVk->GetWyColorBufferImageView(i);
+				l_ca[i].view = iv ? (uint64_t)(uintptr_t)iv->m_textureImageView : 0;
+				l_ca[i].img = (uint64_t)(uintptr_t)static_cast<LatteTextureVk*>(tv->baseTexture)->GetImageObj()->m_image;
+				l_ca[i].fmt = (uint32_t)vkObjRenderPass->GetColorFormat(i);
+				VkImageLayout l_def = static_cast<LatteTextureVk*>(tv->baseTexture)->GetDefaultLayout();
+				if (l_dyn && l_colInfo && i < l_colorCap)
+				{
+					l_ca[i].loadOp = (uint32_t)l_colInfo[i].loadOp;
+					l_ca[i].storeOp = (uint32_t)l_colInfo[i].storeOp;
+					l_ca[i].layout = (uint32_t)l_colInfo[i].imageLayout;
+					l_ca[i].finalLayout = (uint32_t)l_colInfo[i].imageLayout;
+				}
+				else
+				{
+					l_ca[i].loadOp = (l_mask & (1u << i)) ? 1u : 0u;
+					l_ca[i].storeOp = 0u;
+					l_ca[i].layout = (uint32_t)l_def;
+					l_ca[i].finalLayout = (uint32_t)l_def;
+				}
+				l_nc = i + 1;
+			}
+			G2B::Att l_da{};
+			bool l_hasDepth = false;
+			if (fboVk->depthBuffer.texture)
+			{
+				LatteTextureView* dv = fboVk->depthBuffer.texture;
+				bool l_hasStc = false;
+				auto* div = fboVk->GetWyDepthStencilBufferImageView(l_hasStc);
+				l_da.view = div ? (uint64_t)(uintptr_t)div->m_textureImageView : 0;
+				l_da.img = (uint64_t)(uintptr_t)static_cast<LatteTextureVk*>(dv->baseTexture)->GetImageObj()->m_image;
+				l_da.fmt = (uint32_t)vkObjRenderPass->GetDepthFormat();
+				VkImageLayout l_def = static_cast<LatteTextureVk*>(dv->baseTexture)->GetDefaultLayout();
+				if (l_dyn && l_depInfo)
+				{
+					l_da.loadOp = (uint32_t)l_depInfo->loadOp;
+					l_da.storeOp = (uint32_t)l_depInfo->storeOp;
+					l_da.layout = (uint32_t)l_depInfo->imageLayout;
+					l_da.finalLayout = (uint32_t)l_depInfo->imageLayout;
+				}
+				else
+				{
+					l_da.loadOp = (l_mask & (1u << 8)) ? 1u : 0u;
+					l_da.storeOp = 0u;
+					l_da.layout = (uint32_t)l_def;
+					l_da.finalLayout = (uint32_t)l_def;
+				}
+				l_hasDepth = true;
+			}
+			G2B::RpBegin(LatteGPUState.frameCounter, GetCurrentCommandBufferId(), (uint32_t)m_commandBufferIndex,
+				(uint64_t)(uintptr_t)l_rp, (uint64_t)(uintptr_t)l_fb, l_ext.width, l_ext.height, l_mode, l_mask,
+				l_nc, l_ca, l_hasDepth ? &l_da : nullptr);
+		};
+		if (m_featureControl.deviceExtensions.dynamic_rendering)
+		{
+			VkRenderingInfoKHR l_ri = *fboVk->GetRenderingInfo();
+			const VkExtent2D l_wyExt = fboVk->GetExtend();
+			const bool l_wyAreaExact = l_ri.renderArea.offset.x == 0 && l_ri.renderArea.offset.y == 0 &&
+				l_ri.renderArea.extent.width == l_wyExt.width && l_ri.renderArea.extent.height == l_wyExt.height;
+			VkRenderingAttachmentInfoKHR l_col[8];
+			uint64_t l_g2bTokC[8]{}, l_g2bBytesC[8]{};
+			VkClearColorValue l_g2bValC[8]{};
+			bool l_g2bHitC[8]{}, l_g2bOldC[8]{};
+			if (l_ri.colorAttachmentCount > 0)
+			{
+				for (uint32 i = 0; i < l_ri.colorAttachmentCount && i < 8; ++i)
+				{
+					l_col[i] = l_ri.pColorAttachments[i];
+					LatteTextureView* v = fboVk->colorBuffer[i].texture;
+					if (l_isWholeView(v))
+					{
+						VkClearColorValue cv{};
+						if (wyConsumePendingColorClear(v->baseTexture, (uint32)v->firstSlice, cv))
+						{
+							l_col[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+							l_col[i].clearValue.color = cv;
+							l_g2bOldC[i] = true;
+						}
+					}
+				}
+				l_ri.pColorAttachments = l_col;
+			}
+			VkRenderingAttachmentInfoKHR l_dep{}, l_stc{};
+			bool l_g2bHitD = false, l_g2bOldD = false, l_hasStc = false;
+			uint64_t l_g2bTokD = 0, l_g2bBytesD = 0;
+			VkClearDepthStencilValue l_g2bValD{};
+			if (l_ri.pDepthAttachment)
+			{
+				l_dep = *l_ri.pDepthAttachment;
+				l_hasStc = l_ri.pStencilAttachment != nullptr;
+				if (l_hasStc)
+					l_stc = *l_ri.pStencilAttachment;
+				LatteTextureView* dv = fboVk->depthBuffer.texture;
+				if (l_isWholeView(dv))
+				{
+					VkClearDepthStencilValue cv{};
+					bool cd = false, cs = false;
+					if (wyConsumePendingDepthClear(dv->baseTexture, (uint32)dv->firstSlice, cv, cd, cs))
+					{
+						if (cd)
+						{
+							l_dep.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+							l_dep.clearValue.depthStencil = cv;
+						}
+						if (cs && l_hasStc)
+						{
+							l_stc.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+							l_stc.clearValue.depthStencil = cv;
+						}
+						l_g2bOldD = true;
+					}
+				}
+				l_ri.pDepthAttachment = &l_dep;
+				if (l_hasStc)
+					l_ri.pStencilAttachment = &l_stc;
+			}
+			// G-2C.3: peek queued clears as loadOp=CLEAR, then commit only after every attachment
+			// has been checked and no unmatched attachment overlaps the pending queue.
+			if (l_wyAreaExact)
+			{
+				for (uint32 i = 0; i < l_ri.colorAttachmentCount && i < 8; ++i)
+				{
+					LatteTextureView* v = fboVk->colorBuffer[i].texture;
+					if (!v || l_g2bOldC[i] || l_col[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+						continue;
+					VkClearColorValue cv{};
+					uint64_t tok = 0, by = 0;
+					if (wyG2BPeekColorClear(v->baseTexture, v, (uint32)v->firstSlice, (uint32)v->firstMip, l_wyExt.width, l_wyExt.height, cv, tok, by))
+					{
+						l_g2bHitC[i] = true;
+						l_g2bTokC[i] = tok;
+						l_g2bBytesC[i] = by;
+						l_g2bValC[i] = cv;
+					}
+				}
+				if (l_ri.pDepthAttachment)
+				{
+					LatteTextureView* dv = fboVk->depthBuffer.texture;
+					const bool l_aspectOk = dv && ((dv->baseTexture->hasStencil != 0) == l_hasStc);
+					if (dv && !l_g2bOldD && l_dep.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR && l_aspectOk)
+					{
+						VkClearDepthStencilValue cv{};
+						bool cd = false, cs = false;
+						uint64_t tok = 0, by = 0;
+						if (wyG2BPeekDepthClear(dv->baseTexture, dv, (uint32)dv->firstSlice, (uint32)dv->firstMip, l_wyExt.width, l_wyExt.height, cv, cd, cs, tok, by))
+						{
+							l_g2bHitD = true;
+							l_g2bTokD = tok;
+							l_g2bBytesD = by;
+							l_g2bValD = cv;
+						}
+					}
+				}
+			}
+			// Any attachment with a queued clear that could not be consumed must force
+			// materialization before this pass starts (never leave a stale clear pending).
+			bool l_g2bFlushed = false;
+			for (uint32 i = 0; i < l_ri.colorAttachmentCount && i < 8; ++i)
+			{
+				LatteTextureView* v = fboVk->colorBuffer[i].texture;
+				if (v && !l_g2bOldC[i] && !l_g2bHitC[i] && l_col[i].loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)
+					if (wyG2BAnyPendingOverlapsTexture(v->baseTexture, "pass-attach"))
+						l_g2bFlushed = true;
+			}
+			if (l_ri.pDepthAttachment)
+			{
+				LatteTextureView* dv = fboVk->depthBuffer.texture;
+				if (dv && !l_g2bOldD && !l_g2bHitD && l_dep.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)
+					if (wyG2BAnyPendingOverlapsTexture(dv->baseTexture, "pass-attach"))
+						l_g2bFlushed = true;
+			}
+			if (l_g2bFlushed)
+			{
+				for (uint32 i = 0; i < 8; ++i)
+				{
+					l_g2bHitC[i] = false; l_g2bTokC[i] = 0; l_g2bBytesC[i] = 0;
+				}
+				l_g2bHitD = false; l_g2bTokD = 0; l_g2bBytesD = 0;
+			}
+			for (uint32 i = 0; i < l_ri.colorAttachmentCount && i < 8; ++i)
+			{
+				if (!l_g2bHitC[i])
+					continue;
+				l_col[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+				l_col[i].clearValue.color = l_g2bValC[i];
+			}
+			if (l_g2bHitD)
+			{
+				l_dep.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+				l_dep.clearValue.depthStencil = l_g2bValD;
+				if (l_hasStc)
+				{
+					l_stc.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+					l_stc.clearValue.depthStencil = l_g2bValD;
+				}
+			}
+			for (uint32 i = 0; i < l_ri.colorAttachmentCount && i < 8; ++i)
+				if (l_g2bHitC[i])
+					wyG2BCommitConsumed(l_g2bTokC[i], l_g2bBytesC[i]);
+			if (l_g2bHitD)
+				wyG2BCommitConsumed(l_g2bTokD, l_g2bBytesD);
+			vkCmdBeginRenderingKHR(m_state.currentCommandBuffer, &l_ri);
+			{
+				// G-2C.3 op-model estimated attachment bytes (actual loadOp/storeOp x bpp x area).
+				const uint64 l_area = (uint64)l_ri.renderArea.extent.width * (uint64)l_ri.renderArea.extent.height;
+				for (uint32 i = 0; i < l_ri.colorAttachmentCount && i < 8; ++i)
+				{
+					if (l_ri.pColorAttachments[i].imageView == VK_NULL_HANDLE)
+						continue;
+					const uint64 l_bytes = l_area * WyVkFormatBpp(vkObjRenderPass->GetColorFormat(i));
+					if (l_ri.pColorAttachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+						performanceMonitor.wyAttLoadEstBytes += l_bytes;
+					if (l_ri.pColorAttachments[i].storeOp == VK_ATTACHMENT_STORE_OP_STORE)
+						performanceMonitor.wyAttStoreEstBytes += l_bytes;
+				}
+				if (l_ri.pDepthAttachment && l_ri.pDepthAttachment->imageView != VK_NULL_HANDLE)
+				{
+					const uint64 l_bytes = l_area * WyVkFormatBpp(vkObjRenderPass->GetDepthFormat());
+					if (l_ri.pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+						performanceMonitor.wyAttLoadEstBytes += l_bytes;
+					if (l_ri.pDepthAttachment->storeOp == VK_ATTACHMENT_STORE_OP_STORE)
+						performanceMonitor.wyAttStoreEstBytes += l_bytes;
+				}
+				uint32_t l_g2bMask = 0;
+				for (uint32_t i = 0; i < l_ri.colorAttachmentCount && i < 8; ++i)
+					if (l_ri.pColorAttachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) l_g2bMask |= (1u << i);
+				if (l_ri.pDepthAttachment && l_ri.pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) l_g2bMask |= (1u << 8);
+				if (l_ri.pStencilAttachment && l_ri.pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) l_g2bMask |= (1u << 9);
+				VkFramebuffer l_g2bFb = fboVk->GetFramebufferObj() ? fboVk->GetFramebufferObj()->m_frameBuffer : VK_NULL_HANDLE;
+				l_g2bPassBegin(VK_NULL_HANDLE, l_g2bFb, "dynamic", l_g2bMask, true, l_ri.pColorAttachments, l_ri.colorAttachmentCount, l_ri.pDepthAttachment);
+			}
+		}
+		else
+		{
+			// Legacy VkRenderPass path (Adreno 630 has no VK_KHR_dynamic_rendering): lazily pick a
+			// render-pass variant whose loadOp is CLEAR for exactly the attachments with a pending
+			// GX2 clear, and supply the matching clear values at vkCmdBeginRenderPass.
+			VkRenderPass renderPass = vkObjRenderPass->m_renderPass;
+			VkFramebuffer framebuffer = vkObjFramebuffer->m_frameBuffer;
+			VkExtent2D extend = fboVk->GetExtend();
+			std::array<VkClearValue, 10> l_wyClearValues{};
+			uint32_t l_wyClearMask = 0;
+			uint32_t l_wyAttIdx = 0;
+			uint32_t l_attIdxOfSlot[8]{};
+			uint32_t l_depthAttIdx = 0;
+			bool l_oldHit[9]{};
+			for (uint32 i = 0; i < 8; ++i)
+			{
+				LatteTextureView* v = fboVk->colorBuffer[i].texture;
+				if (!v)
+					continue;
+				l_attIdxOfSlot[i] = l_wyAttIdx;
+				if (l_isWholeView(v))
+				{
+					VkClearColorValue cv{};
+					if (wyConsumePendingColorClear(v->baseTexture, (uint32)v->firstSlice, cv))
+					{
+						l_wyClearMask |= (1u << i);
+						l_wyClearValues[l_wyAttIdx].color = cv;
+						l_oldHit[i] = true;
+					}
+				}
+				++l_wyAttIdx;
+			}
+			const bool l_hasDepth = fboVk->depthBuffer.texture != nullptr;
+			if (l_hasDepth)
+			{
+				l_depthAttIdx = l_wyAttIdx;
+				LatteTextureView* dv = fboVk->depthBuffer.texture;
+				if (l_isWholeView(dv))
+				{
+					VkClearDepthStencilValue cv{};
+					bool cd = false, cs = false;
+					if (wyConsumePendingDepthClear(dv->baseTexture, (uint32)dv->firstSlice, cv, cd, cs))
+					{
+						if (cd)
+							l_wyClearMask |= (1u << 8);
+						if (cs && dv->baseTexture->hasStencil)
+							l_wyClearMask |= (1u << 9);
+						l_wyClearValues[l_wyAttIdx].depthStencil = cv;
+						l_oldHit[8] = true;
+					}
+				}
+				++l_wyAttIdx;
+			}
+			// G-2C.3: peek queued clears for this pass's attachments (no commit yet).
+			uint64_t l_g2bTok[9]{}, l_g2bBytes[9]{};
+			VkClearValue l_g2bVal[9]{};
+			bool l_g2bHit[9]{}, l_g2bClearStc[9]{};
+			for (uint32 i = 0; i < 8; ++i)
+			{
+				LatteTextureView* v = fboVk->colorBuffer[i].texture;
+				if (!v || l_oldHit[i])
+					continue;
+				VkClearColorValue cv{};
+				uint64_t tok = 0, by = 0;
+				if (wyG2BPeekColorClear(v->baseTexture, v, (uint32)v->firstSlice, (uint32)v->firstMip, extend.width, extend.height, cv, tok, by))
+				{
+					l_g2bHit[i] = true;
+					l_g2bTok[i] = tok;
+					l_g2bBytes[i] = by;
+					l_g2bVal[i].color = cv;
+				}
+			}
+			if (l_hasDepth && !l_oldHit[8])
+			{
+				LatteTextureView* dv = fboVk->depthBuffer.texture;
+				VkClearDepthStencilValue cv{};
+				bool cd = false, cs = false;
+				uint64_t tok = 0, by = 0;
+				if (wyG2BPeekDepthClear(dv->baseTexture, dv, (uint32)dv->firstSlice, (uint32)dv->firstMip, extend.width, extend.height, cv, cd, cs, tok, by))
+				{
+					l_g2bHit[8] = true;
+					l_g2bTok[8] = tok;
+					l_g2bBytes[8] = by;
+					l_g2bVal[8].depthStencil = cv;
+					l_g2bClearStc[8] = cs;
+				}
+			}
+			bool l_g2bFlushed = false;
+			for (uint32 i = 0; i < 8; ++i)
+			{
+				LatteTextureView* v = fboVk->colorBuffer[i].texture;
+				if (v && !l_oldHit[i] && !l_g2bHit[i])
+					if (wyG2BAnyPendingOverlapsTexture(v->baseTexture, "pass-attach"))
+						l_g2bFlushed = true;
+			}
+			if (l_hasDepth)
+			{
+				LatteTextureView* dv = fboVk->depthBuffer.texture;
+				if (dv && !l_oldHit[8] && !l_g2bHit[8])
+					if (wyG2BAnyPendingOverlapsTexture(dv->baseTexture, "pass-attach"))
+						l_g2bFlushed = true;
+			}
+			if (l_g2bFlushed)
+			{
+				for (uint32 i = 0; i < 9; ++i)
+				{
+					l_g2bHit[i] = false; l_g2bTok[i] = 0; l_g2bBytes[i] = 0;
+				}
+			}
+			for (uint32 i = 0; i < 8; ++i)
+			{
+				if (!l_g2bHit[i])
+					continue;
+				l_wyClearMask |= (1u << i);
+				l_wyClearValues[l_attIdxOfSlot[i]].color = l_g2bVal[i].color;
+			}
+			if (l_g2bHit[8])
+			{
+				l_wyClearMask |= (1u << 8);
+				if (l_g2bClearStc[8])
+					l_wyClearMask |= (1u << 9);
+				l_wyClearValues[l_depthAttIdx].depthStencil = l_g2bVal[8].depthStencil;
+			}
+			bool l_variantValid = true;
+			if (l_wyClearMask)
+			{
+				auto* l_variant = fboVk->GetWyRenderPassVariant(l_wyClearMask);
+				if (!l_variant || !l_variant->renderPass || !l_variant->framebuffer)
+				{
+					// Never lose a queued clear: materialize the G-2B FIFO and fall back to the base pass.
+					bool l_anyG2b = false;
+					for (uint32 i = 0; i < 9; ++i)
+						if (l_g2bHit[i])
+							l_anyG2b = true;
+					if (l_anyG2b)
+						wyFlushG2BPendingClears(WyFboBrkClear);
+					for (uint32 i = 0; i < 9; ++i)
+					{
+						l_g2bHit[i] = false; l_g2bTok[i] = 0; l_g2bBytes[i] = 0;
+					}
+					l_wyClearMask = 0;
+					l_variantValid = false;
+				}
+				else
+				{
+					renderPass = l_variant->renderPass->m_renderPass;
+					framebuffer = l_variant->framebuffer->m_frameBuffer;
+				}
+			}
+			if (l_variantValid)
+			{
+				for (uint32 i = 0; i < 9; ++i)
+					if (l_g2bHit[i])
+						wyG2BCommitConsumed(l_g2bTok[i], l_g2bBytes[i]);
+			}
+			VkRenderPassBeginInfo renderPassInfo{};
+			renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+			renderPassInfo.renderPass = renderPass;
+			renderPassInfo.framebuffer = framebuffer;
+			renderPassInfo.renderArea.offset = { 0, 0 };
+			renderPassInfo.renderArea.extent = extend;
+			renderPassInfo.clearValueCount = l_wyClearMask ? l_wyAttIdx : 0;
+			renderPassInfo.pClearValues = l_wyClearMask ? l_wyClearValues.data() : nullptr;
+			vkCmdBeginRenderPass(m_state.currentCommandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+			{
+				// G-2C.3 op-model estimated attachment bytes for the legacy variant (actual ops).
+				const uint64 l_area = (uint64)extend.width * (uint64)extend.height;
+				for (uint32 i = 0; i < 8; ++i)
+				{
+					if (!fboVk->colorBuffer[i].texture)
+						continue;
+					const uint64 l_bytes = l_area * WyVkFormatBpp(vkObjRenderPass->GetColorFormat(i));
+					if ((l_wyClearMask & (1u << i)) == 0)
+						performanceMonitor.wyAttLoadEstBytes += l_bytes;
+					performanceMonitor.wyAttStoreEstBytes += l_bytes;
+				}
+				if (l_hasDepth)
+				{
+					const uint64 l_bytes = l_area * WyVkFormatBpp(vkObjRenderPass->GetDepthFormat());
+					if ((l_wyClearMask & (1u << 8)) == 0)
+						performanceMonitor.wyAttLoadEstBytes += l_bytes;
+					performanceMonitor.wyAttStoreEstBytes += l_bytes;
+				}
+			}
+			l_g2bPassBegin(renderPass, framebuffer, "legacy", l_wyClearMask, false, nullptr, 0, nullptr);
+		}
 
 	m_state.activeRenderpassFBO = fboVk;
+	if (wyG2BPassMergeEnabled())
+	{
+		wyG2BPassResetSampled();
+		wyG2BPassNoteSampled();
+	}
 	// OE381j: attribute whether the first pass reopened after a snapshot break is the same FBO
 	if (performanceMonitor.wyVtxSnapBrkPendingValid != 0)
 	{
@@ -3336,13 +4263,13 @@ void VulkanRenderer::draw_setRenderPass()
 	{
 		const VkExtent2D l_ext2 = fboVk->GetExtend();
 		s_wyPDS = WyPassDrawStat();
-		s_wyPDSRecordAll = (m_gpuPassTsMeta != nullptr);
+		s_wyPDSRecordAll = (m_gpuPassTsMeta != nullptr) || (LatteGPUState.frameCounter == 6402);
 		s_wyPDSFbo = (void*)fboVk;
 		s_wyPDSExt = ((uint32)l_ext2.width << 16) | ((uint32)l_ext2.height & 0xFFFF);
 		s_wyPDSCF = (uint32)vkObjRenderPass->GetColorFormat(0);
 		s_wyPDSDF = (uint32)vkObjRenderPass->GetDepthFormat();
 		s_wyPDS.fullArea = (uint64)l_ext2.width * (uint64)l_ext2.height;
-		s_wyPDSComboActive = s_wyPDSRecordAll && WyPassDetailIsTarget(s_wyPDSExt, s_wyPDSCF, s_wyPDSDF);
+		s_wyPDSComboActive = s_wyPDSRecordAll;
 	}
 	if (WyPerf_FboSwDiagEnabled())
 	{
@@ -3395,7 +4322,12 @@ void VulkanRenderer::draw_setRenderPass()
 					l_rect.layerCount = 1;
 					l_rect.rect.offset = { 0, 0 };
 					l_rect.rect.extent = fboVk->GetExtend();
+					G2B::Clear((uint64_t)(uintptr_t)static_cast<LatteTextureVk*>(pendingDepthView->baseTexture)->GetImageObj()->m_image, 0,
+						(uint32_t)clearAttachment.aspectMask, 0, 0, (int32_t)fboVk->GetExtend().width, (int32_t)fboVk->GetExtend().height,
+						0, 1, 0, 1, "InPassDepthClear", 1);
 					vkCmdClearAttachments(m_state.currentCommandBuffer, 1, &clearAttachment, 1, &l_rect);
+					if (WyPerf_B1ShadowEnabled() && m_gpuPassTsOpen[m_commandBufferIndex] >= 0)
+						WyPerf_B1ShadowMarkInPassDepthClear(m_commandBufferIndex, (uint32)m_gpuPassTsOpen[m_commandBufferIndex]);
 				}
 				performanceMonitor.wyClearDepthCnt++; performanceMonitor.wyClrDRe++; // OE349o56 / OE349fix3
 					s_wyPassDepthTouched = true; // OE365b: pass 内清过深度，后续采样前必须 flush
@@ -3512,9 +4444,12 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 	}
 	if (!m_state.activeRenderpassFBO)
 	{
+		if (WyPerf_B1ShadowEnabled())
+			WyPerf_B1ShadowNoteGapDirty((uint32)wyReason);
 		// OE383i: record no-op end calls (draw_setRenderPass pass request, copy/clear/readback no-ops)
 		if (WyPerf_CopyShadowEnabled())
 			WyPerf_CopyShadowOnNoopPassEnd(wyReason, GetCurrentCommandBufferId());
+		// G-2C.3: queued clears survive pass end / no-op ends; explicit sync points drain.
 		return;
 	}
 	if (WyPerf_FboSwDiagEnabled())
@@ -3543,6 +4478,65 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 		performanceMonitor.wyVtxSnapBrkOther++;
 		performanceMonitor.wyVtxSnapBrkPendingValid = 0;
 	}
+	// G-2B Round 41 (G28): Inspect 6cf00-style cf=64 (1280x720) passes at anchor frame 6402
+	if (LatteGPUState.frameCounter == 6402 && m_state.activeRenderpassFBO)
+	{
+		CachedFBOVk* l_f = (CachedFBOVk*)m_state.activeRenderpassFBO;
+		const VkExtent2D l_e = l_f->GetExtend();
+		VKRObjectRenderPass* l_rp = l_f->GetRenderPassObj();
+		const uint32 l_cf = l_rp ? (uint32)l_rp->GetColorFormat(0) : 0;
+		const uint32 l_df = l_rp ? (uint32)l_rp->GetDepthFormat() : 0;
+		if (l_e.width == 1280 && l_e.height == 720 && l_cf == 64)
+		{
+			static uint32 s_wyCf64Cnt = 0;
+			if (s_wyCf64Cnt < 4)
+			{
+				s_wyCf64Cnt++;
+				uint32 l_nCol = 0;
+				uint32 l_cAddrs[8]{};
+				for (int ci = 0; ci < 8; ++ci)
+				{
+					if (l_f->colorBuffer[ci].texture && l_f->colorBuffer[ci].texture->baseTexture)
+					{
+						l_cAddrs[ci] = l_f->colorBuffer[ci].texture->baseTexture->physAddress;
+						l_nCol++;
+					}
+				}
+				const uint32 l_dp = (l_f->depthBuffer.texture && l_f->depthBuffer.texture->baseTexture) ? l_f->depthBuffer.texture->baseTexture->physAddress : 0;
+				cemuLog_log(LogType::Force, "WYCF64 #{}: f=6402 fbo={:05x} nCol={} cf={} df={} c0={:08x} c1={:08x} c2={:08x} c3={:08x} dp={:08x} rsn={} draws={}",
+					s_wyCf64Cnt, (uint32)((uintptr_t)l_f & 0xFFFFFu), l_nCol, l_cf, l_df,
+					l_cAddrs[0], l_cAddrs[1], l_cAddrs[2], l_cAddrs[3], l_dp, (uint32)wyReason, s_wyPDS.draws);
+			}
+		}
+	}
+	// G-2B Round 32 (G23): 1-shot dump of ALL render passes (all resolutions) at f=6402 (anchor)
+	// to inspect interleaving between 1280x720, 640x368, 1024x2048, and 864x480.
+	if (LatteGPUState.frameCounter == 6402 && m_state.activeRenderpassFBO)
+	{
+		static uint32 s_wyAllPassSeq = 0;
+		if (s_wyAllPassSeq < 80)
+		{
+			CachedFBOVk* l_f = (CachedFBOVk*)m_state.activeRenderpassFBO;
+			const VkExtent2D l_e = l_f->GetExtend();
+			s_wyAllPassSeq++;
+			VKRObjectRenderPass* l_rp = l_f->GetRenderPassObj();
+			const uint32 l_cf = l_rp ? (uint32)l_rp->GetColorFormat(0) : 0;
+			const uint32 l_df = l_rp ? (uint32)l_rp->GetDepthFormat() : 0;
+			const uint32 l_c0p = (l_f->colorBuffer[0].texture && l_f->colorBuffer[0].texture->baseTexture) ? l_f->colorBuffer[0].texture->baseTexture->physAddress : 0;
+			const uint32 l_dp = (l_f->depthBuffer.texture && l_f->depthBuffer.texture->baseTexture) ? l_f->depthBuffer.texture->baseTexture->physAddress : 0;
+			const VkRenderingInfoKHR* l_ri = l_f->GetRenderingInfo();
+			const int l_cL = (l_ri && l_ri->colorAttachmentCount > 0 && l_ri->pColorAttachments) ? (int)l_ri->pColorAttachments[0].loadOp : -1;
+			const int l_cS = (l_ri && l_ri->colorAttachmentCount > 0 && l_ri->pColorAttachments) ? (int)l_ri->pColorAttachments[0].storeOp : -1;
+			const int l_dL = (l_ri && l_ri->pDepthAttachment) ? (int)l_ri->pDepthAttachment->loadOp : -1;
+			const int l_dS = (l_ri && l_ri->pDepthAttachment) ? (int)l_ri->pDepthAttachment->storeOp : -1;
+			const sint32 l_tsSlot = m_gpuPassTsPool ? m_gpuPassTsOpen[m_commandBufferIndex] : -1;
+			cemuLog_log(LogType::Force, "WYALLPASS #{} ts={}: {}x{} fbo={:05x} cf={} df={} c0={:08x} dp={:08x} rsn={} draws={} verts={} fd={} vs={:016x} ps={:016x} pipe={:016x} op=c{}/{}d{}/{}",
+				s_wyAllPassSeq, l_tsSlot, l_e.width, l_e.height, (uint32)((uintptr_t)l_f & 0xFFFFFu),
+				l_cf, l_df, l_c0p, l_dp, (uint32)wyReason, s_wyPDS.draws, (unsigned long long)s_wyPDS.verts,
+				s_wyPDS.fullDraws, (unsigned long long)s_wyPDS.vsHash, (unsigned long long)s_wyPDS.psHash, (unsigned long long)s_wyPDS.pipeHash,
+				l_cL, l_cS, l_dL, l_dS);
+		}
+	}
 	s_o59LastEnded = m_state.activeRenderpassFBO; // OE349o59
 	// OE349o60: bucket this break by caller
 	{
@@ -3564,7 +4558,7 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 #ifdef __ANDROID__
 	if (s_wyPDSLeft == 0 && s_wyPDSLogged == 0 && ((++s_wyPDSCheckTick & 31) == 0))
 	{
-		char l_pd[16] = { 0 };
+		char l_pd[PROP_VALUE_MAX] = { 0 };
 		if (__system_property_get("debug.andwellu.pdrawlog", l_pd) > 0 && l_pd[0] == '1')
 			s_wyPDSLeft = 200;
 	}
@@ -3595,8 +4589,9 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 		vkCmdEndRenderingKHR(m_state.currentCommandBuffer);
 	else
 		vkCmdEndRenderPass(m_state.currentCommandBuffer);
+	G2B::RpEnd(LatteGPUState.frameCounter, wyReason, GetCurrentCommandBufferId());
 	// OE361: 该 pass 的 GPU end 时间戳（与 begin 成对，dt 即本 pass 的 GPU 耗时）
-	if (m_gpuPassTsPool)
+	if (m_gpuPassTsPool && m_gpuPassTsActive && m_gpuPassTsActive[m_commandBufferIndex])
 	{
 		const uint32 l_buf = m_commandBufferIndex;
 		const sint32 l_slot = m_gpuPassTsOpen[l_buf];
@@ -3608,6 +4603,7 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 			{
 				WyGpuPassMeta& l_m = m_gpuPassTsMeta[l_buf * kWyGpuPassTsMax + (uint32)l_slot];
 				l_m = WyGpuPassMeta{};
+				l_m.reason = wyReason; // OE394: preserve actual pass-end reason in the timestamp slot
 				CachedFBOVk* l_fbo = (CachedFBOVk*)m_state.activeRenderpassFBO;
 				if (l_fbo)
 				{
@@ -3644,7 +4640,13 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 						l_m.domDraws = s_wyPDS.combos[l_best].draws;
 					}
 					const VkRenderingInfoKHR* l_ri = l_fbo->GetRenderingInfo();
-					if (l_ri)
+					// OE394: CachedFBOVk creates both m_vkRenderingInfo and VKRObjectRenderPass with the same
+					// attachment presence and fixed LOAD/STORE ops (color/depth LOAD+STORE; stencil LOAD+STORE
+					// only when present, else DONT_CARE). Thus l_ri reflects actual ops even when legacy render
+					// passes are used; only a missing RenderingInfo is treated as attachment-unknown.
+					const bool l_attKnown = (l_ri != nullptr);
+					l_m.attKnown = l_attKnown ? 1 : 0;
+					if (l_attKnown)
 					{
 						uint64 l_area = (uint64)l_ri->renderArea.extent.width * (uint64)l_ri->renderArea.extent.height;
 						if (l_area == 0)
@@ -3671,15 +4673,96 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 						}
 						if (l_ri->pStencilAttachment && l_ri->pStencilAttachment->imageView != VK_NULL_HANDLE)
 						{
+							l_m.stencilPresent = 1;
 							if (l_ri->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) l_m.loadMask |= (1u << 9);
 							if (l_ri->pStencilAttachment->storeOp == VK_ATTACHMENT_STORE_OP_STORE) l_m.storeMask |= (1u << 9);
 						}
 					}
 					else
 					{
+						// OE394: legacy render passes / missing RenderingInfo are not actual dynamic-rendering ops;
+						// mark attKnown=0 instead of reporting zero masks as real LOAD/STORE state.
 						l_m.area = (uint64)l_ext.width * (uint64)l_ext.height;
 					}
 					l_m.valid = 1;
+				}
+				if (l_fbo && WyPerf_B1ShadowEnabled())
+				{
+					WyB1PassRec l_rec{};
+					l_rec.fboFull = l_m.fboFull;
+					l_rec.ext = l_m.ext;
+					l_rec.cf = l_m.cf;
+					l_rec.df = l_m.df;
+					l_rec.loadBytes = l_m.loadBytes;
+					l_rec.storeBytes = l_m.storeBytes;
+					l_rec.area = l_m.area;
+					l_rec.scissorArea = l_m.scissorArea;
+					l_rec.loadMask = l_m.loadMask;
+					l_rec.storeMask = l_m.storeMask;
+					l_rec.draws = l_m.draws;
+					l_rec.colorCount = (uint8)l_m.colorCount;
+					l_rec.depthPresent = (uint8)l_m.depthPresent;
+					l_rec.stencilPresent = (uint8)l_m.stencilPresent;
+					l_rec.attKnown = (uint8)l_m.attKnown;
+					l_rec.reason = (uint8)wyReason;
+					l_rec.frameId = LatteGPUState.frameCounter;
+					LatteTextureView* l_views[9] = { nullptr };
+					for (uint32 i = 0; i < 8; ++i)
+						l_views[i] = l_fbo->colorBuffer[i].texture;
+					l_views[8] = l_fbo->depthBuffer.texture;
+					VKRObjectRenderPass* l_rpB1 = l_fbo->GetRenderPassObj();
+					const uint32 l_depthBpp = l_rpB1 ? (uint32)WyVkFormatBpp(l_rpB1->GetDepthFormat()) : 4u;
+					for (uint32 a = 0; a < 9; ++a)
+					{
+						LatteTextureView* l_v = l_views[a];
+						if (!l_v || !l_v->baseTexture)
+							continue;
+						LatteTexture* l_bt = l_v->baseTexture;
+						l_rec.texId[a] = (uint64)(uintptr_t)l_bt;
+						l_rec.texPhys[a] = (uint32)l_bt->physAddress;
+						l_rec.texShape[a] = ((uint32)l_v->firstMip & 0xFFu) |
+							(((uint32)l_v->numMip & 0xFFu) << 8) |
+							(((uint32)l_v->firstSlice & 0xFFu) << 16) |
+							(((uint32)l_v->numSlice & 0xFFu) << 24);
+						uint32 l_rlo = 0, l_rhi = 0;
+						if (WyPerf_B1TextureViewRange(l_v, l_rlo, l_rhi))
+						{
+							l_rec.texRangeLo[a] = l_rlo;
+							l_rec.texRangeHi[a] = l_rhi;
+							l_rec.texRangeKnownMask |= (1u << a);
+						}
+						else
+						{
+							l_rec.texRangeUnknownMask |= (1u << a);
+						}
+						const uint32 l_bpp = (a == 8) ? l_depthBpp : (l_rpB1 ? (uint32)WyVkFormatBpp(l_rpB1->GetColorFormat(a)) : 4u);
+						l_rec.attBytes[a] = l_m.area * (uint64)l_bpp;
+					}
+					uint8 l_alias = 0;
+					for (uint32 a = 0; a < 9 && !l_alias; ++a)
+					{
+						if (!l_rec.texId[a])
+							continue;
+						const bool l_aKnown = ((l_rec.texRangeKnownMask >> a) & 1u) != 0;
+						for (uint32 b = a + 1; b < 9; ++b)
+						{
+							if (!l_rec.texId[b])
+								continue;
+							bool l_hit = (l_rec.texId[a] == l_rec.texId[b]);
+							if (!l_hit && l_aKnown && ((l_rec.texRangeKnownMask >> b) & 1u) != 0)
+							{
+								// V3: physical range intersection, not just equal base address.
+								l_hit = l_rec.texRangeLo[a] < l_rec.texRangeHi[b] && l_rec.texRangeLo[b] < l_rec.texRangeHi[a];
+							}
+							if (l_hit)
+							{
+								l_alias = 1;
+								break;
+							}
+						}
+					}
+					l_rec.aliasRisk = l_alias;
+					WyPerf_B1ShadowRecordPass(l_buf, (uint32)l_slot, l_rec);
 				}
 			}
 		}
@@ -3689,6 +4772,19 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 	m_state.activeRenderpassFBO = nullptr;
 	// OE371: 当前 pass 结束后，先补执行延迟的 clear，再允许调用方开始下一个 pass / copy
 	wyFlushDeferredClears();
+	// G-2B Round 4: drain deferred non-active-FBO image copies right after the pass naturally ends.
+	if (wyG2BHasPendingCopies())
+		wyFlushG2BPendingCopies(nullptr);
+	// G-2B Round 4: honor deferred threshold submit right after natural pass end (no mid-pass split).
+	if (m_wyPendingThresholdSubmit && wyReason != WyFboBrkSubmit)
+	{
+		m_wyPendingThresholdSubmit = false;
+		if (WyCmdStatsEnabled())
+			performanceMonitor.c1SubThr.fetch_add(1, std::memory_order_relaxed);
+		G2B::SetSubmitTag("threshold");
+		SubmitCommandBuffer();
+	}
+	// G-2C.3: G-2B queue deliberately survives natural pass end for next-pass loadOp=CLEAR consumption.
 }
 
 // Defined in the Common renderer
@@ -3708,7 +4804,7 @@ void VulkanRenderer::draw_handleSpecialState5()
 
 #ifdef __ANDROID__
 	static const bool s_wyCopyDiag4 = []() {
-		char l_cp[8] = { 0 };
+		char l_cp[PROP_VALUE_MAX] = { 0 };
 		return __system_property_get("debug.andwellu.copylog", l_cp) > 0 && l_cp[0] == '1';
 	}();
 	if (s_wyCopyDiag4)
@@ -3755,8 +4851,29 @@ struct WyDpScopeTimer
 	}
 };
 
+void WyCpProfAddBegNs(uint64 ns);
+bool WyCpProfIsActive();
+
+// G-2B Round 41 (G28): save/restore DB_DEPTH_CONTROL when WYDRET forces depth/stencil off for color-only FBO merge
+static bool s_wyDRetForceDsSaved = false;
+static Latte::LATTE_DB_DEPTH_CONTROL s_wyDRetSavedDc{};
+
 void VulkanRenderer::draw_beginSequence()
 {
+	const bool l_wyCpBegOn = WyCpProfIsActive();
+	const uint64 l_wyCpBegT0 = l_wyCpBegOn ? WyPerf_GetThreadCpuNs() : 0;
+	struct WyCpBegGuard
+	{
+		bool on;
+		uint64 t0;
+		~WyCpBegGuard()
+		{
+			if (!on) return;
+			const uint64 t1 = WyPerf_GetThreadCpuNs();
+			if (t0 != kWyCpuNsInvalid && t1 != kWyCpuNsInvalid && t1 >= t0)
+				WyCpProfAddBegNs(t1 - t0);
+		}
+	} l_wyCpBegGuard{ l_wyCpBegOn, l_wyCpBegT0 };
 	const bool l_wyDp = WyPerf_DrawProfEnabled();
 	WyDpScopeTimer l_wyDpScope(l_wyDp, &performanceMonitor.wyDpBeginNs, &performanceMonitor.wyDpBeginCpuNs, &performanceMonitor.wyDpBeginCnt, &performanceMonitor.wyDpBeginCpuFail);
 	uint64 l_wyDpT = l_wyDp ? PPCTimer_getRawTsc() : 0;
@@ -3821,6 +4938,62 @@ void VulkanRenderer::draw_beginSequence()
 
 	// apply render target
 	LatteMRT::ApplyCurrentState();
+	// G-2B Round 31 (G22) + Round 41 (G28): General depth-attachment retention merge.
+	// When switching from an open color+depth render pass to a color-only FBO with identical
+	// color attachments and extent, retain the open FBO unconditionally. By API semantics,
+	// depth/stencil test & write are no-ops when the target FBO has no depth attachment, so we
+	// temporarily force Z_ENABLE/Z_WRITE_ENABLE/STENCIL_ENABLE/BACK_STENCIL_ENABLE off for this
+	// draw (restored in draw_endSequence), picking/compiling the no-depth pipeline variant and
+	// avoid a full GMEM STORE+LOAD split.
+	s_wyDRetForceDsSaved = false;
+	if (CachedFBOVk* l_prevFbo = m_state.activeRenderpassFBO)
+	{
+		CachedFBOVk* l_curFbo = m_state.activeFBO;
+		if (l_curFbo && l_curFbo != l_prevFbo &&
+			l_prevFbo->depthBuffer.texture != nullptr &&
+			l_curFbo->depthBuffer.texture == nullptr)
+		{
+			auto& l_dc = LatteGPUState.contextNew.DB_DEPTH_CONTROL;
+			const bool l_dsOff = !l_dc.get_Z_ENABLE() && !l_dc.get_Z_WRITE_ENABLE() &&
+				!l_dc.get_STENCIL_ENABLE() && !l_dc.get_BACK_STENCIL_ENABLE();
+			const VkExtent2D l_pe = l_prevFbo->GetExtend();
+			const VkExtent2D l_ce = l_curFbo->GetExtend();
+			if (l_pe.width == l_ce.width && l_pe.height == l_ce.height &&
+				!wyHasPendingAttachClear(l_prevFbo->depthBuffer.texture->baseTexture))
+			{
+				bool l_sameColor = true;
+				for (int ci = 0; ci < 8; ++ci)
+				{
+					if (l_prevFbo->colorBuffer[ci].texture != l_curFbo->colorBuffer[ci].texture)
+					{
+						l_sameColor = false;
+						break;
+					}
+				}
+				if (l_sameColor)
+				{
+					if (!l_dsOff)
+					{
+						s_wyDRetSavedDc = l_dc;
+						s_wyDRetForceDsSaved = true;
+						l_dc.set_Z_ENABLE(false);
+						l_dc.set_Z_WRITE_ENABLE(false);
+						l_dc.set_STENCIL_ENABLE(false);
+						l_dc.set_BACK_STENCIL_ENABLE(false);
+					}
+					m_state.activeFBO = l_prevFbo;
+					static uint64 s_wyDRetCnt = 0;
+					static uint64 s_wyDRetForceCnt = 0;
+					s_wyDRetCnt++;
+					if (!l_dsOff) s_wyDRetForceCnt++;
+					if (s_wyDRetCnt <= 4 || (!l_dsOff && s_wyDRetForceCnt <= 8) || (s_wyDRetCnt % 5000) == 0)
+						cemuLog_log(LogType::Force, "WYDRET #{}(force={}): f={} kept={}x{} prev={:05x} orig={:05x}",
+							s_wyDRetCnt, s_wyDRetForceCnt, LatteGPUState.frameCounter, l_pe.width, l_pe.height,
+							(uint32)((uintptr_t)l_prevFbo & 0xFFFFFu), (uint32)((uintptr_t)l_curFbo & 0xFFFFFu));
+				}
+			}
+		}
+	}
 	if (l_wyDp)
 	{
 		const uint64 l_wyNow = PPCTimer_getRawTsc();
@@ -4000,9 +5173,354 @@ static std::string DebugDescribeView(LatteTextureView* v)
 	return buf;
 }
 
+void VulkanRenderer::g2bLogDraw(uint32 count, uint32 hostIndexCount, uint32 instanceCount, uint32 baseVertex, uint32 primitiveMode, bool indexed, class PipelineInfo* pipeline_info, VkDescriptorSet dsV, VkDescriptorSet dsP, VkDescriptorSet dsG)
+{
+	if (!G2B::Enabled() || !pipeline_info)
+		return;
+	G2B::DrawInfo d{};
+	d.frame = LatteGPUState.frameCounter;
+	d.cmdId = GetCurrentCommandBufferId();
+	d.cmdBufIdx = (uint32)m_commandBufferIndex;
+	CachedFBOVk* l_fbo = m_state.activeRenderpassFBO;
+	VKRObjectRenderPass* l_rp = l_fbo ? l_fbo->GetRenderPassObj() : nullptr;
+	d.rp = l_rp ? (uint64_t)(uintptr_t)l_rp->m_renderPass : 0;
+	d.fb = (l_fbo && l_fbo->GetFramebufferObj()) ? (uint64_t)(uintptr_t)l_fbo->GetFramebufferObj()->m_frameBuffer : 0;
+	d.indexed = indexed ? 1u : 0u;
+	d.count = count;
+	d.indexCount = hostIndexCount;
+	d.instanceCount = instanceCount;
+	d.firstIndex = 0;
+	d.baseVertex = baseVertex;
+	d.prim = primitiveMode;
+	d.vsHash = pipeline_info->vertexShader ? pipeline_info->vertexShader->baseHash : 0;
+	d.psHash = pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0;
+	d.pipeHash = pipeline_info->stateHash;
+	const auto& l_dc = LatteGPUState.contextNew.DB_DEPTH_CONTROL;
+	d.depthTest = l_dc.get_Z_ENABLE() != 0;
+	d.depthWrite = l_dc.get_Z_WRITE_ENABLE() != 0;
+	d.depthCmp = (uint32_t)l_dc.get_Z_FUNC();
+	d.stencilTest = (l_dc.get_STENCIL_ENABLE() != 0 || l_dc.get_BACK_STENCIL_ENABLE() != 0) ? 1u : 0u;
+	d.stencilWrite = (l_dc.get_STENCIL_ENABLE() != 0 || l_dc.get_BACK_STENCIL_ENABLE() != 0) ? 1u : 0u;
+	d.colorWriteMask = LatteGPUState.contextNew.CB_TARGET_MASK.get_MASK();
+	d.blendMask = LatteGPUState.contextNew.CB_COLOR_CONTROL.get_BLEND_MASK();
+	d.vpX = m_state.currentViewport.x; d.vpY = m_state.currentViewport.y;
+	d.vpW = m_state.currentViewport.width; d.vpH = m_state.currentViewport.height;
+	d.scX = m_state.currentScissorRect.offset.x; d.scY = m_state.currentScissorRect.offset.y;
+	d.scW = m_state.currentScissorRect.extent.width; d.scH = m_state.currentScissorRect.extent.height;
+	d.dsV = (uint64_t)(uintptr_t)dsV; d.dsP = (uint64_t)(uintptr_t)dsP; d.dsG = (uint64_t)(uintptr_t)dsG;
+	d.dsVCls = G2B::ClassifyDs(d.dsV);
+	d.dsPCls = G2B::ClassifyDs(d.dsP);
+	d.dsGCls = G2B::ClassifyDs(d.dsG);
+	uint32 l_activeVb = 0;
+	for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS; ++i)
+	{
+		VkBuffer l_buf = m_state.currentVertexBinding[i].buffer;
+		if (l_buf == VK_NULL_HANDLE)
+			l_buf = m_state.wyVertexBoundBuffer[i];
+		if (l_buf == VK_NULL_HANDLE)
+			continue;
+		if (l_activeVb < 4)
+		{
+			d.vbBuf[l_activeVb] = (uint64_t)(uintptr_t)l_buf;
+			d.vbOff[l_activeVb] = m_state.wyVertexBoundValid[i] ? m_state.wyVertexBoundOffset[i] : m_state.currentVertexBinding[i].offset;
+		}
+		l_activeVb++;
+	}
+	d.vbN = std::min<uint32>(l_activeVb, 4u);
+	if (l_activeVb > 4)
+		d.incompleteResourceState = 1;
+	if (indexed)
+	{
+		d.ibBuf = (uint64_t)(uintptr_t)m_state.wyIndexBoundBuffer;
+		d.ibOff = m_state.wyIndexBoundOffset;
+		if (!d.ibBuf)
+			d.incompleteResourceState = 1;
+	}
+	const VkDescriptorSetInfo* l_ds[3] = { m_state.activeVertexDS, m_state.activePixelDS, m_state.activeGeometryDS };
+	for (const VkDescriptorSetInfo* l_d : l_ds)
+	{
+		if (!l_d)
+			continue;
+		for (const auto& l_tb : l_d->wyTexBindings)
+		{
+			if (!l_tb.view || !l_tb.baseTexture)
+				continue;
+			if (d.sampleN >= G2B::kMaxSamples)
+			{
+				d.incompleteResourceState = 1;
+				break;
+			}
+			d.sampleBinding[d.sampleN] = l_tb.binding;
+			d.sampleView[d.sampleN] = (uint64_t)(uintptr_t)l_tb.imageInfo.imageView;
+			d.sampleImg[d.sampleN] = (uint64_t)(uintptr_t)l_tb.baseTexture->GetImageObj()->m_image;
+			d.sampleN++;
+		}
+	}
+	if (!l_fbo || !l_rp)
+		d.incompleteResourceState = 1;
+	else
+	{
+		for (uint32 i = 0; i < 8; ++i)
+		{
+			LatteTextureView* l_tv = l_fbo->colorBuffer[i].texture;
+			if (!l_tv)
+				continue;
+			auto* l_iv = l_fbo->GetWyColorBufferImageView(i);
+			d.color[i].view = l_iv ? (uint64_t)(uintptr_t)l_iv->m_textureImageView : 0;
+			d.color[i].img = (uint64_t)(uintptr_t)static_cast<LatteTextureVk*>(l_tv->baseTexture)->GetImageObj()->m_image;
+			d.color[i].fmt = (uint32_t)l_rp->GetColorFormat(i);
+			d.nColor = i + 1;
+		}
+		if (l_fbo->depthBuffer.texture)
+		{
+			LatteTextureView* l_dv = l_fbo->depthBuffer.texture;
+			bool l_hasStc = false;
+			auto* l_div = l_fbo->GetWyDepthStencilBufferImageView(l_hasStc);
+			d.depth.view = l_div ? (uint64_t)(uintptr_t)l_div->m_textureImageView : 0;
+			d.depth.img = (uint64_t)(uintptr_t)static_cast<LatteTextureVk*>(l_dv->baseTexture)->GetImageObj()->m_image;
+			d.depth.fmt = (uint32_t)l_rp->GetDepthFormat();
+		}
+	}
+	// R1 does not issue push-constant changes; mark whether setup path used dynamic state (viewport/scissor always set by draw path)
+	d.pushConstMarker = 1;
+	G2B::Draw(d);
+}
+
+extern void WyG2BGetCopyDeferStats(uint64& defCnt, uint64& flCnt, uint64& gdCnt);
+extern uint64 WyG2BGetClrDefHitTotal();
+
+// G-2B Round 5/6: frame-wide CP thread profiler (only logs in-game >=200 draws/f, self-stops after 16 lines)
+namespace WyCpProf
+{
+	static uint32 s_linesPrinted = 0;
+	static uint32 s_lastFrame = 0;
+	static uint32 s_framesAccum = 0;
+	static uint64 s_startCpThrNs = 0;
+	static uint64 s_firstCnt = 0;
+	static uint64 s_contCnt = 0;
+	static uint64 s_nsBeg = 0;
+	static uint64 s_nsUnif = 0;
+	static uint64 s_nsIdx = 0;
+	static uint64 s_nsBuf = 0;
+	static uint64 s_nsPipe = 0;
+	static uint64 s_nsDesc = 0;
+	static uint64 s_nsSetRP = 0;
+	static uint64 s_nsVkDraw = 0;
+	static uint64 s_nsCont = 0;
+	static uint64 s_nsEndSeq = 0;
+	static uint64 s_nsSubmit = 0;
+	static uint64 s_nsCopyClr = 0;
+	static uint64 s_nsSurfSync = 0;
+	static uint64 s_nsTryRec = 0;
+	static uint64 s_nsCpReg = 0;
+	static uint64 s_nsCpInd = 0;
+	static uint64 s_nsCpDrw = 0;
+	static uint64 s_nsBindVb = 0;
+	static uint64 s_nsUploadParts = 0;
+	static uint64 s_trClean = 0;
+	static uint64 s_trMatch = 0;
+	static uint64 s_trMis = 0;
+	static uint64 s_trMisFast = 0;
+	static uint64 s_trCmpBytes = 0;
+	static uint64 s_trDrainTsc = 0;
+	static uint64 s_trLockTsc = 0;
+	static uint64 s_trCmpTsc = 0;
+	static uint64 s_trL1Miss = 0;
+	static uint64 s_prevCpyDef = 0;
+	static uint64 s_prevCpyFl = 0;
+	static uint64 s_prevCpyGd = 0;
+	static uint64 s_prevClrHit = 0;
+	static inline bool Active() { return s_linesPrinted < 16; }
+	struct ScopedAcc
+	{
+		uint64& dst;
+		uint64 t0;
+		bool on;
+		ScopedAcc(uint64& d, bool enable) : dst(d), t0(enable ? WyPerf_GetThreadCpuNs() : 0), on(enable) {}
+		~ScopedAcc()
+		{
+			if (!on) return;
+			const uint64 t1 = WyPerf_GetThreadCpuNs();
+			if (t0 != kWyCpuNsInvalid && t1 != kWyCpuNsInvalid && t1 >= t0)
+				dst += (t1 - t0);
+		}
+	};
+	static void MaybeReport()
+	{
+		if (s_linesPrinted >= 16)
+			return;
+		const uint32 curF = LatteGPUState.frameCounter;
+		if (curF == s_lastFrame)
+			return;
+		s_lastFrame = curF;
+		if (s_startCpThrNs == 0)
+		{
+			s_startCpThrNs = WyPerf_GetThreadCpuNs();
+			WyG2BGetCopyDeferStats(s_prevCpyDef, s_prevCpyFl, s_prevCpyGd);
+			s_prevClrHit = WyG2BGetClrDefHitTotal();
+		}
+		if (++s_framesAccum < 60)
+			return;
+		const uint64 nowNs = WyPerf_GetThreadCpuNs();
+		uint64 cDef = 0, cFl = 0, cGd = 0;
+		WyG2BGetCopyDeferStats(cDef, cFl, cGd);
+		const uint64 curClrHit = WyG2BGetClrDefHitTotal();
+		const double invF = 1.0 / (double)s_framesAccum;
+		const double dcPerF = (double)(s_firstCnt + s_contCnt) * invF;
+		// Only consume the 16-line budget once in-game (>=200 draws/f) so boot/menu never starves anchor logs.
+		if (dcPerF >= 200.0)
+		{
+			const double totMs = (nowNs != kWyCpuNsInvalid && s_startCpThrNs != kWyCpuNsInvalid && nowNs >= s_startCpThrNs)
+				? (double)(nowNs - s_startCpThrNs) * 1e-6 * invF : 0.0;
+			const double begMs = (double)s_nsBeg * 1e-6 * invF;
+			const double unifMs = (double)s_nsUnif * 1e-6 * invF;
+			const double idxMs = (double)s_nsIdx * 1e-6 * invF;
+			const double bufMs = (double)s_nsBuf * 1e-6 * invF;
+			const double pipeMs = (double)s_nsPipe * 1e-6 * invF;
+			const double descMs = (double)s_nsDesc * 1e-6 * invF;
+			const double rpMs = (double)s_nsSetRP * 1e-6 * invF;
+			const double drwMs = (double)s_nsVkDraw * 1e-6 * invF;
+			const double contMs = (double)s_nsCont * 1e-6 * invF;
+			const double endMs = (double)s_nsEndSeq * 1e-6 * invF;
+			const double subMs = (double)s_nsSubmit * 1e-6 * invF;
+			const double cpyMs = (double)s_nsCopyClr * 1e-6 * invF;
+			const double surfMs = (double)PPCTimer_tscToMicroseconds(s_nsSurfSync) * 1e-3 * invF;
+			const double tryRecMs = (double)PPCTimer_tscToMicroseconds(s_nsTryRec) * 1e-3 * invF;
+			const double cpRegMs = (double)PPCTimer_tscToMicroseconds(s_nsCpReg) * 1e-3 * invF;
+			const double cpIndMs = (double)PPCTimer_tscToMicroseconds(s_nsCpInd) * 1e-3 * invF;
+			const double cpDrwMs = (double)PPCTimer_tscToMicroseconds(s_nsCpDrw) * 1e-3 * invF;
+			const double trDrMs = (double)PPCTimer_tscToMicroseconds(s_trDrainTsc) * 1e-3 * invF;
+			const double trLkMs = (double)PPCTimer_tscToMicroseconds(s_trLockTsc) * 1e-3 * invF;
+			const double trCmMs = (double)PPCTimer_tscToMicroseconds(s_trCmpTsc) * 1e-3 * invF;
+			const double bVbMs = (double)PPCTimer_tscToMicroseconds(s_nsBindVb) * 1e-3 * invF;
+			const double bUpMs = (double)PPCTimer_tscToMicroseconds(s_nsUploadParts) * 1e-3 * invF;
+			// Note: endSeq/setRP may call SubmitCommandBuffer internally; report sub separately and clamp other >= 0.
+			const double sumMs = begMs + unifMs + idxMs + bufMs + pipeMs + descMs + rpMs + drwMs + contMs + endMs + cpyMs;
+			const double othMs = totMs > sumMs ? (totMs - sumMs) : 0.0;
+			cemuLog_log(LogType::Force,
+				"WYCPPROF #{}: f={} dc1={:.0f} dcC={:.0f} tot={:.2f}ms/f | beg={:.2f} unif={:.2f} idx={:.2f} buf={:.2f}(vb={:.2f},up={:.2f}) pipe={:.2f} desc={:.2f} setRP={:.2f} vkDrw={:.2f} cont={:.2f} endSeq={:.2f} sub={:.2f} cpy={:.2f} other={:.2f}(surf={:.2f},reg={:.2f},ind={:.2f},drwO={:.2f},tryRec={:.2f}[dr={:.2f},lk={:.2f},cm={:.2f},miss={:.0f},c={:.0f},m={:.0f},x={:.0f},KB={:.0f}]) | dCpyDef={} dCpyFl={} dCpyGd={} dClrHit={}",
+				s_linesPrinted, curF, (double)s_firstCnt * invF, (double)s_contCnt * invF, totMs,
+				begMs, unifMs, idxMs, bufMs, bVbMs, bUpMs, pipeMs, descMs, rpMs, drwMs, contMs, endMs, subMs, cpyMs, othMs, surfMs, cpRegMs, cpIndMs, cpDrwMs, tryRecMs,
+				trDrMs, trLkMs, trCmMs, (double)s_trL1Miss * invF,
+				(double)s_trClean * invF, (double)s_trMatch * invF, (double)s_trMis * invF, (double)s_trCmpBytes / 1024.0 * invF,
+				(unsigned long long)(cDef >= s_prevCpyDef ? (cDef - s_prevCpyDef) : 0ull),
+				(unsigned long long)(cFl >= s_prevCpyFl ? (cFl - s_prevCpyFl) : 0ull),
+				(unsigned long long)(cGd >= s_prevCpyGd ? (cGd - s_prevCpyGd) : 0ull),
+				(unsigned long long)(curClrHit >= s_prevClrHit ? (curClrHit - s_prevClrHit) : 0ull));
+			s_linesPrinted++;
+		}
+		s_framesAccum = 0;
+		s_startCpThrNs = nowNs;
+		s_prevCpyDef = cDef;
+		s_prevCpyFl = cFl;
+		s_prevCpyGd = cGd;
+		s_prevClrHit = curClrHit;
+		s_firstCnt = s_contCnt = 0;
+		s_nsBeg = s_nsUnif = s_nsIdx = s_nsBuf = s_nsPipe = s_nsDesc = s_nsSetRP = s_nsVkDraw = s_nsCont = s_nsEndSeq = s_nsSubmit = s_nsCopyClr = 0;
+		s_nsSurfSync = s_nsTryRec = s_nsBindVb = s_nsUploadParts = 0;
+		s_nsCpReg = s_nsCpInd = s_nsCpDrw = 0;
+		s_trClean = s_trMatch = s_trMis = s_trMisFast = s_trCmpBytes = 0;
+		s_trDrainTsc = s_trLockTsc = s_trCmpTsc = s_trL1Miss = 0;
+	}
+}
+
+bool WyCpProfIsActive()
+{
+	return WyCpProf::Active();
+}
+
+void WyCpProfAddBegNs(uint64 ns)
+{
+	if (WyCpProf::Active())
+		WyCpProf::s_nsBeg += ns;
+}
+
+void WyCpProfAddSubmitNs(uint64 ns)
+{
+	if (WyCpProf::Active())
+		WyCpProf::s_nsSubmit += ns;
+}
+
+void WyCpProfAddCopyClrNs(uint64 ns)
+{
+	if (WyCpProf::Active())
+		WyCpProf::s_nsCopyClr += ns;
+}
+
+void WyCpProfAddSurfSyncNs(uint64 ns)
+{
+	if (WyCpProf::Active())
+		WyCpProf::s_nsSurfSync += ns;
+}
+
+void WyCpProfAddTryRecNs(uint64 ns)
+{
+	if (WyCpProf::Active())
+		WyCpProf::s_nsTryRec += ns;
+}
+
+void WyCpProfAddCpRegNs(uint64 ns)
+{
+	if (WyCpProf::Active())
+		WyCpProf::s_nsCpReg += ns;
+}
+
+void WyCpProfAddCpIndNs(uint64 ns)
+{
+	if (WyCpProf::Active())
+		WyCpProf::s_nsCpInd += ns;
+}
+
+void WyCpProfAddCpDrwNs(uint64 ns)
+{
+	if (WyCpProf::Active())
+		WyCpProf::s_nsCpDrw += ns;
+}
+
+void WyCpProfAddTryRecStats(uint32 clean, uint32 match, uint32 mis, uint32 misFast, uint64 cmpBytes)
+{
+	if (WyCpProf::Active())
+	{
+		WyCpProf::s_trClean += clean;
+		WyCpProf::s_trMatch += match;
+		WyCpProf::s_trMis += mis;
+		WyCpProf::s_trMisFast += misFast;
+		WyCpProf::s_trCmpBytes += cmpBytes;
+	}
+}
+
+void WyCpProfAddTryRecPhases(uint64 drainTsc, uint64 lockTsc, uint64 cmpTsc, uint32 l1Miss)
+{
+	if (WyCpProf::Active())
+	{
+		WyCpProf::s_trDrainTsc += drainTsc;
+		WyCpProf::s_trLockTsc += lockTsc;
+		WyCpProf::s_trCmpTsc += cmpTsc;
+		WyCpProf::s_trL1Miss += l1Miss;
+	}
+}
+
+void WyCpProfAddBindVbNs(uint64 ns)
+{
+	if (WyCpProf::Active())
+		WyCpProf::s_nsBindVb += ns;
+}
+
+void WyCpProfAddUploadPartsNs(uint64 ns)
+{
+	if (WyCpProf::Active())
+		WyCpProf::s_nsUploadParts += ns;
+}
+
 void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext)
 {
 	const bool l_wyDp = WyPerf_DrawProfEnabled();
+	const bool l_wyCpP = WyCpProf::Active();
+	if (l_wyCpP)
+	{
+		WyCpProf::s_firstCnt++;
+		WyCpProf::MaybeReport();
+	}
 	const bool l_wyFirstT = WyPerf_DrawFirstTimerEnabled() || l_wyDp; // OE381r: gate draw_execute_first dcSubStage[0..4] timers
 	if (m_state.drawSequenceSkip)
 	{
@@ -4068,6 +5586,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	m_streamoutState.verticesPerInstance = count;
 	LatteStreamout_PrepareDrawcall(count, instanceCount);
 	const uint64 wyT0 = l_wyFirstT ? PPCTimer_getRawTsc() : 0; // OE345 / OE381r
+	const uint64 wyCpT0 = l_wyCpP ? WyPerf_GetThreadCpuNs() : 0;
 
 	// update uniform vars
 	LatteDecompilerShader* vertexShader = LatteSHRC_GetActiveVertexShader();
@@ -4084,6 +5603,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	m_cmdBufferUniformRingbufIndices[m_commandBufferIndex] = m_uniformVarBufferWriteIndex;
 
 	const uint64 wyT1 = l_wyFirstT ? PPCTimer_getRawTsc() : 0;
+	const uint64 wyCpT1 = l_wyCpP ? WyPerf_GetThreadCpuNs() : 0;
+	if (l_wyCpP && wyCpT1 >= wyCpT0) WyCpProf::s_nsUnif += wyCpT1 - wyCpT0;
 	performanceMonitor.dcSubStageNs[0] += wyT1 - wyT0; // OE345 uniform vars
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[0] += wyT1 - wyT0;
@@ -4121,10 +5642,14 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 			m_state.wyIndexBoundType = vkType;
 			m_state.wyIndexBindGen = m_state.wyBindGeneration;
 			m_state.wyIndexBindValid = true;
+			m_state.wyIndexBoundGuestAddr = indexDataMPTR;
+			m_state.wyIndexBoundGuestSize = (uint32)count * 4u;
 		}
 	}
 
 	const uint64 wyT2 = l_wyFirstT ? PPCTimer_getRawTsc() : 0;
+	const uint64 wyCpT2 = l_wyCpP ? WyPerf_GetThreadCpuNs() : 0;
+	if (l_wyCpP && wyCpT2 >= wyCpT1) WyCpProf::s_nsIdx += wyCpT2 - wyCpT1;
 	performanceMonitor.dcSubStageNs[1] += wyT2 - wyT1; // OE345 index decode+bind
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[1] += wyT2 - wyT1;
@@ -4150,6 +5675,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	}
 
 	const uint64 wyT3 = l_wyFirstT ? PPCTimer_getRawTsc() : 0;
+	const uint64 wyCpT3 = l_wyCpP ? WyPerf_GetThreadCpuNs() : 0;
+	if (l_wyCpP && wyCpT3 >= wyCpT2) WyCpProf::s_nsBuf += wyCpT3 - wyCpT2;
 	performanceMonitor.dcSubStageNs[2] += wyT3 - wyT2; // OE345 vertex/uniform buffer access
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[2] += wyT3 - wyT2;
@@ -4158,8 +5685,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	debug_recordDrawcall();
 	{
 		static std::atomic<uint32> s_drawLogCount{0};
-		uint32 drawIndex = s_drawLogCount.fetch_add(1);
-		s_currentDrawIndex.store(drawIndex);
+		uint32 drawIndex = s_drawLogCount.fetch_add(1, std::memory_order_relaxed);
+		s_currentDrawIndex.store(drawIndex, std::memory_order_relaxed);
 		LatteTextureView* trackC0 = LatteMRT::GetColorAttachment(0);
 		bool padHasPixelShader = pipeline_info->pixelShader != nullptr;
 		bool padClearShader = padHasPixelShader && pipeline_info->pixelShader->baseHash == 0xd2a97b2fb99411a5ULL;
@@ -4186,6 +5713,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	}
 
 	const uint64 wyT4 = l_wyFirstT ? PPCTimer_getRawTsc() : 0;
+	const uint64 wyCpT4 = l_wyCpP ? WyPerf_GetThreadCpuNs() : 0;
+	if (l_wyCpP && wyCpT4 >= wyCpT3) WyCpProf::s_nsPipe += wyCpT4 - wyCpT3;
 	performanceMonitor.dcSubStageNs[3] += wyT4 - wyT3; // OE345 pipeline+debug record+pad track
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[3] += wyT4 - wyT3;
@@ -4209,12 +5738,15 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	m_state.activeGeometryDS = geometryDS;
 	m_state.descriptorSetsChanged = true;
 
-	// AndWellU: pixel shader samples the color attachment it writes to, on a driver without
-	// VK_EXT_attachment_feedback_loop_layout -> render against a GPU snapshot of the attachment
 	VkDescriptorSet pixelSetOverride = VK_NULL_HANDLE;
+	VkDescriptorSet vertexSetOverride = VK_NULL_HANDLE;
+	VkDescriptorSet geometrySetOverride = VK_NULL_HANDLE;
+
+	// AndWellU: pixel stage self-dependency handling.
+	// - color self-dep -> legacy snapshot path;
+	// - depth self-dep -> cached depth720 shadow path (reuses snapshots until the depth is written again).
 	if (pixelDS && m_state.activeFBO && !UseAttachmentFeedbackLoop())
 	{
-		// Keep the original pixel-only self-dependency test for the default/color path.
 		auto selfDep = m_state.activeFBO->CheckForSelfDependency(nullptr, nullptr, pixelDS);
 		if ((selfDep.aspectMaskFlags & VK_IMAGE_ASPECT_COLOR_BIT) != 0)
 		{
@@ -4283,14 +5815,57 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		pixelSetOverride = VK_NULL_HANDLE;
 		s_wyPixelOverrideThisDraw = false;
 	}
+	auto wyRequireShadowMirror = [&](VkDescriptorSetInfo* ds, VkDescriptorSet ov, bool useMirror)
+	{
+		if (ov == VK_NULL_HANDLE || !useMirror)
+			return;
+		if (ds && ds->wyShadowMirrorDS != VK_NULL_HANDLE)
+			return;
+		performanceMonitor.wyOptSelfDepUnsafe++;
+		std::string l_msg = fmt::format("OE403: shadow descriptor has no mirror variant (stage={})", ds ? (uint32)ds->shaderType : 0u);
+		cemuLog_log(LogType::Force, "{}", l_msg.c_str());
+		UnrecoverableError(l_msg.c_str());
+	};
+	// Copilot V3.2 blocker 3: never bind a non-mirror shadow descriptor with mirror-buffer offsets.
+	wyRequireShadowMirror(vertexDS, vertexSetOverride, useMirrorVS);
+	wyRequireShadowMirror(geometryDS, geometrySetOverride, useMirrorG);
+	wyRequireShadowMirror(pixelDS, pixelSetOverride, useMirrorPS);
 	m_wyPrevDrawUsedDepthShadow = (m_wyDepthShadowTarget != nullptr);
 
 	// OE375: orphaned vertex binds must be re-resolved before draw_setRenderPass(): resolving may spill
 	buffer_wyPrepareOrphanedRebind();
+	const uint64 wyCpT5 = l_wyCpP ? WyPerf_GetThreadCpuNs() : 0;
+	if (l_wyCpP && wyCpT5 >= wyCpT4) WyCpProf::s_nsDesc += wyCpT5 - wyCpT4;
 	const uint64 l_wyDpT6 = l_wyDp ? PPCTimer_getRawTsc() : 0;
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[5] += l_wyDpT6 - l_wyDpT5;
+	// G-2B Round 46: 1-shot check at f=6402 whether f4f61800 is sampled by any pixel shader
+	if (LatteGPUState.frameCounter == 6402 && pixelDS)
+	{
+		for (const auto& l_tb : pixelDS->wyTexBindings)
+		{
+			if (l_tb.baseTexture && l_tb.baseTexture->physAddress == 0xF4F61800u)
+			{
+				s_wyF4f6SampleHits++;
+				if (s_wyF4f6SampleHits <= 6)
+				{
+					const VkExtent2D l_ce = m_state.activeFBO ? m_state.activeFBO->GetExtend() : VkExtent2D{0,0};
+					const uint32 l_c0p = (m_state.activeFBO && m_state.activeFBO->colorBuffer[0].texture && m_state.activeFBO->colorBuffer[0].texture->baseTexture) ? m_state.activeFBO->colorBuffer[0].texture->baseTexture->physAddress : 0;
+					cemuLog_log(LogType::Force, "WY_SAMP_F4F6 #{}: f=6402 dst={}x{} c0={:08x} fbo={:05x}",
+						s_wyF4f6SampleHits, l_ce.width, l_ce.height, l_c0p, (uint32)((uintptr_t)m_state.activeFBO & 0xFFFFFu));
+				}
+				break;
+			}
+		}
+	}
+	else if (!s_wyF4f6SumPrinted && LatteGPUState.frameCounter > 6402)
+	{
+		s_wyF4f6SumPrinted = true;
+		cemuLog_log(LogType::Force, "WY_SAMP_F4F6_SUM: totalHits={} (in f=6402)", s_wyF4f6SampleHits);
+	}
 	draw_setRenderPass();
+	const uint64 wyCpT6 = l_wyCpP ? WyPerf_GetThreadCpuNs() : 0;
+	if (l_wyCpP && wyCpT6 >= wyCpT5) WyCpProf::s_nsSetRP += wyCpT6 - wyCpT5;
 	const uint64 l_wyDpT7 = l_wyDp ? PPCTimer_getRawTsc() : 0;
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[6] += l_wyDpT7 - l_wyDpT6;
@@ -4316,44 +5891,54 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[7] += l_wyDpT8 - l_wyDpT7;
 	// update descriptor sets (offsets prepared above, before draw_setRenderPass)
+	auto pickStageSet = [&](VkDescriptorSetInfo* ds, VkDescriptorSet overrideSet, bool useMirror) -> VkDescriptorSet
+	{
+		if (overrideSet != VK_NULL_HANDLE)
+		{
+			if (useMirror)
+			{
+				if (ds && ds->wyShadowMirrorDS != VK_NULL_HANDLE)
+					return ds->wyShadowMirrorDS;
+				std::string l_msg = fmt::format("OE403: missing shadow mirror descriptor set (stage={})", ds ? (uint32)ds->shaderType : 0u);
+				cemuLog_log(LogType::Force, "{}", l_msg.c_str());
+				UnrecoverableError(l_msg.c_str());
+			}
+			return overrideSet;
+		}
+		if (useMirror)
+		{
+			if (ds && ds->wyMirrorDS != VK_NULL_HANDLE)
+				return ds->wyMirrorDS;
+			std::string l_msg = fmt::format("OE403: missing uniform mirror descriptor set (stage={})", ds ? (uint32)ds->shaderType : 0u);
+			cemuLog_log(LogType::Force, "{}", l_msg.c_str());
+			UnrecoverableError(l_msg.c_str());
+		}
+		return ds->m_vkObjDescriptorSet->descriptorSet;
+	};
+	VkDescriptorSet l_g2bV = VK_NULL_HANDLE, l_g2bP = VK_NULL_HANDLE, l_g2bG = VK_NULL_HANDLE;
 	if (vertexDS && pixelDS)
 	{
-		VkDescriptorSet vertexSet = (useMirrorVS && vertexDS->wyMirrorDS != VK_NULL_HANDLE) ? vertexDS->wyMirrorDS : vertexDS->m_vkObjDescriptorSet->descriptorSet;
-		VkDescriptorSet pixelSet = pixelSetOverride != VK_NULL_HANDLE ? pixelSetOverride : pixelDS->m_vkObjDescriptorSet->descriptorSet;
-		if (useMirrorPS)
-		{
-			if (pixelSetOverride != VK_NULL_HANDLE && pixelDS->wyShadowMirrorDS != VK_NULL_HANDLE)
-				pixelSet = pixelDS->wyShadowMirrorDS;
-			else if (pixelDS->wyMirrorDS != VK_NULL_HANDLE)
-				pixelSet = pixelDS->wyMirrorDS;
-		}
-		VkDescriptorSet dsArray[2];
-		dsArray[0] = vertexSet;
-		dsArray[1] = pixelSet;
-
-		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 0, 2, dsArray, numDynOffsetsVS + numDynOffsetsPS, dynamicOffsets);
+		l_g2bV = pickStageSet(vertexDS, vertexSetOverride, useMirrorVS);
+		l_g2bP = pickStageSet(pixelDS, pixelSetOverride, useMirrorPS);
+		draw_bindDescriptorSetsVSPS(vkObjPipeline->m_pipelineLayout, l_g2bV, (uint32)numDynOffsetsVS, l_g2bP, (uint32)numDynOffsetsPS, dynamicOffsets);
 	}
 	else if (vertexDS)
 	{
-		VkDescriptorSet vertexSet = (useMirrorVS && vertexDS->wyMirrorDS != VK_NULL_HANDLE) ? vertexDS->wyMirrorDS : vertexDS->m_vkObjDescriptorSet->descriptorSet;
-		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 0, 1, &vertexSet, numDynOffsetsVS, dynamicOffsets);
+		VkDescriptorSet vertexSet = pickStageSet(vertexDS, vertexSetOverride, useMirrorVS);
+		l_g2bV = vertexSet;
+		draw_bindDescriptorSetStage(vkObjPipeline->m_pipelineLayout, 0, vertexSet, (uint32)numDynOffsetsVS, dynamicOffsets);
 	}
 	else if (pixelDS)
 	{
-		VkDescriptorSet pixelSet = pixelSetOverride != VK_NULL_HANDLE ? pixelSetOverride : pixelDS->m_vkObjDescriptorSet->descriptorSet;
-		if (useMirrorPS)
-		{
-			if (pixelSetOverride != VK_NULL_HANDLE && pixelDS->wyShadowMirrorDS != VK_NULL_HANDLE)
-				pixelSet = pixelDS->wyShadowMirrorDS;
-			else if (pixelDS->wyMirrorDS != VK_NULL_HANDLE)
-				pixelSet = pixelDS->wyMirrorDS;
-		}
-		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 1, 1, &pixelSet, numDynOffsetsPS, dynamicOffsets);
+		VkDescriptorSet pixelSet = pickStageSet(pixelDS, pixelSetOverride, useMirrorPS);
+		l_g2bP = pixelSet;
+		draw_bindDescriptorSetStage(vkObjPipeline->m_pipelineLayout, 1, pixelSet, (uint32)numDynOffsetsPS, dynamicOffsets);
 	}
 	if (geometryDS)
 	{
-		VkDescriptorSet geomSet = (useMirrorG && geometryDS->wyMirrorDS != VK_NULL_HANDLE) ? geometryDS->wyMirrorDS : geometryDS->m_vkObjDescriptorSet->descriptorSet;
-		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 2, 1, &geomSet, numDynOffsetsG, dynamicOffsetsG);
+		VkDescriptorSet geomSet = pickStageSet(geometryDS, geometrySetOverride, useMirrorG);
+		l_g2bG = geomSet;
+		draw_bindDescriptorSetStage(vkObjPipeline->m_pipelineLayout, 2, geomSet, (uint32)numDynOffsetsG, dynamicOffsetsG);
 	}
 	const uint64 l_wyDpT9 = l_wyDp ? PPCTimer_getRawTsc() : 0;
 	if (l_wyDp)
@@ -4378,7 +5963,12 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		vkCmdDrawIndexed(m_state.currentCommandBuffer, hostIndexCount, instanceCount, 0, baseVertex, baseInstance);
 	else
 		vkCmdDraw(m_state.currentCommandBuffer, count, instanceCount, baseVertex, baseInstance);
+	// OE403 V3.2: remember which shadow descriptors were actually bound so the next continued
+	// draw rebinds (and restores the normal descriptor) even when uniforms did not change.
+	m_wyPrevVertexShadowBound = (vertexSetOverride != VK_NULL_HANDLE);
+	m_wyPrevPixelShadowBound = (pixelSetOverride != VK_NULL_HANDLE);
 
+	g2bLogDraw(count, hostIndexType != INDEX_TYPE::NONE ? hostIndexCount : 0, instanceCount, baseVertex, (uint32)primitiveMode, hostIndexType != INDEX_TYPE::NONE, pipeline_info, l_g2bV, l_g2bP, l_g2bG);
 	LatteStreamout_FinishDrawcall(m_useHostMemoryForCache);
 	// OE371: 逐 pass 诊断统计
 	WyPD_RecordDraw(count, hostIndexType != INDEX_TYPE::NONE ? hostIndexCount : 0, (uint32)primitiveMode,
@@ -4387,12 +5977,21 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		pipeline_info->stateHash, m_state.currentScissorRect);
 	if (l_wyFirstT)
 		performanceMonitor.dcSubStageNs[4] += PPCTimer_getRawTsc() - wyT4; // OE345 descriptor+encode+draw
+	if (l_wyCpP)
+	{
+		const uint64 wyCpT7 = WyPerf_GetThreadCpuNs();
+		if (wyCpT7 >= wyCpT6) WyCpProf::s_nsVkDraw += wyCpT7 - wyCpT6;
+	}
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[9] += PPCTimer_getRawTsc() - l_wyDpT9;
 }
 
 void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext)
 {
+	const bool l_wyCpContOn = WyCpProf::Active();
+	WyCpProf::ScopedAcc l_wyCpContScope(WyCpProf::s_nsCont, l_wyCpContOn);
+	if (l_wyCpContOn)
+		WyCpProf::s_contCnt++;
 	const bool l_wyDp = WyPerf_DrawProfEnabled();
 	if (m_state.drawSequenceSkip)
 	{
@@ -4511,6 +6110,8 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 			m_state.wyIndexBoundType = vkType;
 			m_state.wyIndexBindGen = m_state.wyBindGeneration;
 			m_state.wyIndexBindValid = true;
+			m_state.wyIndexBoundGuestAddr = indexDataMPTR;
+			m_state.wyIndexBoundGuestSize = (uint32)count * 4u;
 		}
 	}
 	uint64 l_wyDpT2 = l_wyDp ? PPCTimer_getRawTsc() : 0;
@@ -4534,7 +6135,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	else
 	{
 		// synchronize vertex and uniform cache and update buffer bindings
-		LatteBufferCache_Sync(indexMax + baseVertex, baseInstance, instanceCount, drawcallContext.vertexBufferDirtyMask, drawcallContext.vsUniformBufferDirtyMask, drawcallContext.psUniformBufferDirtyMask, drawcallContext.gsUniformBufferDirtyMask, stageUniformModifiedMask, true);
+		LatteBufferCache_Sync(indexMax + baseVertex, baseInstance, instanceCount, drawcallContext.vertexBufferDirtyMask, drawcallContext.vsUniformBufferDirtyMask, drawcallContext.psUniformBufferDirtyMask, drawcallContext.gsUniformBufferDirtyMask, stageUniformModifiedMask, true, drawcallContext.vertexBufferCleanMask);
 	}
 	uint64 l_wyDpT3 = l_wyDp ? PPCTimer_getRawTsc() : 0;
 	if (l_wyDp)
@@ -4608,33 +6209,70 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	sint32 dsArraySize = 0;
 	sint32 dsArrayBase = 0;
 	sint32 numDynOffsets = 0;
+	sint32 numDynOffsetsVS = 0;
 	bool useMirrorVS = false, useMirrorPS = false, useMirrorG = false;
 	const bool l_wyContAfterShadow = m_wyForceRecomputeSelfDep;
 	VkDescriptorSet pixelShadowDS = VK_NULL_HANDLE;
-	if (l_wyContAfterShadow && pixelDS)
+	VkDescriptorSet vertexShadowDS = VK_NULL_HANDLE;
+	VkDescriptorSet geometryShadowDS = VK_NULL_HANDLE;
+	if (l_wyContAfterShadow && pixelDS && pixelShadowDS == VK_NULL_HANDLE)
 		pixelShadowDS = wy_resolveDepth720Shadow(pixelDS);
 	s_wyPixelOverrideThisDraw = (pixelShadowDS != VK_NULL_HANDLE);
-	if (vertexDS && ((stageUniformModifiedMask&(1<<VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX)) || wyRingForceVS))
+	const bool l_wyForceVertexBind = l_wyContAfterShadow || (vertexShadowDS != VK_NULL_HANDLE) || m_wyPrevVertexShadowBound;
+	const bool l_wyForcePixelBind = l_wyContAfterShadow || (pixelShadowDS != VK_NULL_HANDLE) || m_wyPrevPixelShadowBound;
+	if (vertexDS && ((stageUniformModifiedMask&(1<<VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX)) || wyRingForceVS || l_wyForceVertexBind))
 	{
 		sint32 tmpNumDynOffsets = 0;
 		dsArray[0] = vertexDS->m_vkObjDescriptorSet->descriptorSet;
 		useMirrorVS = draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX, dynamicOffsets, tmpNumDynOffsets, pipeline_info, vertexDS);
-		if (useMirrorVS && vertexDS->wyMirrorDS != VK_NULL_HANDLE)
+		if (useMirrorVS)
+		{
+			if (vertexDS->wyMirrorDS == VK_NULL_HANDLE)
+			{
+				std::string l_msg = "OE403: missing uniform mirror descriptor set (stage=vertex, continued)";
+				cemuLog_log(LogType::Force, "{}", l_msg.c_str());
+				UnrecoverableError(l_msg.c_str());
+			}
 			dsArray[0] = vertexDS->wyMirrorDS;
+		}
+		if (vertexShadowDS != VK_NULL_HANDLE)
+		{
+			if (!useMirrorVS)
+				dsArray[0] = vertexShadowDS;
+			else if (vertexDS->wyShadowMirrorDS != VK_NULL_HANDLE)
+				dsArray[0] = vertexDS->wyShadowMirrorDS;
+			else
+			{
+				performanceMonitor.wyOptSelfDepUnsafe++;
+				std::string l_msg = "OE403: shadow descriptor has no mirror variant (stage=vertex, continued)";
+				cemuLog_log(LogType::Force, "{}", l_msg.c_str());
+				UnrecoverableError(l_msg.c_str());
+			}
+		}
 		dsArraySize = 1;
+		numDynOffsetsVS = tmpNumDynOffsets;
 		numDynOffsets += tmpNumDynOffsets;
 	}
+	m_wyPrevVertexShadowBound = (vertexShadowDS != VK_NULL_HANDLE);
 	// Continued draws after a depth-shadow draw must rebind the pixel descriptor even when the
 	// uniform state is unchanged: the previous draw's shadow DS may differ (or must be restored
 	// to the normal/mirror variant after a mirror fallback).
-	if (pixelDS && ((stageUniformModifiedMask&(1<<VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT)) || wyRingForcePS || l_wyContAfterShadow))
+	if (pixelDS && ((stageUniformModifiedMask&(1<<VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT)) || wyRingForcePS || l_wyForcePixelBind))
 	{
 		sint32 tmpNumDynOffsets = 0;
 		dsArrayBase = 1 - dsArraySize;
 		dsArray[dsArraySize] = pixelDS->m_vkObjDescriptorSet->descriptorSet;
 		useMirrorPS = draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, dynamicOffsets + numDynOffsets, tmpNumDynOffsets, pipeline_info, pixelDS);
-		if (useMirrorPS && pixelDS->wyMirrorDS != VK_NULL_HANDLE)
+		if (useMirrorPS)
+		{
+			if (pixelDS->wyMirrorDS == VK_NULL_HANDLE)
+			{
+				std::string l_msg = "OE403: missing uniform mirror descriptor set (stage=pixel, continued)";
+				cemuLog_log(LogType::Force, "{}", l_msg.c_str());
+				UnrecoverableError(l_msg.c_str());
+			}
 			dsArray[dsArraySize] = pixelDS->wyMirrorDS;
+		}
 		if (pixelShadowDS != VK_NULL_HANDLE)
 		{
 			if (!useMirrorPS)
@@ -4647,7 +6285,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 			}
 			else
 			{
-				// Atomic mirror fallback: no mirror-uniform shadow variant -> cancel the shadow
+				// Atomic mirror fallback: no mirror-uniform shadow variant -> cancel the depth shadow
 				// override before draw_setRenderPass so the normal self-dependency split runs.
 				m_wyDepthShadowTarget = nullptr;
 				pixelShadowDS = VK_NULL_HANDLE;
@@ -4657,6 +6295,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 		dsArraySize++;
 		numDynOffsets += tmpNumDynOffsets;
 	}
+	m_wyPrevPixelShadowBound = (pixelShadowDS != VK_NULL_HANDLE);
 	if (l_wyContAfterShadow)
 		m_wyPrevDrawUsedDepthShadow = (m_wyDepthShadowTarget != nullptr);
 	sint32 numDynOffsetsG = 0;
@@ -4702,9 +6341,13 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	if (l_wyDp)
 		performanceMonitor.wyDpContStageNs[7] += l_wyDpT8 - l_wyDpT7;
 	// update descriptor sets (offsets prepared above, before draw_setRenderPass)
-	if (dsArraySize > 0)
+	if (dsArraySize == 1)
 	{
-		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, dsArrayBase, dsArraySize, dsArray, numDynOffsets, dynamicOffsets);
+		draw_bindDescriptorSetStage(vkObjPipeline->m_pipelineLayout, (uint32)dsArrayBase, dsArray[0], (uint32)numDynOffsets, dynamicOffsets);
+	}
+	else if (dsArraySize == 2)
+	{
+		draw_bindDescriptorSetsVSPS(vkObjPipeline->m_pipelineLayout, dsArray[0], (uint32)numDynOffsetsVS, dsArray[1], (uint32)(numDynOffsets - numDynOffsetsVS), dynamicOffsets);
 	}
 
 	// if (vertexDS && pixelDS)
@@ -4733,11 +6376,37 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	// 	draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, dynamicOffsets, numDynOffsets, pipeline_info);
 	// 	vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 1, 1, &pixelDS->m_vkObjDescriptorSet->descriptorSet, numDynOffsets, dynamicOffsets);
 	// }
+	VkDescriptorSet l_g2bGeomSet = VK_NULL_HANDLE;
 	if (geometryDS)
 	{
 		// OE349o67c: offsets already prepared before draw_setRenderPass()
-		VkDescriptorSet geomSet = (useMirrorG && geometryDS->wyMirrorDS != VK_NULL_HANDLE) ? geometryDS->wyMirrorDS : geometryDS->m_vkObjDescriptorSet->descriptorSet;
-		vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->m_pipelineLayout, 2, 1, &geomSet, numDynOffsetsG, dynamicOffsetsG);
+		VkDescriptorSet geomSet = geometryDS->m_vkObjDescriptorSet->descriptorSet;
+		if (useMirrorG)
+		{
+			if (geometryDS->wyMirrorDS == VK_NULL_HANDLE)
+			{
+				std::string l_msg = "OE403: missing uniform mirror descriptor set (stage=geometry, continued)";
+				cemuLog_log(LogType::Force, "{}", l_msg.c_str());
+				UnrecoverableError(l_msg.c_str());
+			}
+			geomSet = geometryDS->wyMirrorDS;
+		}
+		if (geometryShadowDS != VK_NULL_HANDLE)
+		{
+			if (!useMirrorG)
+				geomSet = geometryShadowDS;
+			else if (geometryDS->wyShadowMirrorDS != VK_NULL_HANDLE)
+				geomSet = geometryDS->wyShadowMirrorDS;
+			else
+			{
+				performanceMonitor.wyOptSelfDepUnsafe++;
+				std::string l_msg = "OE403: shadow descriptor has no mirror variant (stage=geometry, continued)";
+				cemuLog_log(LogType::Force, "{}", l_msg.c_str());
+				UnrecoverableError(l_msg.c_str());
+			}
+		}
+		l_g2bGeomSet = geomSet;
+		draw_bindDescriptorSetStage(vkObjPipeline->m_pipelineLayout, 2, geomSet, (uint32)numDynOffsetsG, dynamicOffsetsG);
 	}
 
 	uint64 l_wyDpT9 = l_wyDp ? PPCTimer_getRawTsc() : 0;
@@ -4764,6 +6433,20 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	else
 		vkCmdDraw(m_state.currentCommandBuffer, count, instanceCount, baseVertex, baseInstance);
 
+	{
+		VkDescriptorSet l_g2bV = VK_NULL_HANDLE, l_g2bP = VK_NULL_HANDLE;
+		if (dsArraySize > 0)
+		{
+			if (dsArrayBase == 0)
+			{
+				if (vertexDS) l_g2bV = dsArray[0];
+				if (pixelDS) l_g2bP = dsArray[vertexDS ? 1 : 0];
+			}
+			else
+				l_g2bP = dsArray[0];
+		}
+		g2bLogDraw(count, hostIndexType != INDEX_TYPE::NONE ? hostIndexCount : 0, instanceCount, baseVertex, (uint32)primitiveMode, hostIndexType != INDEX_TYPE::NONE, pipeline_info, l_g2bV, l_g2bP, l_g2bGeomSet);
+	}
 	LatteStreamout_FinishDrawcall(m_useHostMemoryForCache);
 	// OE371: 逐 pass 诊断统计
 	WyPD_RecordDraw(count, hostIndexType != INDEX_TYPE::NONE ? hostIndexCount : 0, (uint32)primitiveMode,
@@ -4780,7 +6463,11 @@ void VulkanRenderer::draw_execute(uint32 baseVertex, uint32 baseInstance, uint32
 	const uint64 l_wyDpT0 = l_wyDp ? PPCTimer_getRawTsc() : 0;
 	const bool l_wyContAfterShadow = !drawcallContext.isFirst && m_wyPrevDrawUsedDepthShadow;
 	if (drawcallContext.isFirst)
+	{
 		m_wyPrevDrawUsedDepthShadow = false; // continued draws keep/update it themselves so skipped draws don't drop it
+		m_wyPrevVertexShadowBound = false;
+		m_wyPrevPixelShadowBound = false;
+	}
 	m_wyForceRecomputeSelfDep = l_wyContAfterShadow;
 	m_wyDepthShadowTarget = nullptr;
 	const uint64 l_wyDpC0 = l_wyDp ? WyPerf_GetThreadCpuNs() : 0;
@@ -4912,7 +6599,14 @@ void VulkanRenderer::debug_recordDrawcall()
 
 void VulkanRenderer::draw_endSequence()
 {
+	if (s_wyDRetForceDsSaved)
+	{
+		LatteGPUState.contextNew.DB_DEPTH_CONTROL = s_wyDRetSavedDc;
+		s_wyDRetForceDsSaved = false;
+	}
 	const bool l_wyDp = WyPerf_DrawProfEnabled();
+	const bool l_wyCpP = WyCpProf::Active();
+	const uint64 wyCpEndT0 = l_wyCpP ? WyPerf_GetThreadCpuNs() : 0;
 	const uint64 l_wyDpT0 = l_wyDp ? PPCTimer_getRawTsc() : 0;
 	const uint64 l_wyDpC0 = l_wyDp ? WyPerf_GetThreadCpuNs() : 0;
 	LatteDecompilerShader* pixelShader = LatteSHRC_GetActivePixelShader();
@@ -4922,9 +6616,27 @@ void VulkanRenderer::draw_endSequence()
 	bool hasReadback = LatteTextureReadback_Update();
 	debug_recordDrawcall();
 	m_recordedDrawcalls++;
-	if (m_recordedDrawcalls >= m_submitThreshold || hasReadback)
+	if (hasReadback || (m_recordedDrawcalls >= m_submitThreshold && (m_state.activeRenderpassFBO == nullptr || m_recordedDrawcalls >= m_submitThreshold * 2u)))
 	{
+		m_wyPendingThresholdSubmit = false;
+		if (WyCmdStatsEnabled())
+		{
+			if (hasReadback)
+				performanceMonitor.c1SubRb.fetch_add(1, std::memory_order_relaxed);
+			else
+				performanceMonitor.c1SubThr.fetch_add(1, std::memory_order_relaxed);
+		}
+		G2B::SetSubmitTag(hasReadback ? "readback" : "threshold");
 		SubmitCommandBuffer();
+	}
+	else if (m_recordedDrawcalls >= m_submitThreshold)
+	{
+		m_wyPendingThresholdSubmit = true;
+	}
+	if (l_wyCpP)
+	{
+		const uint64 wyCpEndT1 = WyPerf_GetThreadCpuNs();
+		if (wyCpEndT1 >= wyCpEndT0) WyCpProf::s_nsEndSeq += wyCpEndT1 - wyCpEndT0;
 	}
 	if (l_wyDp)
 	{

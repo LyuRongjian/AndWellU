@@ -3,6 +3,7 @@
 #include "HW/Latte/Core/LattePM4.h"
 #include "OS/libs/coreinit/coreinit_Time.h"
 #include "Common/CafeStaticVar.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h" // OE395 waitprof
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -71,6 +72,24 @@ namespace TCL
 		return 0;
 	}
 
+	// OE397: S1(b) EOP-marker completion TSC ring, only written when ddprof is enabled.
+	static constexpr uint32 kWyEopTscRing = 1024;
+	static std::atomic<uint64> s_wyEopTsc[kWyEopTscRing]{};
+
+	void TCLRecordMarkerCompletion(uint64 markerValue)
+	{
+		if (!WyPerf_DrawDoneProfEnabled())
+			return;
+		s_wyEopTsc[(uint32)markerValue & (kWyEopTscRing - 1)].store(PPCTimer_getRawTsc(), std::memory_order_relaxed);
+	}
+
+	uint64 TCLGetMarkerCompletionTsc(uint64 markerValue)
+	{
+		if (!WyPerf_DrawDoneProfEnabled())
+			return 0;
+		return s_wyEopTsc[(uint32)markerValue & (kWyEopTscRing - 1)].load(std::memory_order_relaxed);
+	}
+
 	static constexpr uint32 TCL_RING_BUFFER_SIZE = 4096; // in U32s
 
 	std::atomic<uint32> tclRingBufferA[TCL_RING_BUFFER_SIZE];
@@ -117,6 +136,9 @@ namespace TCL
 
 	void TCLWaitForRBSpace(uint32be numU32s)
 	{
+		const bool wyOn = WyPerf_WaitProfEnabled() || WyPerf_FrameCorrEnabled();
+		const uint64 wyT0 = wyOn ? PPCTimer_getRawTsc() : 0;
+		bool wyWaited = false;
 		uint32 writeIndex = tclRingBufferA_writeIndex.load(std::memory_order::relaxed);
 		while (true)
 		{
@@ -126,8 +148,11 @@ namespace TCL
 				distance = TCL_RING_BUFFER_SIZE;
 			if (distance >= numU32s + 1) // assume distance minus one, because we are never allowed to completely wrap around
 				break;
+			wyWaited = true;
 			coreinit::OSSleepTicks(coreinit::EspressoTime::ConvertNsToTimerTicks(500000)); // sleep 0.5ms
 		}
+		if (wyOn && wyWaited)
+			WyPerf_WaitProfRecordInterval(5, wyT0, PPCTimer_getRawTsc(), PPCInterpreter_getCoreIndex(PPCInterpreter_getCurrentInstance()));
 	}
 
 	// this function assumes that TCLWaitForRBSpace was called and that there is enough space

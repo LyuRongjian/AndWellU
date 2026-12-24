@@ -9,6 +9,7 @@
 #include "Cafe/HW/Latte/Core/LatteCachedFBO.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/G2BEventLog.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "util/highresolutiontimer/HighResolutionTimer.h"
 #include "Cafe/GraphicPack/GraphicPack2.h"
@@ -120,8 +121,18 @@ LatteCachedFBO* LatteMRT::CreateCachedFBO(uint64 key)
 	return g_renderer->rendertarget_createCachedFBO(key);
 }
 
+static LatteCachedFBO* s_lastAppliedFbo = nullptr;
+static uint64 s_lastAppliedFboKey = 0;
+static LatteTextureView* s_lastAppliedFboLookupView = nullptr;
+
 void LatteMRT::DeleteCachedFBO(LatteCachedFBO* cfbo)
 {
+	if (s_lastAppliedFbo == cfbo)
+	{
+		s_lastAppliedFbo = nullptr;
+		s_lastAppliedFboKey = 0;
+		s_lastAppliedFboLookupView = nullptr;
+	}
 	// color textures
 	for (sint32 i = 0; i < 8; i++)
 	{
@@ -200,18 +211,30 @@ void LatteMRT::ApplyCurrentState()
 		g_renderer->rendertarget_bindFramebufferObject(g_emptyFBO);
 		return;
 	}
+	// G-2B Round 6: fast-hit last applied FBO before scanning list_fboLookup
+	if (s_lastAppliedFbo && s_lastAppliedFboKey == key && s_lastAppliedFboLookupView == fboLookupView)
+	{
+		g_renderer->rendertarget_bindFramebufferObject(s_lastAppliedFbo);
+		return;
+	}
 	// look for FBO
 	for (auto& fbo : fboLookupView->list_fboLookup)
 	{
 		if (fbo->key == key)
 		{
 			// found matching FBO
+			s_lastAppliedFbo = fbo;
+			s_lastAppliedFboKey = key;
+			s_lastAppliedFboLookupView = fboLookupView;
 			g_renderer->rendertarget_bindFramebufferObject(fbo);
 			return;
 		}
 	}
 	// create new cached FBO
 	LatteCachedFBO* cfbo = CreateCachedFBO(key);
+	s_lastAppliedFbo = cfbo;
+	s_lastAppliedFboKey = key;
+	s_lastAppliedFboLookupView = fboLookupView;
 	g_renderer->rendertarget_bindFramebufferObject(cfbo);
 	fboLookupView->list_fboLookup.push_back(cfbo);
 	// some extra checks to verify that looked up fbo matches active buffers
@@ -758,6 +781,9 @@ void LatteRenderTarget_trackUpdates()
 void LatteRenderTarget_itHLESwapScanBuffer()
 {
 	WyHleTimer wyHleT(3); // OE350b (includes frame end + present)
+	// OE398: S1(a) same-frame correlation probe (debug.andwellu.framecorr=1, default off)
+	if (WyPerf_FrameCorrEnabled())
+		WyPerf_FrameCorrOnSwapEntry(PPCTimer_getRawTsc());
 	// OE378: full wall-clock frame and CP thread CPU accounting (gated by debug.andwellu.wallprof=1)
 	const bool l_wyWallProf = WyPerf_WallProfEnabled();
 	static uint64 s_wyPrevEntryTsc = 0;
@@ -785,6 +811,7 @@ void LatteRenderTarget_itHLESwapScanBuffer()
 	const uint64 l_wyAfterLogTsc = l_wyWallProf ? PPCTimer_getRawTsc() : 0;
 	FrameBenchmarkHelper::FrameEnd();
 	LatteGPUState.frameCounter++;
+	G2B::SetFrame(LatteGPUState.frameCounter);
 	if (l_wyWallProf)
 	{
 		performanceMonitor.wySwapTotalTsc = 0;
@@ -822,6 +849,8 @@ void LatteRenderTarget_itHLESwapScanBuffer()
 		s_wyPrevEntryCpuNs = l_wyEntryCpuNs;
 		s_wyFrameBeginCpuNs = l_wyEndCpuNs;
 	}
+	if (WyPerf_FrameCorrEnabled())
+		WyPerf_FrameCorrOnSwapExit(PPCTimer_getRawTsc());
 }
 
 void LatteRenderTarget_applyTextureColorClear(LatteTexture* texture, uint32 sliceIndex, uint32 mipIndex, float r, float g, float b, float a, uint64 eventCounter)
@@ -938,8 +967,26 @@ void LatteRenderTarget_itHLEClearColorDepthStencil(uint32 clearMask,
 			if (texItr->pitch == depthBufferPitch && texItr->height == depthBufferHeight)
 				foundMatchingDepthBuffer = true;
 
+			// G-2B Round 54 (G34): skip clearing non-depth alias textures (e.g. stale UI/temp color textures
+			// overlapping a depth pool) if they were already cleared with the exact same depth value and have
+			// not been written/updated since.
+			if (!texItr->isDepth && hasDepthClear && !hasStencilClear &&
+				texItr->wyDepthAliasClearEv != 0 &&
+				texItr->lastUpdateEventCounter <= texItr->wyDepthAliasClearEv &&
+				texItr->wyDepthAliasClearVal == clearDepth &&
+				texItr->wyDepthAliasClearSlice == (uint32)depthBufferViewFirstSlice)
+			{
+				continue;
+			}
+
 			// todo - calculate actual sliceIndex and mipIndex since the textures in list_depthClearTextures dont necessarily share the same base
 			LatteRenderTarget_applyTextureDepthClear(texItr, depthBufferViewFirstSlice, depthBufferMipIndex, hasDepthClear, hasStencilClear, clearDepth, clearStencil, eventCounter);
+			if (!texItr->isDepth && hasDepthClear && !hasStencilClear)
+			{
+				texItr->wyDepthAliasClearEv = eventCounter;
+				texItr->wyDepthAliasClearVal = clearDepth;
+				texItr->wyDepthAliasClearSlice = (uint32)depthBufferViewFirstSlice;
+			}
 		}
 
 		if (foundMatchingDepthBuffer == false)

@@ -110,6 +110,21 @@ Latte::E_GX2SURFFMT LatteTexture_ReconstructGX2Format(const Latte::LATTE_SQ_TEX_
 
 void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, uint32 glBackendBaseTexUnit, _LatteRegisterSetTextureUnit* texRegBase)
 {
+	// G-2B Round 6: per-host-unit L1 register-to-view cache (invalidated whenever LatteTextureViewLookupCache changes)
+	struct WyTexUnitL1
+	{
+		uint64 lookupGen{ 0 };
+		uint32 words[6]{};
+		bool isDepthSampler{ false };
+		LatteTextureView* view{ nullptr };
+		uint32 swizzle{ 0 };
+		MPTR physMipAddr{ 0 };
+		uint32 viewFirstMip{ 0 };
+		uint32 viewNumMips{ 0 };
+	};
+	static WyTexUnitL1 s_texUnitL1[LATTE_NUM_MAX_TEX_UNITS]{};
+	const uint64 l_lookupGen = LatteTextureViewLookupCache::GetLookupCacheGeneration();
+
 	for (sint32 z = 0; z < shaderContext->textureUnitListCount; z++)
 	{
 		sint32 textureIndex = shaderContext->textureUnitList[z];
@@ -119,79 +134,121 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
 		MPTR physAddr = (texRegister.word2.get_BASE_ADDRESS() << 8);
 		if (physAddr == MPTR_NULL)
 			continue; // invalid data
-		MPTR physMipAddr = (texRegister.word3.get_MIP_ADDRESS() << 8);
 
-		// word0
-		const auto word0 = texRegister.word0;
-		auto dim = word0.get_DIM();
-		uint32 pitch = (word0.get_PITCH() + 1) << 3;
-		uint32 width = word0.get_WIDTH() + 1;
-		auto tileMode = word0.get_TILE_MODE();
-		// word1
-		const auto word1 = texRegister.word1;
-		uint32 depth = word1.get_DEPTH();
-		if (dim == Latte::E_DIM::DIM_2D_ARRAY || dim == Latte::E_DIM::DIM_3D || dim == Latte::E_DIM::DIM_2D_ARRAY_MSAA || dim == Latte::E_DIM::DIM_1D_ARRAY)
-		{
-			depth = depth + 1;
-		}
-		else
-		{
-			if (dim == Latte::E_DIM::DIM_CUBEMAP)
-				depth = 6 * (depth + 1);
-			if (depth == 0)
-				depth = 1;
-		}
-		uint32 height = word1.get_HEIGHT() + 1;
-		if (dim == Latte::E_DIM::DIM_1D || dim == Latte::E_DIM::DIM_1D_ARRAY)
-			height = 1;
-		if (Latte::IsCompressedFormat(word1.get_DATA_FORMAT()))
-			pitch /= 4;
-		// view slice
-		const auto word4 = texRegister.word4;
-		const auto word5 = texRegister.word5;
-
-		uint32 viewFirstSlice = word5.get_BASE_ARRAY();
-		uint32 viewNumSlices = word5.get_LAST_ARRAY() + 1 - viewFirstSlice;
-
-		uint32 viewFirstMip = word4.get_BASE_LEVEL();
-		uint32 viewNumMips = word5.get_LAST_LEVEL() + 1 - viewFirstMip;
-
-		cemu_assert_debug(viewNumMips != 0);
-
-		Latte::E_GX2SURFFMT format = LatteTexture_ReconstructGX2Format(word1, word4);
-
-		// todo - AA
-		if (dim == Latte::E_DIM::DIM_2D_MSAA)
-		{
-			// MSAA only supports one mip level?
-			// without this we encounter a crash in The Mysterious Cities of Gold: Secret Paths due to it setting mip count to 2 and leaving mip pointer on an invalid uninitialized value
-			viewFirstMip = 0;
-			viewNumMips = 1;
-		}
-
-		// swizzle
+		const bool isDepthSampler = shaderContext->textureUsesDepthCompare[textureIndex];
+		const uint32 hostUnit = (uint32)textureIndex + glBackendBaseTexUnit;
+		const uint32* rawWords = reinterpret_cast<const uint32*>(&texRegister);
+		LatteTextureView* textureView = nullptr;
 		uint32 swizzle = 0;
-		if (Latte::TM_IsMacroTiled(tileMode))
+		MPTR physMipAddr = 0;
+		uint32 viewFirstMip = 0;
+		uint32 viewNumMips = 0;
+
+		if (hostUnit < LATTE_NUM_MAX_TEX_UNITS)
 		{
-			// extract swizzle bits from pointer if macro-tiled
-			swizzle = (physAddr & 0x700);
-			physAddr &= ~0x700;
+			const WyTexUnitL1& l1 = s_texUnitL1[hostUnit];
+			if (l1.lookupGen == l_lookupGen && l1.view != nullptr && l1.isDepthSampler == isDepthSampler &&
+				l1.words[0] == rawWords[0] && l1.words[1] == rawWords[1] && l1.words[2] == rawWords[2] &&
+				l1.words[3] == rawWords[3] && l1.words[4] == rawWords[4] && l1.words[5] == rawWords[5])
+			{
+				textureView = l1.view;
+				swizzle = l1.swizzle;
+				physMipAddr = l1.physMipAddr;
+				viewFirstMip = l1.viewFirstMip;
+				viewNumMips = l1.viewNumMips;
+			}
 		}
 
-		bool isDepthSampler = shaderContext->textureUsesDepthCompare[textureIndex];
-		// look for already existing texture
-		LatteTextureView* textureView;
-		if (!isDepthSampler)
-			textureView = LatteTextureViewLookupCache::lookup(physAddr, width, height, depth, pitch, viewFirstMip, viewNumMips, viewFirstSlice, viewNumSlices, format, dim);
-		else
-			textureView = LatteTextureViewLookupCache::lookupWithColorOrDepthType(physAddr, width, height, depth, pitch, viewFirstMip, viewNumMips, viewFirstSlice, viewNumSlices, format, dim, true);
-		if (!textureView)
+		if (textureView == nullptr)
 		{
-			// view not found, create a new mapping which will also create a new texture if necessary
-			textureView = LatteTexture_CreateMapping(physAddr, physMipAddr, width, height, depth, pitch, tileMode, swizzle, viewFirstMip, viewNumMips, viewFirstSlice, viewNumSlices, format, dim, dim, isDepthSampler);
-			if (textureView == nullptr)
-				continue;
-			LatteGPUState.repeatTextureInitialization = true;
+			physMipAddr = (texRegister.word3.get_MIP_ADDRESS() << 8);
+
+			// word0
+			const auto word0 = texRegister.word0;
+			auto dim = word0.get_DIM();
+			uint32 pitch = (word0.get_PITCH() + 1) << 3;
+			uint32 width = word0.get_WIDTH() + 1;
+			auto tileMode = word0.get_TILE_MODE();
+			// word1
+			const auto word1 = texRegister.word1;
+			uint32 depth = word1.get_DEPTH();
+			if (dim == Latte::E_DIM::DIM_2D_ARRAY || dim == Latte::E_DIM::DIM_3D || dim == Latte::E_DIM::DIM_2D_ARRAY_MSAA || dim == Latte::E_DIM::DIM_1D_ARRAY)
+			{
+				depth = depth + 1;
+			}
+			else
+			{
+				if (dim == Latte::E_DIM::DIM_CUBEMAP)
+					depth = 6 * (depth + 1);
+				if (depth == 0)
+					depth = 1;
+			}
+			uint32 height = word1.get_HEIGHT() + 1;
+			if (dim == Latte::E_DIM::DIM_1D || dim == Latte::E_DIM::DIM_1D_ARRAY)
+				height = 1;
+			if (Latte::IsCompressedFormat(word1.get_DATA_FORMAT()))
+				pitch /= 4;
+			// view slice
+			const auto word4 = texRegister.word4;
+			const auto word5 = texRegister.word5;
+
+			uint32 viewFirstSlice = word5.get_BASE_ARRAY();
+			uint32 viewNumSlices = word5.get_LAST_ARRAY() + 1 - viewFirstSlice;
+
+			viewFirstMip = word4.get_BASE_LEVEL();
+			viewNumMips = word5.get_LAST_LEVEL() + 1 - viewFirstMip;
+
+			cemu_assert_debug(viewNumMips != 0);
+
+			Latte::E_GX2SURFFMT format = LatteTexture_ReconstructGX2Format(word1, word4);
+
+			// todo - AA
+			if (dim == Latte::E_DIM::DIM_2D_MSAA)
+			{
+				// MSAA only supports one mip level?
+				// without this we encounter a crash in The Mysterious Cities of Gold: Secret Paths due to it setting mip count to 2 and leaving mip pointer on an invalid uninitialized value
+				viewFirstMip = 0;
+				viewNumMips = 1;
+			}
+
+			// swizzle
+			if (Latte::TM_IsMacroTiled(tileMode))
+			{
+				// extract swizzle bits from pointer if macro-tiled
+				swizzle = (physAddr & 0x700);
+				physAddr &= ~0x700;
+			}
+
+			// look for already existing texture
+			if (!isDepthSampler)
+				textureView = LatteTextureViewLookupCache::lookup(physAddr, width, height, depth, pitch, viewFirstMip, viewNumMips, viewFirstSlice, viewNumSlices, format, dim);
+			else
+				textureView = LatteTextureViewLookupCache::lookupWithColorOrDepthType(physAddr, width, height, depth, pitch, viewFirstMip, viewNumMips, viewFirstSlice, viewNumSlices, format, dim, true);
+			if (!textureView)
+			{
+				// view not found, create a new mapping which will also create a new texture if necessary
+				textureView = LatteTexture_CreateMapping(physAddr, physMipAddr, width, height, depth, pitch, tileMode, swizzle, viewFirstMip, viewNumMips, viewFirstSlice, viewNumSlices, format, dim, dim, isDepthSampler);
+				if (textureView == nullptr)
+					continue;
+				LatteGPUState.repeatTextureInitialization = true;
+			}
+			else if (hostUnit < LATTE_NUM_MAX_TEX_UNITS)
+			{
+				WyTexUnitL1& l1 = s_texUnitL1[hostUnit];
+				l1.lookupGen = l_lookupGen;
+				l1.words[0] = rawWords[0];
+				l1.words[1] = rawWords[1];
+				l1.words[2] = rawWords[2];
+				l1.words[3] = rawWords[3];
+				l1.words[4] = rawWords[4];
+				l1.words[5] = rawWords[5];
+				l1.isDepthSampler = isDepthSampler;
+				l1.view = textureView;
+				l1.swizzle = swizzle;
+				l1.physMipAddr = physMipAddr;
+				l1.viewFirstMip = viewFirstMip;
+				l1.viewNumMips = viewNumMips;
+			}
 		}
 
 #ifdef ENABLE_OPENGL
@@ -213,9 +270,9 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
 						break;
 				}
 				textureView = textureViewGL;
-		}
+			}
 			textureView->lastTextureBindIndex = LatteGPUState.textureBindCounter;
-			rendererGL->renderstate_updateTextureSettingsGL(shaderContext, textureView, textureIndex + glBackendBaseTexUnit, word4, textureIndex, isDepthSampler);
+			rendererGL->renderstate_updateTextureSettingsGL(shaderContext, textureView, textureIndex + glBackendBaseTexUnit, texRegister.word4, textureIndex, isDepthSampler);
 		}
 #endif
 

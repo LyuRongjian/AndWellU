@@ -26,7 +26,8 @@ struct PPCRecFunction_t
 	uint32 ppcAddress;
 	uint32 ppcSize; // ppc code size of function
 	void*  x86Code; // pointer to x86 code
-	size_t x86Size;
+	size_t x86Size; // allocator capacity in bytes (getMaxSize)
+	size_t x86UsedSize; // OE399: actual emitted code bytes (codeSize)
 	container::small_vector<PPCRecRange, 2> list_ranges; // small vector because a large majority of functions will be 1 or 2 ranges
 	container::small_vector<JumpTableEntry, 2> jumpTableEntries;
 };
@@ -179,3 +180,14 @@ extern void ATTR_MS_ABI (*PPCRecompiler_leaveRecompilerCode_unvisited)();
 void PPCRecompiler_recompileIfUnvisited(uint32 enterAddress);
 void PPCRecompiler_attemptEnter(struct PPCInterpreter_t* hCPU, uint32 enterAddress, uint32 callerIP, uint32 callerPath);
 void PPCRecompiler_attemptEnterWithoutRecompile(struct PPCInterpreter_t* hCPU, uint32 enterAddress);
+
+#if defined(ANDWELLU_ENABLE_JITMAP_DIAG) && ANDWELLU_ENABLE_JITMAP_DIAG
+struct PPCRecompilerJitMapStats
+{
+	uint32 functionCount{0};
+	uint32 jumpCount{0};
+	uint64 codeBytes{0};
+	uint32 writeErrors{0};
+};
+bool PPCRecompiler_debugDumpJitMap(const char* mapPath, const char* codePath, PPCRecompilerJitMapStats* outStats);
+#endif

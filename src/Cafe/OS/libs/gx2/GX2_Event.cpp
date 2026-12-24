@@ -11,6 +11,8 @@ void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c); // OE349p9
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "GX2.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h" // OE395 waitprof
+#include "Cafe/OS/libs/TCL/TCL.h" // OE397: S1(b) EOP marker completion TSC
 #include "config/ActiveSettings.h"
 #include "util/helpers/ConcurrentQueue.h"
 #ifdef __ANDROID__
@@ -212,14 +214,58 @@ namespace GX2
 		// "GPU/CPU 单帧 50ms 但被 60Hz tick 量化到 66.7ms(15fps)" 的帧步进浪费。默认关闭。
 #ifdef __ANDROID__
 		{
-			char l_p[8] = { 0 };
+			char l_p[PROP_VALUE_MAX] = { 0 };
 			if (__system_property_get("debug.andwellu.novsync", l_p) > 0 && l_p[0] == '1')
 				return;
 		}
+		// G-2B Round 35 (G24): prevent double GX2WaitForVsync sleeps (25-28ms) on the same guest frame.
+		// Preserves 1 real vsync wait per frame; opt-out via debug.andwellu.vsyncdedup=0.
+		static const bool s_wyVsyncDedup = []() {
+			char l_p[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.vsyncdedup", l_p) > 0 && l_p[0] == '0')
+				return false;
+			return true;
+		}();
+		if (s_wyVsyncDedup)
+		{
+			static thread_local uint32 s_lastVsyncFrame = UINT32_MAX;
+			const uint32 l_curF = LatteGPUState.frameCounter;
+			if (s_lastVsyncFrame == l_curF)
+				return;
+			s_lastVsyncFrame = l_curF;
+		}
+		// G-2B Round 55 (G35): If this thread already missed the 16.67ms (60Hz) frame deadline
+		// since its previous vsync return, return immediately instead of sleeping another dead
+		// 60Hz quantization tick (avg 8.4ms wasted when running below 60fps).
+		// Preserves exact 60Hz cap for fast menus/games (<16.67ms); opt-out via debug.andwellu.vsynclate=0.
+		static const bool s_wyVsyncLate = []() {
+			char l_p[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.vsynclate", l_p) > 0 && l_p[0] == '1')
+				return true;
+			return false;
+		}();
+		static thread_local uint64 s_lastVsyncWakeNs = 0;
+		if (s_wyVsyncLate && s_lastVsyncWakeNs != 0)
+		{
+			const uint64 l_nowNs = (uint64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+			if (l_nowNs >= s_lastVsyncWakeNs && (l_nowNs - s_lastVsyncWakeNs) >= 16666666ULL)
+			{
+				s_lastVsyncWakeNs = l_nowNs;
+				return;
+			}
+		}
 #endif
+		const bool wyOn = WyPerf_WaitProfEnabled() || WyPerf_FrameCorrEnabled();
+		const uint64 wyT0 = wyOn ? PPCTimer_getRawTsc() : 0;
 		__OSLockScheduler();
 		g_vsyncThreadQueue.GetPtr()->queueAndWait(coreinit::OSGetCurrentThread());
 		__OSUnlockScheduler();
+#ifdef __ANDROID__
+		if (s_wyVsyncLate)
+			s_lastVsyncWakeNs = (uint64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
+		if (wyOn)
+			WyPerf_WaitProfRecordInterval(1, wyT0, PPCTimer_getRawTsc(), PPCInterpreter_getCoreIndex(PPCInterpreter_getCurrentInstance()));
 	}
 
 	void GX2WaitForFlip()
@@ -247,16 +293,22 @@ namespace GX2
 		uint32 idx = s_flipWaitLog.fetch_add(1);
 		if (idx < 20 || (idx % 500) == 0)
 			cemuLog_log(LogType::Force, "GX2WaitForFlip: wait #{}", idx);
+		const bool wyOn = WyPerf_WaitProfEnabled() || WyPerf_FrameCorrEnabled();
+		const uint64 wyT0 = wyOn ? PPCTimer_getRawTsc() : 0;
 		__OSLockScheduler();
 		g_flipThreadQueue.GetPtr()->queueAndWait(coreinit::OSGetCurrentThread());
 		__OSUnlockScheduler();
+		if (wyOn)
+			WyPerf_WaitProfRecordInterval(0, wyT0, PPCTimer_getRawTsc(), PPCInterpreter_getCoreIndex(PPCInterpreter_getCurrentInstance()));
 		if (_p8movie) FPSTrace_VideoEvent(23, 2, (uint32)((int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - _p8t0), (uint32)_p8prev);
 		if (idx < 20 || (idx % 500) == 0)
 			cemuLog_log(LogType::Force, "GX2WaitForFlip: woke #{}", idx);
 	}
 
-	bool GX2DrawDone()
+	bool GX2DrawDoneInternal(uint32 caller)
 	{
+		const bool ddOn = WyPerf_DrawDoneProfEnabled(); // OE397: S1(b) opt-in, default off
+		const uint64 ddEntryTsc = ddOn ? PPCTimer_getRawTsc() : 0;
 		// OE349p9: CG-side stall probe (tag23 funcId 1)
 		int64_t _p8t0 = 0, _p8prev = 0;
 		bool _p8movie = false;
@@ -280,24 +332,58 @@ namespace GX2
 		bool forceFullSync = false;
 		if (g_renderer && g_renderer->GetType() == RendererAPI::Vulkan)
 			forceFullSync = true;
+		uint32 ddSeq = 0;
+		bool ddRec = false;
 		if (forceFullSync || ActiveSettings::WaitForGX2DrawDoneEnabled())
 		{
 			GX2ReserveCmdSpace(2);
 			// write PM4 command
 			gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_SYNC_ASYNC_OPERATIONS, 1));
 			gx2WriteGather_submitU32AsBE(0x00000000); // unused
+			if (ddOn)
+			{
+				const uint64 emitTsc = PPCTimer_getRawTsc();
+				ddSeq = WyPerf_DrawDoneProfOnEmit(ddEntryTsc, emitTsc, caller, PPCInterpreter_getCoreIndex(PPCInterpreter_getCurrentInstance()));
+				ddRec = true;
+			}
 		}
 		// flush pipeline
+		if (ddRec)
+			WyPerf_DrawDoneProfMarkFlushStart(ddSeq, PPCTimer_getRawTsc());
 		GX2Command_Flush(0x100, true);
+		if (ddRec)
+			WyPerf_DrawDoneProfMarkFlushEnd(ddSeq, PPCTimer_getRawTsc());
 
 		uint64 ts = GX2GetLastSubmittedTimeStamp();
 		if (ddLog)
 			if (cemuLog_spam()) cemuLog_log(LogType::Force, "GX2DrawDone: waiting ts={} #{}", ts, ddIdx);
-		bool result = GX2WaitTimeStamp(ts);
+		uint64 ddWaitStart = 0;
+		if (ddRec)
+		{
+			ddWaitStart = PPCTimer_getRawTsc();
+			WyPerf_DrawDoneProfMarkWaitStart(ddSeq, ddWaitStart);
+		}
+		bool result = GX2WaitTimeStampInternal(ts, 2);
+		if (ddRec)
+		{
+			const uint64 waitEndTsc = PPCTimer_getRawTsc();
+			const uint64 eopTsc = TCL::TCLGetMarkerCompletionTsc(ts);
+			WyPerf_DrawDoneProfFinish(ddSeq, waitEndTsc, ts, eopTsc);
+		}
 		if (_p8movie) FPSTrace_VideoEvent(23, 1, (uint32)((int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - _p8t0), (uint32)_p8prev);
 		if (ddLog)
 			if (cemuLog_spam()) cemuLog_log(LogType::Force, "GX2DrawDone: done result={} #{}", result, ddIdx);
 		return result;
+	}
+
+	bool GX2DrawDone()
+	{
+		return GX2DrawDoneInternal(0);
+	}
+
+	bool GX2DrawDoneHLE(uint32 caller)
+	{
+		return GX2DrawDoneInternal(caller);
 	}
 
 	void GX2Init_event()

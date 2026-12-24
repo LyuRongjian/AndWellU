@@ -1,4 +1,5 @@
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompilerProfile.h"
+#include <sys/system_properties.h>
 #include "Cafe/HW/Espresso/PPCState.h"
 // OE349o29
 struct O29WaitRec29 { std::atomic<uint32> qAddr; std::atomic<uint32> lr; std::atomic<uint32> cnt; };
@@ -82,7 +83,7 @@ void PPCRecompilerProfile_InitInstanceData(void* instRaw)
 	inst->profSampleThunk = (void*)&PPCRecompilerProfile_SampleThunk;
 #if defined(__ANDROID__)
 	{
-		char pv[92]{};
+		char pv[PROP_VALUE_MAX]{};
 		if (__system_property_get("debug.andwellu.pcsample", pv) > 0 && atoi(pv) != 0)
 		{
 			g_ppcPcSampleEnabled.store(true);

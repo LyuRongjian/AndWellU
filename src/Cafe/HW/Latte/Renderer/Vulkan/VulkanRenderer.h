@@ -10,6 +10,7 @@ struct WyGpuPassMeta;
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyD720ShadowState.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/SwapchainInfoVk.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/G2BEventLog.h"
 #include "util/math/vector2.h"
 #include "util/helpers/Semaphore.h"
 #include "util/containers/flat_hash_map.hpp"
@@ -18,6 +19,11 @@ struct WyGpuPassMeta;
 // OE383i: copy-shadow diagnostic hooks called from barrier templates (defined in LattePerformanceMonitor.cpp)
 bool WyPerf_CopyShadowEnabled();
 void WyPerf_CopyShadowOnBarrier(uint64 cmdBufId);
+
+// OE403 V3: standard-Vulkan mutable-format experiment (default off, strictly opt-in).
+// It only gates a standard image-creation flag; every unlock is driver-internal and optional.
+bool WyOptMutableEnabled();
+void WyOptMutableDisableRuntime();
 
 struct WyD720SnapshotResource;
 
@@ -301,6 +307,7 @@ public:
 
 	// command buffer synchronization
 	uint64 GetCurrentCommandBufferId() const;
+	uint32 GetCurrentCommandBufferIndex() const { return (uint32)m_commandBufferIndex; }
 	bool HasCommandBufferFinished(uint64 commandBufferId) const;
 	void WaitCommandBufferFinished(uint64 commandBufferId);
 
@@ -330,6 +337,15 @@ public:
 	// OE371: 把“非当前 FBO 附件”的 clear 延迟到当前 pass 自然结束/被采样前，避免打断 HDR pass
 	void wyFlushDeferredClears();
 	bool wyFlushClearsIfSampled();
+	// OE400: clear-on-load in dynamic rendering (replace standalone transfer clear + attachment LOAD)
+	bool wyClrLoadEnabled();
+	bool wyHasPendingAttachClear(LatteTexture* tex);
+	bool wyHasAnyPendingAttachClear() const;
+	bool wyConsumePendingColorClear(LatteTexture* tex, uint32 slice, VkClearColorValue& out);
+	bool wyConsumePendingDepthClear(LatteTexture* tex, uint32 slice, VkClearDepthStencilValue& out, bool& clearDepth, bool& clearStencil);
+	void wyFlushAttachClears(int reason = 0, LatteTexture* onlyTex = nullptr);
+	void wyDiscardPendingClears(LatteTexture* tex);
+	void wyG2BGuardBeforeDestroy(LatteTexture* tex);
 
 	void DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter, sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight, bool padView, bool clearBackground, sint32 sourceVisibleWidth = 0, sint32 sourceVisibleHeight = 0) override;
 	void CreateDescriptorPool();
@@ -400,6 +416,7 @@ public:
 	void bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size) override;
 
 	void buffer_bindVertexBuffers(std::span<BindBufferParam> bindings) override;
+	bool buffer_wyVertexBindingStillValid(uint32 index, uint32 cacheOffset, uint32 fixedBufferSize, uint32 guestAddress, uint32 stride) override;
 	void buffer_wyPrepareOrphanedRebind(); // OE375: resolve orphaned binds BEFORE draw_setRenderPass (spill may end a pass)
 	void buffer_wyRebindIfOrphaned(); // AndWellU: re-record vertex/index binds orphaned by a mid-draw submit
 	void buffer_bindVertexStrideWorkaroundBuffer(VkBuffer fixedBuffer, uint32 offset, uint32 bufferIndex, uint32 size);
@@ -478,11 +495,17 @@ private:
 		uint32 wyVertexBoundCacheSize[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
 		uint32 wyVertexBoundRingGen[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
 		uint8 wyVertexBoundFromMirror[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
+		// VtxDirty: extra shadow authority needed to prove a previous bind is still current.
+		uint32 wyVertexBoundGuestAddr[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
+		uint32 wyVertexBoundStride[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{};
+		uint32 wyVertexBoundRingRecId[Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS]{}; // 1-based WyRingRec id, 0 = not a single direct ring record
 		uint64 wyIndexBindGen{ 0 };
 		bool wyIndexBindValid{ false };
 		VkBuffer wyIndexBoundBuffer{ VK_NULL_HANDLE };
 		uint32 wyIndexBoundOffset{ 0 };
 		uint32 wyIndexBoundBufferIndex{ 0 };
+		uint32 wyIndexBoundGuestAddr{ 0 };
+		uint32 wyIndexBoundGuestSize{ 0 };
 		VkIndexType wyIndexBoundType{ VK_INDEX_TYPE_MAX_ENUM };
 
 		// polygon offset
@@ -490,11 +513,33 @@ private:
 		uint32 prevPolygonFrontScaleU32{ 0xFFFFFFFF };
 		uint32 prevPolygonFrontClampU32{ 0xFFFFFFFF };
 
+		// G-2B Round 3: blend constants & descriptor set bind dedup cache
+		bool prevBlendConstantsValid{ false };
+		uint32 prevBlendConstantsU32[4]{};
+
+		VkPipelineLayout boundDescPipelineLayout{ VK_NULL_HANDLE };
+		struct BoundDescSetSlot
+		{
+			VkDescriptorSet set{ VK_NULL_HANDLE };
+			uint32 dynCount{ 0 };
+			uint32 dynOffsets[17]{};
+		} boundDescSets[3]{};
+
+		void invalidateDescriptorSetCache()
+		{
+			boundDescPipelineLayout = VK_NULL_HANDLE;
+			boundDescSets[0].set = VK_NULL_HANDLE;
+			boundDescSets[1].set = VK_NULL_HANDLE;
+			boundDescSets[2].set = VK_NULL_HANDLE;
+		}
+
 		void resetCommandBufferState()
 		{
 			prevPolygonFrontOffsetU32 = 0xFFFFFFFF;
 			prevPolygonFrontScaleU32 = 0xFFFFFFFF;
 			prevPolygonFrontClampU32 = 0xFFFFFFFF;
+			prevBlendConstantsValid = false;
+			invalidateDescriptorSetCache();
 			currentPipeline = VK_NULL_HANDLE;
 			for (auto& itr : currentVertexBinding)
 			{
@@ -521,6 +566,8 @@ private:
 	// independent shadow copy for the current draw. Cleared/updated before draw_setRenderPass.
 	LatteTextureVk* m_wyDepthShadowTarget{};
 	bool m_wyPrevDrawUsedDepthShadow{}; // next continued draw must reapply/bind the shadow
+	bool m_wyPrevVertexShadowBound{}; // OE403 V3.2: previous continued/current draw bound an opt vertex shadow
+	bool m_wyPrevPixelShadowBound{}; // OE403 V3.2: previous draw bound any pixel self-feedback shadow
 	bool m_wyForceRecomputeSelfDep{};
 
 	// OE382: per-snapshot depth-shadow bookkeeping (clean generation + lifecycle + LRU eviction)
@@ -722,12 +769,17 @@ private:
 	std::unordered_map<uint64, VkDescriptorSet> m_backbufferBlitDescriptorSetCache;
 	VkPipelineLayout m_pipelineLayout{nullptr};
 	VkCommandPool m_commandPool{ nullptr };
+	// C1: per-slot command pools for m_commandBuffers[0..127] when debug.andwellu.cmdpool=1 (default empty)
+	std::vector<VkCommandPool> m_commandPools;
 	// OE345b: GPU execution time measurement (one begin/end timestamp pair per command buffer)
 	VkQueryPool m_gpuTsQueryPool{ nullptr };
 	double m_gpuTsPeriodNs{ 1.0 };
 	// OE361: 每个 render pass 的 GPU 时间归因：每个命令缓冲预留 kWyGpuPassTsMax 对时间戳（begin 前 / end 后各一个）
 	static constexpr uint32 kWyGpuPassTsMax = 512;
 	VkQueryPool m_gpuPassTsPool{ VK_NULL_HANDLE };
+	bool m_wyGpuProbeAlways{ false };
+	bool m_wyGpuProbeOneShotDone{ false };
+	bool* m_gpuPassTsActive = nullptr;
 	uint32* m_gpuPassTsKey = nullptr;	// [cmdBuf * kWyGpuPassTsMax] 每个 pass 的 RT 尺寸 key (w<<16|h)
 	uint32* m_gpuPassTsNum = nullptr;	// [cmdBuf] 已记录 start 时间戳的 pass 数
 	sint32* m_gpuPassTsOpen = nullptr;	// [cmdBuf] 当前打开的 pass 槽位（-1 = 无）
@@ -753,7 +805,8 @@ private:
 	VkBuffer m_bufferCache = VK_NULL_HANDLE;
 	VkDeviceMemory m_bufferCacheMemory = VK_NULL_HANDLE;
 
-	// OE349o66: host-visible upload ring (see bufferCache_upload). debug.andwellu.bcring=1
+	// OE349o66: host-visible upload ring (see bufferCache_upload). Opt-in: debug.andwellu.bcring=1 enables
+	// (default off). Combo-only gain: needs bushadow/c2/vtxlazyrec etc. full stack; alone it regresses CP/wall.
 	static constexpr uint32 kWyRingPageSize = 0x400; // == CACHE_PAGE_SIZE in LatteBufferCache
 	static constexpr uint64 kWyRingSize = 64ull * 1024 * 1024; // OE349o67d: was 8MB -- wrapped every ~3-6 frames (uploads+fills), inside the 3-frame in-flight window; in-flight draws bound to old slots read overwritten bytes. 64MB wraps every ~25-45 frames
 	static constexpr uint64 kWyRingSlack = 65536; // OE349o67: descriptor fixed 64KB range must stay in-bounds for end-of-ring slots
@@ -803,9 +856,40 @@ private:
 	uint16* m_bchPageFrame = nullptr;
 	uint32 m_bchPageCount = 0;
 	void bchTrackWrite(uint32 off, uint32 size);
+	// OE401: CPU shadow of the buffer cache, used to fill vertex/uniform snapshot mirror gaps by CPU memcpy
+	// instead of a mirror->ring GPU copy (which has to end the render pass). 4-byte word validity bitmap.
+	uint8* m_wyCpuShadow = nullptr;
+	uint64* m_wyCpuShadowBits = nullptr;
+	uint32 m_wyCpuShadowSize = 0;
+	uint32 m_wyCpuShadowBitWords = 0;
+	void wyCpuShadowInit(uint32 bufferSize);
+	void wyCpuShadowShutdown();
+	void wyCpuShadowWrite(const uint8* data, uint32 size, uint32 bufferOffset);
+	void wyCpuShadowInvalidate(uint32 bufferOffset, uint32 size);
+	void wyCpuShadowMarkValid(uint32 bufferOffset, uint32 size);
+	bool wyCpuShadowRangeValid(uint32 bufferOffset, uint32 size) const;
+	// B-1R: CPU RAM mirror of the host-visible ring slots used by record pieces. Indexed by
+	// physical ring offset; 64MB + 32KB 256B-unit validity bitmap. Opt-in: debug.andwellu.vtxshadowsrc=1
+	// enables (default off; requires ring via bcring=1 and the full stack for net gain; never in alias/bchost mode).
+	uint8* m_wyRingShadow = nullptr;
+	uint64* m_wyRingShadowBits = nullptr;
+	uint32 m_wyRingShadowSize = 0;
+	bool m_wyRingShadowBanned = false;
+	uint64 m_wyRingShadowSampleSeq = 0; // monotonic sampling clock for 1/64 (normal) or 1/8 (diag) verification
+	void wyRingShadowInit();
+	void wyRingShadowShutdown();
+	bool wyRingShadowActive() const;
+	bool wyRingShadowSampleDue(bool diag);
+	void wyRingShadowMarkRange(uint32 ringOff, uint32 size);
+	void wyRingShadowClearRange(uint32 ringOff, uint32 size);
+	bool wyRingShadowRangeValid(uint32 ringOff, uint32 size) const;
+	void wyRingShadowOnGpuWrite(uint32 ringOff, uint32 size);
+	void wyRingShadowBanProcess(uint32 ringOff, uint32 size, bool coalesce);
 	bool m_wyRingActive = false;
 	uint32 m_wyRingCacheSize = 0; // OE349o66b: cache extent, for flush range checks
 	bool m_wyRingAlias = false; // OE349o68: ring == 1:1 host-visible alias of the cache (no cursor, no fill/spill)
+	bool m_wyRingCpuFill = false; // OE402-A: direct CPU-shadow->ring/scratch uniform fill (debug.andwellu.ringshadow=1)
+	bool m_wyRingCached = false; // OE402-A: ring memory type is HOST_CACHED (and HOST_COHERENT)
 	// OE349o68b: host-visible buffer cache. Vertex/index binds reference m_bufferCache itself, so this is
 	// the only way to make uploads copy-free without touching every bind site. debug.andwellu.bchost=1
 	bool m_bchost = false;
@@ -828,14 +912,48 @@ private:
 		uint32 ringOff;
 		uint32 gen;
 		uint32 stale;	// 1 = mirror 尚未同步这条记录
+		uint32 shadowValid;	// 1 = B-1R ring shadow owns this record's complete ring range
 	};
 	static constexpr uint32 kWyRingOwnerShift = 8; // 256B
+	static constexpr uint32 kWyRingLivePageShift = 12; // 4KB live-record presence bitmap
+	static constexpr uint32 kWyRingBucketShift = 14;   // 16KB spatial bucket list for O(K) overlap queries
+	struct WyRingBucketNode
+	{
+		uint32 recIdx;
+		uint32 next;
+	};
 	std::vector<WyRingRec> m_wyRingRecs;
 	std::vector<uint32> m_wyRingOwner; // record index + 1，0 表示当前代无 CPU 上传覆盖
+	std::vector<uint32> m_wyRingPageLiveCnt;
+	std::vector<uint64> m_wyRingPageLiveBits;
+	std::vector<uint32> m_wyRingBucketHead;
+	std::vector<WyRingBucketNode> m_wyRingBucketNodes;
+	struct WyRingVtxResolveL1Entry
+	{
+		uint32 cacheOff{ 0 };
+		uint32 size{ 0 };
+		uint32 ringOff{ 0 };
+		uint32 gen{ 0xFFFFFFFFu };
+		uint64 invSeq{ 0 };
+		uint64 dropSeq{ 0 };
+		uint32 validatedRecCount{ 0 };
+		uint32 recId{ 0 };
+		uint32 snapSlot{ 0xFFFFFFFFu }; // < kWyRingVtxSnapCount if backed by WyRingVertexSnap
+	};
+	static constexpr uint32 kWyRingVtxResolveL1Size = 2048;
+	WyRingVtxResolveL1Entry m_wyRingVtxResolveL1[kWyRingVtxResolveL1Size]{};
+	WyRingVtxResolveL1Entry m_wyRingUnifResolveL1[kWyRingVtxResolveL1Size]{};
+	uint64 m_wyRingDropSeq = 0;
+	std::vector<uint32> m_wyRingVtxSnapLiveSlots;
 	std::unordered_map<uint64, uint32> m_wyRingExact; // OE373: (cacheOff<<32)|size -> record index+1，小范围/同单元碰撞兜底
 	std::vector<uint32> m_wyRingPendingRecs; // 按上传顺序记录待回写的 record index
-		struct WyRingFindDbg { uint32 path = 0; uint32 ownerUnits = 0; uint64 recScan = 0; }; // path 1=owner hit 2=exact hit 0=miss
+	struct WyRingFindDbg { uint32 path = 0; uint32 ownerUnits = 0; uint64 recScan = 0; }; // path 1=owner hit 2=exact hit 0=miss
 	uint32 wyRingFindRecordForRange(uint32 cacheOff, uint32 size, WyRingFindDbg* dbg = nullptr) const;
+	void wyRingIndexRecordAdd(uint32 recIdx, uint32 cacheOff, uint32 len);
+	void wyRingIndexRecordDrop(uint32 cacheOff, uint32 len);
+	bool wyRingHasAnyLiveRecord(uint32 cacheOff, uint32 size) const;
+	bool wyRingRangeOverlapsLiveRecord(uint32 cacheOff, uint32 size, uint32 minRecIdx = 0, uint64* outScans = nullptr) const;
+	void wyRingCollectOverlappingRecs(uint32 cacheOff, uint32 size, uint32 minRecIdx, bool ascending, std::vector<uint32>& outRecs, uint64* outScans = nullptr) const;
 	void wyRingOwnerSet(uint32 cacheOff, uint32 size, uint32 recId);
 	void wyRingOwnerClear(uint32 cacheOff, uint32 size);
 	void wyRingClearGenRecords();
@@ -854,10 +972,10 @@ private:
 	bool wyRingReserve(uint64 aligned, uint32& outOff); // OE349fix in-flight aware cursor advance
 	bool wyRingTryRotateRegion();                      // OE374: rotate to next safe region
 	uint32 wyRingInflightBegin() const;                 // OE349fix first byte of the live range
-	bool wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff, WyRingFindDbg* dbg = nullptr);
+	bool wyRingResolve(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff, WyRingFindDbg* dbg = nullptr, uint32* outRecId = nullptr);
 	// OE375c: assemble a vertex binding spanning multiple CPU upload records into an immutable ring snapshot.
 	// OE381h: allowMirrorOnlySkip is true only for vertex-bind callers; uniform callers keep the old path.
-	bool wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uint32& outRingOff, bool allowMirrorOnlySkip = false, uint32 wyAsmSource = 2); // OE384 wyAsmSource: 0=vertex bind, 1=orphan rebind, 2=uniform
+	bool wyRingAssembleVertexRange(uint32 cacheOff, uint32 size, uint32& outRingOff, bool allowMirrorOnlySkip = false, uint32 wyAsmSource = 2, uint32* outSnapSlot = nullptr); // OE384 wyAsmSource: 0=vertex bind, 1=orphan rebind, 2=uniform
 	struct WyRingVertexSnap
 	{
 		uint32 cacheOff = 0;
@@ -894,6 +1012,7 @@ private:
 	size_t m_wyRingVtxSnapPendingHead = 0;
 	uint32 m_wyRingVtxSnapSerial = 0;
 	uint32 m_wyRingVtxSnapCur = 0;
+	uint32 m_wyRingVtxSnapActiveCount = 0;
 	uint64 m_wyRingInvalidateSeq = 0;
 	void wyRingSpillIfNeeded(uint32 cacheOff, uint32 size, uint32 site = 7);
 	void wyRingMarkFresh(uint32 cacheOff, uint32 size);
@@ -901,6 +1020,7 @@ private:
 	void wyRingFlushPending();
 	void wyRingFlushIfPossible(); // OE349o66b
 	bool wyRingResolveUniform(uint32 cacheOff, uint32 size, VkBuffer& outBuf, uint32& outOff); // OE349o67
+	void wyRingCacheUniformSnapL1(uint32 cacheOff, uint32 size, uint32 ringOff, uint32 snapSlot);
 	void wyRingFillUniform(uint32 cacheOff, uint32 size); // OE349o67
 	uint32 wyRingFillUniformScratch(uint32 cacheOff, uint32 size); // OE373e: return scratch ring offset or UINT32_MAX
 	void wyRingDropPendingForRange(uint32 cacheOff, uint32 size); // OE349o67
@@ -966,6 +1086,47 @@ private:
 		return m_commandBufferSemaphores[(m_commandBufferIndex + m_commandBufferSemaphores.size() - 1) % m_commandBufferSemaphores.size()];
 	}
 
+	// G-2B (frame pipeline): swapchain acquire semaphores whose GPU-side wait is deferred from the
+	// submit that carries the frame's rendering to the *next* submit (backbuffer/present work only).
+	// Gated by debug.andwellu.g2b_acqlate (default on, "0" restores the old behaviour).
+	static constexpr uint32 kWyPendingAcquireMax = 4;
+	VkSemaphore m_wyPendingAcquireSems[kWyPendingAcquireMax]{};
+	uint32 m_wyPendingAcquireCount{};
+	static bool WyG2BAcquireLateEnabled();
+	static bool WyG2BAcquireFenceLateEnabled();
+	static bool WyG2BOptLayoutEnabled();
+	static bool WyG2BNoPrevSemEnabled();
+	static bool WyG2BNarrowBarrierEnabled();
+	static uint32 WyG2BSubmitThreshold();
+	static bool WyG2BCpuFastEnabled();
+	static bool WyG2BCopyDeferEnabled();
+	bool m_wyPendingThresholdSubmit{ false };
+
+	// G-2B Round 3: L1 direct-mapped caches for pipeline & descriptor set lookups (invalidated on destroy)
+	static constexpr uint32 kWyPipelineL1Size = 256;
+	struct WyPipelineL1Entry
+	{
+		uint64 vsHash{ 0 };
+		uint64 stateHash{ 0 };
+		PipelineInfo* info{ nullptr };
+	};
+	WyPipelineL1Entry m_wyPipelineL1[kWyPipelineL1Size]{};
+
+	static constexpr uint32 kWyDescSetL1Size = 512;
+	struct WyDescSetL1Entry
+	{
+		PipelineInfo* pipeline{ nullptr };
+		uint64 stateHash{ 0 };
+		uint8 shaderType{ 0 };
+		VkDescriptorSetInfo* ds{ nullptr };
+	};
+	WyDescSetL1Entry m_wyDescSetL1[kWyDescSetL1Size]{};
+	friend struct VkDescriptorSetInfo;
+	void wyInvalidateDescSetL1(VkDescriptorSetInfo* dsInfo);
+
+	void draw_bindDescriptorSetStage(VkPipelineLayout layout, uint32 setIdx, VkDescriptorSet set, uint32 dynCount, const uint32* dynOffsets);
+	void draw_bindDescriptorSetsVSPS(VkPipelineLayout layout, VkDescriptorSet vsSet, uint32 vsDynCount, VkDescriptorSet psSet, uint32 psDynCount, const uint32* combinedDynOffsets);
+
 	uint64 m_numSubmittedCmdBuffers{};
 	uint64 m_countCommandBufferFinished{};
 
@@ -996,6 +1157,7 @@ private:
 	// drawcall handling
 	void draw_execute_first(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext);
 	void draw_execute_continued(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext);
+	void g2bLogDraw(uint32 count, uint32 hostIndexCount, uint32 instanceCount, uint32 baseVertex, uint32 primitiveMode, bool indexed, class PipelineInfo* pipeline_info, VkDescriptorSet dsV, VkDescriptorSet dsP, VkDescriptorSet dsG);
 	void debug_recordDrawcall();
 	// AndWellU diagnostic: frame counter of the last depth clear per depth texture phys address
 	uint32 debug_lookupDepthClearFrame(uint32 physAddress);
@@ -1008,6 +1170,35 @@ private:
 	// AndWellU: gate for the in-pass pending depth clear re-issue, debug.andwellu.inpassclear
 	// 0 = never record/re-issue (upstream behaviour), 1 = legacy re-issue, 2 = strict re-issue.
 	static int wyInPassClearMode();
+	// G-2C: pass-preserving active color attachment clear (debug.andwellu.g2b_passmerge=1, default off)
+	static bool wyG2BPassMergeEnabled();
+	void wyG2BPassResetSampled();
+	void wyG2BPassNoteSampled();
+	bool wyTryInPassColorClear(LatteTextureVk* vkTexture, sint32 sliceIndex, sint32 mipIndex, float r, float g, float b, float a);
+	bool wyTryInPassDepthClear(LatteTextureVk* vkTexture, sint32 sliceIndex, sint32 mipIndex, bool clearDepth, bool clearStencil, float depthValue, uint32 stencilValue);
+	// G-2C.2: pass-preserving FIFO deferral for clears targeting non-current-FBO attachments
+	bool wyTryDeferG2BNonCurrentClear(LatteTextureVk* vkTexture, sint32 sliceIndex, sint32 mipIndex, uint8 kind,
+		const VkClearColorValue* color, float depth, uint32 stencil, bool clearDepth, bool clearStencil);
+	bool wyG2BAnyPendingOverlapsRange(uint32 rangeStart, uint32 rangeEnd, const char* why = nullptr);
+	bool wyG2BAnyPendingOverlapsTexture(LatteTexture* tex, const char* why = nullptr);
+	void wyFlushG2BPendingClears(uint8 reason);
+	void wyFlushG2BConflictingClearsForTexture(LatteTexture* tex, uint8 reason, bool exactTexOnly = false);
+	void wyFlushG2BConflictingClearsForRange(uint32 rangeStart, uint32 rangeEnd, uint8 reason);
+	// G-2B Round 4: pass-preserving deferred vkCmdCopyImage (debug.andwellu.g2b_copydefer, default on)
+	bool wyTryDeferG2BCopyImage(LatteTextureVk* srcVk, sint32 srcMip, sint32 effectiveSrcX, sint32 effectiveSrcY, sint32 srcSlice,
+		LatteTextureVk* dstVk, sint32 dstMip, sint32 effectiveDstX, sint32 effectiveDstY, sint32 dstSlice,
+		sint32 effectiveCopyWidth, sint32 effectiveCopyHeight, sint32 srcDepth);
+	void wyFlushG2BPendingCopies(const char* why = nullptr);
+	bool wyG2BPendingCopiesOverlapTexture(LatteTexture* tex, bool checkSrc, bool checkDst, const char* why = nullptr);
+	bool wyG2BHasPendingCopies() const;
+	// G-2C.3: peek-then-commit consumption of queued clears as renderpass loadOp=CLEAR
+	bool wyG2BPeekColorClear(LatteTexture* tex, LatteTextureView* view, uint32 slice, uint32 mip, uint32 areaW, uint32 areaH,
+		VkClearColorValue& out, uint64& token, uint64& bytes);
+	bool wyG2BPeekDepthClear(LatteTexture* tex, LatteTextureView* view, uint32 slice, uint32 mip, uint32 areaW, uint32 areaH,
+		VkClearDepthStencilValue& out, bool& outClearDepth, bool& outClearStencil, uint64& token, uint64& bytes);
+	bool wyG2BCommitConsumed(uint64 token, uint64 bytes);
+	bool wyG2BAnyPendingOverlapsExactTexture(LatteTexture* tex);
+	void wyG2BGuardRange(uint32 rangeStart, uint32 rangeEnd, uint32 size, const char* why);
 	void texture_setPendingDepthClear(LatteTexture* hostTexture, float depthValue, uint32 stencilValue);
 	bool texture_takePendingDepthClear(LatteTexture* hostTexture, float& depthValue, uint32& stencilValue);
 
@@ -1260,6 +1451,10 @@ private:
 
 		if (WyPerf_CopyShadowEnabled())
 			WyPerf_CopyShadowOnBarrier(0);
+		G2B::Barrier((uint64_t)(uintptr_t)imageVk, 0, 0, (uint32_t)oldLayout, (uint32_t)newLayout,
+			(uint32_t)srcStages, (uint32_t)dstStages, subresourceRange.aspectMask,
+			subresourceRange.baseMipLevel, subresourceRange.levelCount, subresourceRange.baseArrayLayer, subresourceRange.layerCount,
+			(oldLayout != newLayout) ? "layout_transition" : "barrier_image");
 		vkCmdPipelineBarrier(m_state.currentCommandBuffer,
 							 srcStages, dstStages,
 							 0,
@@ -1292,6 +1487,8 @@ public:
 	bool IsDebugMarkersEnabled() const { return m_featureControl.usingDebugMarkerTool; }
 	bool IsTracingToolEnabled() const { return m_featureControl.usingTracingTool; }
 	bool UseAttachmentFeedbackLoop() const { return m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state; }
+	bool UseG2BOptLayout() const { return WyG2BOptLayoutEnabled() && !UseAttachmentFeedbackLoop() && !m_featureControl.deviceExtensions.dynamic_rendering; }
+	bool UseG2BNarrowBarrier() const { return WyG2BNarrowBarrierEnabled(); }
 
 private:
 

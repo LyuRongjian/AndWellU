@@ -500,7 +500,7 @@ namespace iosu
 				static std::atomic<uint32> s_marginKB{640};
 				static std::atomic<uint32> s_rateKB{24};
 				{
-					char pv[92]{};
+					char pv[PROP_VALUE_MAX]{};
 					if (__system_property_get("debug.andwellu.audmargin", pv) > 0)
 						s_marginKB.store((uint32)atoi(pv), std::memory_order_relaxed);
 					if (__system_property_get("debug.andwellu.audratekb", pv) > 0)
@@ -639,6 +639,10 @@ namespace iosu
 			if (cemuLog_spam()) cemuLog_log(LogType::Force, "FSRead#{} begin handle={} pos={} size={} el={}", readSeq, fileHandle, filePos, bytesToRead, transferElementSize);
 			auto readStart = std::chrono::steady_clock::now();
 			uint32 bytesSuccessfullyRead = fsc_readFile(fscFile, destPtr, bytesToRead);
+			// C1 safe8: 0 bytes alone is indistinguishable from EOF; propagate a distinct FSA error if
+			// the host-write protection bracket refused to unprotect the destination.
+			if (fsc_lastReadHostWriteFailed())
+				return FSA_RESULT::PERMISSION_ERROR;
 			auto readEnd = std::chrono::steady_clock::now();
 			uint64 readMs = (uint64)std::chrono::duration_cast<std::chrono::milliseconds>(readEnd - readStart).count();
 			// OE349o86: [R] probe - log every substantial read (>=8KB) to fps_trace.txt

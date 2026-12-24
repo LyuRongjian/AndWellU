@@ -191,6 +191,9 @@ bool fsc_isDirectory(FSCVirtualFile* fscFile);
 bool fsc_isFile(FSCVirtualFile* fscFile);
 bool fsc_isWritable(FSCVirtualFile* fscFile);
 uint32 fsc_readFile(FSCVirtualFile* fscFile, void* buffer, uint32 size);
+// C1 safe8: true if the most recent fsc_readFile on this thread returned 0 because the host-write
+// protection bracket failed (destination left PROT_READ), so callers can distinguish this from EOF.
+bool fsc_lastReadHostWriteFailed();
 uint32 fsc_writeFile(FSCVirtualFile* fscFile, void* buffer, uint32 size);
 
 uint8* fsc_extractFile(const char* path, uint32* fileSize, sint32 maxPriority = FSC_PRIORITY_MAX);

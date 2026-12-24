@@ -66,7 +66,7 @@ void PPCCpuProf_Init()
 	{
 		bool en = false;
 #if defined(__ANDROID__)
-		char pv[92]{};
+		char pv[PROP_VALUE_MAX]{};
 		if (__system_property_get("debug.andwellu.cpuprof", pv) > 0 && atoi(pv) != 0)
 			en = true;
 #endif
