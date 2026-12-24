@@ -97,6 +97,8 @@ static bool WySpvRewriteFastMath2(std::string& src)
 	replaceAll("if( isinf(tempResultf) == true && (floatBitsToInt(tempResultf)&0x80000000) != 0 ) tempResultf = -0.0;\r\n", "");
 	replaceAll("else if( isinf(tempResultf) == true && (floatBitsToInt(tempResultf)&0x80000000) == 0 ) tempResultf = 0.0;\r\n", "");
 	replaceAll("if( isinf(tempResultf) == true ) tempResultf = -3.40282347E+38F;\r\n", "");
+	replaceAll("floatBitsToInt(0.0)", "0");
+	replaceAll("floatBitsToInt(1.0)", "0x3f800000");
 	return changed;
 }
 
@@ -104,7 +106,7 @@ static bool WySpvRewriteFastMath(std::string& src)
 {
 	bool changed = false;
 	const std::string mulOld = "float mul_nonIEEE(float a, float b){ if( a == 0.0 || b == 0.0 ) return 0.0; return a*b; }";
-	const std::string mulNew = "float mul_nonIEEE(float a, float b){ return a*b; }";
+	const std::string mulNew = "#define mul_nonIEEE(a,b) ((a)*(b))";
 	size_t p = src.find(mulOld);
 	if (p != std::string::npos)
 	{
@@ -127,11 +129,7 @@ static bool WySpvRewriteFastMath(std::string& src)
 		"\treturn floatBitsToInt(0.0);\r\n"
 		"return floatBitsToInt(clamp(intBitsToFloat(v), 0.0, 1.0));\r\n"
 		"}";
-	const std::string clampNew =
-		"int clampFI32(int v)\r\n"
-		"{\r\n"
-		"return floatBitsToInt(clamp(intBitsToFloat(v), 0.0, 1.0));\r\n"
-		"}";
+	const std::string clampNew = "#define clampFI32(v) floatBitsToInt(clamp(intBitsToFloat(v), 0.0, 1.0))";
 	p = src.find(clampOld);
 	if (p != std::string::npos)
 	{
@@ -158,6 +156,7 @@ uint64 WySpvCacheFlagSalt()
 		salt ^= 0xA5A55A5A3333CCCCULL;
 	if (WySpvFastMath2Enabled())
 		salt ^= 0x517CC1B727220A95ULL;
+	salt ^= 0x9F4B2D81C3E7A015ULL; // G-2B Round 64 (G40): macro-inlined mul_nonIEEE/clampFI32 + const bitcast fold
 	return salt;
 }
 
