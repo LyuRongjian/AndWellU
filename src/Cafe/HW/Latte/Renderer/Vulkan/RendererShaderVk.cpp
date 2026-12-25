@@ -148,7 +148,16 @@ bool WySpvB2Enabled()
 
 static bool WySpvCubeSelectEnabled()
 {
-	static const bool s_enabled = WySpvFlagEnabled("debug.andwellu.cubeselect");
+	static const bool s_enabled = []() {
+#if defined(__ANDROID__)
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.cubeselect", p) > 0 && p[0] == '0')
+			return false;
+		return true;
+#else
+		return false;
+#endif
+	}();
 	return s_enabled;
 }
 
