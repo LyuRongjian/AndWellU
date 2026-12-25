@@ -568,6 +568,23 @@ private:
 	// OE382 prototype: live 720p depth texture whose pixel descriptor sample is redirected to an
 	// independent shadow copy for the current draw. Cleared/updated before draw_setRenderPass.
 	LatteTextureVk* m_wyDepthShadowTarget{};
+	struct WyFirstDrawInfo
+	{
+		bool valid = false;
+		uint32 baseVertex = 0;
+		uint32 baseInstance = 0;
+		uint32 instanceCount = 0;
+		uint32 count = 0;
+		Renderer::INDEX_TYPE indexType = Renderer::INDEX_TYPE::NONE;
+		uint32 hostIndexCount = 0;
+		const void* hostIndexMem = nullptr;
+		Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE primitiveMode{};
+		bool hasPixelShadowOverride = false;
+		bool useMirrorVS = false;
+		const uint32* dynamicOffsetsVS = nullptr;
+		sint32 numDynOffsetsVS = 0;
+	} m_wyFirstDrawInfo;
+	bool wyCanDontCareFullscreenColorPass(CachedFBOVk* fboVk, VKRObjectRenderPass* rp, bool hasUnhandledSelfDep, uint32& outMask, const char** outReason, uint32& outDetail);
 	bool m_wyPrevDrawUsedDepthShadow{}; // next continued draw must reapply/bind the shadow
 	bool m_wyPrevVertexShadowBound{}; // OE403 V3.2: previous continued/current draw bound an opt vertex shadow
 	bool m_wyPrevPixelShadowBound{}; // OE403 V3.2: previous draw bound any pixel self-feedback shadow

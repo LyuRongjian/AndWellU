@@ -4,6 +4,8 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WySpirvPosEval.h"
+#include "Cafe/HW/Latte/Core/WyCpuShadowBits.h"
 
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Latte/Core/LatteCachedFBO.h" // OE349o58: LatteMRT::GetCurrentFragCoordScale
@@ -3369,6 +3371,362 @@ static bool wyDepthReadOnlyPassEnabled()
 #endif
 }
 
+// Generic standard-Vulkan proven fullscreen color overwrite -> VK_ATTACHMENT_LOAD_OP_DONT_CARE.
+// Default ON on Android; opt-out via debug.andwellu.fsovw=0.
+static bool wyFsOvwEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return !(__system_property_get("debug.andwellu.fsovw", p) > 0 && p[0] == '0');
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+static uint32 WyVkFormatColorChannelMask(VkFormat fmt)
+{
+	switch (fmt)
+	{
+	case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
+	case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT: case VK_FORMAT_R16_SFLOAT:
+	case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32_SFLOAT:
+		return 0x1u;
+	case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+	case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SNORM: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16_SFLOAT:
+	case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32_SFLOAT:
+		return 0x3u;
+	case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+	case VK_FORMAT_R8G8B8_UNORM: case VK_FORMAT_R8G8B8_SRGB:
+	case VK_FORMAT_R16G16B16_SFLOAT:
+	case VK_FORMAT_R32G32B32_SFLOAT:
+		return 0x7u;
+	case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT:
+	case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+	case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+	case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM: case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R16G16B16A16_SFLOAT:
+	case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R32G32B32A32_SFLOAT:
+		return 0xFu;
+	default:
+		return 0u;
+	}
+}
+
+static uint32 WyHwVertexFmtByteSize(Latte::E_HWFMT fmt)
+{
+	switch (fmt)
+	{
+	case Latte::E_HWFMT::HWFMT_32_32_32_32_FLOAT:
+	case Latte::E_HWFMT::HWFMT_32_32_32_32:
+		return 16u;
+	case Latte::E_HWFMT::HWFMT_32_32_32_FLOAT:
+	case Latte::E_HWFMT::HWFMT_32_32_32:
+		return 12u;
+	case Latte::E_HWFMT::HWFMT_32_32_FLOAT:
+	case Latte::E_HWFMT::HWFMT_32_32:
+	case Latte::E_HWFMT::HWFMT_16_16_16_16_FLOAT:
+	case Latte::E_HWFMT::HWFMT_16_16_16_16:
+		return 8u;
+	case Latte::E_HWFMT::HWFMT_16_16_16_FLOAT:
+	case Latte::E_HWFMT::HWFMT_16_16_16:
+		return 6u;
+	case Latte::E_HWFMT::HWFMT_32_FLOAT:
+	case Latte::E_HWFMT::HWFMT_32:
+	case Latte::E_HWFMT::HWFMT_16_16_FLOAT:
+	case Latte::E_HWFMT::HWFMT_16_16:
+	case Latte::E_HWFMT::HWFMT_8_8_8_8:
+	case Latte::E_HWFMT::HWFMT_2_10_10_10:
+	case Latte::E_HWFMT::HWFMT_10_11_11_FLOAT:
+	case Latte::E_HWFMT::HWFMT_11_11_10_FLOAT:
+		return 4u;
+	case Latte::E_HWFMT::HWFMT_8_8_8:
+		return 3u;
+	case Latte::E_HWFMT::HWFMT_16_FLOAT:
+	case Latte::E_HWFMT::HWFMT_16:
+	case Latte::E_HWFMT::HWFMT_8_8:
+		return 2u;
+	case Latte::E_HWFMT::HWFMT_8:
+		return 1u;
+	default:
+		return 0u;
+	}
+}
+
+bool VulkanRenderer::wyCanDontCareFullscreenColorPass(CachedFBOVk* fboVk, VKRObjectRenderPass* rp, bool hasUnhandledSelfDep, uint32& outMask, const char** outReason, uint32& outDetail)
+{
+	outMask = 0;
+	auto rej = [&](const char* r, uint32 d = 0) -> bool {
+		if (outReason) *outReason = r;
+		outDetail = d;
+		return false;
+	};
+	if (!m_wyFirstDrawInfo.valid || !fboVk || !rp)
+		return rej("no_info");
+	if (fboVk->depthBuffer.texture != nullptr)
+		return rej("has_depth");
+	if (hasUnhandledSelfDep)
+		return rej("self_dep");
+	PipelineInfo* pi = m_state.activePipelineInfo;
+	if (!pi || !pi->vertexShader || !pi->pixelShader || !pi->vertexShaderVk || !pi->pixelShaderVk || !pi->fetchShader)
+		return rej("no_pipe");
+	if (m_state.activeGeometryDS || pi->geometryShader || pi->rectEmulationGS)
+		return rej("has_gs");
+	if (m_useHostMemoryForCache)
+		return rej("host_mem");
+	if (!pi->pixelShaderVk->IsPureColorOutputOnly())
+		return rej("ps_not_pure", pi->pixelShaderVk->GetDepthOnlyRejectDetail());
+	const uint32 psWriteMask = pi->pixelShaderVk->GetFragFullWriteMask();
+	if (psWriteMask == 0u)
+		return rej("ps_wmask0");
+	const WySpirvPosProgram* posProg = pi->vertexShaderVk->GetPosProgram();
+	if (!posProg || !posProg->valid)
+		return rej(posProg ? posProg->rejectReason : "no_vs_prog", posProg ? posProg->rejectDetail : 0u);
+
+	const auto& lcr = LatteGPUState.contextNew;
+	if (lcr.PA_CL_CLIP_CNTL.get_DX_RASTERIZATION_KILL() && lcr.PA_CL_VTE_CNTL.get_VPORT_X_OFFSET_ENA())
+		return rej("rast_kill");
+	if (lcr.CB_COLOR_CONTROL.get_ROP() != Latte::LATTE_CB_COLOR_CONTROL::E_LOGICOP::COPY)
+		return rej("logic_op");
+	const uint32 blendMask = lcr.CB_COLOR_CONTROL.get_BLEND_MASK();
+	const uint32 targetMask = lcr.CB_TARGET_MASK.get_MASK();
+
+	uint32 dcMask = 0;
+	for (uint32 i = 0; i < 8; ++i)
+	{
+		if (!fboVk->colorBuffer[i].texture)
+			continue;
+		const VkFormat fmt = rp->GetColorFormat(i);
+		const uint32 fmtMask = WyVkFormatColorChannelMask(fmt);
+		if (fmtMask == 0u)
+			return rej("fmt", (uint32)fmt);
+		if ((blendMask & (1u << i)) != 0u)
+			return rej("blend", i);
+		const uint32 cwm = (targetMask >> (i * 4u)) & 0xFu;
+		if ((cwm & fmtMask) != fmtMask)
+			return rej("cwm", cwm);
+		const uint32 fwm = (psWriteMask >> (i * 4u)) & 0xFu;
+		if ((fwm & fmtMask) != fmtMask)
+			return rej("ps_ch_miss", fwm);
+		dcMask |= (1u << (16u + i));
+	}
+	if (dcMask == 0u)
+		return rej("no_color");
+
+	// Check full-RT viewport and scissor (remember renderTarget_setViewport flips Y: y=y0+h, height=-h).
+	const VkExtent2D ext = fboVk->GetExtend();
+	if (ext.width == 0 || ext.height == 0)
+		return rej("ext0");
+	const VkViewport& vp = m_state.currentViewport;
+	const float fw = (float)ext.width;
+	const float fh = (float)ext.height;
+	if (vp.width <= 0.0f || vp.height >= 0.0f)
+		return rej("vp_sign");
+	if (vp.x > 0.0f || vp.x + vp.width < fw || vp.y < fh || vp.y + vp.height > 0.0f)
+		return rej("vp_partial", (ext.width << 16) | (ext.height & 0xFFFFu));
+	const VkRect2D& sc = m_state.currentScissorRect;
+	if (sc.offset.x > 0 || sc.offset.y > 0 ||
+		(int64_t)sc.offset.x + (int64_t)sc.extent.width < (int64_t)ext.width ||
+		(int64_t)sc.offset.y + (int64_t)sc.extent.height < (int64_t)ext.height)
+		return rej("scissor_partial");
+
+	// Resolve 1 or 2 triangles' vertex indices.
+	const auto& di = m_wyFirstDrawInfo;
+	uint32 vtxIds[6]{};
+	uint32 triCount = 0;
+	const bool isIndexed = (di.indexType != Renderer::INDEX_TYPE::NONE);
+	if (isIndexed && !di.hostIndexMem)
+		return rej("idx_null");
+	auto readIdx = [&](uint32 pos, uint32& outId) -> bool {
+		if (!isIndexed)
+		{
+			outId = di.baseVertex + pos;
+			return true;
+		}
+		if (pos >= di.hostIndexCount) return false;
+		if (di.indexType == Renderer::INDEX_TYPE::U16)
+		{
+			uint16 v16 = 0;
+			std::memcpy(&v16, (const uint8*)di.hostIndexMem + pos * 2u, 2u);
+			outId = (uint32)((sint32)di.baseVertex + (sint32)v16);
+			return true;
+		}
+		if (di.indexType == Renderer::INDEX_TYPE::U32)
+		{
+			uint32 v32 = 0;
+			std::memcpy(&v32, (const uint8*)di.hostIndexMem + pos * 4u, 4u);
+			outId = (uint32)((sint32)di.baseVertex + (sint32)v32);
+			return true;
+		}
+		return false;
+	};
+	const uint32 availCount = isIndexed ? di.hostIndexCount : di.count;
+	const auto prim = di.primitiveMode;
+	if (prim == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::TRIANGLES ||
+		prim == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::QUADS ||
+		prim == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::RECTS)
+	{
+		if (availCount != 3u && availCount != 6u)
+			return rej("vtx_cnt", availCount);
+		triCount = availCount / 3u;
+		for (uint32 k = 0; k < availCount; ++k)
+			if (!readIdx(k, vtxIds[k])) return rej("idx_oob");
+	}
+	else if (prim == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::TRIANGLE_STRIP)
+	{
+		if (availCount == 3u)
+		{
+			triCount = 1u;
+			for (uint32 k = 0; k < 3u; ++k)
+				if (!readIdx(k, vtxIds[k])) return rej("idx_oob");
+		}
+		else if (availCount == 4u)
+		{
+			triCount = 2u;
+			uint32 i0 = 0, i1 = 0, i2 = 0, i3 = 0;
+			if (!readIdx(0, i0) || !readIdx(1, i1) || !readIdx(2, i2) || !readIdx(3, i3))
+				return rej("idx_oob");
+			// Preserve strip winding: tri0=(0,1,2), tri1=(2,1,3).
+			vtxIds[0] = i0; vtxIds[1] = i1; vtxIds[2] = i2;
+			vtxIds[3] = i2; vtxIds[4] = i1; vtxIds[5] = i3;
+		}
+		else
+			return rej("strip_cnt", availCount);
+	}
+	else
+		return rej("prim", (uint32)prim);
+
+	struct EvalCtx
+	{
+		VulkanRenderer* self;
+		const WyFirstDrawInfo* di;
+		PipelineInfo* pi;
+		uint32 curVtxId;
+		bool readBuf(VkBuffer buf, uint32 off, uint32 sz, uint8* out) const
+		{
+			if (buf == VK_NULL_HANDLE || sz == 0) return false;
+			if (self->m_wyRing != VK_NULL_HANDLE && buf == self->m_wyRing)
+			{
+				if ((uint64)off + sz > kWyRingSize) return false;
+				if (self->wyRingShadowActive() && self->wyRingShadowRangeValid(off, sz))
+					std::memcpy(out, self->m_wyRingShadow + off, sz);
+				else if (self->m_wyRingPtr != nullptr)
+					std::memcpy(out, self->m_wyRingPtr + off, sz);
+				else
+					return false;
+				return true;
+			}
+			if (self->m_bufferCache != VK_NULL_HANDLE && buf == self->m_bufferCache)
+			{
+				if (!WyCpuShadowBits::RangeValid(self->m_wyCpuShadow, self->m_wyCpuShadowBits, self->m_wyCpuShadowSize, off, sz))
+					return false;
+				std::memcpy(out, self->m_wyCpuShadow + off, sz);
+				return true;
+			}
+			return false;
+		}
+	};
+	EvalCtx ctx{ this, &di, pi, 0 };
+
+	WySpirvPosProgram::Env env{};
+	env.user = &ctx;
+	env.instanceIndex = (int32_t)di.baseInstance;
+	env.readInput = [](void* user, uint32_t location, uint32_t outWords[4]) -> bool {
+		auto* c = static_cast<EvalCtx*>(user);
+		outWords[0] = outWords[1] = outWords[2] = outWords[3] = 0u;
+		const auto* fs = c->pi->fetchShader;
+		const auto* vs = c->pi->vertexShader;
+		for (const auto& bg : fs->bufferGroups)
+		{
+			for (sint32 j = 0; j < bg.attribCount; ++j)
+			{
+				const auto& attr = bg.attrib[j];
+				const uint32 semLoc = vs->resourceMapping.attributeMapping[attr.semanticId];
+				if (semLoc != location)
+					continue;
+				if (attr.fetchType == LatteConst::INSTANCE_DATA)
+				{
+					const uint32 div = attr.stepRateRegIndex < 0 ? 1u : LatteGPUState.contextRegister[Latte::REGADDR::VGT_INSTANCE_STEP_RATE_0 + attr.stepRateRegIndex];
+					if (div == 0 && c->di->baseInstance != 0) return false;
+				}
+				const uint32 slot = attr.attributeBufferIndex;
+				if (slot >= Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS || !c->self->m_state.wyVertexBoundValid[slot])
+					return false;
+				const uint32 byteSz = WyHwVertexFmtByteSize(attr.format);
+				if (byteSz == 0 || byteSz > 16u)
+					return false;
+				const uint32 stride = c->self->m_state.wyVertexBoundStride[slot];
+				const uint32 idx = (attr.fetchType == LatteConst::INSTANCE_DATA) ? 0u : c->curVtxId;
+				const uint64 relOff = (uint64)idx * (uint64)stride + (uint64)attr.offset;
+				const uint32 baseOff = c->self->m_state.wyVertexBoundOffset[slot];
+				if (relOff + byteSz > (uint64)c->self->m_state.wyVertexBoundCacheSize[slot] &&
+					c->self->m_state.wyVertexBoundCacheSize[slot] > 0)
+					return false;
+				uint8 raw[16]{};
+				if (!c->readBuf(c->self->m_state.wyVertexBoundBuffer[slot], baseOff + (uint32)relOff, byteSz, raw))
+					return false;
+				std::memcpy(outWords, raw, byteSz);
+				return true;
+			}
+		}
+		return false;
+	};
+	env.readUniformWord = [](void* user, uint32_t set, uint32_t binding, uint32_t byteOffset, uint32_t& outWord) -> bool {
+		if (set != 0u) return false;
+		auto* c = static_cast<EvalCtx*>(user);
+		const auto* vs = c->pi->vertexShader;
+		if (vs->resourceMapping.uniformVarsBufferBindingPoint >= 0 &&
+			(uint32_t)vs->resourceMapping.uniformVarsBufferBindingPoint == binding)
+		{
+			if ((uint64)byteOffset + 4u > (uint64)vs->uniform.uniformRangeSize ||
+				(uint64)byteOffset + 4u > sizeof(s_vkUniformDataVS))
+				return false;
+			std::memcpy(&outWord, reinterpret_cast<const uint8*>(s_vkUniformDataVS) + byteOffset, 4u);
+			return true;
+		}
+		const auto& ubList = c->pi->dynamicOffsetInfo.list_uniformBuffers[VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX];
+		const uint32 dynBase = c->pi->dynamicOffsetInfo.hasUniformVar[VulkanRendererConst::SHADER_STAGE_INDEX_VERTEX] ? 1u : 0u;
+		for (size_t k = 0; k < ubList.size(); ++k)
+		{
+			const uint8 ubIdx = ubList[k];
+			if (vs->resourceMapping.uniformBuffersBindingPoint[ubIdx] == (sint8)binding)
+			{
+				if (!c->di->dynamicOffsetsVS || (sint32)(dynBase + k) >= c->di->numDynOffsetsVS)
+					return false;
+				const uint32 baseOff = c->di->dynamicOffsetsVS[dynBase + k];
+				VkBuffer buf = c->di->useMirrorVS ? c->self->m_bufferCache : c->self->m_wyRing;
+				if (!c->di->useMirrorVS && (c->self->m_wyRingAlias || !c->self->m_wyRingActive))
+					buf = c->self->m_bufferCache;
+				return c->readBuf(buf, baseOff + byteOffset, 4u, reinterpret_cast<uint8*>(&outWord));
+			}
+		}
+		return false;
+	};
+
+	const uint32 totalVerts = triCount * 3u;
+	float clipPos[6][4]{};
+	for (uint32 k = 0; k < totalVerts; ++k)
+	{
+		ctx.curVtxId = vtxIds[k];
+		env.vertexIndex = (int32_t)vtxIds[k];
+		if (!posProg->Evaluate(env, clipPos[k]))
+			return rej("eval_fail", k);
+	}
+
+	const auto& poly = lcr.PA_SU_SC_MODE_CNTL;
+	const bool cullFront = poly.get_CULL_FRONT() != 0;
+	const bool cullBack = poly.get_CULL_BACK() != 0;
+	const bool frontCCW = (poly.get_FRONT_FACE() == Latte::LATTE_PA_SU_SC_MODE_CNTL::E_FRONTFACE::CCW);
+	if (!WyNdcTrianglesCoverUnitQuad(clipPos, triCount, cullFront, cullBack, frontCCW))
+		return rej("ndc_no_cover", triCount);
+
+	outMask = dcMask;
+	if (outReason) *outReason = "ok";
+	outDetail = totalVerts;
+	return true;
+}
+
 void VulkanRenderer::draw_setRenderPass()
 {
 	CachedFBOVk* fboVk = m_state.activeFBO;
@@ -4269,6 +4627,76 @@ void VulkanRenderer::draw_setRenderPass()
 				l_wyClearMask |= CachedFBOVk::kWyRpMaskDepthReadOnly;
 			else if (l_wyWantDepthRO && l_hasDepth && fboVk->depthBuffer.texture)
 				static_cast<LatteTextureVk*>(fboVk->depthBuffer.texture->baseTexture)->m_vkFlushIndex_write = m_state.currentFlushIndex;
+			// Generic proven fullscreen color overwrite -> LOAD_OP_DONT_CARE (bits 16..23) on color-only passes
+			// whose color attachments would otherwise open with LOAD_OP_LOAD.
+			if (wyFsOvwEnabled() && m_wyFirstDrawInfo.valid && !l_hasDepth && !l_wyUseDepthROVariant && !m_state.activeGeometryDS)
+			{
+				bool l_anyLoadColor = false;
+				for (uint32 i = 0; i < 8; ++i)
+				{
+					if (fboVk->colorBuffer[i].texture && (l_wyClearMask & (1u << i)) == 0u)
+					{
+						l_anyLoadColor = true;
+						break;
+					}
+				}
+				if (l_anyLoadColor)
+				{
+					const bool l_unhandledSelfDep = selfDependencyNeedsPassSplit && !m_wyFirstDrawInfo.hasPixelShadowOverride;
+					uint32 l_dcMask = 0;
+					const char* l_dcReason = nullptr;
+					uint32 l_dcDetail = 0;
+					const bool l_dcOk = wyCanDontCareFullscreenColorPass(fboVk, vkObjRenderPass, l_unhandledSelfDep, l_dcMask, &l_dcReason, l_dcDetail);
+					static std::atomic<uint32> s_dcAcc{ 0 }, s_dcRej{ 0 }, s_dcLogAcc{ 0 };
+					static std::mutex s_dcRejMtx;
+					static std::unordered_set<uint64> s_dcSeenRej;
+					if (l_dcOk)
+					{
+						for (uint32 i = 0; i < 8; ++i)
+						{
+							if ((l_dcMask & (1u << (16u + i))) != 0u && (l_wyClearMask & (1u << i)) == 0u)
+								l_wyClearMask |= (1u << (16u + i));
+						}
+						const uint32 n = s_dcAcc.fetch_add(1, std::memory_order_relaxed);
+						if (s_dcLogAcc.load(std::memory_order_relaxed) < 24 || (n % 2000u) == 0u)
+						{
+							s_dcLogAcc.fetch_add(1, std::memory_order_relaxed);
+							cemuLog_log(LogType::Force, "WYFSOVW accept #{}: f={} {}x{} cf={} mask={:x} vs={:016x} ps={:016x} v={}",
+								n, LatteGPUState.frameCounter, extend.width, extend.height,
+								(uint32)vkObjRenderPass->GetColorFormat(0), l_dcMask,
+								m_state.activePipelineInfo && m_state.activePipelineInfo->vertexShader ? m_state.activePipelineInfo->vertexShader->baseHash : 0ULL,
+								m_state.activePipelineInfo && m_state.activePipelineInfo->pixelShader ? m_state.activePipelineInfo->pixelShader->baseHash : 0ULL,
+								l_dcDetail);
+						}
+					}
+					else
+					{
+						s_dcRej.fetch_add(1, std::memory_order_relaxed);
+						if (m_state.activePipelineInfo && m_wyFirstDrawInfo.count <= 6 &&
+							l_dcReason && strcmp(l_dcReason, "blend") != 0 && strcmp(l_dcReason, "cwm") != 0)
+						{
+							const uint64 key = ((m_state.activePipelineInfo->vertexShader ? m_state.activePipelineInfo->vertexShader->baseHash : 0ULL) ^
+								((m_state.activePipelineInfo->pixelShader ? m_state.activePipelineInfo->pixelShader->baseHash : 0ULL) << 1));
+							std::lock_guard<std::mutex> lk(s_dcRejMtx);
+							if (s_dcSeenRej.size() < 24 && s_dcSeenRej.insert(key).second)
+							{
+								cemuLog_log(LogType::Force, "WYFSOVW reject #{}: f={} {}x{} cf={} reason={} detail={} vs={:016x} ps={:016x} cnt={}",
+									(uint32)s_dcSeenRej.size(), LatteGPUState.frameCounter, extend.width, extend.height,
+									(uint32)vkObjRenderPass->GetColorFormat(0), l_dcReason, l_dcDetail,
+									m_state.activePipelineInfo->vertexShader ? m_state.activePipelineInfo->vertexShader->baseHash : 0ULL,
+									m_state.activePipelineInfo->pixelShader ? m_state.activePipelineInfo->pixelShader->baseHash : 0ULL,
+									m_wyFirstDrawInfo.count);
+							}
+						}
+					}
+					static std::atomic<uint32> s_dcLastSumFrame{ 0 };
+					const uint32 fc = LatteGPUState.frameCounter;
+					if (fc > 0 && (fc % 1000u) == 0u && s_dcLastSumFrame.exchange(fc) != fc)
+					{
+						cemuLog_log(LogType::Force, "WYFSOVW sum: f={} accept={} reject={}", fc, s_dcAcc.load(), s_dcRej.load());
+					}
+				}
+			}
 			bool l_variantValid = true;
 			if (l_wyClearMask)
 			{
@@ -4321,7 +4749,7 @@ void VulkanRenderer::draw_setRenderPass()
 					if (!fboVk->colorBuffer[i].texture)
 						continue;
 					const uint64 l_bytes = l_area * WyVkFormatBpp(vkObjRenderPass->GetColorFormat(i));
-					if ((l_wyClearMask & (1u << i)) == 0)
+					if ((l_wyClearMask & (1u << i)) == 0 && (l_wyClearMask & (1u << (16u + i))) == 0)
 						performanceMonitor.wyAttLoadEstBytes += l_bytes;
 					performanceMonitor.wyAttStoreEstBytes += l_bytes;
 				}
@@ -5958,7 +6386,21 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		s_wyF4f6SumPrinted = true;
 		cemuLog_log(LogType::Force, "WY_SAMP_F4F6_SUM: totalHits={} (in f=6402)", s_wyF4f6SampleHits);
 	}
+	m_wyFirstDrawInfo.valid = true;
+	m_wyFirstDrawInfo.baseVertex = baseVertex;
+	m_wyFirstDrawInfo.baseInstance = baseInstance;
+	m_wyFirstDrawInfo.instanceCount = instanceCount;
+	m_wyFirstDrawInfo.count = count;
+	m_wyFirstDrawInfo.indexType = hostIndexType;
+	m_wyFirstDrawInfo.hostIndexCount = hostIndexCount;
+	m_wyFirstDrawInfo.hostIndexMem = indexAllocation.mem;
+	m_wyFirstDrawInfo.primitiveMode = primitiveMode;
+	m_wyFirstDrawInfo.hasPixelShadowOverride = (pixelSetOverride != VK_NULL_HANDLE);
+	m_wyFirstDrawInfo.useMirrorVS = useMirrorVS;
+	m_wyFirstDrawInfo.dynamicOffsetsVS = dynamicOffsets;
+	m_wyFirstDrawInfo.numDynOffsetsVS = numDynOffsetsVS;
 	draw_setRenderPass();
+	m_wyFirstDrawInfo.valid = false;
 	const uint64 wyCpT6 = l_wyCpP ? WyPerf_GetThreadCpuNs() : 0;
 	if (l_wyCpP && wyCpT6 >= wyCpT5) WyCpProf::s_nsSetRP += wyCpT6 - wyCpT5;
 	const uint64 l_wyDpT7 = l_wyDp ? PPCTimer_getRawTsc() : 0;

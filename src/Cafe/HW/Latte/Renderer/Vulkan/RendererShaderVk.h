@@ -5,7 +5,10 @@
 
 #include <vulkan/vulkan_core.h>
 #include "util/helpers/Semaphore.h"
+#include <memory>
 #include "util/helpers/fspinlock.h"
+
+struct WySpirvPosProgram;
 
 // OE405 scheme B (default off): isolated SPIR-V B1/B2 experiment flags and cache salt
 bool WySpvB1Enabled();
@@ -38,6 +41,8 @@ public:
 
 	VkShaderModule& GetShaderModule() { return m_shader_module; }
 	bool IsPureColorOutputOnly() const { return m_isPureColorOutputOnly; }
+	uint32 GetFragFullWriteMask() const { return m_fragFullWriteMask; }
+	const WySpirvPosProgram* GetPosProgram() const { return m_posProgram.get(); }
 	const char* GetDepthOnlyRejectReason() const { return m_depthOnlyRejectReason; }
 	uint32 GetDepthOnlyRejectDetail() const { return m_depthOnlyRejectDetail; }
 
@@ -68,6 +73,8 @@ private:
 
 	VkShaderModule m_shader_module = nullptr;
 	bool m_isPureColorOutputOnly = false;
+	uint32 m_fragFullWriteMask = 0;
+	std::unique_ptr<WySpirvPosProgram> m_posProgram;
 	const char* m_depthOnlyRejectReason = "unchecked";
 	uint32 m_depthOnlyRejectDetail = 0;
 

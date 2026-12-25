@@ -1,5 +1,6 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WySpirvDepthOnlyGuard.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WySpirvPosEval.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "config/ActiveSettings.h"
@@ -869,10 +870,17 @@ void RendererShaderVk::CreateVkShaderModule(std::span<uint32> spirvBuffer)
 	{
 		const char* rejectReason = nullptr;
 		uint32_t rejectDetail = 0;
-		m_isPureColorOutputOnly = WySpirvIsPureColorOutputFragmentShader(
-			std::span<const uint32_t>(spirvBuffer.data(), spirvBuffer.size()), &rejectReason, &rejectDetail);
+		const std::span<const uint32_t> spvSpan(spirvBuffer.data(), spirvBuffer.size());
+		m_isPureColorOutputOnly = WySpirvIsPureColorOutputFragmentShader(spvSpan, &rejectReason, &rejectDetail);
 		m_depthOnlyRejectReason = m_isPureColorOutputOnly ? "ok" : (rejectReason ? rejectReason : "unknown");
 		m_depthOnlyRejectDetail = m_isPureColorOutputOnly ? 0u : rejectDetail;
+		m_fragFullWriteMask = m_isPureColorOutputOnly ? WySpirvAnalyzeFragFullWriteMask(spvSpan) : 0u;
+	}
+	else if (m_type == ShaderType::kVertex)
+	{
+		auto prog = std::make_unique<WySpirvPosProgram>();
+		prog->CompileFromSpirv(std::span<const uint32_t>(spirvBuffer.data(), spirvBuffer.size()));
+		m_posProgram = std::move(prog);
 	}
 
 	VkDevice m_device = vkr->GetLogicalDevice();
