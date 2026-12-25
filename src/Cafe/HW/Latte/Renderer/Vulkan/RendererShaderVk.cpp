@@ -173,23 +173,36 @@ static bool WySpvRewriteFastMath(std::string& src)
 
 bool WySpvB2Enabled()
 {
-	static const bool s_enabled = WySpvFlagEnabled("debug.andwellu.spvb2");
+	// Default ON (opt-out via debug.andwellu.spvb2=0). Fail-closed: only injected when
+	// WySpvSourceUnsafeForEarly(m_glslCode) is false (no discard/fragDepth/imageStore/SSBO/atomics).
+	static const bool s_enabled = []() {
+#if defined(__ANDROID__)
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.spvb2", p) > 0 && p[0] == '0')
+			return false;
+		return true;
+#else
+		return false;
+#endif
+	}();
 	return s_enabled;
 }
 
 // Standard Vulkan SPIR-V RelaxedPrecision (FP16) decoration for fragment-shader color/lighting ALU.
-// Preserves full FP32 on bitcasts, texture coordinates, BuiltIns (gl_FragCoord/gl_FragDepth), and
-// uniform/storage loads. Works across Mali (Valhall 2x FP16 ALU + half register pressure), Adreno, PowerVR.
-// Opt-in via debug.andwellu.spvfp16=1 (ALU+ExtInst+SampleResults) or =2 (ALU+ExtInst only).
+// Preserves full FP32 on BuiltIns, image coordinates/dref/grad/lod/offset, comparisons, branches,
+// kill, float->int conversions, and truly non-float-used OpBitcast via fixed-point backward taint closure.
+// Default ON at mode 10 (opt-out via debug.andwellu.spvfp16=0).
 static int WySpvFp16Mode()
 {
 #if defined(__ANDROID__)
 	static const int s_mode = []() -> int {
 		char p[PROP_VALUE_MAX] = { 0 };
 		if (__system_property_get("debug.andwellu.spvfp16", p) <= 0 || p[0] == '\0')
-			return 0;
+			return 10;
 		const int v = std::atoi(p);
-		return (v >= 1 && v <= 11) ? v : 0;
+		if (v == 0)
+			return 0;
+		return (v >= 1 && v <= 11) ? v : 10;
 	}();
 	return s_mode;
 #else
