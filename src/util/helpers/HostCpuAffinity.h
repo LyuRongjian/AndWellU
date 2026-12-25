@@ -94,15 +94,34 @@ namespace WyHostAffinity
 		}
 		if (l_nBig <= 0 || (!l_useCap && l_nBig == l_cpus && l_freq[0] >= l_maxFreq))
 			return; // 没有大小核区分
-		// Sort performance cores descending by (capacity, max_freq) so the primary Cafe OS core (core 1)
-		// receives the highest-capacity (prime) core on 1+3+4 / 1+4+3 DynamIQ topologies.
-		std::sort(l_big, l_big + l_nBig, [&](int a, int b) {
-			if (l_cap[a] != l_cap[b])
-				return l_cap[a] > l_cap[b];
-			if (l_freq[a] != l_freq[b])
-				return l_freq[a] > l_freq[b];
-			return a > b;
-		});
+		// When kernel EAS cpu_capacity is present and the performance cluster itself has distinct
+		// capacity/frequency tiers (e.g. 1+3+4 / 1+4+3 DynamIQ prime core), sort descending so
+		// the primary Cafe OS core (core 1) receives the highest-capacity (prime) core.
+		// Otherwise (no cpu_capacity, or uniform performance cluster), keep ascending CPU order
+		// and original slot mapping (e.g. core 0/1/2 -> cpu4/5/6 on 4+4 big.LITTLE).
+		bool l_hasBigTier = false;
+		if (l_useCap)
+		{
+			for (int i = 1; i < l_nBig; ++i)
+			{
+				if (l_cap[l_big[i]] != l_cap[l_big[0]] || l_freq[l_big[i]] != l_freq[l_big[0]])
+				{
+					l_hasBigTier = true;
+					break;
+				}
+			}
+		}
+		const bool l_prioritizePrime = l_useCap && l_hasBigTier;
+		if (l_prioritizePrime)
+		{
+			std::sort(l_big, l_big + l_nBig, [&](int a, int b) {
+				if (l_cap[a] != l_cap[b])
+					return l_cap[a] > l_cap[b];
+				if (l_freq[a] != l_freq[b])
+					return l_freq[a] > l_freq[b];
+				return a > b;
+			});
+		}
 		// 直接用 64 位掩码调内核：SDM845 为 8 核，bionic cpu_set_t(128B) 在部分内核上返回 EINVAL
 		unsigned long l_mask = 0;
 		int l_cpu = -1;
@@ -120,8 +139,9 @@ namespace WyHostAffinity
 		}
 		else
 		{
-			// Cafe OS primary main-loop core is core 1: rank it first onto l_big[0] (prime core).
-			const int l_rank = (slot == 1) ? 0 : (slot == 0) ? 1 : slot;
+			// Cafe OS primary main-loop core is core 1: rank it first onto l_big[0] (prime core)
+			// when performance cores are heterogeneous.
+			const int l_rank = l_prioritizePrime ? ((slot == 1) ? 0 : (slot == 0) ? 1 : slot) : slot;
 			l_cpu = l_big[l_rank % l_nBig];
 			l_mask = 1UL << l_cpu;
 		}
