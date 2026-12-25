@@ -189,7 +189,7 @@ static int WySpvFp16Mode()
 		if (__system_property_get("debug.andwellu.spvfp16", p) <= 0 || p[0] == '\0')
 			return 0;
 		const int v = std::atoi(p);
-		return (v >= 1 && v <= 5) ? v : 0;
+		return (v >= 1 && v <= 8) ? v : 0;
 	}();
 	return s_mode;
 #else
@@ -507,12 +507,9 @@ static uint32 WySpvInjectRelaxedPrecision(std::vector<uint32>& spv, int mode)
 }
 
 // Strict fixed-point dataflow-safe RelaxedPrecision (FP16) pass intended for SPIRV-Tools-optimized SSA.
-// Mode 3: pure safe color ALU whitelist only (no Output/Input/Sample/Phi/Div/Trig/Pow/Exp/Log/Sqrt/Floor/Fract).
-// Mode 4: mode 3 + non-tainted Sample* results, Sqrt/InverseSqrt/Normalize, OpPhi, non-BuiltIn Output.
-// Mode 5: mode 4 + non-tainted Input varying loads.
-// Any value transitively feeding BuiltIn, image coordinates/dref/grad/lod/offset/sample, OpBitcast,
-// float->int conversions, float comparisons/branches/kill, memory stores, or excluded transcendental/div ops
-// is protected to full fixed-point convergence across the whole module.
+// Mode 6: safe color ALU + bitcast round-trip recovery (float->int->float clampFI32) + no spurious backward taint from div/trig/pow/exp/log inputs (ops themselves stay FP32).
+// Mode 7: mode 6 + non-tainted Sample* results, Sqrt/InverseSqrt/Normalize, OpPhi, non-BuiltIn Output.
+// Mode 8: mode 7 + non-tainted Input varying loads.
 static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode)
 {
 	if (mode < 3 || spv.size() < 5 || spv[0] != 0x07230203u)
@@ -520,6 +517,11 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 	const uint32 bound = spv[3];
 	if (bound == 0 || bound > (1u << 20))
 		return 0;
+
+	const bool recoverBitcast = (mode >= 6);
+	const bool allowSamplePhiOut = (mode == 4 || mode == 5 || mode >= 7);
+	const bool allowInput = (mode == 5 || mode >= 8);
+	const bool noTranscendentalBackTaint = (mode >= 6);
 
 	std::vector<uint8> isF32Type(bound, 0);
 	std::vector<uint8> isF32OutPtr(bound, 0);
@@ -563,9 +565,9 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 		case 31: // Sqrt
 		case 32: // InverseSqrt
 		case 69: // Normalize
-			return (mode < 4);
+			return !allowSamplePhiOut;
 		default:
-			return true; // Floor, Fract, Ceil, Sin, Cos, Pow, Exp2, Log2, Mod, Atan, etc.
+			return true;
 		}
 	};
 	auto isAllowedSafeAlu = [&](uint16 op, size_t off, uint16 wc) -> bool {
@@ -587,14 +589,14 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 		case 83:  // OpCopyObject
 			return true;
 		case 245: // OpPhi
-			return (mode >= 4);
+			return allowSamplePhiOut;
 		case 87:  // OpImageSampleImplicitLod
 		case 88:  // OpImageSampleExplicitLod
 		case 91:  // OpImageSampleProjImplicitLod
 		case 92:  // OpImageSampleProjExplicitLod
-			return (mode >= 4);
+			return allowSamplePhiOut;
 		case 61:  // OpLoad from non-protected Input varying
-			if (mode >= 5 && wc >= 4)
+			if (allowInput && wc >= 4)
 			{
 				const uint32 pId = spv[off + 3];
 				return (pId < bound && isInVar[pId] && !protectedId[pId]);
@@ -677,7 +679,7 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 		else if (inFunction)
 		{
 			funcInsts.push_back({ pos, op, wc });
-			if ((op == 65 || op == 66) && wc >= 4) // OpAccessChain
+			if ((op == 65 || op == 66) && wc >= 4)
 			{
 				const uint32 resId = spv[pos + 2], baseId = spv[pos + 3];
 				if (resId < bound && baseId < bound)
@@ -689,79 +691,161 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 					for (uint32 k = 4; k < wc; ++k) markProt(spv[pos + k]);
 				}
 			}
-			else if (op == 55 && wc >= 3) // OpFunctionParameter
+			else if (op == 55 && wc >= 3)
 			{
 				if (spv[pos + 1] < bound && spv[pos + 2] < bound && ptrTypeSC[spv[pos + 1]] != 0xFFu)
 					ptrSC[spv[pos + 2]] = ptrTypeSC[spv[pos + 1]];
-			}
-			// Seed exact protection roots
-			if ((op >= 87 && op <= 98) || op == 100 || op == 101 || op == 102)
-			{
-				// All image ops: protect coordinate + Dref + all optional image operands (Bias/Lod/Grad/Offset/Sample).
-				if (wc >= 5) markProt(spv[pos + 4]);
-				if ((op == 89 || op == 90 || op == 97) && wc >= 6) markProt(spv[pos + 5]);
-				const uint32 extraStart = (op == 89 || op == 90 || op == 97) ? 7u : 6u;
-				for (uint32 k = extraStart; k < wc; ++k) markProt(spv[pos + k]);
-			}
-			else if (op == 99) // OpImageWrite: protect coord, texel, operands
-			{
-				for (uint32 k = 2; k < wc; ++k) markProt(spv[pos + k]);
-			}
-			else if (op == 124 || op == 109 || op == 110 || op == 111 || op == 112 || op == 115 || op == 116 ||
-				op == 180 || op == 181 || op == 182 || op == 183 || op == 184 || op == 185 || op == 186 || op == 187 ||
-				op == 188 || op == 189 || op == 190 || op == 191 || op == 156 || op == 157 || op == 207 || op == 208 || op == 209)
-			{
-				// Bitcast, Convert, all float comparisons, IsNan/IsInf, derivatives: protect result & operands
-				if (wc >= 4)
-				{
-					markProt(spv[pos + 2]);
-					for (uint32 k = 3; k < wc; ++k) markProt(spv[pos + k]);
-				}
-			}
-			else if (op == 136 || op == 138 || op == 139 || op == 140)
-			{
-				// OpFDiv / OpFRem / OpFMod: protect result & operands
-				if (wc >= 4)
-				{
-					markProt(spv[pos + 2]);
-					for (uint32 k = 3; k < wc; ++k) markProt(spv[pos + k]);
-				}
-			}
-			else if (op == 12 && wc >= 5 && glslExtId != 0 && spv[pos + 3] == glslExtId && isExcludedExtOp(spv[pos + 4]))
-			{
-				markProt(spv[pos + 2]);
-				for (uint32 k = 5; k < wc; ++k) markProt(spv[pos + k]);
-			}
-			else if (op == 62 && wc >= 3) // OpStore
-			{
-				const uint32 ptrId = spv[pos + 1], objId = spv[pos + 2];
-				if (ptrId < bound && (isBuiltIn[ptrId] || (ptrSC[ptrId] != 7u && ptrSC[ptrId] != 6u && ptrSC[ptrId] != 3u)))
-					markProt(objId);
-			}
-			else if (op == 61 && wc >= 4) // OpLoad from BuiltIn
-			{
-				if (spv[pos + 3] < bound && isBuiltIn[spv[pos + 3]])
-					markProt(spv[pos + 2]);
-			}
-			else if (op == 250 && wc >= 2) // OpBranchConditional
-				markProt(spv[pos + 1]);
-			else if (op == 245 && mode < 4 && wc >= 4)
-			{
-				markProt(spv[pos + 2]);
-				for (uint32 k = 3; k < wc; k += 2) markProt(spv[pos + k]);
-			}
-			else if (op == 254 && wc >= 2) // OpReturnValue
-				markProt(spv[pos + 1]);
-			else if (op == 57 && wc >= 4) // OpFunctionCall
-			{
-				markProt(spv[pos + 2]);
-				for (uint32 k = 4; k < wc; ++k) markProt(spv[pos + k]);
 			}
 		}
 		pos += wc;
 	}
 	if (!foundTypeSection)
 		return 0;
+
+	// For modes >= 6, prove which OpBitcast results are truly consumed by real integer/memory/control-flow ops
+	// (vs harmless float->int->float round-trips emitted by clampFI32 / GPR register storage).
+	std::vector<uint8> realNonFloatUse(bound, 0);
+	std::vector<uint8> skipOpBackProp(bound, 0);
+	if (recoverBitcast)
+	{
+		for (const auto& ir : funcInsts)
+		{
+			const uint16 op = ir.op, wc = ir.wc;
+			if (op == 124 || op == 61 || op == 62 || op == 83 || op == 79 || op == 80 || op == 81 || op == 169 || op == 245 || op == 248 || op == 249 || op == 246 || op == 247 || op == 253)
+				continue;
+			uint32 firstOp = 3u;
+			if (op == 12) firstOp = 5u;
+			else if (op == 250 || op == 251 || op == 254) firstOp = 1u;
+			else if (op == 99) firstOp = 2u;
+			for (uint32 k = firstOp; k < wc; ++k)
+			{
+				if (op == 79 && k >= 5) break;
+				if (op == 81 && k >= 4) break;
+				const uint32 oid = spv[ir.off + k];
+				if (oid > 0 && oid < bound) realNonFloatUse[oid] = 1;
+			}
+			if (op == 62 && wc >= 3)
+			{
+				const uint32 pId = spv[ir.off + 1];
+				if (pId < bound && (isBuiltIn[pId] || (ptrSC[pId] != 7u && ptrSC[pId] != 6u && ptrSC[pId] != 3u)))
+					if (spv[ir.off + 2] < bound) realNonFloatUse[spv[ir.off + 2]] = 1;
+			}
+		}
+		for (int iter = 0; iter < 64; ++iter)
+		{
+			bool changed = false;
+			auto markUse = [&](uint32 id) {
+				if (id > 0 && id < bound && !realNonFloatUse[id]) { realNonFloatUse[id] = 1; changed = true; }
+			};
+			for (auto it = funcInsts.rbegin(); it != funcInsts.rend(); ++it)
+			{
+				const uint16 op = it->op, wc = it->wc;
+				if (op == 62 && wc >= 3)
+				{
+					if (spv[it->off + 1] < bound && realNonFloatUse[spv[it->off + 1]])
+						markUse(spv[it->off + 2]);
+					continue;
+				}
+				if (wc < 4) continue;
+				const uint32 resType = spv[it->off + 1], resId = spv[it->off + 2];
+				if (resId >= bound || !realNonFloatUse[resId]) continue;
+				if (op == 124)
+				{
+					// Stop realNonFloatUse propagation across int->float bitcast when operand is non-float,
+					// only propagate across int<->int / uint<->int or float->int bitcasts.
+					if (resType < bound && !isF32Type[resType])
+						markUse(spv[it->off + 3]);
+				}
+				else if (op == 61 || op == 83 || op == 81)
+					markUse(spv[it->off + 3]);
+				else if (op == 79) { markUse(spv[it->off + 3]); if (wc >= 5) markUse(spv[it->off + 4]); }
+				else if (op == 245) { for (uint32 k = 3; k < wc; k += 2) markUse(spv[it->off + k]); }
+				else if (op == 80 || op == 169) { for (uint32 k = 3; k < wc; ++k) markUse(spv[it->off + k]); }
+			}
+			if (!changed) break;
+		}
+	}
+
+	// Seed exact protection roots.
+	for (const auto& ir : funcInsts)
+	{
+		const uint16 op = ir.op, wc = ir.wc;
+		const size_t p = ir.off;
+		if ((op >= 87 && op <= 98) || op == 100 || op == 101 || op == 102)
+		{
+			if (wc >= 5) markProt(spv[p + 4]);
+			if ((op == 89 || op == 90 || op == 97) && wc >= 6) markProt(spv[p + 5]);
+			const uint32 extraStart = (op == 89 || op == 90 || op == 97) ? 7u : 6u;
+			for (uint32 k = extraStart; k < wc; ++k) markProt(spv[p + k]);
+		}
+		else if (op == 99)
+		{
+			for (uint32 k = 2; k < wc; ++k) markProt(spv[p + k]);
+		}
+		else if (op == 124 && wc >= 4) // OpBitcast
+		{
+			const uint32 resType = spv[p + 1], resId = spv[p + 2], srcId = spv[p + 3];
+			if (!recoverBitcast || (resType < bound && !isF32Type[resType] && resId < bound && realNonFloatUse[resId]))
+			{
+				markProt(resId);
+				markProt(srcId);
+			}
+		}
+		else if (op == 109 || op == 110 || op == 111 || op == 112 || op == 115 || op == 116 ||
+			op == 180 || op == 181 || op == 182 || op == 183 || op == 184 || op == 185 || op == 186 || op == 187 ||
+			op == 188 || op == 189 || op == 190 || op == 191 || op == 156 || op == 157 || op == 207 || op == 208 || op == 209)
+		{
+			if (wc >= 4)
+			{
+				markProt(spv[p + 2]);
+				for (uint32 k = 3; k < wc; ++k) markProt(spv[p + k]);
+			}
+		}
+		else if (op == 136 || op == 138 || op == 139 || op == 140)
+		{
+			if (wc >= 4)
+			{
+				markProt(spv[p + 2]);
+				if (noTranscendentalBackTaint && spv[p + 2] < bound)
+					skipOpBackProp[spv[p + 2]] = 1;
+				else
+					for (uint32 k = 3; k < wc; ++k) markProt(spv[p + k]);
+			}
+		}
+		else if (op == 12 && wc >= 5 && glslExtId != 0 && spv[p + 3] == glslExtId && isExcludedExtOp(spv[p + 4]))
+		{
+			markProt(spv[p + 2]);
+			if (noTranscendentalBackTaint && spv[p + 2] < bound)
+				skipOpBackProp[spv[p + 2]] = 1;
+			else
+				for (uint32 k = 5; k < wc; ++k) markProt(spv[p + k]);
+		}
+		else if (op == 62 && wc >= 3)
+		{
+			const uint32 ptrId = spv[p + 1], objId = spv[p + 2];
+			if (ptrId < bound && (isBuiltIn[ptrId] || (ptrSC[ptrId] != 7u && ptrSC[ptrId] != 6u && ptrSC[ptrId] != 3u)))
+				markProt(objId);
+		}
+		else if (op == 61 && wc >= 4)
+		{
+			if (spv[p + 3] < bound && isBuiltIn[spv[p + 3]])
+				markProt(spv[p + 2]);
+		}
+		else if (op == 250 && wc >= 2)
+			markProt(spv[p + 1]);
+		else if (op == 245 && !allowSamplePhiOut && wc >= 4)
+		{
+			markProt(spv[p + 2]);
+			for (uint32 k = 3; k < wc; k += 2) markProt(spv[p + k]);
+		}
+		else if (op == 254 && wc >= 2)
+			markProt(spv[p + 1]);
+		else if (op == 57 && wc >= 4)
+		{
+			markProt(spv[p + 2]);
+			for (uint32 k = 4; k < wc; ++k) markProt(spv[p + k]);
+		}
+	}
 
 	// Full fixed-point backward taint closure (capped at 64 iterations for safety).
 	for (int iter = 0; iter < 64; ++iter)
@@ -777,7 +861,7 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 		for (auto it = funcInsts.rbegin(); it != funcInsts.rend(); ++it)
 		{
 			const uint16 op = it->op, wc = it->wc;
-			if (op == 62 && wc >= 3) // OpStore: if destination ptr tainted, taint value
+			if (op == 62 && wc >= 3)
 			{
 				const uint32 ptrId = spv[it->off + 1], objId = spv[it->off + 2];
 				if (ptrId < bound && protectedId[ptrId]) taint(objId);
@@ -786,20 +870,21 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 			if (wc < 4) continue;
 			const uint32 resId = spv[it->off + 2];
 			if (resId >= bound || !protectedId[resId]) continue;
-			if (op == 61) taint(spv[it->off + 3]);
-			else if (op == 65 || op == 66) taint(spv[it->off + 3]);
+			if (skipOpBackProp[resId]) continue;
+			if (op == 61 || op == 65 || op == 66) taint(spv[it->off + 3]);
+			else if (op == 124 && recoverBitcast) taint(spv[it->off + 3]);
 			else if (op == 12 && wc >= 5)
 			{
 				for (uint32 k = 5; k < wc; ++k) taint(spv[it->off + k]);
 			}
-			else if (op == 79) // OpVectorShuffle: only vector operands 3 and 4
+			else if (op == 79)
 			{
 				taint(spv[it->off + 3]);
 				if (wc >= 5) taint(spv[it->off + 4]);
 			}
-			else if (op == 81) // OpCompositeExtract: only composite operand 3
+			else if (op == 81)
 				taint(spv[it->off + 3]);
-			else if (op == 245) // OpPhi: even positions are value operands
+			else if (op == 245)
 			{
 				for (uint32 k = 3; k < wc; k += 2) taint(spv[it->off + k]);
 			}
@@ -812,13 +897,13 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 		if (!changed) break;
 	}
 
-	if (mode >= 4)
+	if (allowSamplePhiOut)
 	{
 		for (uint32 id = 1; id < bound; ++id)
 			if (isOutVar[id] && !protectedId[id] && !alreadyRelaxed[id])
 				candidateId[id] = 1;
 	}
-	if (mode >= 5)
+	if (allowInput)
 	{
 		for (uint32 id = 1; id < bound; ++id)
 			if (isInVar[id] && !protectedId[id] && !alreadyRelaxed[id])

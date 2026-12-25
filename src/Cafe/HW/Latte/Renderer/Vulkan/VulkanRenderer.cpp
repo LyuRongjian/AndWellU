@@ -7538,6 +7538,8 @@ struct WyClrProfCallScope
 
 void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex)
 {
+	if (hostTexture && !hostTexture->enableReadback && WyDrcSkip_CanSkipPhys(hostTexture->physAddress, LatteGPUState.frameCounter))
+		return;
 	auto vkTexture = (LatteTextureVk*)hostTexture;
 	WyClrProfShadowClearScope l_wyShScope;
 	l_wyShScope.token = WyClrProfShadowEnterForClear(hostTexture, sliceIndex, mipIndex);
@@ -7572,6 +7574,8 @@ void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceI
 
 void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex, float r, float g, float b, float a)
 {
+	if (hostTexture && !hostTexture->enableReadback && WyDrcSkip_CanSkipPhys(hostTexture->physAddress, LatteGPUState.frameCounter))
+		return;
 	if (!s_wyG2BPendingCopies.empty())
 		wyG2BPendingCopiesOverlapTexture(hostTexture, true, true, "color-clear");
 	auto vkTexture = (LatteTextureVk*)hostTexture;
