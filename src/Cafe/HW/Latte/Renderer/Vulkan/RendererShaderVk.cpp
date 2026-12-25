@@ -189,7 +189,7 @@ static int WySpvFp16Mode()
 		if (__system_property_get("debug.andwellu.spvfp16", p) <= 0 || p[0] == '\0')
 			return 0;
 		const int v = std::atoi(p);
-		return (v >= 1 && v <= 8) ? v : 0;
+		return (v >= 1 && v <= 9) ? v : 0;
 	}();
 	return s_mode;
 #else
@@ -510,6 +510,7 @@ static uint32 WySpvInjectRelaxedPrecision(std::vector<uint32>& spv, int mode)
 // Mode 6: safe color ALU + bitcast round-trip recovery (float->int->float clampFI32) + no spurious backward taint from div/trig/pow/exp/log inputs (ops themselves stay FP32).
 // Mode 7: mode 6 + non-tainted Sample* results, Sqrt/InverseSqrt/Normalize, OpPhi, non-BuiltIn Output.
 // Mode 8: mode 7 + non-tainted Input varying loads.
+// Mode 9: mode 8 + non-tainted Function-local OpLoad (R0f..R127f) and non-tainted int->float OpBitcast (uf_remappedPS/const loads) to eliminate cov.f32f16/cov.f16f32 round-trips inside safe color blocks.
 static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode)
 {
 	if (mode < 3 || spv.size() < 5 || spv[0] != 0x07230203u)
@@ -521,6 +522,7 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 	const bool recoverBitcast = (mode >= 6);
 	const bool allowSamplePhiOut = (mode == 4 || mode == 5 || mode >= 7);
 	const bool allowInput = (mode == 5 || mode >= 8);
+	const bool allowFuncLoadBitcast = (mode >= 9);
 	const bool noTranscendentalBackTaint = (mode >= 6);
 
 	std::vector<uint8> isF32Type(bound, 0);
@@ -595,13 +597,21 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 		case 91:  // OpImageSampleProjImplicitLod
 		case 92:  // OpImageSampleProjExplicitLod
 			return allowSamplePhiOut;
-		case 61:  // OpLoad from non-protected Input varying
-			if (allowInput && wc >= 4)
+		case 61:  // OpLoad from non-protected Input varying (mode >= 8) or Function-local reg (mode >= 9)
+			if (wc >= 4)
 			{
 				const uint32 pId = spv[off + 3];
-				return (pId < bound && isInVar[pId] && !protectedId[pId]);
+				if (pId < bound && !protectedId[pId])
+				{
+					if (allowInput && isInVar[pId])
+						return true;
+					if (allowFuncLoadBitcast && ptrSC[pId] == 7u)
+						return true;
+				}
 			}
 			return false;
+		case 124: // OpBitcast int->float (mode >= 9) when proven only consumed by safe color ALU
+			return allowFuncLoadBitcast;
 		case 12:  // OpExtInst
 			return (wc >= 5 && glslExtId != 0 && spv[off + 3] == glslExtId && !isExcludedExtOp(spv[off + 4]));
 		default:
