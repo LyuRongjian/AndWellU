@@ -24,5 +24,6 @@ namespace GX2
 	// notification callbacks for GPU
 	void __GX2NotifyNewRetirementTimestamp(uint64 tsRetire);
 	void __GX2NotifyEvent(GX2CallbackEventType eventType);
+	void __GX2NotifyVsyncHostWake();
 
 }

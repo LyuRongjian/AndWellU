@@ -1,5 +1,7 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include "Cafe/OS/libs/h264_avc/H264DecInternal.h" // OE349p9 CG stall probe
 void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c); // OE349p9
 
@@ -165,6 +167,17 @@ namespace GX2
 	CafeStaticVar<coreinit::OSSemaphore> s_eventCbQueueSemaphore{s_gx2StaticData};
 	ConcurrentQueue<GX2EventQueueEntry> s_eventCbQueue;
 
+	static std::mutex s_wyVsyncCvMtx;
+	static std::condition_variable s_wyVsyncCv;
+	static std::atomic<uint64> s_wyVsyncSeq{ 0 };
+
+	void __GX2NotifyVsyncHostWake()
+	{
+		std::lock_guard<std::mutex> lk(s_wyVsyncCvMtx);
+		s_wyVsyncSeq.fetch_add(1, std::memory_order_release);
+		s_wyVsyncCv.notify_all();
+	}
+
 	void __GX2NotifyEvent(GX2CallbackEventType eventType)
 	{
 		if (!g_vsyncThreadQueue.IsAllocated())
@@ -229,10 +242,31 @@ namespace GX2
 		if (s_wyVsyncDedup)
 		{
 			static thread_local uint32 s_lastVsyncFrame = UINT32_MAX;
+			static thread_local uint32 s_sameFramePolls = 0;
 			const uint32 l_curF = LatteGPUState.frameCounter;
 			if (s_lastVsyncFrame == l_curF)
+			{
+				static const bool s_wyVsyncBackoff = []() {
+					char l_p[PROP_VALUE_MAX] = { 0 };
+					if (__system_property_get("debug.andwellu.vsyncbackoff", l_p) > 0 && l_p[0] == '0')
+						return false;
+					return true;
+				}();
+				if (s_wyVsyncBackoff && ++s_sameFramePolls >= 2 && LatteGPUState.sharedArea)
+				{
+					const uint32 l_origExec = _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE);
+					const uint64 l_seq = s_wyVsyncSeq.load(std::memory_order_acquire);
+					std::unique_lock<std::mutex> lk(s_wyVsyncCvMtx);
+					s_wyVsyncCv.wait_for(lk, std::chrono::microseconds(250), [&]() {
+						return s_wyVsyncSeq.load(std::memory_order_acquire) != l_seq ||
+							LatteGPUState.frameCounter != l_curF ||
+							_swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE) != l_origExec;
+					});
+				}
 				return;
+			}
 			s_lastVsyncFrame = l_curF;
+			s_sameFramePolls = 0;
 		}
 		// G-2B Round 68 (vsynclate=2 with 30Hz-safe hysteresis): Only yield instead of sleeping
 		// an extra dead 60Hz quantization tick when sustainably slower than 30fps (elapsed >= 35ms

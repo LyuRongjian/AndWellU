@@ -250,10 +250,12 @@ void LatteTiming_signalVsync()
 			}
 		}
 		GX2::__GX2NotifyEvent(GX2::GX2CallbackEventType::FLIP);
+		GX2::__GX2NotifyVsyncHostWake();
 		s_vsyncIntervalCounter = 0;
 	}
 	// vsync
 	GX2::__GX2NotifyEvent(GX2::GX2CallbackEventType::VSYNC);
+	GX2::__GX2NotifyVsyncHostWake();
 }
 
 HRTick s_lastHostVsync = 0;
