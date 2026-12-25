@@ -3948,6 +3948,7 @@ void VulkanRenderer::draw_setRenderPass()
 			}
 			VkRenderingAttachmentInfoKHR l_dep{}, l_stc{};
 			bool l_g2bHitD = false, l_g2bOldD = false, l_hasStc = false;
+			bool l_g2bClearDepD = false, l_g2bClearStcD = false;
 			uint64_t l_g2bTokD = 0, l_g2bBytesD = 0;
 			VkClearDepthStencilValue l_g2bValD{};
 			if (l_ri.pDepthAttachment)
@@ -4014,6 +4015,8 @@ void VulkanRenderer::draw_setRenderPass()
 							l_g2bTokD = tok;
 							l_g2bBytesD = by;
 							l_g2bValD = cv;
+							l_g2bClearDepD = cd;
+							l_g2bClearStcD = cs;
 						}
 					}
 				}
@@ -4052,9 +4055,12 @@ void VulkanRenderer::draw_setRenderPass()
 			}
 			if (l_g2bHitD)
 			{
-				l_dep.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-				l_dep.clearValue.depthStencil = l_g2bValD;
-				if (l_hasStc)
+				if (l_g2bClearDepD)
+				{
+					l_dep.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+					l_dep.clearValue.depthStencil = l_g2bValD;
+				}
+				if (l_hasStc && l_g2bClearStcD)
 				{
 					l_stc.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 					l_stc.clearValue.depthStencil = l_g2bValD;
@@ -4152,7 +4158,7 @@ void VulkanRenderer::draw_setRenderPass()
 			// G-2C.3: peek queued clears for this pass's attachments (no commit yet).
 			uint64_t l_g2bTok[9]{}, l_g2bBytes[9]{};
 			VkClearValue l_g2bVal[9]{};
-			bool l_g2bHit[9]{}, l_g2bClearStc[9]{};
+			bool l_g2bHit[9]{}, l_g2bClearDep[9]{}, l_g2bClearStc[9]{};
 			for (uint32 i = 0; i < 8; ++i)
 			{
 				LatteTextureView* v = fboVk->colorBuffer[i].texture;
@@ -4180,6 +4186,7 @@ void VulkanRenderer::draw_setRenderPass()
 					l_g2bTok[8] = tok;
 					l_g2bBytes[8] = by;
 					l_g2bVal[8].depthStencil = cv;
+					l_g2bClearDep[8] = cd;
 					l_g2bClearStc[8] = cs;
 				}
 			}
@@ -4214,7 +4221,8 @@ void VulkanRenderer::draw_setRenderPass()
 			}
 			if (l_g2bHit[8])
 			{
-				l_wyClearMask |= (1u << 8);
+				if (l_g2bClearDep[8])
+					l_wyClearMask |= (1u << 8);
 				if (l_g2bClearStc[8])
 					l_wyClearMask |= (1u << 9);
 				l_wyClearValues[l_depthAttIdx].depthStencil = l_g2bVal[8].depthStencil;

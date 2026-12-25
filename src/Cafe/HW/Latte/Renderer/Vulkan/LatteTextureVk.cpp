@@ -61,8 +61,9 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 	{
 		imageInfo.flags |= VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
 	}
-	// OE403 optmutable is restricted to plain 2D single-mip/single-layer textures.
-	const bool l_wySingle2DResource = (dim == Latte::E_DIM::DIM_2D && mipLevels == 1 && effectiveBaseDepth == 1);
+	// OE403 optmutable: drop MUTABLE_FORMAT on single-layer 2D / 2D_ARRAY color targets (including
+	// multi-mip chains) so mobile TBDR GPUs (Mali AFBC / Adreno UBWC) can enable lossless compression.
+	const bool l_wySingle2DResource = ((dim == Latte::E_DIM::DIM_2D || dim == Latte::E_DIM::DIM_2D_ARRAY) && effectiveBaseDepth == 1);
 	// OE403 optmutable: GX2 texture views in this renderer keep the base GX2 format
 	// (LatteTexture_CanTextureBeRepresentedAsView rejects format-changing aliases) and
 	// GetTextureFormatInfoVK maps that GX2 format to one VkFormat independent of dimension,

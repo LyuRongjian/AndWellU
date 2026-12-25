@@ -6453,13 +6453,14 @@ bool VulkanRenderer::wyTryDeferG2BNonCurrentClear(LatteTextureVk* vkTexture, sin
 		return true;
 	}
 
-	// Target layout must be the default layout: all layout transitions of a pending target are
-	// guarded explicitly and flush the queue before they happen.
+	// Target layout must be the default layout (or UNDEFINED for a newly-created/discarded image):
+	// all layout transitions of a pending target are guarded explicitly and flush before happening.
 	VkImageSubresource l_sub{};
 	l_sub.aspectMask = vkTexture->GetImageAspect();
 	l_sub.mipLevel = (uint32)mipIndex;
 	l_sub.arrayLayer = (uint32)sliceIndex;
-	if (vkTexture->GetImageLayout(l_sub) != vkTexture->GetDefaultLayout())
+	const VkImageLayout l_curLay = vkTexture->GetImageLayout(l_sub);
+	if (l_curLay != vkTexture->GetDefaultLayout() && l_curLay != VK_IMAGE_LAYOUT_UNDEFINED)
 		return false;
 	VKRObjectTexture* l_imgObj = vkTexture->GetImageObj();
 	if (!l_imgObj || l_imgObj->m_image == VK_NULL_HANDLE)
@@ -6588,7 +6589,8 @@ static bool WyG2BConsumeWholeTargetValid(LatteTextureVk* base, LatteTextureView*
 	l_sub.aspectMask = base->GetImageAspect();
 	l_sub.mipLevel = mip;
 	l_sub.arrayLayer = slice;
-	if (base->GetImageLayout(l_sub) != base->GetDefaultLayout())
+	const VkImageLayout l_curLay = base->GetImageLayout(l_sub);
+	if (l_curLay != base->GetDefaultLayout() && l_curLay != VK_IMAGE_LAYOUT_UNDEFINED)
 		fail |= 1u << 10;
 	VKRObjectTexture* l_imgObj = base->GetImageObj();
 	if (!l_imgObj || l_imgObj->m_image == VK_NULL_HANDLE)
@@ -6646,13 +6648,18 @@ bool VulkanRenderer::wyG2BPeekColorClear(LatteTexture* tex, LatteTextureView* vi
 	if (!l_r || l_r->addrEnd <= l_r->addrStart)
 		return false;
 	const uint32 l_start = l_r->addrStart, l_end = l_r->addrEnd;
-	// Revalidate that every other pending entry has a known range and does not alias the target.
+	// Revalidate that no other pending clear targeting the SAME VkImage overlaps this subresource.
+	// Distinct VkImages in a MEM1 scratch pool do not conflict in Vulkan (matches wyTryDeferG2BNonCurrentClear
+	// and wyG2BAnyPendingOverlapsTexture exact-image guard).
 	for (int i = 0; i < (int)s_wyG2BPendingClears.size(); ++i)
 	{
 		if (i == l_found)
 			continue;
+		const auto& other = s_wyG2BPendingClears[i];
+		if (other.tex && other.tex != base && other.tex->GetImageObj() != base->GetImageObj())
+			continue;
 		uint32 a = 0, b = 0;
-		if (!WyG2BPendingEntryRange(s_wyG2BPendingClears[i], a, b))
+		if (!WyG2BPendingEntryRange(other, a, b))
 			return false;
 		if (l_start < b && a < l_end)
 			return false;
@@ -6697,25 +6704,27 @@ bool VulkanRenderer::wyG2BPeekDepthClear(LatteTexture* tex, LatteTextureView* vi
 	{
 		if (i == l_found)
 			continue;
+		const auto& other = s_wyG2BPendingClears[i];
+		if (other.tex && other.tex != base && other.tex->GetImageObj() != base->GetImageObj())
+			continue;
 		uint32 a = 0, b = 0;
-		if (!WyG2BPendingEntryRange(s_wyG2BPendingClears[i], a, b))
+		if (!WyG2BPendingEntryRange(other, a, b))
 			return false;
 		if (l_start < b && a < l_end)
 			return false;
 	}
 	const auto& pc = s_wyG2BPendingClears[l_found];
-	// Combined depth/stencil loadOp=CLEAR clears both aspects, so only consume when the queued
-	// clear requests exactly the attachment's full aspect set.
+	// RenderPass / dynamic rendering support independent depth and stencil loadOp=CLEAR.
 	if (base->hasStencil)
 	{
-		if (!pc.clearDepth || !pc.clearStencil)
+		if (!pc.clearDepth && !pc.clearStencil)
 			return false;
-		outClearDepth = true;
-		outClearStencil = true;
+		outClearDepth = pc.clearDepth;
+		outClearStencil = pc.clearStencil;
 	}
 	else
 	{
-		if (!pc.clearDepth || pc.clearStencil)
+		if (!pc.clearDepth)
 			return false;
 		outClearDepth = true;
 		outClearStencil = false;
@@ -6951,7 +6960,9 @@ bool VulkanRenderer::wyFlushClearsIfSampled()
 		return false;
 	if (wyG2BPassMergeEnabled() && !s_wyG2BPendingClears.empty() && !s_wyG2BFlushingClears)
 	{
-		bool g2bHazard = false;
+		bool g2bFlushAll = false;
+		bool l_pcHit[kWyG2BPendingMax]{};
+		bool l_anyPcHit = false;
 		const char* g2bWhy = nullptr;
 		// G-2B Round 6: precompute pending clear ranges & bounding box once per call so non-overlapping
 		// MEM2 textures and vertex/index buffers reject in O(1) without nested mip/slice walks.
@@ -6964,100 +6975,79 @@ bool VulkanRenderer::wyFlushClearsIfSampled()
 		{
 			if (!WyG2BPendingEntryRange(s_wyG2BPendingClears[k], l_pcStarts[k], l_pcEnds[k]))
 			{
-				g2bHazard = true;
+				g2bFlushAll = true;
 				g2bWhy = "draw-unknown";
 				break;
 			}
 			if (l_pcStarts[k] < l_pendMin) l_pendMin = l_pcStarts[k];
 			if (l_pcEnds[k] > l_pendMax) l_pendMax = l_pcEnds[k];
 		}
-		if (!g2bHazard && s_wyG2BPendingClears.size() > kWyG2BPendingMax)
+		if (!g2bFlushAll && s_wyG2BPendingClears.size() > kWyG2BPendingMax)
 		{
-			g2bHazard = true;
+			g2bFlushAll = true;
 			g2bWhy = "draw-overflow";
 		}
-		// All shader stages' bound texture views/targets are compared by guest phys range.
-		if (!g2bHazard)
+		// Sampled shader textures only read their own VkImage; match exact VkImage (distinct MEM1-aliased
+		// VkImages synchronize via image-copy/sync guards) and selectively flush only conflicting clears.
+		if (!g2bFlushAll)
 		{
 			const VkDescriptorSetInfo* l_dsList[3] = { m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS };
 			for (const VkDescriptorSetInfo* l_ds : l_dsList)
 			{
 				if (!l_ds)
 					continue;
-				auto checkTex = [&](LatteTexture* tex) -> bool {
+				auto markTex = [&](LatteTexture* tex, const char* why) {
 					if (!tex)
-						return false;
-					if (tex->sliceMipInfo && tex->mipLevels == 1 && tex->depth == 1)
-					{
-						const LatteTextureSliceMipInfo* ai = tex->GetSliceMipArrayEntry(0, 0);
-						if (ai && ai->addrEnd > ai->addrStart)
-						{
-							if (ai->addrEnd <= l_pendMin || ai->addrStart >= l_pendMax)
-								return false;
-							for (uint32 k = 0; k < l_pcCount; ++k)
-								if (l_pcStarts[k] < ai->addrEnd && ai->addrStart < l_pcEnds[k])
-									return true;
-							return false;
-						}
-					}
+						return;
+					auto* l_bt = static_cast<LatteTextureVk*>(tex);
+					VKRObjectTexture* l_imgObj = l_bt->GetImageObj();
 					for (uint32 k = 0; k < l_pcCount; ++k)
 					{
-						bool valid = false;
-						const bool overlap = WyG2BTextureRangeOverlaps(tex, l_pcStarts[k], l_pcEnds[k], valid);
-						if (!valid || overlap)
-							return true;
+						if (l_pcHit[k])
+							continue;
+						const auto& pc = s_wyG2BPendingClears[k];
+						if (!pc.tex || (pc.tex != l_bt && pc.tex->GetImageObj() != l_imgObj))
+							continue;
+						l_pcHit[k] = true;
+						l_anyPcHit = true;
+						if (!g2bWhy) g2bWhy = why;
 					}
-					return false;
 				};
-				auto checkView = [&](LatteTextureView* view) -> bool {
+				auto markView = [&](LatteTextureView* view, const char* why) {
 					if (!view || !view->baseTexture)
-						return false;
-					LatteTexture* bt = view->baseTexture;
-					if (bt->sliceMipInfo && view->numMip == 1 && view->numSlice == 1 &&
-						view->firstMip >= 0 && view->firstMip < bt->mipLevels &&
-						view->firstSlice >= 0 && view->firstSlice < (bt->Is3DTexture() ? std::max(1, bt->depth >> view->firstMip) : bt->depth))
-					{
-						const LatteTextureSliceMipInfo* ai = bt->GetSliceMipArrayEntry(view->firstSlice, view->firstMip);
-						if (ai && ai->addrEnd > ai->addrStart)
-						{
-							if (ai->addrEnd <= l_pendMin || ai->addrStart >= l_pendMax)
-								return false;
-							for (uint32 k = 0; k < l_pcCount; ++k)
-								if (l_pcStarts[k] < ai->addrEnd && ai->addrStart < l_pcEnds[k])
-									return true;
-							return false;
-						}
-					}
+						return;
+					auto* l_bt = static_cast<LatteTextureVk*>(view->baseTexture);
+					VKRObjectTexture* l_imgObj = l_bt->GetImageObj();
 					for (uint32 k = 0; k < l_pcCount; ++k)
 					{
-						bool valid = false;
-						const bool overlap = WyG2BViewRangeOverlaps(view, l_pcStarts[k], l_pcEnds[k], valid);
-						if (!valid || overlap)
-							return true;
+						if (l_pcHit[k])
+							continue;
+						const auto& pc = s_wyG2BPendingClears[k];
+						if (!pc.tex || (pc.tex != l_bt && pc.tex->GetImageObj() != l_imgObj))
+							continue;
+						// Same VkImage: only conflict if the view covers the cleared mip/slice
+						if (pc.tex == l_bt &&
+							((sint32)pc.mip < view->firstMip || (sint32)pc.mip >= view->firstMip + view->numMip ||
+							 (sint32)pc.slice < view->firstSlice || (sint32)pc.slice >= view->firstSlice + view->numSlice))
+							continue;
+						l_pcHit[k] = true;
+						l_anyPcHit = true;
+						if (!g2bWhy) g2bWhy = why;
 					}
-					return false;
 				};
 				for (LatteTextureView* v : l_ds->list_referencedViews)
-					if (checkView(v)) { g2bHazard = true; g2bWhy = "draw-view"; break; }
-				if (!g2bHazard)
-					for (const auto& tb : l_ds->wyTexBindings)
-					{
-						if (tb.view)
-						{
-							if (checkView(tb.view)) { g2bHazard = true; g2bWhy = "draw-binding"; break; }
-						}
-						else if (checkTex(tb.baseTexture))
-						{ g2bHazard = true; g2bWhy = "draw-binding"; break; }
-					}
-				if (!g2bHazard && (checkTex(l_ds->wyShadowTarget) || checkTex(l_ds->wyShadowMirrorTarget)))
-				{ g2bHazard = true; g2bWhy = "draw-shadow"; }
-				if (g2bHazard)
-					break;
+					markView(v, "draw-view");
+				for (const auto& tb : l_ds->wyTexBindings)
+				{
+					if (tb.view)
+						markView(tb.view, "draw-binding");
+					else
+						markTex(tb.baseTexture, "draw-binding");
+				}
+				markTex(l_ds->wyShadowTarget, "draw-shadow");
+				markTex(l_ds->wyShadowMirrorTarget, "draw-shadow");
 			}
-		}
-		// Bound vertex/index buffer guest ranges must be known and disjoint from pending targets.
-		if (!g2bHazard)
-		{
+			// Bound vertex/index buffer guest ranges must be disjoint from pending targets.
 			for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS; ++i)
 			{
 				if (!m_state.wyVertexBoundValid[i])
@@ -7071,36 +7061,34 @@ bool VulkanRenderer::wyFlushClearsIfSampled()
 					continue;
 				for (uint32 k = 0; k < l_pcCount; ++k)
 				{
-					if (a < l_pcEnds[k] && (uint64)l_pcStarts[k] < aEnd)
+					if (!l_pcHit[k] && a < l_pcEnds[k] && (uint64)l_pcStarts[k] < aEnd)
 					{
-						g2bHazard = true;
-						g2bWhy = "draw-vbuffer";
-						break;
+						l_pcHit[k] = true;
+						l_anyPcHit = true;
+						if (!g2bWhy) g2bWhy = "draw-vbuffer";
 					}
 				}
-				if (g2bHazard)
-					break;
 			}
-		}
-		if (!g2bHazard && m_state.wyIndexBindValid && m_state.wyIndexBoundGuestSize != 0)
-		{
-			const uint32 a = m_state.wyIndexBoundGuestAddr;
-			const uint32 sz = m_state.wyIndexBoundGuestSize;
-			const uint64 aEnd = (uint64)a + sz;
-			if (!(aEnd <= (uint64)l_pendMin || a >= l_pendMax))
+			if (m_state.wyIndexBindValid && m_state.wyIndexBoundGuestSize != 0)
 			{
-				for (uint32 k = 0; k < l_pcCount; ++k)
+				const uint32 a = m_state.wyIndexBoundGuestAddr;
+				const uint32 sz = m_state.wyIndexBoundGuestSize;
+				const uint64 aEnd = (uint64)a + sz;
+				if (!(aEnd <= (uint64)l_pendMin || a >= l_pendMax))
 				{
-					if (a < l_pcEnds[k] && (uint64)l_pcStarts[k] < aEnd)
+					for (uint32 k = 0; k < l_pcCount; ++k)
 					{
-						g2bHazard = true;
-						g2bWhy = "draw-ibuffer";
-						break;
+						if (!l_pcHit[k] && a < l_pcEnds[k] && (uint64)l_pcStarts[k] < aEnd)
+						{
+							l_pcHit[k] = true;
+							l_anyPcHit = true;
+							if (!g2bWhy) g2bWhy = "draw-ibuffer";
+						}
 					}
 				}
 			}
 		}
-		if (g2bHazard)
+		if (g2bFlushAll || l_anyPcHit)
 		{
 			performanceMonitor.wyClrDefGd++;
 			static std::atomic<uint32> s_gdDrawLog{ 0 };
@@ -7108,7 +7096,45 @@ bool VulkanRenderer::wyFlushClearsIfSampled()
 			if (idx < 24 || (idx % 200) == 0)
 				cemuLog_log(LogType::Force, "VKDefColorClearGuard #{}: f={} why={} pending={}",
 					idx, LatteGPUState.frameCounter, g2bWhy ? g2bWhy : "draw", (uint32)s_wyG2BPendingClears.size());
-			wyFlushG2BPendingClears(WyFboBrkClear);
+			if (g2bFlushAll)
+			{
+				wyFlushG2BPendingClears(WyFboBrkClear);
+			}
+			else
+			{
+				// Selectively materialize ONLY the conflicting pending clears so unrelated clears stay deferred
+				// and fold into loadOp=CLEAR when their render passes open.
+				std::vector<WyG2BPendingClear> toFlush;
+				std::vector<WyG2BPendingClear> remaining;
+				remaining.reserve(s_wyG2BPendingClears.size());
+				for (uint32 k = 0; k < (uint32)s_wyG2BPendingClears.size(); ++k)
+				{
+					if (k < l_pcCount && l_pcHit[k])
+						toFlush.push_back(s_wyG2BPendingClears[k]);
+					else
+						remaining.push_back(s_wyG2BPendingClears[k]);
+				}
+				s_wyG2BPendingClears.swap(remaining);
+				if (!toFlush.empty())
+				{
+					if (m_state.activeRenderpassFBO)
+						draw_endRenderPass(WyFboBrkClear);
+					s_wyG2BFlushingClears = true;
+					s_wyFlushingClears = true;
+					for (const auto& c : toFlush)
+					{
+						if (!c.tex)
+							continue;
+						performanceMonitor.wyClrDefFl++;
+						if (c.kind == 0)
+							ClearColorImage(c.tex, c.slice, c.mip, c.color, c.tex->GetDefaultLayout());
+						else
+							texture_clearDepthSlice(c.tex, c.slice, (sint32)c.mip, c.clearDepth, c.clearStencil, c.depth, c.stencil);
+					}
+					s_wyFlushingClears = false;
+					s_wyG2BFlushingClears = false;
+				}
+			}
 			return true;
 		}
 	}
