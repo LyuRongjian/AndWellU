@@ -5866,8 +5866,8 @@ static void WyG2BDiscardOverwrittenClears(LatteTextureVk* dstVk, sint32 dstMip, 
 {
 	if (s_wyG2BPendingClears.empty() || !dstVk || dstVk->IsCompressedFormat())
 		return;
-	const sint32 dstMipW = std::max(dstVk->width >> dstMip, 1);
-	const sint32 dstMipH = std::max(dstVk->height >> dstMip, 1);
+	sint32 dstMipW = 0, dstMipH = 0;
+	dstVk->GetEffectiveSize(dstMipW, dstMipH, dstMip);
 	const sint32 dstMipD = dstVk->Is3DTexture() ? std::max(dstVk->depth >> dstMip, 1) : 1;
 	const bool fullDst = (effectiveDstX == 0 && effectiveDstY == 0 &&
 		effectiveCopyWidth >= dstMipW && effectiveCopyHeight >= dstMipH &&
@@ -6221,8 +6221,8 @@ void VulkanRenderer::wyFlushG2BPendingCopies(const char* why)
 				dstRange.baseArrayLayer = region.dstSubresource.baseArrayLayer;
 				dstRange.layerCount = region.dstSubresource.layerCount;
 
-				const sint32 dstMipW = std::max(c.dstVk->width >> c.dstMip, 1);
-				const sint32 dstMipH = std::max(c.dstVk->height >> c.dstMip, 1);
+				sint32 dstMipW = 0, dstMipH = 0;
+				c.dstVk->GetEffectiveSize(dstMipW, dstMipH, c.dstMip);
 				const sint32 dstMipD = c.dstVk->Is3DTexture() ? std::max(c.dstVk->depth >> c.dstMip, 1) : 1;
 				const bool fullDst = (c.effectiveDstX == 0 && c.effectiveDstY == 0 &&
 					c.effectiveCopyWidth >= dstMipW && c.effectiveCopyHeight >= dstMipH &&
@@ -6789,6 +6789,17 @@ bool VulkanRenderer::wyG2BCommitConsumed(uint64 token, uint64 bytes)
 	{
 		if (s_wyG2BPendingClears[i].id == token)
 		{
+			if (s_wyG2BPendingClears[i].tex)
+			{
+				LatteTextureVk* l_tex = s_wyG2BPendingClears[i].tex;
+				VkImageSubresourceRange l_sr{};
+				l_sr.aspectMask = l_tex->GetImageAspect();
+				l_sr.baseMipLevel = s_wyG2BPendingClears[i].mip;
+				l_sr.levelCount = 1;
+				l_sr.baseArrayLayer = s_wyG2BPendingClears[i].slice;
+				l_sr.layerCount = 1;
+				l_tex->SetImageLayout(l_sr, l_tex->GetDefaultLayout());
+			}
 			s_wyG2BPendingClears.erase(s_wyG2BPendingClears.begin() + i);
 			performanceMonitor.wyClrDefHit++;
 			performanceMonitor.wyClrDefHitBytes += bytes;
@@ -7902,6 +7913,35 @@ void VulkanRenderer::texture_setLatteTexture(LatteTextureView* textureView, uint
 
 void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, sint32 effectiveSrcX, sint32 effectiveSrcY, sint32 srcSlice, LatteTexture* dst, sint32 dstMip, sint32 effectiveDstX, sint32 effectiveDstY, sint32 dstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight, sint32 srcDepth)
 {
+	if (!src || !dst || effectiveCopyWidth <= 0 || effectiveCopyHeight <= 0 || srcDepth <= 0)
+		return;
+	if (src->overwriteInfo.hasResolutionOverwrite || dst->overwriteInfo.hasResolutionOverwrite)
+	{
+		sint32 srcEffW = 0, srcEffH = 0, dstEffW = 0, dstEffH = 0;
+		src->GetEffectiveSize(srcEffW, srcEffH, srcMip);
+		dst->GetEffectiveSize(dstEffW, dstEffH, dstMip);
+		const sint32 origW = effectiveCopyWidth;
+		const sint32 origH = effectiveCopyHeight;
+		if (effectiveSrcX < 0 || effectiveSrcY < 0 || effectiveDstX < 0 || effectiveDstY < 0 ||
+			effectiveSrcX >= srcEffW || effectiveSrcY >= srcEffH ||
+			effectiveDstX >= dstEffW || effectiveDstY >= dstEffH)
+			return;
+		const sint32 maxW = std::min(srcEffW - effectiveSrcX, dstEffW - effectiveDstX);
+		const sint32 maxH = std::min(srcEffH - effectiveSrcY, dstEffH - effectiveDstY);
+		if (effectiveCopyWidth > maxW || effectiveCopyHeight > maxH)
+		{
+			static std::atomic<uint32> s_wyClampLog{ 0 };
+			const uint32 ci = s_wyClampLog.fetch_add(1, std::memory_order_relaxed);
+			if (ci < 24 || (ci % 1000) == 0)
+				cemuLog_log(LogType::Force, "WyCopyClamp #{}: src={:08x}({}x{} m{}) dst={:08x}({}x{} m{}) req={}x{} -> {}x{}",
+					ci, src->physAddress, srcEffW, srcEffH, srcMip, dst->physAddress, dstEffW, dstEffH, dstMip,
+					origW, origH, std::min(effectiveCopyWidth, maxW), std::min(effectiveCopyHeight, maxH));
+			effectiveCopyWidth = std::min(effectiveCopyWidth, maxW);
+			effectiveCopyHeight = std::min(effectiveCopyHeight, maxH);
+			if (effectiveCopyWidth <= 0 || effectiveCopyHeight <= 0)
+				return;
+		}
+	}
 	const uint64 l_cpProfCpyT0 = WyPerf_GetThreadCpuNs();
 	// G-2B Round 4: defer non-current-FBO image copies so they don't split the active render pass!
 	if (wyTryDeferG2BCopyImage(static_cast<LatteTextureVk*>(src), srcMip, effectiveSrcX, effectiveSrcY, srcSlice,
@@ -8182,8 +8222,8 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 		dstRange.baseArrayLayer = region.dstSubresource.baseArrayLayer;
 		dstRange.layerCount = region.dstSubresource.layerCount;
 
-		const sint32 dstMipW = std::max(dst->width >> dstMip, 1);
-		const sint32 dstMipH = std::max(dst->height >> dstMip, 1);
+		sint32 dstMipW = 0, dstMipH = 0;
+		dstVk->GetEffectiveSize(dstMipW, dstMipH, dstMip);
 		const sint32 dstMipD = dstVk->Is3DTexture() ? std::max(dst->depth >> dstMip, 1) : 1;
 		const bool l_fullDstOverwrite = (effectiveDstX == 0 && effectiveDstY == 0 &&
 			effectiveCopyWidth >= dstMipW && effectiveCopyHeight >= dstMipH &&

@@ -585,6 +585,13 @@ void LatteTextureLoader_loadTextureDataIntoSlice(LatteTexture* hostTexture, sint
 	cemu_assert_debug(mipLevels == hostTexture->mipLevels);
 	if (hostTexture->overwriteInfo.hasResolutionOverwrite || hostTexture->overwriteInfo.hasFormatOverwrite)
 	{
+		static std::atomic<uint32> s_wyOvClrLog{ 0 };
+		const uint32 li = s_wyOvClrLog.fetch_add(1, std::memory_order_relaxed);
+		if (li < 24 || (li % 500) == 0)
+			cemuLog_log(LogType::Force, "WyRenderScale: CPU upload cleared due to overwrite #{}: phys={:08x} {}x{} -> {}x{} fmt={:04x} dep={} tm={}",
+				li, hostTexture->physAddress, hostTexture->width, hostTexture->height,
+				hostTexture->overwriteInfo.width, hostTexture->overwriteInfo.height,
+				(uint32)hostTexture->format, hostTexture->isDepth ? 1 : 0, (int)hostTexture->tileMode);
 		// todo - ideally, we should scale/convert the data to the new format and resolution
 		g_renderer->texture_clearSlice(hostTexture, sliceIndex, mipIndex);
 	}

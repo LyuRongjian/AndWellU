@@ -423,21 +423,21 @@ void LatteTexture_CopySlice(LatteTexture* srcTexture, sint32 srcSlice, sint32 sr
 		g_renderer->surfaceCopy_copySurfaceWithFormatConversion(srcTexture, srcMip, srcSlice, dstTexture, dstMip, dstSlice, width, height);
 		return;
 	}
-	// rescale copy size
+	// rescale copy size (using source/dest mip levels so odd mip rounding stays in bounds)
 	sint32 effectiveCopyWidth = width;
 	sint32 effectiveCopyHeight = height;
-	LatteTexture_scaleToEffectiveSize(srcTexture, &effectiveCopyWidth, &effectiveCopyHeight, 0);
+	LatteTexture_scaleToEffectiveSize(srcTexture, &effectiveCopyWidth, &effectiveCopyHeight, srcMip);
 
 	sint32 effectiveSrcX = srcX;
 	sint32 effectiveSrcY = srcY;
-	LatteTexture_scaleToEffectiveSize(srcTexture, &effectiveSrcX, &effectiveSrcY, 0);
+	LatteTexture_scaleToEffectiveSize(srcTexture, &effectiveSrcX, &effectiveSrcY, srcMip);
 
 	sint32 effectiveDstX = dstX;
 	sint32 effectiveDstY = dstY;
-	LatteTexture_scaleToEffectiveSize(dstTexture, &effectiveDstX, &effectiveDstY, 0);
+	LatteTexture_scaleToEffectiveSize(dstTexture, &effectiveDstX, &effectiveDstY, dstMip);
 
 	// check if rescale is compatible
-	if (LatteTexture_doesEffectiveRescaleRatioMatch(dstTexture, 0, srcTexture, 0) == false)
+	if (LatteTexture_doesEffectiveRescaleRatioMatch(dstTexture, dstMip, srcTexture, srcMip) == false)
 	{
 		sint32 effectiveWidth_src = srcTexture->overwriteInfo.hasResolutionOverwrite ? srcTexture->overwriteInfo.width : srcTexture->width;
 		sint32 effectiveHeight_src = srcTexture->overwriteInfo.hasResolutionOverwrite ? srcTexture->overwriteInfo.height : srcTexture->height;
@@ -450,11 +450,29 @@ void LatteTexture_CopySlice(LatteTexture* srcTexture, sint32 srcSlice, sint32 sr
 			float ratioHeight_src = (float)effectiveHeight_src / (float)srcTexture->height;
 			float ratioWidth_dst = (float)effectiveWidth_dst / (float)dstTexture->width;
 			float ratioHeight_dst = (float)effectiveHeight_dst / (float)dstTexture->height;
-			cemuLog_log(LogType::Force, "Source:      {:08x} origResolution {:4}/{:4} effectiveResolution {:4}/{:4} fmt {:04x} mipIndex {} ratioW/H: {:.4}/{:.4}", srcTexture->physAddress, srcTexture->width, srcTexture->height, effectiveWidth_src, effectiveHeight_src, (uint32)srcTexture->format, srcMip, ratioWidth_src, ratioHeight_src);
 			cemuLog_log(LogType::Force, "Destination: {:08x} origResolution {:4}/{:4} effectiveResolution {:4}/{:4} fmt {:04x} mipIndex {} ratioW/H: {:.4}/{:.4}", dstTexture->physAddress, dstTexture->width, dstTexture->height, effectiveWidth_dst, effectiveHeight_dst, (uint32)dstTexture->format, dstMip, ratioWidth_dst, ratioHeight_dst);
+			cemuLog_log(LogType::Force, "Source:      {:08x} origResolution {:4}/{:4} effectiveResolution {:4}/{:4} fmt {:04x} mipIndex {} ratioW/H: {:.4}/{:.4}", srcTexture->physAddress, srcTexture->width, srcTexture->height, effectiveWidth_src, effectiveHeight_src, (uint32)srcTexture->format, srcMip, ratioWidth_src, ratioHeight_src);
 		}
 		//cemuLog_logDebug(LogType::Force, "If these textures are not meant to share data you can ignore this");
 		return;
+	}
+	if (srcTexture->overwriteInfo.hasResolutionOverwrite || dstTexture->overwriteInfo.hasResolutionOverwrite)
+	{
+		sint32 srcEffW = 0, srcEffH = 0, dstEffW = 0, dstEffH = 0;
+		srcTexture->GetEffectiveSize(srcEffW, srcEffH, srcMip);
+		dstTexture->GetEffectiveSize(dstEffW, dstEffH, dstMip);
+		effectiveSrcX = std::clamp(effectiveSrcX, 0, std::max(0, srcEffW - 1));
+		effectiveSrcY = std::clamp(effectiveSrcY, 0, std::max(0, srcEffH - 1));
+		effectiveDstX = std::clamp(effectiveDstX, 0, std::max(0, dstEffW - 1));
+		effectiveDstY = std::clamp(effectiveDstY, 0, std::max(0, dstEffH - 1));
+		const sint32 maxW = std::min(srcEffW - effectiveSrcX, dstEffW - effectiveDstX);
+		const sint32 maxH = std::min(srcEffH - effectiveSrcY, dstEffH - effectiveDstY);
+		if (maxW <= 0 || maxH <= 0)
+			return;
+		effectiveCopyWidth = std::min(effectiveCopyWidth, maxW);
+		effectiveCopyHeight = std::min(effectiveCopyHeight, maxH);
+		if (effectiveCopyWidth <= 0 || effectiveCopyHeight <= 0)
+			return;
 	}
 	// todo - store 'lastUpdated' value per slice/mip and copy it's value when copying the slice data
 	WyPerf_AccountSurfaceCopy(0, (uint32)std::max(effectiveCopyWidth, 0), (uint32)std::max(effectiveCopyHeight, 0)); // OE365
@@ -1540,7 +1558,44 @@ LatteTexture::LatteTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddre
 			}
 		}
 	}
-	#ifdef __ANDROID__
+	this->enableReadback = LatteTexture_ShouldEnableReadback(physAddress, format, tileMode, width, height, depth, mipLevels, isDepth);
+#ifdef __ANDROID__
+	// Generic internal render-target resolution scale (debug.andwellu.renderscale, e.g. 1.5 for 720p->1080p).
+	// Applies uniformly to uncompressed non-readback 2D/2D_ARRAY textures in MEM1 (Wii U eDRAM RT pool)
+	// unless already overridden by a graphic pack rule. Preserves integer floor ratio for mip halving.
+	if (!this->overwriteInfo.hasResolutionOverwrite && !this->enableReadback &&
+		mmuRange_MEM1.containsAddress(this->physAddress) &&
+		!Latte::IsCompressedFormat(format) &&
+		(dim == Latte::E_DIM::DIM_2D || dim == Latte::E_DIM::DIM_2D_ARRAY) &&
+		tileMode != Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED &&
+		width >= 16 && height >= 16)
+	{
+		static const float s_wyRenderScale = []() -> float {
+			char p[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.renderscale", p) <= 0 || p[0] == '\0')
+				return 1.0f;
+			char* end = nullptr;
+			const float v = std::strtof(p, &end);
+			if (end == p || v < 0.5f || v > 4.0f || std::abs(v - 1.0f) < 1e-3f)
+				return 1.0f;
+			cemuLog_log(LogType::Force, "WyRenderScale: enabled scale={:.3f}", v);
+			return v;
+		}();
+		if (s_wyRenderScale != 1.0f)
+		{
+			const sint32 newW = std::max(1, (sint32)std::floor((double)width * (double)s_wyRenderScale + 1e-4));
+			const sint32 newH = std::max(1, (sint32)std::floor((double)height * (double)s_wyRenderScale + 1e-4));
+			this->overwriteInfo.hasResolutionOverwrite = true;
+			this->overwriteInfo.width = newW;
+			this->overwriteInfo.height = newH;
+			this->overwriteInfo.depth = depth;
+			static std::atomic<uint32> s_rsLogN{ 0 };
+			const uint32 li = s_rsLogN.fetch_add(1, std::memory_order_relaxed);
+			if (li < 48)
+				cemuLog_log(LogType::Force, "WyRenderScale #{}: phys={:08x} {}x{} -> {}x{} fmt={:04x} dep={} tm={} dim={} d={} m={}",
+					li, physAddress, width, height, newW, newH, (uint32)format, isDepth ? 1 : 0, (int)tileMode, (int)dim, depth, mipLevels);
+		}
+	}
 	// OE-A2 diagnostic only: opt-in 720->540 internal main-screen RT area A/B (GamePad textures are not 1280x720)
 	if (dim == Latte::E_DIM::DIM_2D && width == 1280 && height == 720 && !this->overwriteInfo.hasResolutionOverwrite &&
 		(format == Latte::E_GX2SURFFMT::R11_G11_B10_FLOAT || format == Latte::E_GX2SURFFMT::D32_FLOAT))
@@ -1558,7 +1613,6 @@ LatteTexture::LatteTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddre
 		}
 	}
 #endif
-	this->enableReadback = LatteTexture_ShouldEnableReadback(physAddress, format, tileMode, width, height, depth, mipLevels, isDepth);
 
 	// calculate number of potential mip levels (from effective size)
 	sint32 effectiveWidth = width;

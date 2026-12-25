@@ -4293,6 +4293,8 @@ void VulkanRenderer::draw_setRenderPass()
 				{
 					renderPass = l_variant->renderPass->m_renderPass;
 					framebuffer = l_variant->framebuffer->m_frameBuffer;
+					l_variant->renderPass->flagForCurrentCommandBuffer();
+					l_variant->framebuffer->flagForCurrentCommandBuffer();
 				}
 			}
 			if (l_variantValid)

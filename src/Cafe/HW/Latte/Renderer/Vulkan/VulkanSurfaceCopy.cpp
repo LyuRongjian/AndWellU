@@ -1127,9 +1127,18 @@ void VulkanRenderer::surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* s
 	// scale copy size to effective size
 	sint32 effectiveCopyWidth = width;
 	sint32 effectiveCopyHeight = height;
-	LatteTexture_scaleToEffectiveSize(sourceTexture, &effectiveCopyWidth, &effectiveCopyHeight, 0);
+	LatteTexture_scaleToEffectiveSize(sourceTexture, &effectiveCopyWidth, &effectiveCopyHeight, srcMip);
 	sint32 sourceEffectiveWidth, sourceEffectiveHeight;
 	sourceTexture->GetEffectiveSize(sourceEffectiveWidth, sourceEffectiveHeight, srcMip);
+	sint32 destEffectiveWidth, destEffectiveHeight;
+	destinationTexture->GetEffectiveSize(destEffectiveWidth, destEffectiveHeight, dstMip);
+	if (sourceTexture->overwriteInfo.hasResolutionOverwrite || destinationTexture->overwriteInfo.hasResolutionOverwrite)
+	{
+		effectiveCopyWidth = std::min(effectiveCopyWidth, std::min(sourceEffectiveWidth, destEffectiveWidth));
+		effectiveCopyHeight = std::min(effectiveCopyHeight, std::min(sourceEffectiveHeight, destEffectiveHeight));
+		if (effectiveCopyWidth <= 0 || effectiveCopyHeight <= 0)
+			return;
+	}
 
 	sint32 texSrcMip = srcMip;
 	sint32 texSrcSlice = srcSlice;
