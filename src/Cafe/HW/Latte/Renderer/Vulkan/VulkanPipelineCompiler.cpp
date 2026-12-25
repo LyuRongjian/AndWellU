@@ -10,6 +10,9 @@
 #include "util/helpers/Serializer.h"
 #include "Cafe/HW/Latte/Common/RegisterSerializer.h"
 #include "HW/Latte/Renderer/RendererCore.h"
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 RendererShaderVk* rectsEmulationGS_generate(LatteDecompilerShader* vertexShader, const LatteContextRegister& latteRegister)
 {
@@ -377,7 +380,62 @@ bool PipelineCompiler::InitShaderStages(VulkanRenderer* vkRenderer, RendererShad
 		shaderStages.emplace_back(vkRenderer->CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_GEOMETRY_BIT, m_rectEmulationGS->GetShaderModule(), "main"));
 
 	if (vkPixelShader)
-		shaderStages.emplace_back(vkRenderer->CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_FRAGMENT_BIT, vkPixelShader->GetShaderModule(), "main"));
+	{
+		bool omitFragmentStage = false;
+		// Generic standard-Vulkan depth-only FS omission guarded by WySpirvDepthOnlyGuard.
+		// Default ON on Android; opt-out via debug.andwellu.depthonlyskip=0.
+		static const bool s_depthOnlySkip = []() {
+#if defined(__ANDROID__)
+			char p[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.depthonlyskip", p) > 0 && p[0] == '0')
+				return false;
+			return true;
+#else
+			return false;
+#endif
+		}();
+		if (s_depthOnlySkip && m_renderPassObj)
+		{
+			bool hasColorAtt = false;
+			for (size_t i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; ++i)
+			{
+				if (m_renderPassObj->GetColorFormat(i) != VK_FORMAT_UNDEFINED)
+				{
+					hasColorAtt = true;
+					break;
+				}
+			}
+			const bool hasDepthAtt = (m_renderPassObj->GetDepthFormat() != VK_FORMAT_UNDEFINED);
+			const bool singleSampleNoCoverage =
+				multisampling.rasterizationSamples == VK_SAMPLE_COUNT_1_BIT &&
+				multisampling.sampleShadingEnable == VK_FALSE &&
+				multisampling.alphaToCoverageEnable == VK_FALSE &&
+				multisampling.alphaToOneEnable == VK_FALSE;
+			if (!hasColorAtt && hasDepthAtt && singleSampleNoCoverage && !colorBlending.logicOpEnable)
+			{
+				if (vkPixelShader->IsPureColorOutputOnly())
+				{
+					omitFragmentStage = true;
+					static std::atomic<uint32> s_omitLogCnt{ 0 };
+					const uint32 idx = s_omitLogCnt.fetch_add(1, std::memory_order_relaxed);
+					if (idx < 24 || (idx % 200) == 0)
+						cemuLog_log(LogType::Force, "WYDEPTHONLYSKIP #{}: omit FS ps={:016x} vs={:016x} df={}",
+							idx, vkPixelShader->GetBaseHash(), vkVertexShader ? vkVertexShader->GetBaseHash() : 0ULL,
+							(uint32)m_renderPassObj->GetDepthFormat());
+				}
+				else
+				{
+					static std::atomic<uint32> s_rejLogCnt{ 0 };
+					const uint32 idx = s_rejLogCnt.fetch_add(1, std::memory_order_relaxed);
+					if (idx < 16)
+						cemuLog_log(LogType::Force, "WYDEPTHONLYSKIP reject #{}: ps={:016x} reason={} detail={}",
+							idx, vkPixelShader->GetBaseHash(), vkPixelShader->GetDepthOnlyRejectReason(), vkPixelShader->GetDepthOnlyRejectDetail());
+				}
+			}
+		}
+		if (!omitFragmentStage)
+			shaderStages.emplace_back(vkRenderer->CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_FRAGMENT_BIT, vkPixelShader->GetShaderModule(), "main"));
+	}
 
 	return true;
 }

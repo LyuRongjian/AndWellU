@@ -2818,8 +2818,16 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 					static uint32 s_osCmdBufs = 0;
 					static uint32 s_osFirstF = 0;
 					static uint32 s_osLastF = 0;
+					static uint64 s_osCbSpanNs = 0;
 					if (!m_wyGpuProbeAlways && !m_wyGpuProbeOneShotDone && l_n > 0)
 					{
+						if (m_gpuTsQueryPool)
+						{
+							uint64 cbTs[2] = { 0, 0 };
+							if (vkGetQueryPoolResults(m_logicalDevice, m_gpuTsQueryPool, m_commandBufferSyncIndex * 2, 2,
+								sizeof(cbTs), cbTs, sizeof(uint64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && cbTs[1] > cbTs[0])
+								s_osCbSpanNs += (uint64)((double)(cbTs[1] - cbTs[0]) * l_period + 0.5);
+						}
 						s_osCmdBufs++;
 						if (s_osCmdBufs <= 2)
 						{
@@ -2885,7 +2893,9 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 								else snprintf(l_b, sizeof(l_b), " %ux%u=%.2fms(%.1f/f)", key >> 16, key & 0xFFFFu, msF, cntF);
 								l_s += l_b;
 							}
-							cemuLog_log(LogType::Force, "WYGPUPROF f={}..{} cb={} (estF={:.1f}) sum={:.2f}ms/f |{}", s_osFirstF, s_osLastF, s_osCmdBufs, l_frames, (double)l_totNs * 1e-6 * l_invF, l_s);
+							const double l_cbMsF = (double)s_osCbSpanNs * 1e-6 * l_invF;
+							const double l_sumMsF = (double)l_totNs * 1e-6 * l_invF;
+							cemuLog_log(LogType::Force, "WYGPUPROF f={}..{} cb={} (estF={:.1f}) cbSpan={:.2f}ms/f sum={:.2f}ms/f gap={:.2f}ms/f |{}", s_osFirstF, s_osLastF, s_osCmdBufs, l_frames, l_cbMsF, l_sumMsF, l_cbMsF - l_sumMsF, l_s);
 							std::string l_fs;
 							for (uint32 k = 0; k < s_osFboN && k < 12; ++k)
 							{

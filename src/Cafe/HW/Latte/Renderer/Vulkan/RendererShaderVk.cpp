@@ -1,4 +1,5 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WySpirvDepthOnlyGuard.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "config/ActiveSettings.h"
@@ -431,6 +432,16 @@ void RendererShaderVk::CreateVkShaderModule(std::span<uint32> spirvBuffer)
 	createInfo.pCode = spirvBuffer.data();
 
 	VulkanRenderer* vkr = (VulkanRenderer*)g_renderer.get();
+
+	if (m_type == ShaderType::kFragment)
+	{
+		const char* rejectReason = nullptr;
+		uint32_t rejectDetail = 0;
+		m_isPureColorOutputOnly = WySpirvIsPureColorOutputFragmentShader(
+			std::span<const uint32_t>(spirvBuffer.data(), spirvBuffer.size()), &rejectReason, &rejectDetail);
+		m_depthOnlyRejectReason = m_isPureColorOutputOnly ? "ok" : (rejectReason ? rejectReason : "unknown");
+		m_depthOnlyRejectDetail = m_isPureColorOutputOnly ? 0u : rejectDetail;
+	}
 
 	VkDevice m_device = vkr->GetLogicalDevice();
 
