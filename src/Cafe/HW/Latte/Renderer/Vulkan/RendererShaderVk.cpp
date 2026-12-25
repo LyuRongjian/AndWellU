@@ -145,6 +145,335 @@ bool WySpvB2Enabled()
 	return s_enabled;
 }
 
+// Standard Vulkan SPIR-V RelaxedPrecision (FP16) decoration for fragment-shader color/lighting ALU.
+// Preserves full FP32 on bitcasts, texture coordinates, BuiltIns (gl_FragCoord/gl_FragDepth), and
+// uniform/storage loads. Works across Mali (Valhall 2x FP16 ALU + half register pressure), Adreno, PowerVR.
+// Opt-in via debug.andwellu.spvfp16=1 (ALU+ExtInst+SampleResults) or =2 (ALU+ExtInst only).
+static int WySpvFp16Mode()
+{
+#if defined(__ANDROID__)
+	static const int s_mode = []() -> int {
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.spvfp16", p) <= 0 || p[0] == '\0')
+			return 0;
+		const int v = std::atoi(p);
+		return (v == 1 || v == 2) ? v : 0;
+	}();
+	return s_mode;
+#else
+	return 0;
+#endif
+}
+
+static uint32 WySpvInjectRelaxedPrecision(std::vector<uint32>& spv, int mode)
+{
+	if (mode <= 0 || spv.size() < 5 || spv[0] != 0x07230203u)
+		return 0;
+	const uint32 bound = spv[3];
+	if (bound == 0 || bound > (1u << 20))
+		return 0;
+
+	std::vector<uint8> isF32Type(bound, 0);
+	std::vector<uint8> isF32OutPtr(bound, 0);
+	std::vector<uint8> isF32InPtr(bound, 0);
+	std::vector<uint8> isF32FuncPtr(bound, 0);
+	std::vector<uint8> isInOrFuncVar(bound, 0);
+	std::vector<uint8> alreadyRelaxed(bound, 0);
+	std::vector<uint8> protectedId(bound, 0);
+	std::vector<uint8> candidateId(bound, 0);
+	uint32 glslExtId = 0;
+	size_t annotationInsertPos = 5;
+	bool foundTypeSection = false;
+
+	// Pass 1: inspect types, annotations, BuiltIns, and protect bitcast/coord/FragDepth operands
+	struct InstRef { size_t off; uint16 op; uint16 wc; };
+	std::vector<InstRef> funcInsts;
+	bool inFunction = false;
+
+	size_t pos = 5;
+	while (pos < spv.size())
+	{
+		const uint32 header = spv[pos];
+		const uint16 wc = (uint16)(header >> 16);
+		const uint16 op = (uint16)(header & 0xFFFFu);
+		if (wc == 0 || pos + wc > spv.size())
+			return 0;
+
+		if (!foundTypeSection && (op == 19 || op == 20 || op == 21 || op == 22 || op == 23 || op == 24 ||
+			op == 32 || op == 41 || op == 43 || op == 54 || op == 59))
+		{
+			annotationInsertPos = pos;
+			foundTypeSection = true;
+		}
+
+		if (op == 11 && wc >= 3) // OpExtInstImport
+		{
+			const uint32 id = spv[pos + 1];
+			const char* name = (const char*)&spv[pos + 2];
+			const size_t maxBytes = (size_t)(wc - 2) * 4;
+			if (maxBytes >= 12 && strncmp(name, "GLSL.std.450", 12) == 0)
+				glslExtId = id;
+		}
+		else if (op == 71 && wc >= 3) // OpDecorate
+		{
+			const uint32 target = spv[pos + 1];
+			const uint32 dec = spv[pos + 2];
+			if (target < bound)
+			{
+				if (dec == 0) // RelaxedPrecision
+					alreadyRelaxed[target] = 1;
+				else if (dec == 11) // BuiltIn
+					protectedId[target] = 1;
+			}
+		}
+		else if (op == 22 && wc >= 3) // OpTypeFloat
+		{
+			const uint32 id = spv[pos + 1];
+			if (id < bound && spv[pos + 2] == 32u)
+				isF32Type[id] = 1;
+		}
+		else if (op == 23 && wc >= 4) // OpTypeVector
+		{
+			const uint32 id = spv[pos + 1];
+			const uint32 comp = spv[pos + 2];
+			if (id < bound && comp < bound && isF32Type[comp])
+				isF32Type[id] = 1;
+		}
+		else if (op == 24 && wc >= 4) // OpTypeMatrix
+		{
+			const uint32 id = spv[pos + 1];
+			const uint32 col = spv[pos + 2];
+			if (id < bound && col < bound && isF32Type[col])
+				isF32Type[id] = 1;
+		}
+		else if (op == 32 && wc >= 4) // OpTypePointer
+		{
+			const uint32 id = spv[pos + 1];
+			const uint32 sc = spv[pos + 2];
+			const uint32 pt = spv[pos + 3];
+			if (id < bound && pt < bound && isF32Type[pt])
+			{
+				if (sc == 3u) // Output
+					isF32OutPtr[id] = 1;
+				else if (sc == 1u) // Input
+					isF32InPtr[id] = 1;
+				else if (sc == 7u) // Function
+					isF32FuncPtr[id] = 1;
+			}
+		}
+		else if (op == 59 && wc >= 4) // OpVariable
+		{
+			const uint32 resType = spv[pos + 1];
+			const uint32 resId = spv[pos + 2];
+			const uint32 sc = spv[pos + 3];
+			if (resId < bound && resType < bound && !protectedId[resId])
+			{
+				if (sc == 3u && isF32OutPtr[resType])
+					candidateId[resId] = 1;
+				else if (sc == 1u && isF32InPtr[resType])
+					isInOrFuncVar[resId] = 1;
+				else if (sc == 7u && isF32FuncPtr[resType])
+					isInOrFuncVar[resId] = 1;
+			}
+		}
+		else if (op == 54) // OpFunction
+		{
+			inFunction = true;
+		}
+		else if (op == 56) // OpFunctionEnd
+		{
+			inFunction = false;
+		}
+		else if (inFunction)
+		{
+			funcInsts.push_back({ pos, op, wc });
+			// Mark direct protected operands (ImageSample coords/Dref, BuiltIn stores/accesses).
+			// Note: OpBitcast itself is excluded from candidates, but its float input is NOT protected
+			// because Cemu's GPR model wraps float SSA values in floatBitsToInt/intBitsToFloat.
+			if ((op == 87 || op == 88 || op == 89 || op == 90 || op == 91 || op == 92 || op == 95 || op == 96 || op == 97) && wc >= 5)
+			{
+				// Coordinate is operand index 4 (after resType, resId, sampledImage)
+				const uint32 coordId = spv[pos + 4];
+				if (coordId < bound) protectedId[coordId] = 1;
+				if ((op == 89 || op == 90 || op == 97) && wc >= 6) // Dref
+				{
+					const uint32 drefId = spv[pos + 5];
+					if (drefId < bound) protectedId[drefId] = 1;
+				}
+			}
+			else if (op == 65 && wc >= 4) // OpAccessChain
+			{
+				const uint32 resId = spv[pos + 2];
+				const uint32 baseId = spv[pos + 3];
+				if (resId < bound && baseId < bound && protectedId[baseId])
+					protectedId[resId] = 1;
+			}
+			else if (op == 62 && wc >= 3) // OpStore
+			{
+				const uint32 ptrId = spv[pos + 1];
+				const uint32 objId = spv[pos + 2];
+				if (ptrId < bound && objId < bound && protectedId[ptrId])
+					protectedId[objId] = 1;
+			}
+		}
+		pos += wc;
+	}
+	if (!foundTypeSection)
+		return 0;
+
+	// Propagate protection 6 hops backward so entire UV / depth chains (including Input varyings) stay FP32
+	for (int hop = 0; hop < 6; ++hop)
+	{
+		for (auto it = funcInsts.rbegin(); it != funcInsts.rend(); ++it)
+		{
+			const uint16 op = it->op;
+			const uint16 wc = it->wc;
+			if (wc < 4) continue;
+			if (op == 61) // OpLoad: propagate protection to source pointer / varying
+			{
+				const uint32 resId = spv[it->off + 2];
+				const uint32 ptrId = spv[it->off + 3];
+				if (resId < bound && ptrId < bound && protectedId[resId])
+					protectedId[ptrId] = 1;
+			}
+			else if (op == 65) // OpAccessChain: propagate protection to base variable
+			{
+				const uint32 resId = spv[it->off + 2];
+				const uint32 baseId = spv[it->off + 3];
+				if (resId < bound && baseId < bound && protectedId[resId])
+					protectedId[baseId] = 1;
+			}
+			else if (op == 127 || op == 129 || op == 131 || op == 133 || op == 136 || op == 142 || op == 148 ||
+				op == 79 || op == 80 || op == 81 || op == 169 || op == 245 || op == 12)
+			{
+				const uint32 resId = spv[it->off + 2];
+				if (resId < bound && protectedId[resId])
+				{
+					const uint32 firstOp = (op == 12) ? 5u : 3u;
+					for (uint32 k = firstOp; k < wc; ++k)
+					{
+						if (op == 79 && k >= 5) break; // OpVectorShuffle literals
+						if (op == 81 && k >= 4) break; // OpCompositeExtract indices
+						if (op == 245 && ((k - 3) & 1u) != 0) continue; // OpPhi block label
+						const uint32 oid = spv[it->off + k];
+						if (oid < bound) protectedId[oid] = 1;
+					}
+				}
+			}
+		}
+	}
+
+	// Non-UV Input varyings (normals, colors, lighting) can be interpolated directly at FP16 in mode 1
+	if (mode == 1)
+	{
+		for (uint32 id = 1; id < bound; ++id)
+			if (isInOrFuncVar[id] && !protectedId[id] && !alreadyRelaxed[id])
+				candidateId[id] = 1;
+	}
+
+	// Pass 2: select safe FP32 fragment instructions to decorate with RelaxedPrecision
+	for (const auto& ir : funcInsts)
+	{
+		if (ir.wc < 4) continue;
+		const uint32 resType = spv[ir.off + 1];
+		const uint32 resId = spv[ir.off + 2];
+		if (resType >= bound || resId >= bound || !isF32Type[resType] || protectedId[resId] || alreadyRelaxed[resId])
+			continue;
+
+		bool ok = false;
+		switch (ir.op)
+		{
+		case 61:  // OpLoad from non-protected Input/Function varying
+			if (mode == 1)
+			{
+				const uint32 ptrId = spv[ir.off + 3];
+				if (ptrId < bound && isInOrFuncVar[ptrId] && !protectedId[ptrId])
+					ok = true;
+			}
+			break;
+		case 245: // OpPhi
+		case 127: // OpFNegate
+		case 129: // OpFAdd
+		case 131: // OpFSub
+		case 133: // OpFMul
+		case 136: // OpFDiv
+		case 142: // OpVectorTimesScalar
+		case 143: // OpMatrixTimesScalar
+		case 144: // OpVectorTimesMatrix
+		case 145: // OpMatrixTimesVector
+		case 148: // OpDot
+		case 79:  // OpVectorShuffle
+		case 80:  // OpCompositeConstruct
+		case 81:  // OpCompositeExtract
+		case 169: // OpSelect
+			ok = true;
+			break;
+		case 87:  // OpImageSampleImplicitLod
+		case 88:  // OpImageSampleExplicitLod
+		case 89:  // OpImageSampleDrefImplicitLod
+		case 90:  // OpImageSampleDrefExplicitLod
+		case 91:  // OpImageSampleProjImplicitLod
+		case 92:  // OpImageSampleProjExplicitLod
+			ok = (mode == 1);
+			break;
+		case 12:  // OpExtInst
+			if (ir.wc >= 5 && glslExtId != 0 && spv[ir.off + 3] == glslExtId)
+			{
+				const uint32 extOp = spv[ir.off + 4];
+				switch (extOp)
+				{
+				case 4:  // FAbs
+				case 8:  // Floor
+				case 10: // Fract
+				case 13: // Sin
+				case 14: // Cos
+				case 26: // Pow
+				case 29: // Exp2
+				case 30: // Log2
+				case 31: // Sqrt
+				case 32: // InverseSqrt
+				case 37: // FMin
+				case 40: // FMax
+				case 43: // FClamp
+				case 46: // FMix
+				case 48: // Step
+				case 49: // SmoothStep
+				case 50: // Fma
+				case 69: // Normalize
+				case 71: // Reflect
+					ok = true;
+					break;
+				default:
+					break;
+				}
+			}
+			break;
+		default:
+			break;
+		}
+		if (ok)
+			candidateId[resId] = 1;
+	}
+
+	std::vector<uint32> decWords;
+	uint32 added = 0;
+	for (uint32 id = 1; id < bound; ++id)
+	{
+		if (candidateId[id] && !alreadyRelaxed[id] && !protectedId[id])
+		{
+			decWords.push_back((3u << 16) | 71u); // OpDecorate, wordCount=3
+			decWords.push_back(id);
+			decWords.push_back(0u); // DecorationRelaxedPrecision
+			added++;
+		}
+	}
+	if (added == 0)
+		return 0;
+
+	spv.insert(spv.begin() + (ptrdiff_t)annotationInsertPos, decWords.begin(), decWords.end());
+	return added;
+}
+
 uint64 WySpvCacheFlagSalt()
 {
 	uint64 salt = 0;
@@ -156,6 +485,9 @@ uint64 WySpvCacheFlagSalt()
 		salt ^= 0xA5A55A5A3333CCCCULL;
 	if (WySpvFastMath2Enabled())
 		salt ^= 0x517CC1B727220A95ULL;
+	const int fp16Mode = WySpvFp16Mode();
+	if (fp16Mode != 0)
+		salt ^= (0xD6E8FEB86659FD93ULL * (uint64)fp16Mode) ^ 0x243F6A8885A308D3ULL; // v2: +Input/Phi/6-hop UV guard
 	salt ^= 0x9F4B2D81C3E7A015ULL; // G-2B Round 64 (G40): macro-inlined mul_nonIEEE/clampFI32 + const bitcast fold
 	return salt;
 }
@@ -610,6 +942,20 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 	//auto beginTime = benchmarkTimer_start();
 
 	GlslangToSpv(*Program.getIntermediate(state), spirvBuffer, &logger, &spvOptions);
+
+	if (m_type == ShaderType::kFragment)
+	{
+		const int fp16Mode = WySpvFp16Mode();
+		if (fp16Mode > 0)
+		{
+			const uint32 decorated = WySpvInjectRelaxedPrecision(spirvBuffer, fp16Mode);
+			static std::atomic<uint32> s_fp16Log{ 0 };
+			const uint32 li = s_fp16Log.fetch_add(1, std::memory_order_relaxed);
+			if (li < 12)
+				cemuLog_log(LogType::Force, "WYSPVFP16 #{}: mode={} ps={:016x} aux={:016x} relaxed={} words={}",
+					li, fp16Mode, m_baseHash, m_auxHash, decorated, (uint32)spirvBuffer.size());
+		}
+	}
 
 	//double timeDur = benchmarkTimer_stop(beginTime);
 	//forceLogRemoveMe_printf("Shader GLSL-to-SPIRV compilation took %lfms Size %08x", timeDur, spirvBuffer.size()*4);
