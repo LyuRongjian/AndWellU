@@ -215,6 +215,7 @@ void LatteTiming_signalVsync()
 	// flip
 	if (s_vsyncIntervalCounter >= swapInterval)
 	{
+		bool l_didFlip = false;
 		if (LatteGPUState.sharedArea)
 		{
 			// hack/workaround - only execute flip if GX2SwapScanBuffers() isn't lagging behind
@@ -230,7 +231,7 @@ void LatteTiming_signalVsync()
 				}
 
 				LatteGPUState.flipCounter++;
-
+				l_didFlip = true;
 			}
 			else
 			{
@@ -243,17 +244,40 @@ void LatteTiming_signalVsync()
 					if (LatteGPUState.flipRequestCount.compare_exchange_weak(l_pending, l_pending - 1, std::memory_order_acq_rel))
 					{
 						LatteGPUState.sharedArea->flipExecuteCountBE = _swapEndianU32(_swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE) + 1);
+						l_didFlip = true;
 						break;
 					}
 				}
 
 			}
 		}
-		GX2::__GX2NotifyEvent(GX2::GX2CallbackEventType::FLIP);
-		s_vsyncIntervalCounter = 0;
+		static const bool s_wyFlipHold = []() {
+#if defined(__ANDROID__)
+			char p[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.fliphold", p) > 0 && p[0] == '0')
+				return false;
+			return true;
+#else
+			return false;
+#endif
+		}();
+		if (!s_wyFlipHold || l_didFlip)
+		{
+			GX2::__GX2NotifyEvent(GX2::GX2CallbackEventType::FLIP);
+			GX2::__GX2NotifyVsyncHostWake();
+			s_vsyncIntervalCounter = 0;
+		}
+		else
+		{
+			// Hardware-accurate swapInterval: at least swapInterval VSyncs elapsed since the last
+			// actual flip; hold readiness until a pending flip request is consumed on the next VSync
+			// instead of discarding the interval and forcing an extra full swapInterval (33.3ms) stall.
+			s_vsyncIntervalCounter = swapInterval;
+		}
 	}
 	// vsync
 	GX2::__GX2NotifyEvent(GX2::GX2CallbackEventType::VSYNC);
+	GX2::__GX2NotifyVsyncHostWake();
 }
 
 HRTick s_lastHostVsync = 0;

@@ -476,6 +476,11 @@ void ImGui_ImplVulkan_DestroyFontsTexture()
 	}
 }
 
+bool ImGui_ImplVulkan_HasFontsTexture()
+{
+	return g_FontView != VK_NULL_HANDLE;
+}
+
 bool ImGui_ImplVulkan_CreateFontsTexture(VkCommandBuffer command_buffer)
 {
 	if(g_FontView)

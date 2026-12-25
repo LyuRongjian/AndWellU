@@ -37,6 +37,9 @@ public:
 	static void Shutdown();
 
 	VkShaderModule& GetShaderModule() { return m_shader_module; }
+	bool IsPureColorOutputOnly() const { return m_isPureColorOutputOnly; }
+	const char* GetDepthOnlyRejectReason() const { return m_depthOnlyRejectReason; }
+	uint32 GetDepthOnlyRejectDetail() const { return m_depthOnlyRejectDetail; }
 
 	static inline FSpinlock s_dependencyLock;
 
@@ -64,6 +67,9 @@ private:
 	void FinishCompilation();
 
 	VkShaderModule m_shader_module = nullptr;
+	bool m_isPureColorOutputOnly = false;
+	const char* m_depthOnlyRejectReason = "unchecked";
+	uint32 m_depthOnlyRejectDetail = 0;
 
 	StateSemaphore<COMPILATION_STATE> m_compilationState{ COMPILATION_STATE::NONE };
 

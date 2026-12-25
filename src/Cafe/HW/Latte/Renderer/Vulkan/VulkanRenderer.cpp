@@ -11,6 +11,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanTextureReadback.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/CocoaSurface.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyRingScatterSpv.h"
 
 #include <atomic>
 #include <chrono>
@@ -1322,6 +1323,7 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 {
 	if (!m_screenshot_requested && m_screenshot_state == ScreenshotState::None)
 		return;
+	wyEndSwapchainPassIfOpen();
 
 	if (IsSwapchainInfoValid(false))
 	{
@@ -2535,21 +2537,79 @@ void VulkanRenderer::QueryAvailableFormats()
 	}
 }
 
+static bool WyImguiMergeEnabled()
+{
+#if defined(__ANDROID__)
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.imguimerge", p) > 0 && p[0] == '0')
+			return false;
+		return true;
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+void VulkanRenderer::wyEndSwapchainPassIfOpen()
+{
+	if (!m_wySwapchainPassOpen)
+		return;
+	vkCmdEndRenderPass(m_state.currentCommandBuffer);
+	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
+	vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &m_state.currentScissorRect);
+	m_wySwapchainPassOpen = false;
+	m_wyImguiInSwapchainPass = false;
+	m_wySwapchainPassMainWindow = false;
+	m_wySwapchainPassImageIndex = -1;
+	m_state.currentPipeline = VK_NULL_HANDLE;
+}
+
 bool VulkanRenderer::ImguiBegin(bool mainWindow)
 {
 	if (!Renderer::ImguiBegin(mainWindow))
+	{
+		wyEndSwapchainPassIfOpen();
 		return false;
+	}
 
 	auto& chainInfo = GetChainInfo(mainWindow);
 
 	if (!AcquireNextSwapchainImage(mainWindow))
+	{
+		wyEndSwapchainPassIfOpen();
 		return false;
+	}
 
+	const bool l_merge = WyImguiMergeEnabled();
+	if (l_merge && m_wySwapchainPassOpen && m_wySwapchainPassMainWindow == mainWindow &&
+		m_wySwapchainPassImageIndex == chainInfo.swapchainImageIndex && ImGui_ImplVulkan_HasFontsTexture())
+	{
+		// Render ImGui overlay directly inside the open m_swapchainRenderPass (compatible single-color RP),
+		// eliminating the separate 1080p m_imguiRenderPass LOAD+STORE roundtrip through DRAM.
+		m_wyImguiInSwapchainPass = true;
+		m_wyImguiDeferredFb = VK_NULL_HANDLE;
+		ImGui_UpdateWindowInformation(mainWindow);
+		ImGui::NewFrame();
+		return true;
+	}
+
+	wyEndSwapchainPassIfOpen();
 	draw_endRenderPass();
 	m_state.currentPipeline = VK_NULL_HANDLE;
 
 	ImGui_ImplVulkan_CreateFontsTexture(m_state.currentCommandBuffer);
-	ImGui_ImplVulkan_NewFrame(m_state.currentCommandBuffer, chainInfo.m_swapchainFramebuffers[chainInfo.swapchainImageIndex], chainInfo.getExtent());
+	m_wyImguiInSwapchainPass = false;
+	if (l_merge)
+	{
+		m_wyImguiDeferredFb = chainInfo.m_swapchainFramebuffers[chainInfo.swapchainImageIndex];
+		m_wyImguiDeferredExt = chainInfo.getExtent();
+	}
+	else
+	{
+		ImGui_ImplVulkan_NewFrame(m_state.currentCommandBuffer, chainInfo.m_swapchainFramebuffers[chainInfo.swapchainImageIndex], chainInfo.getExtent());
+	}
 	ImGui_UpdateWindowInformation(mainWindow);
 	ImGui::NewFrame();
 	return true;
@@ -2558,7 +2618,29 @@ bool VulkanRenderer::ImguiBegin(bool mainWindow)
 void VulkanRenderer::ImguiEnd()
 {
 	ImGui::Render();
-	ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), m_state.currentCommandBuffer);
+	ImDrawData* l_drawData = ImGui::GetDrawData();
+	const bool l_hasDraw = l_drawData && l_drawData->TotalVtxCount > 0 && l_drawData->CmdListsCount > 0;
+	if (m_wyImguiInSwapchainPass)
+	{
+		if (l_hasDraw)
+			ImGui_ImplVulkan_RenderDrawData(l_drawData, m_state.currentCommandBuffer);
+		wyEndSwapchainPassIfOpen();
+		return;
+	}
+	if (m_wyImguiDeferredFb != VK_NULL_HANDLE)
+	{
+		if (l_hasDraw)
+		{
+			ImGui_ImplVulkan_NewFrame(m_state.currentCommandBuffer, m_wyImguiDeferredFb, m_wyImguiDeferredExt);
+			ImGui_ImplVulkan_RenderDrawData(l_drawData, m_state.currentCommandBuffer);
+			vkCmdEndRenderPass(m_state.currentCommandBuffer);
+			vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
+			vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &m_state.currentScissorRect);
+		}
+		m_wyImguiDeferredFb = VK_NULL_HANDLE;
+		return;
+	}
+	ImGui_ImplVulkan_RenderDrawData(l_drawData, m_state.currentCommandBuffer);
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
 	// restore viewport and scissor box
@@ -2602,6 +2684,7 @@ void VulkanRenderer::DeleteFontTextures()
 
 bool VulkanRenderer::BeginFrame(bool mainWindow)
 {
+	wyEndSwapchainPassIfOpen();
 	if (!AcquireNextSwapchainImage(mainWindow))
 		return false;
 
@@ -2831,8 +2914,16 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 					static uint32 s_osCmdBufs = 0;
 					static uint32 s_osFirstF = 0;
 					static uint32 s_osLastF = 0;
+					static uint64 s_osCbSpanNs = 0;
 					if (!m_wyGpuProbeAlways && !m_wyGpuProbeOneShotDone && l_n > 0)
 					{
+						if (m_gpuTsQueryPool)
+						{
+							uint64 cbTs[2] = { 0, 0 };
+							if (vkGetQueryPoolResults(m_logicalDevice, m_gpuTsQueryPool, m_commandBufferSyncIndex * 2, 2,
+								sizeof(cbTs), cbTs, sizeof(uint64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && cbTs[1] > cbTs[0])
+								s_osCbSpanNs += (uint64)((double)(cbTs[1] - cbTs[0]) * l_period + 0.5);
+						}
 						s_osCmdBufs++;
 						if (s_osCmdBufs <= 2)
 						{
@@ -2849,6 +2940,8 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 									cemuLog_log(LogType::Force, "WYPASSMS cb={} ts={}: Cpy ms={:.3f}", s_osCmdBufs, i, ms);
 								else if (key == 0xFE000003u)
 									cemuLog_log(LogType::Force, "WYPASSMS cb={} ts={}: SSnap ms={:.3f}", s_osCmdBufs, i, ms);
+								else if (key == 0xFE000011u)
+									cemuLog_log(LogType::Force, "WYPASSMS cb={} ts={}: RingCpy ms={:.3f}", s_osCmdBufs, i, ms);
 								else
 									cemuLog_log(LogType::Force, "WYPASSMS cb={} ts={}: {}x{} fbo={:05x} cf={} df={} ms={:.3f}", s_osCmdBufs, i, key >> 16, key & 0xFFFFu, low, cf, df, ms);
 							}
@@ -2895,10 +2988,13 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 								if (key == 0xFE000001u) snprintf(l_b, sizeof(l_b), " Clr=%.2fms(%.1f/f)", msF, cntF);
 								else if (key == 0xFE000002u) snprintf(l_b, sizeof(l_b), " Cpy=%.2fms(%.1f/f)", msF, cntF);
 								else if (key == 0xFE000003u) snprintf(l_b, sizeof(l_b), " SSnap=%.2fms(%.1f/f)", msF, cntF);
+								else if (key == 0xFE000011u) snprintf(l_b, sizeof(l_b), " RingCpy=%.2fms(%.1f/f)", msF, cntF);
 								else snprintf(l_b, sizeof(l_b), " %ux%u=%.2fms(%.1f/f)", key >> 16, key & 0xFFFFu, msF, cntF);
 								l_s += l_b;
 							}
-							cemuLog_log(LogType::Force, "WYGPUPROF f={}..{} cb={} (estF={:.1f}) sum={:.2f}ms/f |{}", s_osFirstF, s_osLastF, s_osCmdBufs, l_frames, (double)l_totNs * 1e-6 * l_invF, l_s);
+							const double l_cbMsF = (double)s_osCbSpanNs * 1e-6 * l_invF;
+							const double l_sumMsF = (double)l_totNs * 1e-6 * l_invF;
+							cemuLog_log(LogType::Force, "WYGPUPROF f={}..{} cb={} (estF={:.1f}) cbSpan={:.2f}ms/f sum={:.2f}ms/f gap={:.2f}ms/f |{}", s_osFirstF, s_osLastF, s_osCmdBufs, l_frames, l_cbMsF, l_sumMsF, l_cbMsF - l_sumMsF, l_s);
 							std::string l_fs;
 							for (uint32 k = 0; k < s_osFboN && k < 12; ++k)
 							{
@@ -3007,6 +3103,7 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	if (l_c1stats)
 		performanceMonitor.c1SubTotal.fetch_add(1, std::memory_order_relaxed);
 	draw_endRenderPass(WyFboBrkSubmit); // OE381v
+	wyEndSwapchainPassIfOpen();
 	wyRingFlushIfPossible(); // G-2B Round 8: ensure any batched non-pass ring uploads are mirrored before submit
 	m_wyPendingThresholdSubmit = false;
 	wyFlushG2BPendingCopies("submit");
@@ -4458,6 +4555,7 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 
 void VulkanRenderer::ClearColorbuffer(bool padView)
 {
+	wyEndSwapchainPassIfOpen();
 	if (!IsSwapchainInfoValid(!padView))
 		return;
 
@@ -4625,6 +4723,7 @@ void VulkanRenderer::ClearColorImage(LatteTextureVk* vkTexture, uint32 sliceInde
 
 void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter, sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight, bool padView, bool clearBackground, sint32 sourceVisibleWidth, sint32 sourceVisibleHeight)
 {
+	wyEndSwapchainPassIfOpen();
 	if(!AcquireNextSwapchainImage(!padView))
 		return;
 
@@ -4737,6 +4836,16 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	if (WyPerf_CopyShadowEnabled())
 		WyPerf_CopyShadowOnPassEnd(0x4000000000000001ULL, WyFboBrkSetSwitch, nullptr, false, GetCurrentCommandBufferId());
+	if (!padView && WyImguiMergeEnabled() && ImGui_ImplVulkan_HasFontsTexture())
+	{
+		// Keep m_swapchainRenderPass open so the immediately following ImguiBegin/ImguiEnd draws into the same TBDR pass.
+		m_wySwapchainPassOpen = true;
+		m_wySwapchainPassMainWindow = true;
+		m_wyImguiInSwapchainPass = false;
+		m_wySwapchainPassImageIndex = chainInfo.swapchainImageIndex;
+		chainInfo.hasDefinedSwapchainImage = true;
+		return;
+	}
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
 	// restore viewport
@@ -5606,6 +5715,66 @@ bool VulkanRenderer::wyG2BAnyPendingOverlapsRange(uint32 rangeStart, uint32 rang
 	return hazard;
 }
 
+void VulkanRenderer::wyDropG2BPendingClearsCoveredByCopy(LatteTextureVk* srcVk, LatteTextureVk* dstVk, sint32 dstMip, sint32 dstSlice, sint32 layerCount, sint32 dstX, sint32 dstY, sint32 copyW, sint32 copyH)
+{
+	static const bool s_enabled = []() {
+#if defined(__ANDROID__)
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.clrdropcopy", p) > 0 && p[0] == '0')
+			return false;
+		return true;
+#else
+		return false;
+#endif
+	}();
+	if (!s_enabled || s_wyG2BPendingClears.empty() || !srcVk || !dstVk)
+		return;
+	if (dstVk->IsCompressedFormat() || dstX != 0 || dstY != 0 || layerCount <= 0)
+		return;
+	VKRObjectTexture* srcObj = srcVk->GetImageObj();
+	VKRObjectTexture* dstObj = dstVk->GetImageObj();
+	if (!srcObj || !dstObj || srcObj == dstObj || dstObj->m_image == VK_NULL_HANDLE)
+		return;
+	sint32 dstMipW = 0, dstMipH = 0;
+	dstVk->GetEffectiveSize(dstMipW, dstMipH, dstMip);
+	const bool is3D = dstVk->Is3DTexture();
+	const sint32 dstMipD = is3D ? std::max(dstVk->depth >> dstMip, 1) : 1;
+	if (copyW < dstMipW || copyH < dstMipH || (is3D && (dstSlice != 0 || layerCount < dstMipD)))
+		return;
+	const sint32 layerStart = is3D ? 0 : dstSlice;
+	const sint32 layerEnd = is3D ? dstMipD : (dstSlice + layerCount);
+	const VkImageAspectFlags dstAspect = dstVk->GetImageAspect();
+	for (size_t i = 0; i < s_wyG2BPendingClears.size();)
+	{
+		const auto& pc = s_wyG2BPendingClears[i];
+		if (pc.tex && pc.tex->GetImageObj() == dstObj &&
+			(sint32)pc.mip == dstMip &&
+			(sint32)pc.slice >= layerStart && (sint32)pc.slice < layerEnd)
+		{
+			// Ensure copy covers both the effective (scaled) mip size and the full underlying VkImage
+			// extent for aliased views (e.g. 854 vs 864 padding).
+			sint32 pcMipW = 0, pcMipH = 0;
+			pc.tex->GetEffectiveSize(pcMipW, pcMipH, dstMip);
+			if (dstMip == 0 && pc.tex->m_wyImageExtentW > 0)
+				pcMipW = std::max(pcMipW, (sint32)pc.tex->m_wyImageExtentW);
+			if (dstMip == 0 && pc.tex->m_wyImageExtentH > 0)
+				pcMipH = std::max(pcMipH, (sint32)pc.tex->m_wyImageExtentH);
+			const VkImageAspectFlags pcAspect = (pc.kind == 0) ? VK_IMAGE_ASPECT_COLOR_BIT : pc.tex->GetImageAspect();
+			if (copyW >= pcMipW && copyH >= pcMipH && (dstAspect & pcAspect) == pcAspect)
+			{
+				static std::atomic<uint32> s_dropLog{ 0 };
+				const uint32 idx = s_dropLog.fetch_add(1, std::memory_order_relaxed);
+				if (idx < 16 || (idx % 500) == 0)
+					cemuLog_log(LogType::Force, "WYCLRDROP #{}: f={} phys={:08x} {}x{} m{} s{} kind={}",
+						idx, LatteGPUState.frameCounter, dstVk->physAddress, dstMipW, dstMipH, dstMip, pc.slice, (uint32)pc.kind);
+				s_wyG2BPendingClears.erase(s_wyG2BPendingClears.begin() + i);
+				continue;
+			}
+		}
+		++i;
+	}
+}
+
 bool VulkanRenderer::wyG2BAnyPendingOverlapsTexture(LatteTexture* tex, const char* why)
 {
 	if (s_wyG2BPendingClears.empty())
@@ -5859,38 +6028,6 @@ void VulkanRenderer::wyFlushG2BConflictingClearsForRange(uint32 rangeStart, uint
 	s_wyG2BFlushingClears = false;
 }
 
-// Discard any deferred clears targeting an exact subresource that is about to be 100% overwritten
-// by a full-subresource vkCmdCopyImage (avoids issuing a dead clear + barrier immediately before overwrite).
-static void WyG2BDiscardOverwrittenClears(LatteTextureVk* dstVk, sint32 dstMip, sint32 effectiveDstX, sint32 effectiveDstY,
-	sint32 dstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight, sint32 srcDepth)
-{
-	if (s_wyG2BPendingClears.empty() || !dstVk || dstVk->IsCompressedFormat())
-		return;
-	sint32 dstMipW = 0, dstMipH = 0;
-	dstVk->GetEffectiveSize(dstMipW, dstMipH, dstMip);
-	const sint32 dstMipD = dstVk->Is3DTexture() ? std::max(dstVk->depth >> dstMip, 1) : 1;
-	const bool fullDst = (effectiveDstX == 0 && effectiveDstY == 0 &&
-		effectiveCopyWidth >= dstMipW && effectiveCopyHeight >= dstMipH &&
-		(!dstVk->Is3DTexture() || (dstSlice == 0 && srcDepth >= dstMipD)));
-	if (!fullDst)
-		return;
-	const sint32 layerStart = dstVk->Is3DTexture() ? 0 : dstSlice;
-	const sint32 layerEnd = dstVk->Is3DTexture() ? 1 : (dstSlice + std::max(srcDepth, 1));
-	for (size_t i = 0; i < s_wyG2BPendingClears.size();)
-	{
-		const auto& pc = s_wyG2BPendingClears[i];
-		if (pc.tex == dstVk && (sint32)pc.mip == dstMip &&
-			(sint32)pc.slice >= layerStart && (sint32)pc.slice < layerEnd)
-		{
-			s_wyG2BPendingClears.erase(s_wyG2BPendingClears.begin() + i);
-		}
-		else
-		{
-			++i;
-		}
-	}
-}
-
 void VulkanRenderer::wyFlushG2BConflictingClearsForTexture(LatteTexture* tex, uint8 reason, bool exactTexOnly)
 {
 	if (s_wyG2BPendingClears.empty() || s_wyG2BFlushingClears)
@@ -6132,9 +6269,8 @@ void VulkanRenderer::wyFlushG2BPendingCopies(const char* why)
 			{
 				wyFlushAttachClears(4, c.srcVk);
 				wyFlushAttachClears(4, c.dstVk);
-				WyG2BDiscardOverwrittenClears(c.dstVk, c.dstMip, c.effectiveDstX, c.effectiveDstY, c.dstSlice,
-					c.effectiveCopyWidth, c.effectiveCopyHeight, c.srcDepth);
 				wyG2BAnyPendingOverlapsTexture(c.srcVk, "image-copy-src");
+				wyDropG2BPendingClearsCoveredByCopy(c.srcVk, c.dstVk, c.dstMip, c.dstSlice, c.srcDepth, c.effectiveDstX, c.effectiveDstY, c.effectiveCopyWidth, c.effectiveCopyHeight);
 				wyG2BAnyPendingOverlapsTexture(c.dstVk, "image-copy-dst");
 			}
 			const uint32 n = (uint32)local.size();
@@ -7952,9 +8088,8 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 		wyFlushG2BPendingCopies("nested-copy");
 	wyFlushAttachClears(4, src);
 	wyFlushAttachClears(4, dst);
-	WyG2BDiscardOverwrittenClears(static_cast<LatteTextureVk*>(dst), dstMip, effectiveDstX, effectiveDstY, dstSlice,
-		effectiveCopyWidth, effectiveCopyHeight, srcDepth);
 	wyG2BAnyPendingOverlapsTexture(src, "image-copy-src");
+	wyDropG2BPendingClearsCoveredByCopy(static_cast<LatteTextureVk*>(src), static_cast<LatteTextureVk*>(dst), dstMip, dstSlice, srcDepth, effectiveDstX, effectiveDstY, effectiveCopyWidth, effectiveCopyHeight);
 	wyG2BAnyPendingOverlapsTexture(dst, "image-copy-dst");
 	if (WyPerf_ClrBreakProfEnabled())
 	{
@@ -8986,7 +9121,15 @@ void VulkanRenderer::bufferCache_init(const sint32 bufferSize)
 			if (m_bchost)
 				cemuLog_log(LogType::Force, "OE349o68b: host-visible cache alloc failed, falling back to device-local + ring");
 			m_bchost = false;
-			memoryManager->CreateBuffer(bufferSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, m_bufferCache, m_bufferCacheMemory);
+			VkBufferUsageFlags bcUsage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+#if defined(__ANDROID__)
+			{
+				char l_rs[PROP_VALUE_MAX] = { 0 };
+				if (!(__system_property_get("debug.andwellu.ringscatter", l_rs) > 0 && l_rs[0] == '0'))
+					bcUsage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+			}
+#endif
+			memoryManager->CreateBuffer(bufferSize, bcUsage, 0, m_bufferCache, m_bufferCacheMemory);
 		}
 		else
 		{
@@ -9031,14 +9174,22 @@ void VulkanRenderer::wyRingInit(sint32 bufferSize)
 	// OE402-A: prefer coherent+cached host memory for faster CPU fills; never use non-coherent cached
 	// without full invalidate coverage, so fall back to the existing coherent uncached type.
 	bool l_wyRingCached = false;
+	VkBufferUsageFlags l_ringUsage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+#if defined(__ANDROID__)
+	{
+		char l_rs[PROP_VALUE_MAX] = { 0 };
+		if (!(__system_property_get("debug.andwellu.ringscatter", l_rs) > 0 && l_rs[0] == '0'))
+			l_ringUsage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+	}
+#endif
 	bool l_wyRingCreated = memoryManager->CreateBuffer(l_allocSize, // OE349o67: +64KB so a descriptor fixed range at the last slot stays in-bounds
-			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			l_ringUsage,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, m_wyRing, m_wyRingMemory, &l_wyRingMemType);
 	if (l_wyRingCreated)
 		l_wyRingCached = true;
 	else
 		l_wyRingCreated = memoryManager->CreateBuffer(l_allocSize,
-			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			l_ringUsage,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, m_wyRing, m_wyRingMemory, &l_wyRingMemType);
 	if (!l_wyRingCreated)
 	{
@@ -9129,6 +9280,144 @@ void VulkanRenderer::wyRingInit(sint32 bufferSize)
 	{ extern uint32_t g_wyRingOn; g_wyRingOn = 1; }
 	g_wyRingGenSerial = m_wyRingGen;
 	cemuLog_log(LogType::Force, "OE373: bufferCache ring active (%u owner units, %llu MB, %u MB cache, OE402A=%u cached=%u)", l_ownerCount, (unsigned long long)(kWyRingSize / (1024 * 1024)), (uint32)(bufferSize / (1024 * 1024)), m_wyRingCpuFill ? 1u : 0u, m_wyRingCached ? 1u : 0u);
+	wyRingScatterInit();
+}
+
+void VulkanRenderer::wyRingScatterInit()
+{
+#if defined(__ANDROID__)
+	char l_rs[PROP_VALUE_MAX] = { 0 };
+	if (__system_property_get("debug.andwellu.ringscatter", l_rs) > 0 && l_rs[0] == '0')
+		return;
+	if (!m_wyRingActive || m_wyRing == VK_NULL_HANDLE || m_bufferCache == VK_NULL_HANDLE)
+		return;
+	VkPhysicalDeviceProperties props{};
+	vkGetPhysicalDeviceProperties(m_physicalDevice, &props);
+	const uint64 ringRange = kWyRingSize + kWyRingSlack;
+	if (m_wyRingCacheSize > props.limits.maxStorageBufferRange || ringRange > props.limits.maxStorageBufferRange || props.limits.maxPushConstantsSize < 8)
+	{
+		cemuLog_log(LogType::Force, "WYRINGSCATTER disabled: maxStorageBufferRange={} cache={} ring={}", props.limits.maxStorageBufferRange, m_wyRingCacheSize, ringRange);
+		return;
+	}
+	const VkDeviceSize spanBytes = (VkDeviceSize)kWyRingScatterSpanCap * 16ull;
+	if (!memoryManager->CreateBuffer(spanBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+			m_wyRingScatterSpanBuf, m_wyRingScatterSpanMem))
+	{
+		cemuLog_log(LogType::Force, "WYRINGSCATTER span buffer alloc failed");
+		return;
+	}
+	void* mapped = nullptr;
+	if (vkMapMemory(m_logicalDevice, m_wyRingScatterSpanMem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS || !mapped)
+	{
+		wyRingScatterShutdown();
+		return;
+	}
+	m_wyRingScatterSpanPtr = (uint32*)mapped;
+	m_wyRingScatterSpanCur = 0;
+
+	VkDescriptorSetLayoutBinding bindings[3]{};
+	for (uint32 i = 0; i < 3; ++i)
+	{
+		bindings[i].binding = i;
+		bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		bindings[i].descriptorCount = 1;
+		bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
+	VkDescriptorSetLayoutCreateInfo dslCi{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+	dslCi.bindingCount = 3;
+	dslCi.pBindings = bindings;
+	if (vkCreateDescriptorSetLayout(m_logicalDevice, &dslCi, nullptr, &m_wyRingScatterDSL) != VK_SUCCESS)
+	{
+		wyRingScatterShutdown();
+		return;
+	}
+	VkPushConstantRange pcr{ VK_SHADER_STAGE_COMPUTE_BIT, 0, 8 };
+	VkPipelineLayoutCreateInfo plCi{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	plCi.setLayoutCount = 1;
+	plCi.pSetLayouts = &m_wyRingScatterDSL;
+	plCi.pushConstantRangeCount = 1;
+	plCi.pPushConstantRanges = &pcr;
+	if (vkCreatePipelineLayout(m_logicalDevice, &plCi, nullptr, &m_wyRingScatterPipeLayout) != VK_SUCCESS)
+	{
+		wyRingScatterShutdown();
+		return;
+	}
+	VkShaderModuleCreateInfo smCi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+	smCi.codeSize = sizeof(kWyRingScatterSpv);
+	smCi.pCode = kWyRingScatterSpv;
+	if (vkCreateShaderModule(m_logicalDevice, &smCi, nullptr, &m_wyRingScatterMod) != VK_SUCCESS)
+	{
+		wyRingScatterShutdown();
+		return;
+	}
+	VkComputePipelineCreateInfo cpCi{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+	cpCi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	cpCi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	cpCi.stage.module = m_wyRingScatterMod;
+	cpCi.stage.pName = "main";
+	cpCi.layout = m_wyRingScatterPipeLayout;
+	if (vkCreateComputePipelines(m_logicalDevice, VK_NULL_HANDLE, 1, &cpCi, nullptr, &m_wyRingScatterPipe) != VK_SUCCESS)
+	{
+		wyRingScatterShutdown();
+		return;
+	}
+	VkDescriptorPoolSize poolSz{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 };
+	VkDescriptorPoolCreateInfo dpCi{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+	dpCi.maxSets = 1;
+	dpCi.poolSizeCount = 1;
+	dpCi.pPoolSizes = &poolSz;
+	if (vkCreateDescriptorPool(m_logicalDevice, &dpCi, nullptr, &m_wyRingScatterPool) != VK_SUCCESS)
+	{
+		wyRingScatterShutdown();
+		return;
+	}
+	VkDescriptorSetAllocateInfo dsAi{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	dsAi.descriptorPool = m_wyRingScatterPool;
+	dsAi.descriptorSetCount = 1;
+	dsAi.pSetLayouts = &m_wyRingScatterDSL;
+	if (vkAllocateDescriptorSets(m_logicalDevice, &dsAi, &m_wyRingScatterDS) != VK_SUCCESS)
+	{
+		wyRingScatterShutdown();
+		return;
+	}
+	VkDescriptorBufferInfo bi[3]{};
+	bi[0] = { m_wyRing, 0, VK_WHOLE_SIZE };
+	bi[1] = { m_bufferCache, 0, VK_WHOLE_SIZE };
+	bi[2] = { m_wyRingScatterSpanBuf, 0, VK_WHOLE_SIZE };
+	VkWriteDescriptorSet ws[3]{};
+	for (uint32 i = 0; i < 3; ++i)
+	{
+		ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		ws[i].dstSet = m_wyRingScatterDS;
+		ws[i].dstBinding = i;
+		ws[i].descriptorCount = 1;
+		ws[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		ws[i].pBufferInfo = &bi[i];
+	}
+	vkUpdateDescriptorSets(m_logicalDevice, 3, ws, 0, nullptr);
+	m_wyRingScatterReady = true;
+	cemuLog_log(LogType::Force, "WYRINGSCATTER ready: cap={} spans maxSSBO={} cache={}MB ring={}MB",
+		kWyRingScatterSpanCap, props.limits.maxStorageBufferRange, m_wyRingCacheSize / (1024 * 1024), (uint32)(ringRange / (1024 * 1024)));
+#endif
+}
+
+void VulkanRenderer::wyRingScatterShutdown()
+{
+	m_wyRingScatterReady = false;
+	if (m_wyRingScatterPool) { vkDestroyDescriptorPool(m_logicalDevice, m_wyRingScatterPool, nullptr); m_wyRingScatterPool = VK_NULL_HANDLE; m_wyRingScatterDS = VK_NULL_HANDLE; }
+	if (m_wyRingScatterPipe) { vkDestroyPipeline(m_logicalDevice, m_wyRingScatterPipe, nullptr); m_wyRingScatterPipe = VK_NULL_HANDLE; }
+	if (m_wyRingScatterMod) { vkDestroyShaderModule(m_logicalDevice, m_wyRingScatterMod, nullptr); m_wyRingScatterMod = VK_NULL_HANDLE; }
+	if (m_wyRingScatterPipeLayout) { vkDestroyPipelineLayout(m_logicalDevice, m_wyRingScatterPipeLayout, nullptr); m_wyRingScatterPipeLayout = VK_NULL_HANDLE; }
+	if (m_wyRingScatterDSL) { vkDestroyDescriptorSetLayout(m_logicalDevice, m_wyRingScatterDSL, nullptr); m_wyRingScatterDSL = VK_NULL_HANDLE; }
+	if (m_wyRingScatterSpanBuf != VK_NULL_HANDLE && m_wyRingScatterSpanPtr)
+		vkUnmapMemory(m_logicalDevice, m_wyRingScatterSpanMem);
+	if (m_wyRingScatterSpanBuf != VK_NULL_HANDLE)
+		memoryManager->DeleteBuffer(m_wyRingScatterSpanBuf, m_wyRingScatterSpanMem);
+	m_wyRingScatterSpanBuf = VK_NULL_HANDLE;
+	m_wyRingScatterSpanMem = VK_NULL_HANDLE;
+	m_wyRingScatterSpanPtr = nullptr;
+	m_wyRingScatterSpanCur = 0;
 }
 
 // OE401: CPU shadow of m_bufferCache for snapshot mirror gaps.
@@ -9307,6 +9596,7 @@ void VulkanRenderer::wyRingShadowBanProcess(uint32 ringOff, uint32 size, bool co
 
 void VulkanRenderer::wyRingShutdown()
 {
+	wyRingScatterShutdown();
 	if (m_wyRing != VK_NULL_HANDLE && m_wyRingPtr != nullptr)
 		vkUnmapMemory(GetLogicalDevice(), m_wyRingMemory);
 	if (m_wyRing != VK_NULL_HANDLE)
@@ -9697,16 +9987,228 @@ void VulkanRenderer::wyBarrierRingCopyDone()
 	{
 		if (!m_wyRingActive || m_wyRingPendingRecs.empty())
 			return;
+		static const bool s_wyRingCoalesce = []() {
+#if defined(__ANDROID__)
+			char p[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.ringcoalesce", p) > 0 && p[0] == '0')
+				return false;
+			return true;
+#else
+			return false;
+#endif
+		}();
 		const uint32 l_n = (uint32)m_wyRingPendingRecs.size();
 		struct CopiedRange { uint64 begin; uint64 end; };
 		static thread_local std::vector<CopiedRange> l_copied;
 		static thread_local std::vector<VkBufferCopy> l_batch;
+		static thread_local std::vector<VkBufferCopy> l_merged;
 		l_copied.clear();
 		l_batch.clear();
+		l_merged.clear();
 		if (l_copied.capacity() < l_n) l_copied.reserve(l_n);
 		if (l_batch.capacity() < l_n) l_batch.reserve(l_n);
+		static uint32 s_wyRfLog = 0;
+		const bool l_logThis = (LatteGPUState.frameCounter >= 6400 && s_wyRfLog < 10);
+		if (s_wyRingCoalesce)
+		{
+			// Reverse-order interval subtraction (latest write wins) + sort & adjacent coalesce:
+			// guarantees pairwise-disjoint dst ranges so ALL pending ring->mirror writebacks execute
+			// in ONE vkCmdCopyBuffer with ZERO TRANSFER->TRANSFER overlap barriers and zero wasted overwrites.
+			uint64 l_rawBytes = 0, l_dedupBytes = 0;
+			uint32 l_validRecs = 0;
+			for (size_t i = m_wyRingPendingRecs.size(); i-- > 0;)
+			{
+				const uint32 recIdx = m_wyRingPendingRecs[i];
+				if (recIdx >= (uint32)m_wyRingRecs.size())
+					continue;
+				WyRingRec& rec = m_wyRingRecs[recIdx];
+				if (rec.len == 0 || rec.gen != m_wyRingGen)
+					continue;
+				if ((uint64)rec.cacheOff + rec.len > m_wyRingCacheSize)
+					continue;
+				l_validRecs++;
+				const uint64 l_begin = rec.cacheOff;
+				const uint64 l_end = l_begin + rec.len;
+				l_rawBytes += rec.len;
+				// First claimed interval with end > l_begin
+				auto it = std::lower_bound(l_copied.begin(), l_copied.end(), l_begin,
+					[](const CopiedRange& cr, uint64 val) { return cr.end < val; });
+				// Emit only sub-ranges NOT already covered by a newer record
+				uint64 l_cursor = l_begin;
+				auto scan = it;
+				while (scan != l_copied.end() && scan->begin < l_end)
+				{
+					if (l_cursor < scan->begin)
+					{
+						const uint64 l_segLen = scan->begin - l_cursor;
+						VkBufferCopy r{};
+						r.srcOffset = rec.ringOff + (l_cursor - l_begin);
+						r.dstOffset = l_cursor;
+						r.size = l_segLen;
+						l_batch.push_back(r);
+						l_dedupBytes += l_segLen;
+					}
+					if (scan->end > l_cursor)
+						l_cursor = scan->end;
+					++scan;
+				}
+				if (l_cursor < l_end)
+				{
+					const uint64 l_segLen = l_end - l_cursor;
+					VkBufferCopy r{};
+					r.srcOffset = rec.ringOff + (l_cursor - l_begin);
+					r.dstOffset = l_cursor;
+					r.size = l_segLen;
+					l_batch.push_back(r);
+					l_dedupBytes += l_segLen;
+				}
+				// Merge [l_begin, l_end] into sorted disjoint l_copied (including touching neighbors)
+				uint64 l_mBegin = l_begin;
+				uint64 l_mEnd = l_end;
+				auto mEnd = it;
+				while (mEnd != l_copied.end() && mEnd->begin <= l_end)
+				{
+					if (mEnd->begin < l_mBegin) l_mBegin = mEnd->begin;
+					if (mEnd->end > l_mEnd) l_mEnd = mEnd->end;
+					++mEnd;
+				}
+				if (it == mEnd)
+				{
+					l_copied.insert(it, { l_mBegin, l_mEnd });
+				}
+				else
+				{
+					it->begin = l_mBegin;
+					it->end = l_mEnd;
+					if (it + 1 != mEnd)
+						l_copied.erase(it + 1, mEnd);
+				}
+				rec.stale = 0;
+			}
+			if (!l_batch.empty())
+			{
+				std::sort(l_batch.begin(), l_batch.end(), [](const VkBufferCopy& a, const VkBufferCopy& b) {
+					return a.dstOffset < b.dstOffset;
+				});
+				if (l_merged.capacity() < l_batch.size()) l_merged.reserve(l_batch.size());
+				for (const VkBufferCopy& r : l_batch)
+				{
+					if (!l_merged.empty() &&
+						l_merged.back().dstOffset + l_merged.back().size == r.dstOffset &&
+						l_merged.back().srcOffset + l_merged.back().size == r.srcOffset)
+					{
+						l_merged.back().size += r.size;
+					}
+					else
+					{
+						l_merged.push_back(r);
+					}
+				}
+				bool l_usedScatter = false;
+				if (m_wyRingScatterReady)
+				{
+					static thread_local std::vector<uint32> l_spans;
+					static thread_local std::vector<VkBufferCopy> l_unaligned;
+					l_spans.clear();
+					l_unaligned.clear();
+					for (const VkBufferCopy& r : l_merged)
+					{
+						if (((r.srcOffset | r.dstOffset | r.size) & 3ull) == 0ull && r.size > 0)
+						{
+							uint64 sOff = r.srcOffset, dOff = r.dstOffset, rem = r.size;
+							while (rem > 0)
+							{
+								const uint64 chunk = std::min<uint64>(rem, 4096ull);
+								l_spans.push_back((uint32)(sOff >> 2));
+								l_spans.push_back((uint32)(dOff >> 2));
+								l_spans.push_back((uint32)(chunk >> 2));
+								l_spans.push_back(0u);
+								sOff += chunk;
+								dOff += chunk;
+								rem -= chunk;
+							}
+						}
+						else if (r.size > 0)
+						{
+							l_unaligned.push_back(r);
+						}
+					}
+					const uint32 l_spanCnt = (uint32)(l_spans.size() / 4);
+					if (l_spanCnt > 0 && l_spanCnt <= kWyRingScatterSpanCap)
+					{
+						l_usedScatter = true;
+						if (m_wyRingScatterSpanCur + l_spanCnt > kWyRingScatterSpanCap)
+							m_wyRingScatterSpanCur = 0;
+						const uint32 l_spanBase = m_wyRingScatterSpanCur;
+						memcpy(m_wyRingScatterSpanPtr + (size_t)l_spanBase * 4u, l_spans.data(), (size_t)l_spans.size() * sizeof(uint32));
+						m_wyRingScatterSpanCur += l_spanCnt;
+
+						// Pre-barrier: make prior graphics/transfer accesses and host writes visible to compute scatter (+ transfer if unaligned tail)
+						VkMemoryBarrier mbPre{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+						mbPre.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+							VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
+							VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+							VK_ACCESS_HOST_WRITE_BIT;
+						mbPre.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | (l_unaligned.empty() ? 0u : (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT));
+						const VkPipelineStageFlags preSrc = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+							VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+							VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+						const VkPipelineStageFlags preDst = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (l_unaligned.empty() ? 0u : VK_PIPELINE_STAGE_TRANSFER_BIT);
+						vkCmdPipelineBarrier(m_state.currentCommandBuffer, preSrc, preDst, 0, 1, &mbPre, 0, nullptr, 0, nullptr);
+
+						const sint32 p1 = wyGpuProbeBegin(0xFE000011u);
+						vkCmdBindPipeline(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_wyRingScatterPipe);
+						vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_wyRingScatterPipeLayout, 0, 1, &m_wyRingScatterDS, 0, nullptr);
+						uint32 l_off = 0;
+						while (l_off < l_spanCnt)
+						{
+							const uint32 l_batchCnt = std::min<uint32>(l_spanCnt - l_off, 65535u);
+							const uint32 pc[2] = { l_spanBase + l_off, l_batchCnt };
+							vkCmdPushConstants(m_state.currentCommandBuffer, m_wyRingScatterPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, pc);
+							vkCmdDispatch(m_state.currentCommandBuffer, l_batchCnt, 1, 1);
+							l_off += l_batchCnt;
+						}
+						if (!l_unaligned.empty())
+							vkCmdCopyBuffer(m_state.currentCommandBuffer, m_wyRing, m_bufferCache, (uint32)l_unaligned.size(), l_unaligned.data());
+						wyGpuProbeEnd(p1);
+
+						VkMemoryBarrier mbPost{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+						mbPost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | (l_unaligned.empty() ? 0u : VK_ACCESS_TRANSFER_WRITE_BIT);
+						mbPost.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+							VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
+							VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+							VK_ACCESS_HOST_READ_BIT;
+						const VkPipelineStageFlags postSrc = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (l_unaligned.empty() ? 0u : VK_PIPELINE_STAGE_TRANSFER_BIT);
+						const VkPipelineStageFlags postDst = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+							VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+							VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+						vkCmdPipelineBarrier(m_state.currentCommandBuffer, postSrc, postDst, 0, 1, &mbPost, 0, nullptr, 0, nullptr);
+					}
+				}
+				if (!l_usedScatter)
+				{
+					wyBarrierRingCopyBegin();
+					const sint32 p1 = wyGpuProbeBegin(0xFE000011u);
+					vkCmdCopyBuffer(m_state.currentCommandBuffer, m_wyRing, m_bufferCache, (uint32)l_merged.size(), l_merged.data());
+					wyGpuProbeEnd(p1);
+					wyBarrierRingCopyDone();
+				}
+			}
+			if (l_logThis)
+			{
+				s_wyRfLog++;
+				cemuLog_log(LogType::Force, "WYRINGFLUSH mode=coalesce f={} recs={} valid={} rawB={} dedupB={} parts={} merged={}",
+					LatteGPUState.frameCounter, l_n, l_validRecs, l_rawBytes, l_dedupBytes, (uint32)l_batch.size(), (uint32)l_merged.size());
+			}
+			m_wyRingPendingRecs.clear();
+			performanceMonitor.wyRingFlush++;
+			performanceMonitor.wyRingFlushItems += l_n;
+			return;
+		}
 		wyBarrierRingCopyBegin();
 		bool anyCopied = false;
+		uint32 l_oldSplits = 0, l_oldRegions = 0;
+		uint64 l_oldBytes = 0;
 		auto l_flushBatch = [&]() {
 			if (!l_batch.empty())
 			{
@@ -9737,6 +10239,7 @@ void VulkanRenderer::wyBarrierRingCopyDone()
 			}
 			if (l_overlaps)
 			{
+				l_oldSplits++;
 				l_flushBatch();
 				if (anyCopied)
 				{
@@ -9756,11 +10259,19 @@ void VulkanRenderer::wyBarrierRingCopyDone()
 			region.size = rec.len;
 			l_batch.push_back(region);
 			l_copied.push_back({ l_begin, l_end });
+			l_oldRegions++;
+			l_oldBytes += rec.len;
 			rec.stale = 0;
 		}
 		l_flushBatch();
 		if (anyCopied)
 			wyBarrierRingCopyDone();
+		if (l_logThis)
+		{
+			s_wyRfLog++;
+			cemuLog_log(LogType::Force, "WYRINGFLUSH mode=legacy f={} recs={} rawB={} regions={} splits={}",
+				LatteGPUState.frameCounter, l_n, l_oldBytes, l_oldRegions, l_oldSplits);
+		}
 		m_wyRingPendingRecs.clear();
 		performanceMonitor.wyRingFlush++;
 		performanceMonitor.wyRingFlushItems += l_n;
@@ -12569,11 +13080,12 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 		entry.format = attachmentInfo.colorAttachment[i].format;
 		entry.samples = VK_SAMPLE_COUNT_1_BIT;
 		const bool l_clearColor = (wyClearMask & (1u << i)) != 0;
-		entry.loadOp = l_clearColor ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD; // OE400: clear-on-load variant
+		const bool l_dontCareColor = !l_clearColor && ((wyClearMask & (1u << (16 + i))) != 0);
+		entry.loadOp = l_clearColor ? VK_ATTACHMENT_LOAD_OP_CLEAR : (l_dontCareColor ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD); // OE400: clear-on-load / r117 dont-care variant
 		entry.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 		entry.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 		entry.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-		entry.initialLayout = l_clearColor ? VK_IMAGE_LAYOUT_UNDEFINED : l_colorLayout;
+		entry.initialLayout = (l_clearColor || l_dontCareColor) ? VK_IMAGE_LAYOUT_UNDEFINED : l_colorLayout;
 		entry.finalLayout = l_colorLayout;
 		attachments_descriptions.emplace_back(entry);
 

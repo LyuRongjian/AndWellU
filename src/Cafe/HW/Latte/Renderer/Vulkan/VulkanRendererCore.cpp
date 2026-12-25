@@ -4511,6 +4511,7 @@ void VulkanRenderer::draw_setRenderPass()
 
 void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* wyCopyAttr)
 {
+	wyEndSwapchainPassIfOpen();
 	if (s_o58FsOpen)
 	{
 		const uint32 nowCmd = performanceMonitor.cmdParseCount;
