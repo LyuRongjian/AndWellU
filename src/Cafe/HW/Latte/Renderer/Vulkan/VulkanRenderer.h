@@ -1188,6 +1188,7 @@ private:
 		const VkClearColorValue* color, float depth, uint32 stencil, bool clearDepth, bool clearStencil);
 	bool wyG2BAnyPendingOverlapsRange(uint32 rangeStart, uint32 rangeEnd, const char* why = nullptr);
 	bool wyG2BAnyPendingOverlapsTexture(LatteTexture* tex, const char* why = nullptr);
+	void wyDropG2BPendingClearsCoveredByCopy(LatteTextureVk* srcVk, LatteTextureVk* dstVk, sint32 dstMip, sint32 dstSlice, sint32 layerCount, sint32 dstX, sint32 dstY, sint32 copyW, sint32 copyH);
 	void wyFlushG2BPendingClears(uint8 reason);
 	void wyFlushG2BConflictingClearsForTexture(LatteTexture* tex, uint8 reason, bool exactTexOnly = false);
 	void wyFlushG2BConflictingClearsForRange(uint32 rangeStart, uint32 rangeEnd, uint8 reason);

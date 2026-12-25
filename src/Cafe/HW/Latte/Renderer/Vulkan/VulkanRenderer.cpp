@@ -5697,6 +5697,57 @@ bool VulkanRenderer::wyG2BAnyPendingOverlapsRange(uint32 rangeStart, uint32 rang
 	return hazard;
 }
 
+void VulkanRenderer::wyDropG2BPendingClearsCoveredByCopy(LatteTextureVk* srcVk, LatteTextureVk* dstVk, sint32 dstMip, sint32 dstSlice, sint32 layerCount, sint32 dstX, sint32 dstY, sint32 copyW, sint32 copyH)
+{
+	static const bool s_enabled = []() {
+#if defined(__ANDROID__)
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.clrdropcopy", p) > 0 && p[0] == '0')
+			return false;
+		return true;
+#else
+		return false;
+#endif
+	}();
+	if (!s_enabled || s_wyG2BPendingClears.empty() || !srcVk || !dstVk)
+		return;
+	if (dstVk->Is3DTexture() || dstVk->IsCompressedFormat() || dstX != 0 || dstY != 0 || layerCount <= 0)
+		return;
+	VKRObjectTexture* srcObj = srcVk->GetImageObj();
+	VKRObjectTexture* dstObj = dstVk->GetImageObj();
+	if (!srcObj || !dstObj || srcObj == dstObj || dstObj->m_image == VK_NULL_HANDLE)
+		return;
+	const sint32 dstMipW = std::max(dstVk->width >> dstMip, 1);
+	const sint32 dstMipH = std::max(dstVk->height >> dstMip, 1);
+	if (copyW < dstMipW || copyH < dstMipH)
+		return;
+	const VkImageAspectFlags dstAspect = dstVk->GetImageAspect();
+	for (size_t i = 0; i < s_wyG2BPendingClears.size();)
+	{
+		const auto& pc = s_wyG2BPendingClears[i];
+		if (pc.tex && pc.tex->GetImageObj() == dstObj &&
+			(sint32)pc.mip == dstMip &&
+			(sint32)pc.slice >= dstSlice && (sint32)pc.slice < dstSlice + layerCount)
+		{
+			// Ensure copy covers the full underlying VkImage extent for aliased views (e.g. 854 vs 864 padding).
+			const sint32 pcMipW = (dstMip == 0 && pc.tex->m_wyImageExtentW > 0) ? (sint32)pc.tex->m_wyImageExtentW : std::max(pc.tex->width >> dstMip, 1);
+			const sint32 pcMipH = (dstMip == 0 && pc.tex->m_wyImageExtentH > 0) ? (sint32)pc.tex->m_wyImageExtentH : std::max(pc.tex->height >> dstMip, 1);
+			const VkImageAspectFlags pcAspect = (pc.kind == 0) ? VK_IMAGE_ASPECT_COLOR_BIT : pc.tex->GetImageAspect();
+			if (copyW >= pcMipW && copyH >= pcMipH && (dstAspect & pcAspect) == pcAspect)
+			{
+				static std::atomic<uint32> s_dropLog{ 0 };
+				const uint32 idx = s_dropLog.fetch_add(1, std::memory_order_relaxed);
+				if (idx < 16 || (idx % 500) == 0)
+					cemuLog_log(LogType::Force, "WYCLRDROP #{}: f={} phys={:08x} {}x{} m{} s{} kind={}",
+						idx, LatteGPUState.frameCounter, dstVk->physAddress, dstMipW, dstMipH, dstMip, pc.slice, (uint32)pc.kind);
+				s_wyG2BPendingClears.erase(s_wyG2BPendingClears.begin() + i);
+				continue;
+			}
+		}
+		++i;
+	}
+}
+
 bool VulkanRenderer::wyG2BAnyPendingOverlapsTexture(LatteTexture* tex, const char* why)
 {
 	if (s_wyG2BPendingClears.empty())
@@ -6192,6 +6243,7 @@ void VulkanRenderer::wyFlushG2BPendingCopies(const char* why)
 				wyFlushAttachClears(4, c.srcVk);
 				wyFlushAttachClears(4, c.dstVk);
 				wyG2BAnyPendingOverlapsTexture(c.srcVk, "image-copy-src");
+				wyDropG2BPendingClearsCoveredByCopy(c.srcVk, c.dstVk, c.dstMip, c.dstSlice, c.srcDepth, c.effectiveDstX, c.effectiveDstY, c.effectiveCopyWidth, c.effectiveCopyHeight);
 				wyG2BAnyPendingOverlapsTexture(c.dstVk, "image-copy-dst");
 			}
 			const uint32 n = (uint32)local.size();
@@ -7888,6 +7940,7 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 	wyFlushAttachClears(4, src);
 	wyFlushAttachClears(4, dst);
 	wyG2BAnyPendingOverlapsTexture(src, "image-copy-src");
+	wyDropG2BPendingClearsCoveredByCopy(static_cast<LatteTextureVk*>(src), static_cast<LatteTextureVk*>(dst), dstMip, dstSlice, srcDepth, effectiveDstX, effectiveDstY, effectiveCopyWidth, effectiveCopyHeight);
 	wyG2BAnyPendingOverlapsTexture(dst, "image-copy-dst");
 	if (WyPerf_ClrBreakProfEnabled())
 	{
@@ -12637,11 +12690,12 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 		entry.format = attachmentInfo.colorAttachment[i].format;
 		entry.samples = VK_SAMPLE_COUNT_1_BIT;
 		const bool l_clearColor = (wyClearMask & (1u << i)) != 0;
-		entry.loadOp = l_clearColor ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD; // OE400: clear-on-load variant
+		const bool l_dontCareColor = !l_clearColor && ((wyClearMask & (1u << (16 + i))) != 0);
+		entry.loadOp = l_clearColor ? VK_ATTACHMENT_LOAD_OP_CLEAR : (l_dontCareColor ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD); // OE400: clear-on-load / r117 dont-care variant
 		entry.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 		entry.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 		entry.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-		entry.initialLayout = l_clearColor ? VK_IMAGE_LAYOUT_UNDEFINED : l_colorLayout;
+		entry.initialLayout = (l_clearColor || l_dontCareColor) ? VK_IMAGE_LAYOUT_UNDEFINED : l_colorLayout;
 		entry.finalLayout = l_colorLayout;
 		attachments_descriptions.emplace_back(entry);
 
