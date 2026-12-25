@@ -583,6 +583,13 @@ private:
 	bool IsSwapchainInfoValid(bool mainWindow) const;
 
 	VkRenderPass m_imguiRenderPass = VK_NULL_HANDLE;
+	void wyEndSwapchainPassIfOpen();
+	bool m_wySwapchainPassOpen = false;
+	bool m_wySwapchainPassMainWindow = false;
+	bool m_wyImguiInSwapchainPass = false;
+	sint32 m_wySwapchainPassImageIndex = -1;
+	VkFramebuffer m_wyImguiDeferredFb = VK_NULL_HANDLE;
+	VkExtent2D m_wyImguiDeferredExt{};
 
 	VkDescriptorPool m_descriptorPool;
 

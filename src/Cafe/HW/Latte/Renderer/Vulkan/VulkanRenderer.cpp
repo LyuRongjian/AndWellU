@@ -1318,6 +1318,7 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 {
 	if (!m_screenshot_requested && m_screenshot_state == ScreenshotState::None)
 		return;
+	wyEndSwapchainPassIfOpen();
 
 	if (IsSwapchainInfoValid(false))
 	{
@@ -2522,21 +2523,79 @@ void VulkanRenderer::QueryAvailableFormats()
 	}
 }
 
+static bool WyImguiMergeEnabled()
+{
+#if defined(__ANDROID__)
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.imguimerge", p) > 0 && p[0] == '0')
+			return false;
+		return true;
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+void VulkanRenderer::wyEndSwapchainPassIfOpen()
+{
+	if (!m_wySwapchainPassOpen)
+		return;
+	vkCmdEndRenderPass(m_state.currentCommandBuffer);
+	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
+	vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &m_state.currentScissorRect);
+	m_wySwapchainPassOpen = false;
+	m_wyImguiInSwapchainPass = false;
+	m_wySwapchainPassMainWindow = false;
+	m_wySwapchainPassImageIndex = -1;
+	m_state.currentPipeline = VK_NULL_HANDLE;
+}
+
 bool VulkanRenderer::ImguiBegin(bool mainWindow)
 {
 	if (!Renderer::ImguiBegin(mainWindow))
+	{
+		wyEndSwapchainPassIfOpen();
 		return false;
+	}
 
 	auto& chainInfo = GetChainInfo(mainWindow);
 
 	if (!AcquireNextSwapchainImage(mainWindow))
+	{
+		wyEndSwapchainPassIfOpen();
 		return false;
+	}
 
+	const bool l_merge = WyImguiMergeEnabled();
+	if (l_merge && m_wySwapchainPassOpen && m_wySwapchainPassMainWindow == mainWindow &&
+		m_wySwapchainPassImageIndex == chainInfo.swapchainImageIndex && ImGui_ImplVulkan_HasFontsTexture())
+	{
+		// Render ImGui overlay directly inside the open m_swapchainRenderPass (compatible single-color RP),
+		// eliminating the separate 1080p m_imguiRenderPass LOAD+STORE roundtrip through DRAM.
+		m_wyImguiInSwapchainPass = true;
+		m_wyImguiDeferredFb = VK_NULL_HANDLE;
+		ImGui_UpdateWindowInformation(mainWindow);
+		ImGui::NewFrame();
+		return true;
+	}
+
+	wyEndSwapchainPassIfOpen();
 	draw_endRenderPass();
 	m_state.currentPipeline = VK_NULL_HANDLE;
 
 	ImGui_ImplVulkan_CreateFontsTexture(m_state.currentCommandBuffer);
-	ImGui_ImplVulkan_NewFrame(m_state.currentCommandBuffer, chainInfo.m_swapchainFramebuffers[chainInfo.swapchainImageIndex], chainInfo.getExtent());
+	m_wyImguiInSwapchainPass = false;
+	if (l_merge)
+	{
+		m_wyImguiDeferredFb = chainInfo.m_swapchainFramebuffers[chainInfo.swapchainImageIndex];
+		m_wyImguiDeferredExt = chainInfo.getExtent();
+	}
+	else
+	{
+		ImGui_ImplVulkan_NewFrame(m_state.currentCommandBuffer, chainInfo.m_swapchainFramebuffers[chainInfo.swapchainImageIndex], chainInfo.getExtent());
+	}
 	ImGui_UpdateWindowInformation(mainWindow);
 	ImGui::NewFrame();
 	return true;
@@ -2545,7 +2604,29 @@ bool VulkanRenderer::ImguiBegin(bool mainWindow)
 void VulkanRenderer::ImguiEnd()
 {
 	ImGui::Render();
-	ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), m_state.currentCommandBuffer);
+	ImDrawData* l_drawData = ImGui::GetDrawData();
+	const bool l_hasDraw = l_drawData && l_drawData->TotalVtxCount > 0 && l_drawData->CmdListsCount > 0;
+	if (m_wyImguiInSwapchainPass)
+	{
+		if (l_hasDraw)
+			ImGui_ImplVulkan_RenderDrawData(l_drawData, m_state.currentCommandBuffer);
+		wyEndSwapchainPassIfOpen();
+		return;
+	}
+	if (m_wyImguiDeferredFb != VK_NULL_HANDLE)
+	{
+		if (l_hasDraw)
+		{
+			ImGui_ImplVulkan_NewFrame(m_state.currentCommandBuffer, m_wyImguiDeferredFb, m_wyImguiDeferredExt);
+			ImGui_ImplVulkan_RenderDrawData(l_drawData, m_state.currentCommandBuffer);
+			vkCmdEndRenderPass(m_state.currentCommandBuffer);
+			vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
+			vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &m_state.currentScissorRect);
+		}
+		m_wyImguiDeferredFb = VK_NULL_HANDLE;
+		return;
+	}
+	ImGui_ImplVulkan_RenderDrawData(l_drawData, m_state.currentCommandBuffer);
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
 	// restore viewport and scissor box
@@ -2589,6 +2670,7 @@ void VulkanRenderer::DeleteFontTextures()
 
 bool VulkanRenderer::BeginFrame(bool mainWindow)
 {
+	wyEndSwapchainPassIfOpen();
 	if (!AcquireNextSwapchainImage(mainWindow))
 		return false;
 
@@ -3004,6 +3086,7 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	if (l_c1stats)
 		performanceMonitor.c1SubTotal.fetch_add(1, std::memory_order_relaxed);
 	draw_endRenderPass(WyFboBrkSubmit); // OE381v
+	wyEndSwapchainPassIfOpen();
 	wyRingFlushIfPossible(); // G-2B Round 8: ensure any batched non-pass ring uploads are mirrored before submit
 	m_wyPendingThresholdSubmit = false;
 	wyFlushG2BPendingCopies("submit");
@@ -4455,6 +4538,7 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 
 void VulkanRenderer::ClearColorbuffer(bool padView)
 {
+	wyEndSwapchainPassIfOpen();
 	if (!IsSwapchainInfoValid(!padView))
 		return;
 
@@ -4621,6 +4705,7 @@ void VulkanRenderer::ClearColorImage(LatteTextureVk* vkTexture, uint32 sliceInde
 
 void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter, sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight, bool padView, bool clearBackground, sint32 sourceVisibleWidth, sint32 sourceVisibleHeight)
 {
+	wyEndSwapchainPassIfOpen();
 	if(!AcquireNextSwapchainImage(!padView))
 		return;
 
@@ -4733,6 +4818,16 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	if (WyPerf_CopyShadowEnabled())
 		WyPerf_CopyShadowOnPassEnd(0x4000000000000001ULL, WyFboBrkSetSwitch, nullptr, false, GetCurrentCommandBufferId());
+	if (!padView && WyImguiMergeEnabled() && ImGui_ImplVulkan_HasFontsTexture())
+	{
+		// Keep m_swapchainRenderPass open so the immediately following ImguiBegin/ImguiEnd draws into the same TBDR pass.
+		m_wySwapchainPassOpen = true;
+		m_wySwapchainPassMainWindow = true;
+		m_wyImguiInSwapchainPass = false;
+		m_wySwapchainPassImageIndex = chainInfo.swapchainImageIndex;
+		chainInfo.hasDefinedSwapchainImage = true;
+		return;
+	}
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
 	// restore viewport
@@ -9535,16 +9630,142 @@ void VulkanRenderer::wyBarrierRingCopyDone()
 	{
 		if (!m_wyRingActive || m_wyRingPendingRecs.empty())
 			return;
+		static const bool s_wyRingCoalesce = []() {
+#if defined(__ANDROID__)
+			char p[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.ringcoalesce", p) > 0 && p[0] == '0')
+				return false;
+			return true;
+#else
+			return false;
+#endif
+		}();
 		const uint32 l_n = (uint32)m_wyRingPendingRecs.size();
 		struct CopiedRange { uint64 begin; uint64 end; };
 		static thread_local std::vector<CopiedRange> l_copied;
 		static thread_local std::vector<VkBufferCopy> l_batch;
+		static thread_local std::vector<VkBufferCopy> l_merged;
 		l_copied.clear();
 		l_batch.clear();
+		l_merged.clear();
 		if (l_copied.capacity() < l_n) l_copied.reserve(l_n);
 		if (l_batch.capacity() < l_n) l_batch.reserve(l_n);
+		static uint32 s_wyRfLog = 0;
+		const bool l_logThis = (LatteGPUState.frameCounter >= 6400 && s_wyRfLog < 10);
+		if (s_wyRingCoalesce)
+		{
+			// Reverse-order interval subtraction (latest write wins) + sort & adjacent coalesce:
+			// guarantees pairwise-disjoint dst ranges so ALL pending ring->mirror writebacks execute
+			// in ONE vkCmdCopyBuffer with ZERO TRANSFER->TRANSFER overlap barriers and zero wasted overwrites.
+			uint64 l_rawBytes = 0, l_dedupBytes = 0;
+			uint32 l_validRecs = 0;
+			for (size_t i = m_wyRingPendingRecs.size(); i-- > 0;)
+			{
+				const uint32 recIdx = m_wyRingPendingRecs[i];
+				if (recIdx >= (uint32)m_wyRingRecs.size())
+					continue;
+				WyRingRec& rec = m_wyRingRecs[recIdx];
+				if (rec.len == 0 || rec.gen != m_wyRingGen)
+					continue;
+				if ((uint64)rec.cacheOff + rec.len > m_wyRingCacheSize)
+					continue;
+				l_validRecs++;
+				const uint64 l_begin = rec.cacheOff;
+				const uint64 l_end = l_begin + rec.len;
+				l_rawBytes += rec.len;
+				// First claimed interval with end > l_begin
+				auto it = std::lower_bound(l_copied.begin(), l_copied.end(), l_begin,
+					[](const CopiedRange& cr, uint64 val) { return cr.end < val; });
+				// Emit only sub-ranges NOT already covered by a newer record
+				uint64 l_cursor = l_begin;
+				auto scan = it;
+				while (scan != l_copied.end() && scan->begin < l_end)
+				{
+					if (l_cursor < scan->begin)
+					{
+						const uint64 l_segLen = scan->begin - l_cursor;
+						VkBufferCopy r{};
+						r.srcOffset = rec.ringOff + (l_cursor - l_begin);
+						r.dstOffset = l_cursor;
+						r.size = l_segLen;
+						l_batch.push_back(r);
+						l_dedupBytes += l_segLen;
+					}
+					if (scan->end > l_cursor)
+						l_cursor = scan->end;
+					++scan;
+				}
+				if (l_cursor < l_end)
+				{
+					const uint64 l_segLen = l_end - l_cursor;
+					VkBufferCopy r{};
+					r.srcOffset = rec.ringOff + (l_cursor - l_begin);
+					r.dstOffset = l_cursor;
+					r.size = l_segLen;
+					l_batch.push_back(r);
+					l_dedupBytes += l_segLen;
+				}
+				// Merge [l_begin, l_end] into sorted disjoint l_copied (including touching neighbors)
+				uint64 l_mBegin = l_begin;
+				uint64 l_mEnd = l_end;
+				auto mEnd = it;
+				while (mEnd != l_copied.end() && mEnd->begin <= l_end)
+				{
+					if (mEnd->begin < l_mBegin) l_mBegin = mEnd->begin;
+					if (mEnd->end > l_mEnd) l_mEnd = mEnd->end;
+					++mEnd;
+				}
+				if (it == mEnd)
+				{
+					l_copied.insert(it, { l_mBegin, l_mEnd });
+				}
+				else
+				{
+					it->begin = l_mBegin;
+					it->end = l_mEnd;
+					if (it + 1 != mEnd)
+						l_copied.erase(it + 1, mEnd);
+				}
+				rec.stale = 0;
+			}
+			if (!l_batch.empty())
+			{
+				std::sort(l_batch.begin(), l_batch.end(), [](const VkBufferCopy& a, const VkBufferCopy& b) {
+					return a.dstOffset < b.dstOffset;
+				});
+				if (l_merged.capacity() < l_batch.size()) l_merged.reserve(l_batch.size());
+				for (const VkBufferCopy& r : l_batch)
+				{
+					if (!l_merged.empty() &&
+						l_merged.back().dstOffset + l_merged.back().size == r.dstOffset &&
+						l_merged.back().srcOffset + l_merged.back().size == r.srcOffset)
+					{
+						l_merged.back().size += r.size;
+					}
+					else
+					{
+						l_merged.push_back(r);
+					}
+				}
+				wyBarrierRingCopyBegin();
+				vkCmdCopyBuffer(m_state.currentCommandBuffer, m_wyRing, m_bufferCache, (uint32)l_merged.size(), l_merged.data());
+				wyBarrierRingCopyDone();
+			}
+			if (l_logThis)
+			{
+				s_wyRfLog++;
+				cemuLog_log(LogType::Force, "WYRINGFLUSH mode=coalesce f={} recs={} valid={} rawB={} dedupB={} parts={} merged={}",
+					LatteGPUState.frameCounter, l_n, l_validRecs, l_rawBytes, l_dedupBytes, (uint32)l_batch.size(), (uint32)l_merged.size());
+			}
+			m_wyRingPendingRecs.clear();
+			performanceMonitor.wyRingFlush++;
+			performanceMonitor.wyRingFlushItems += l_n;
+			return;
+		}
 		wyBarrierRingCopyBegin();
 		bool anyCopied = false;
+		uint32 l_oldSplits = 0, l_oldRegions = 0;
+		uint64 l_oldBytes = 0;
 		auto l_flushBatch = [&]() {
 			if (!l_batch.empty())
 			{
@@ -9575,6 +9796,7 @@ void VulkanRenderer::wyBarrierRingCopyDone()
 			}
 			if (l_overlaps)
 			{
+				l_oldSplits++;
 				l_flushBatch();
 				if (anyCopied)
 				{
@@ -9594,11 +9816,19 @@ void VulkanRenderer::wyBarrierRingCopyDone()
 			region.size = rec.len;
 			l_batch.push_back(region);
 			l_copied.push_back({ l_begin, l_end });
+			l_oldRegions++;
+			l_oldBytes += rec.len;
 			rec.stale = 0;
 		}
 		l_flushBatch();
 		if (anyCopied)
 			wyBarrierRingCopyDone();
+		if (l_logThis)
+		{
+			s_wyRfLog++;
+			cemuLog_log(LogType::Force, "WYRINGFLUSH mode=legacy f={} recs={} rawB={} regions={} splits={}",
+				LatteGPUState.frameCounter, l_n, l_oldBytes, l_oldRegions, l_oldSplits);
+		}
 		m_wyRingPendingRecs.clear();
 		performanceMonitor.wyRingFlush++;
 		performanceMonitor.wyRingFlushItems += l_n;
