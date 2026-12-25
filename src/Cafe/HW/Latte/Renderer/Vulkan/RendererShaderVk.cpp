@@ -189,7 +189,7 @@ static int WySpvFp16Mode()
 		if (__system_property_get("debug.andwellu.spvfp16", p) <= 0 || p[0] == '\0')
 			return 0;
 		const int v = std::atoi(p);
-		return (v >= 1 && v <= 9) ? v : 0;
+		return (v >= 1 && v <= 11) ? v : 0;
 	}();
 	return s_mode;
 #else
@@ -511,6 +511,8 @@ static uint32 WySpvInjectRelaxedPrecision(std::vector<uint32>& spv, int mode)
 // Mode 7: mode 6 + non-tainted Sample* results, Sqrt/InverseSqrt/Normalize, OpPhi, non-BuiltIn Output.
 // Mode 8: mode 7 + non-tainted Input varying loads.
 // Mode 9: mode 8 + non-tainted Function-local OpLoad (R0f..R127f) and non-tainted int->float OpBitcast (uf_remappedPS/const loads) to eliminate cov.f32f16/cov.f16f32 round-trips inside safe color blocks.
+// Mode 10: mode 9 + OpImageSample*Dref* results (shadow factor 0..1) + unprotected Function-local float OpVariables (so R0f..R127f slots allocate in half regs).
+// Mode 11: mode 10 + do not backward-taint through OpFOrd*/OpFUnord* comparisons (ops themselves stay FP32; safe when not feeding OpKill/image coords).
 static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode)
 {
 	if (mode < 3 || spv.size() < 5 || spv[0] != 0x07230203u)
@@ -523,6 +525,8 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 	const bool allowSamplePhiOut = (mode == 4 || mode == 5 || mode >= 7);
 	const bool allowInput = (mode == 5 || mode >= 8);
 	const bool allowFuncLoadBitcast = (mode >= 9);
+	const bool allowDrefAndFuncVar = (mode >= 10);
+	const bool noCmpBackTaint = (mode >= 11);
 	const bool noTranscendentalBackTaint = (mode >= 6);
 
 	std::vector<uint8> isF32Type(bound, 0);
@@ -533,6 +537,7 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 	std::vector<uint8> isVarPtr(bound, 0);
 	std::vector<uint8> isInVar(bound, 0);
 	std::vector<uint8> isOutVar(bound, 0);
+	std::vector<uint8> isFuncVar(bound, 0);
 	std::vector<uint8> alreadyRelaxed(bound, 0);
 	std::vector<uint8> protectedId(bound, 0);
 	std::vector<uint8> candidateId(bound, 0);
@@ -597,6 +602,11 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 		case 91:  // OpImageSampleProjImplicitLod
 		case 92:  // OpImageSampleProjExplicitLod
 			return allowSamplePhiOut;
+		case 93:  // OpImageSampleDrefImplicitLod (shadow compare result 0..1)
+		case 94:  // OpImageSampleDrefExplicitLod
+		case 95:  // OpImageSampleProjDrefImplicitLod
+		case 96:  // OpImageSampleProjDrefExplicitLod
+			return allowDrefAndFuncVar;
 		case 61:  // OpLoad from non-protected Input varying (mode >= 8) or Function-local reg (mode >= 9)
 			if (wc >= 4)
 			{
@@ -681,6 +691,7 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 				isVarPtr[resId] = 1;
 				if (sc == 1u && isF32InPtr[resType] && !isBuiltIn[resId]) isInVar[resId] = 1;
 				else if (sc == 3u && isF32OutPtr[resType] && !isBuiltIn[resId]) isOutVar[resId] = 1;
+				else if (sc == 7u && isF32FuncPtr[resType]) isFuncVar[resId] = 1;
 				else if (sc != 1u && sc != 3u && sc != 7u) isNonLocalNonInputPtr[resId] = 1;
 			}
 		}
@@ -801,9 +812,20 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 				markProt(srcId);
 			}
 		}
+		else if (op == 180 || op == 181 || op == 182 || op == 183 || op == 184 || op == 185 ||
+			op == 186 || op == 187 || op == 188 || op == 189 || op == 190 || op == 191)
+		{
+			if (wc >= 4)
+			{
+				markProt(spv[p + 2]);
+				if (noCmpBackTaint && spv[p + 2] < bound)
+					skipOpBackProp[spv[p + 2]] = 1;
+				else
+					for (uint32 k = 3; k < wc; ++k) markProt(spv[p + k]);
+			}
+		}
 		else if (op == 109 || op == 110 || op == 111 || op == 112 || op == 115 || op == 116 ||
-			op == 180 || op == 181 || op == 182 || op == 183 || op == 184 || op == 185 || op == 186 || op == 187 ||
-			op == 188 || op == 189 || op == 190 || op == 191 || op == 156 || op == 157 || op == 207 || op == 208 || op == 209)
+			op == 156 || op == 157 || op == 207 || op == 208 || op == 209)
 		{
 			if (wc >= 4)
 			{
@@ -917,6 +939,12 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 	{
 		for (uint32 id = 1; id < bound; ++id)
 			if (isInVar[id] && !protectedId[id] && !alreadyRelaxed[id])
+				candidateId[id] = 1;
+	}
+	if (allowDrefAndFuncVar)
+	{
+		for (uint32 id = 1; id < bound; ++id)
+			if (isFuncVar[id] && !protectedId[id] && !alreadyRelaxed[id])
 				candidateId[id] = 1;
 	}
 	for (const auto& ir : funcInsts)
