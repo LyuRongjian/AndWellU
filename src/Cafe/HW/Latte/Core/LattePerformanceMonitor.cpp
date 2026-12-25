@@ -131,7 +131,7 @@ bool WyC2Enabled()
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
 		char p[PROP_VALUE_MAX] = { 0 };
-		return __system_property_get("debug.andwellu.c2", p) > 0 && p[0] == '1';
+		return !(__system_property_get("debug.andwellu.c2", p) > 0 && p[0] == '0');
 	}();
 	return s_enabled;
 #else
@@ -332,7 +332,7 @@ bool WyPerf_VtxSnapFastEnabled()
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
 		char p[PROP_VALUE_MAX] = { 0 };
-		return __system_property_get("debug.andwellu.vtxsnapfast", p) > 0 && p[0] == '1';
+		return !(__system_property_get("debug.andwellu.vtxsnapfast", p) > 0 && p[0] == '0');
 	}();
 	return s_enabled;
 #else
@@ -388,7 +388,7 @@ bool WyPerf_VtxShadowSrcEnabled()
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
 		char p[PROP_VALUE_MAX] = { 0 };
-		return __system_property_get("debug.andwellu.vtxshadowsrc", p) > 0 && p[0] == '1';
+		return !(__system_property_get("debug.andwellu.vtxshadowsrc", p) > 0 && p[0] == '0');
 	}();
 	return s_enabled;
 #else
@@ -2686,7 +2686,7 @@ bool WyPerf_VtxSnapMirrorSkipEnabled()
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
 		char p[PROP_VALUE_MAX] = { 0 };
-		return __system_property_get("debug.andwellu.vtxsnapmirror", p) > 0 && p[0] == '1';
+		return !(__system_property_get("debug.andwellu.vtxsnapmirror", p) > 0 && p[0] == '0');
 	}();
 	return s_enabled;
 #else
@@ -2726,7 +2726,7 @@ bool WyPerf_DepthWrSkipEnabled()
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
 		char p[PROP_VALUE_MAX] = { 0 };
-		return __system_property_get("debug.andwellu.depthwrskip", p) > 0 && p[0] == '1';
+		return !(__system_property_get("debug.andwellu.depthwrskip", p) > 0 && p[0] == '0');
 	}();
 	return s_enabled;
 #else
@@ -2796,7 +2796,7 @@ bool WySnapRunCompareEnabled()
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
 		char p[PROP_VALUE_MAX] = { 0 };
-		return __system_property_get("debug.andwellu.snaprun", p) > 0 && p[0] == '1';
+		return !(__system_property_get("debug.andwellu.snaprun", p) > 0 && p[0] == '0');
 	}();
 	return s_enabled;
 #else

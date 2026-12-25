@@ -2955,7 +2955,7 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 	}
 }
 
-void VulkanRenderer::sync_RenderPassLoadTextures(CachedFBOVk* fboVk)
+void VulkanRenderer::sync_RenderPassLoadTextures(CachedFBOVk* fboVk, bool depthReadOnly)
 {
 	// G-2B optimal layout: ensure every attachment subresource has transitioned out of UNDEFINED
 	// into its resting layout (SHADER_READ_ONLY_OPTIMAL / DEPTH_STENCIL_READ_ONLY_OPTIMAL) once
@@ -3022,6 +3022,16 @@ void VulkanRenderer::sync_RenderPassLoadTextures(CachedFBOVk* fboVk)
 	for (auto& tex : fboVk->GetTextures())
 	{
 		LatteTextureVk* texVk = (LatteTextureVk*)tex;
+		if (depthReadOnly && texVk->isDepth)
+		{
+			// Read-only depth attachment: synchronize against prior writes (RAW),
+			// do not mark write (so consecutive read-only/sampling draws stay in one pass),
+			// and record read so future depth writes properly synchronize (WAR).
+			if (texVk->m_vkFlushIndex_write == m_state.currentFlushIndex)
+				readFlushRequired = true;
+			texVk->m_vkFlushIndex_read = m_state.currentFlushIndex;
+			continue;
+		}
 		// write-before-write
 		if (texVk->m_vkFlushIndex_write == m_state.currentFlushIndex)
 			readFlushRequired = true;
@@ -3091,6 +3101,11 @@ void VulkanRenderer::sync_RenderPassStoreTextures(CachedFBOVk* fboVk)
 	for (auto& tex : fboVk->GetTextures())
 	{
 		LatteTextureVk* texVk = (LatteTextureVk*)tex;
+		if (m_state.wyPassDepthReadOnly && texVk->isDepth)
+		{
+			texVk->m_vkFlushIndex_read = flushIndex;
+			continue;
+		}
 		texVk->m_vkFlushIndex_write = flushIndex;
 	}
 }
@@ -3311,6 +3326,22 @@ static bool wyDepRelaxEnabled()
 #endif
 }
 
+// Standard Vulkan read-only depth render-pass variant (DEPTH_STENCIL_READ_ONLY_OPTIMAL + optional STORE_OP_NONE).
+// Eliminates read-only depth self-dependency pass splits generically across all resolutions/formats/GPUs
+// with zero shadow copies and zero extra pipelines. Default ON (opt-out via debug.andwellu.depthro=0).
+static bool wyDepthReadOnlyPassEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return !(__system_property_get("debug.andwellu.depthro", p) > 0 && p[0] == '0');
+	}();
+	return s_enabled;
+#else
+	return true;
+#endif
+}
+
 void VulkanRenderer::draw_setRenderPass()
 {
 	CachedFBOVk* fboVk = m_state.activeFBO;
@@ -3518,18 +3549,24 @@ void VulkanRenderer::draw_setRenderPass()
 			performanceMonitor.wyD720BarrierOther++;
 		return any;
 	};
+	const bool wyOnlyDepthDepAnyStage = currentSelfDependencyInfo.HasSelfDependency() &&
+		(currentSelfDependencyInfo.GetAspectMask() & ~(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) == 0;
+	const bool wyDepthROAllowed = wyDepthReadOnlyPassEnabled() && UseG2BOptLayout() && !UseAttachmentFeedbackLoop() &&
+		!m_featureControl.deviceExtensions.dynamic_rendering && fboVk && fboVk->depthBuffer.texture != nullptr;
 	const bool wyRelaxDepthPre = wyOnlyDepthDep && wyDepthNotWritten && !s_wyPassDepthTouched && m_state.activeRenderpassFBO == fboVk;
 	// OE381w: audit potential in-pass barrier independent of the deprelax switch. If any sampled FBO candidate was
 	// written in this same flush, sync_inputTexturesChanged would emit a non-BY_REGION memory barrier inside the
 	// open render pass (invalid Vulkan); rejecting the relax forces the normal split and moves the barrier after endRenderPass.
 	const bool wyDepthRelaxBarrierBlocked = wyRelaxDepthPre && m_state.descriptorSetsChanged && l_wyInputWriteFlushRequired();
 	const bool wyRelaxDepthDep = wyDepRelaxEnabled() && wyRelaxDepthPre && !wyDepthRelaxBarrierBlocked;
-	const bool wyRelaxNeedsInPassBarrier = wyRelaxDepthPre && wyDepthRelaxBarrierBlocked;
-	// 若之前放宽过 depth 采样，现在来了一个会写深度的 draw，则先切分保证写后读分离
-	const bool wyForceSplitForWrite = m_state.activeRenderpassFBO == fboVk && s_wyPassDepthSampled && wyDrawWritesDepth;
+	const bool wyDepthROHandlesSelfDep = wyDepthROAllowed && m_state.activeRenderpassFBO == fboVk && m_state.wyPassDepthReadOnly &&
+		wyOnlyDepthDepAnyStage && wyDepthNotWritten && !(m_state.descriptorSetsChanged && l_wyInputWriteFlushRequired());
+	const bool wyRelaxNeedsInPassBarrier = wyRelaxDepthPre && wyDepthRelaxBarrierBlocked && !wyDepthROHandlesSelfDep;
+	// 若之前放宽过 depth 采样或当前是只读深度 pass，现在来了一个会写深度的 draw，则先切分保证写后读分离与可写 layout
+	const bool wyForceSplitForWrite = m_state.activeRenderpassFBO == fboVk && (s_wyPassDepthSampled || m_state.wyPassDepthReadOnly) && wyDrawWritesDepth;
 
 	bool feedbackLoopHandlesSelfDependency = UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.HasSelfDependency() && !currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency();
-	bool selfDependencyNeedsPassSplit = currentSelfDependencyInfo.HasSelfDependency() && !feedbackLoopHandlesSelfDependency && !wyRelaxDepthDep;
+	bool selfDependencyNeedsPassSplit = currentSelfDependencyInfo.HasSelfDependency() && !feedbackLoopHandlesSelfDependency && !wyRelaxDepthDep && !wyDepthROHandlesSelfDep;
 	// if the current renderpass is already the one we want to use, we dont have to do anything
 	bool overridePassReuse = wyForceSplitForWrite || wyRelaxNeedsInPassBarrier || (selfDependencyNeedsPassSplit && (GetConfig().vk_accurate_barriers || m_state.activePipelineInfo->neverSkipAccurateBarrier));
 
@@ -3721,7 +3758,9 @@ void VulkanRenderer::draw_setRenderPass()
 	if (m_state.descriptorSetsChanged)
 		sync_inputTexturesChanged();
 
-	sync_RenderPassLoadTextures(fboVk);
+	const bool l_wyWantDepthRO = wyDepthROAllowed && wyDepthNotWritten && wyOnlyDepthDepAnyStage &&
+		!wyHasPendingAttachClear(fboVk->depthBuffer.texture->baseTexture);
+	sync_RenderPassLoadTextures(fboVk, l_wyWantDepthRO);
 	WyPerf_CopyShadowBSetupBarriersEnd();
 	if (WyPerf_FboSwDiagEnabled())
 		WyPerf_FboSwTopoSyncEnd();
@@ -4180,6 +4219,11 @@ void VulkanRenderer::draw_setRenderPass()
 					l_wyClearMask |= (1u << 9);
 				l_wyClearValues[l_depthAttIdx].depthStencil = l_g2bVal[8].depthStencil;
 			}
+			const bool l_wyUseDepthROVariant = l_wyWantDepthRO && l_hasDepth && ((l_wyClearMask & ((1u << 8) | (1u << 9))) == 0);
+			if (l_wyUseDepthROVariant)
+				l_wyClearMask |= CachedFBOVk::kWyRpMaskDepthReadOnly;
+			else if (l_wyWantDepthRO && l_hasDepth && fboVk->depthBuffer.texture)
+				static_cast<LatteTextureVk*>(fboVk->depthBuffer.texture->baseTexture)->m_vkFlushIndex_write = m_state.currentFlushIndex;
 			bool l_variantValid = true;
 			if (l_wyClearMask)
 			{
@@ -4212,14 +4256,15 @@ void VulkanRenderer::draw_setRenderPass()
 					if (l_g2bHit[i])
 						wyG2BCommitConsumed(l_g2bTok[i], l_g2bBytes[i]);
 			}
+			m_state.wyPassDepthReadOnly = (l_variantValid && (l_wyClearMask & CachedFBOVk::kWyRpMaskDepthReadOnly) != 0);
 			VkRenderPassBeginInfo renderPassInfo{};
 			renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
 			renderPassInfo.renderPass = renderPass;
 			renderPassInfo.framebuffer = framebuffer;
 			renderPassInfo.renderArea.offset = { 0, 0 };
 			renderPassInfo.renderArea.extent = extend;
-			renderPassInfo.clearValueCount = l_wyClearMask ? l_wyAttIdx : 0;
-			renderPassInfo.pClearValues = l_wyClearMask ? l_wyClearValues.data() : nullptr;
+			renderPassInfo.clearValueCount = (l_wyClearMask & 0x3FFu) ? l_wyAttIdx : 0;
+			renderPassInfo.pClearValues = (l_wyClearMask & 0x3FFu) ? l_wyClearValues.data() : nullptr;
 			vkCmdBeginRenderPass(m_state.currentCommandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 			{
 				// G-2C.3 op-model estimated attachment bytes for the legacy variant (actual ops).
@@ -4238,7 +4283,8 @@ void VulkanRenderer::draw_setRenderPass()
 					const uint64 l_bytes = l_area * WyVkFormatBpp(vkObjRenderPass->GetDepthFormat());
 					if ((l_wyClearMask & (1u << 8)) == 0)
 						performanceMonitor.wyAttLoadEstBytes += l_bytes;
-					performanceMonitor.wyAttStoreEstBytes += l_bytes;
+					if (!(m_state.wyPassDepthReadOnly && SupportsLoadStoreOpNone()))
+						performanceMonitor.wyAttStoreEstBytes += l_bytes;
 				}
 			}
 			l_g2bPassBegin(renderPass, framebuffer, "legacy", l_wyClearMask, false, nullptr, 0, nullptr);
@@ -4295,7 +4341,7 @@ void VulkanRenderer::draw_setRenderPass()
 	// which every driver orders strictly before the draws of this pass.
 	{
 		const int l_inPassClearMode = wyInPassClearMode();
-		LatteTextureView* pendingDepthView = (l_inPassClearMode != 0) ? LatteMRT::GetDepthAttachment() : nullptr;
+		LatteTextureView* pendingDepthView = (!m_state.wyPassDepthReadOnly && l_inPassClearMode != 0) ? LatteMRT::GetDepthAttachment() : nullptr;
 		if (pendingDepthView)
 		{
 			float pendingDepthValue = 0.0f;
@@ -4770,6 +4816,7 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 	}
 	sync_RenderPassStoreTextures(m_state.activeRenderpassFBO);
 	m_state.activeRenderpassFBO = nullptr;
+	m_state.wyPassDepthReadOnly = false;
 	// OE371: 当前 pass 结束后，先补执行延迟的 clear，再允许调用方开始下一个 pass / copy
 	wyFlushDeferredClears();
 	// G-2B Round 4: drain deferred non-active-FBO image copies right after the pass naturally ends.
@@ -5769,9 +5816,9 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 			if (selfTex)
 				pixelSetOverride = wy_getSelfFeedbackSnapshotDS(pixelDS, selfTex);
 		}
-		else if (WyPerf_Depth720CopyEnabled())
+		else if (WyPerf_Depth720CopyEnabled() && !(wyDepthReadOnlyPassEnabled() && UseG2BOptLayout() && !m_featureControl.deviceExtensions.dynamic_rendering))
 		{
-			// OE382: D32 single-mip/slice, no-alias, read-only depth shadow; shared with continued draws.
+			// OE382: D32 single-mip/slice, no-alias, read-only depth shadow; skipped when generic read-only depth pass is active.
 			pixelSetOverride = wy_resolveDepth720Shadow(pixelDS);
 		}
 	}

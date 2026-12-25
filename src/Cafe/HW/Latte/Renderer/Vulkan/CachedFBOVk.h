@@ -29,7 +29,9 @@ public:
 	}
 
 	// OE400: lazily cached render-pass/framebuffer pair with loadOp=CLEAR for the attachments
-	// selected by clearMask (bits 0..7 colour slots, bit 8 depth, bit 9 stencil).
+	// selected by clearMask (bits 0..7 colour slots, bit 8 depth, bit 9 stencil) and optional
+	// bit 10 (kWyRpMaskDepthReadOnly) for read-only depth/stencil layout (DEPTH_STENCIL_READ_ONLY_OPTIMAL).
+	static constexpr uint32 kWyRpMaskDepthReadOnly = (1u << 10);
 	struct WyRenderPassVariant
 	{
 		VKRObjectRenderPass* renderPass{};

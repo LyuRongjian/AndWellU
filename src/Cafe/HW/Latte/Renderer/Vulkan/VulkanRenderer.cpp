@@ -141,7 +141,7 @@ bool WyOptMutableEnabled()
 	static const bool s_enabled = []() {
 #if defined(__ANDROID__)
 		char p[PROP_VALUE_MAX] = { 0 };
-		const bool en = __system_property_get("debug.andwellu.optmutable", p) > 0 && p[0] == '1';
+		const bool en = !(__system_property_get("debug.andwellu.optmutable", p) > 0 && p[0] == '0');
 		cemuLog_log(LogType::Force, "OE403: optmutable={}", en ? 1u : 0u);
 		return en;
 #else
@@ -1073,6 +1073,10 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 
 	// extension info
 	cemuLog_log(LogType::Force, "VK_KHR_dynamic_rendering: {}", m_featureControl.deviceExtensions.dynamic_rendering?"supported":"not supported");
+	cemuLog_log(LogType::Force, "VK_LOAD_STORE_OP_NONE: khr={} ext={} use={}",
+		m_featureControl.deviceExtensions.load_store_op_none_khr ? 1 : 0,
+		m_featureControl.deviceExtensions.load_store_op_none_ext ? 1 : 0,
+		m_featureControl.deviceExtensions.load_store_op_none ? 1 : 0);
 	{ extern uint32_t g_wyDynRender; g_wyDynRender = m_featureControl.deviceExtensions.dynamic_rendering ? 1u : 0u; } // OE349o62
 
 	void* bufferPtr;
@@ -1643,6 +1647,10 @@ VkDeviceCreateInfo VulkanRenderer::CreateDeviceCreateInfo(const std::vector<VkDe
 		used_extensions.emplace_back(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
 	if (m_featureControl.deviceExtensions.device_fault)
 		used_extensions.emplace_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+	if (m_featureControl.deviceExtensions.load_store_op_none_khr)
+		used_extensions.emplace_back("VK_KHR_load_store_op_none");
+	else if (m_featureControl.deviceExtensions.load_store_op_none_ext)
+		used_extensions.emplace_back(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
 	if (UseAttachmentFeedbackLoop())
 	{
 		used_extensions.emplace_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
@@ -1742,14 +1750,19 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 	info.deviceExtensions.external_memory_host = isExtensionAvailable(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 	info.deviceExtensions.synchronization2 = isExtensionAvailable(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
 	info.deviceExtensions.shader_float_controls = isExtensionAvailable(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
-	// OE349o61: upstream hardcoded this to false ("drivers are very unoptimized as of Feb 2022").
-	// Re-evaluate on mobile: render pass breaks are ~100/frame in MH3G village.
+	// dynamic_rendering is OFF by default: PipelineCompiler::Compile() still binds
+	// m_renderPassObj->m_renderPass (not VkPipelineRenderingCreateInfoKHR), which is invalid
+	// Vulkan under vkCmdBeginRenderingKHR, breaks colors on Mali-G57 Android 15, and disables
+	// UseG2BOptLayout() optimal attachment transitions (AFBC/UBWC). Explicit opt-in only via dynrender=1.
 	{
 		char l_dynProp[PROP_VALUE_MAX] = { 0 };
-		const bool l_dynOff = (__system_property_get("debug.andwellu.dynrender", l_dynProp) > 0 && l_dynProp[0] == '0');
+		const bool l_dynOn = (__system_property_get("debug.andwellu.dynrender", l_dynProp) > 0 && l_dynProp[0] == '1');
 		const bool l_wyDynAvailable = isExtensionAvailable(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
-		info.deviceExtensions.dynamic_rendering = (l_dynOff || !l_wyDynAvailable) ? false : true;
+		info.deviceExtensions.dynamic_rendering = (l_dynOn && l_wyDynAvailable);
 	}
+	info.deviceExtensions.load_store_op_none_khr = isExtensionAvailable("VK_KHR_load_store_op_none");
+	info.deviceExtensions.load_store_op_none_ext = isExtensionAvailable(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+	info.deviceExtensions.load_store_op_none = info.deviceExtensions.load_store_op_none_khr || info.deviceExtensions.load_store_op_none_ext;
 	info.deviceExtensions.depth_clip_enable = isExtensionAvailable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
 	info.deviceExtensions.pipeline_robustness = isExtensionAvailable(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
 	info.deviceExtensions.vertex_attribute_divisor = isExtensionAvailable(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
@@ -4208,7 +4221,7 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 		s_wyFrameCmdIds[s_wyFrameSeq & 15] = currentFrameCmdBufferID;
 		if (s_wyFrameSeq > 0)
 		{
-			uint64 l_inflight = 1; // OE372: restore upstream default (opt-in via debug.andwellu.inflight)
+			uint64 l_inflight = 2; // Allow 2 frames in flight by default so CPU recording overlaps GPU execution (override via debug.andwellu.inflight)
 			char l_propVal[PROP_VALUE_MAX];
 			if (__system_property_get("debug.andwellu.inflight", l_propVal) > 0)
 			{
@@ -5164,7 +5177,7 @@ bool VulkanRenderer::wyG2BPassMergeEnabled()
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
 		char p[PROP_VALUE_MAX] = { 0 };
-		return __system_property_get("debug.andwellu.g2b_passmerge", p) > 0 && p[0] == '1';
+		return !(__system_property_get("debug.andwellu.g2b_passmerge", p) > 0 && p[0] == '0');
 	}();
 	return s_enabled;
 #else
@@ -5470,7 +5483,7 @@ bool VulkanRenderer::wyTryInPassColorClear(LatteTextureVk* vkTexture, sint32 sli
 
 bool VulkanRenderer::wyTryInPassDepthClear(LatteTextureVk* vkTexture, sint32 sliceIndex, sint32 mipIndex, bool clearDepth, bool clearStencil, float depthValue, uint32 stencilValue)
 {
-	if (!wyG2BPassMergeEnabled())
+	if (!wyG2BPassMergeEnabled() || m_state.wyPassDepthReadOnly)
 		return false;
 	if (!vkTexture || !vkTexture->isDepth || !m_state.currentCommandBuffer)
 		return false;
@@ -8842,10 +8855,9 @@ void VulkanRenderer::bufferCache_init(const sint32 bufferSize)
 void VulkanRenderer::wyRingInit(sint32 bufferSize)
 {
 	char propVal[PROP_VALUE_MAX] = { 0 };
-	// B-1R opt-in: host-visible ring OFF by default; debug.andwellu.bcring=1 enables.
-	// Combo-only gain: bcring + vtxshadowsrc alone regress CP/wall on empty props; keep with
-	// bushadow/optmutable/vtxlazyrec/c2/c3a etc. in the tested full stack.
-	if (__system_property_get("debug.andwellu.bcring", propVal) <= 0 || propVal[0] != '1')
+	// Host-visible upload ring default ON on Android (opt-out via debug.andwellu.bcring=0)
+	// to eliminate ~100/frame mid-pass bufferCache_upload render-pass breaks on TBDR GPUs.
+	if (__system_property_get("debug.andwellu.bcring", propVal) > 0 && propVal[0] == '0')
 		return;
 	if (bufferSize <= 0 || m_bufferCache == VK_NULL_HANDLE)
 		return;
@@ -8965,8 +8977,8 @@ void VulkanRenderer::wyCpuShadowInit(uint32 bufferSize)
 	if (!m_wyRingActive || m_wyRingAlias || m_bchost || bufferSize == 0)
 		return;
 	char l_val[PROP_VALUE_MAX] = { 0 };
-	// OE402-A: four-party agreement keeps OE401 off by default until MH3G village + GPU-write invalidation proof.
-	if (__system_property_get("debug.andwellu.bushadow", l_val) <= 0 || l_val[0] != '1')
+	// OE401: CPU bufferCache shadow default ON when ring is active (opt-out via debug.andwellu.bushadow=0).
+	if (__system_property_get("debug.andwellu.bushadow", l_val) > 0 && l_val[0] == '0')
 		return;
 	m_wyCpuShadow = (uint8*)malloc(bufferSize);
 	const uint32 l_words = (bufferSize >> 2) + 1;
@@ -12410,6 +12422,7 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 
 	VkAttachmentReference depth_stencil_attachments_references{};
 	bool hasDepthStencilAttachment = false;
+	const bool l_wyDepthReadOnly = ((wyClearMask & CachedFBOVk::kWyRpMaskDepthReadOnly) != 0) && l_wyOptRef;
 	if (attachmentInfo.depthAttachment.viewObj == nullptr && attachmentInfo.depthAttachment.isPresent == false)
 	{
 		depth_stencil_attachments_references.attachment = VK_ATTACHMENT_UNUSED;
@@ -12420,20 +12433,24 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 		hasDepthStencilAttachment = true;
 		depth_stencil_attachments_references.attachment = (uint32)attachments_descriptions.size();
 		const VkImageLayout l_depthLayout = l_wyDepthRestLayout;
-		depth_stencil_attachments_references.layout = l_wyOptRef ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : l_depthLayout;
+		const bool l_clearDepth = (wyClearMask & (1u << 8)) != 0;
+		const bool l_clearStencil = attachmentInfo.depthAttachment.hasStencil && ((wyClearMask & (1u << 9)) != 0);
+		const bool l_depthRO = l_wyDepthReadOnly && !l_clearDepth && !l_clearStencil;
+		depth_stencil_attachments_references.layout = l_depthRO
+			? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+			: (l_wyOptRef ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : l_depthLayout);
 		m_depthAttachmentFormat = attachmentInfo.depthAttachment.format;
 
 		VkAttachmentDescription entry{};
 		entry.format = attachmentInfo.depthAttachment.format;
 		entry.samples = VK_SAMPLE_COUNT_1_BIT;
-		const bool l_clearDepth = (wyClearMask & (1u << 8)) != 0;
-		const bool l_clearStencil = attachmentInfo.depthAttachment.hasStencil && ((wyClearMask & (1u << 9)) != 0);
 		entry.loadOp = l_clearDepth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD; // OE400: clear-on-load variant
-		entry.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		const VkAttachmentStoreOp l_roStoreOp = vkRenderer->SupportsLoadStoreOpNone() ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
+		entry.storeOp = l_depthRO ? l_roStoreOp : VK_ATTACHMENT_STORE_OP_STORE;
 		if (attachmentInfo.depthAttachment.hasStencil)
 		{
 			entry.stencilLoadOp = l_clearStencil ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-			entry.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+			entry.stencilStoreOp = l_depthRO ? l_roStoreOp : VK_ATTACHMENT_STORE_OP_STORE;
 		}
 		else
 		{
@@ -12503,14 +12520,14 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 			narrowDeps[0].dstSubpass = 0;
 			narrowDeps[0].srcStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT |
 				VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | l_attStages;
-			narrowDeps[0].dstStageMask = l_attStages;
+			narrowDeps[0].dstStageMask = l_attStages | (l_wyDepthReadOnly ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0u);
 			narrowDeps[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | l_attWrite;
-			narrowDeps[0].dstAccessMask = l_attReadWrite;
+			narrowDeps[0].dstAccessMask = l_attReadWrite | (l_wyDepthReadOnly ? VK_ACCESS_SHADER_READ_BIT : 0u);
 			narrowDeps[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
 
 			narrowDeps[1].srcSubpass = 0;
 			narrowDeps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-			narrowDeps[1].srcStageMask = l_attStages;
+			narrowDeps[1].srcStageMask = l_attStages | (l_wyDepthReadOnly ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0u);
 			narrowDeps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | l_attStages;
 			narrowDeps[1].srcAccessMask = l_attWrite;
 			narrowDeps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | l_attReadWrite;

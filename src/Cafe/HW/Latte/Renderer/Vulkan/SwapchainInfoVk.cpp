@@ -62,13 +62,14 @@ void SwapchainInfoVk::Create()
 	m_surfaceFormat = ChooseSurfaceFormat(details.formats);
 	m_actualExtent = ChooseSwapExtent(details.capabilities);
 
-	// use at least two swapchain images (three when g2b_swap3=1 is explicitly opted in)
-	uint32_t desired_min = 2u;
+	// Use triple buffering by default on Android to avoid FIFO acquire stalls with in-flight=2
+	// (opt-out via debug.andwellu.g2b_swap3=0).
+	uint32_t desired_min = 3u;
 #if BOOST_PLAT_ANDROID
 	{
 		char p[PROP_VALUE_MAX] = { 0 };
-		if (__system_property_get("debug.andwellu.g2b_swap3", p) > 0 && p[0] == '1')
-			desired_min = 3u;
+		if (__system_property_get("debug.andwellu.g2b_swap3", p) > 0 && p[0] == '0')
+			desired_min = 2u;
 	}
 #endif
 	uint32_t image_count = std::max(desired_min, details.capabilities.minImageCount);

@@ -454,6 +454,7 @@ private:
 
 		// renderpass
 		CachedFBOVk* activeRenderpassFBO{}; // the FBO of the currently active Vulkan renderpass
+		bool wyPassDepthReadOnly{}; // true when activeRenderpassFBO was opened with kWyRpMaskDepthReadOnly
 
 		// drawcall state
 		PipelineInfo* activePipelineInfo{ nullptr };
@@ -623,6 +624,9 @@ private:
 			bool attachment_feedback_loop_layout = false; // VK_EXT_attachment_feedback_loop_layout
 			bool attachment_feedback_loop_dynamic_state = false; // VK_EXT_attachment_feedback_loop_dynamic_state (this is forced to false if VK_EXT_attachment_feedback_loop_layout is not supported)
 			bool device_fault = false; // VK_EXT_device_fault
+			bool load_store_op_none = false; // VK_KHR_load_store_op_none / VK_EXT_load_store_op_none
+			bool load_store_op_none_khr = false;
+			bool load_store_op_none_ext = false;
 		}deviceExtensions;
 
 		struct
@@ -719,7 +723,7 @@ private:
 
 	// draw synchronization helper
 	void sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass = false);
-	void sync_RenderPassLoadTextures(CachedFBOVk* fboVk);
+	void sync_RenderPassLoadTextures(CachedFBOVk* fboVk, bool depthReadOnly = false);
 	void sync_RenderPassStoreTextures(CachedFBOVk* fboVk);
 
 	// command buffer
@@ -1489,6 +1493,7 @@ public:
 	bool UseAttachmentFeedbackLoop() const { return m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state; }
 	bool UseG2BOptLayout() const { return WyG2BOptLayoutEnabled() && !UseAttachmentFeedbackLoop() && !m_featureControl.deviceExtensions.dynamic_rendering; }
 	bool UseG2BNarrowBarrier() const { return WyG2BNarrowBarrierEnabled(); }
+	bool SupportsLoadStoreOpNone() const { return m_featureControl.deviceExtensions.load_store_op_none; }
 
 private:
 

@@ -749,14 +749,12 @@ void LatteRenderTarget_trackUpdates()
 		LatteTexture* baseTexture = texView->baseTexture;
 		bool l_wySkipDepthUpdate = false;
 		if (l_wyDepthWrSkip && l_wyIsVulkan && baseTexture->isDepth && l_wyDynKind == 0 &&
-			baseTexture->width == 640 && baseTexture->height == 368 &&
-			baseTexture->format == Latte::E_GX2SURFFMT::D16_UNORM &&
-			texView->firstSlice == 0 && texView->firstMip == 0 &&
 			!baseTexture->enableReadback &&
 			LatteGPUState.contextNew.GetSpecialStateValues()[8] == 0 &&
 			LatteGPUState.contextNew.GetSpecialStateValues()[5] == 0)
 		{
-			// OE381n (opt-in): read-only depth draw must not invalidate same-phys color alias
+			// Generic: a draw with Z_WRITE=0 and STENCIL=0 does not modify depth/stencil;
+			// skip bumping lastDynamicUpdate so aliased textures are not spuriously re-copied.
 			l_wySkipDepthUpdate = true;
 			performanceMonitor.wyAliasSkipN++;
 		}

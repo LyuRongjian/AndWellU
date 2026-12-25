@@ -1189,15 +1189,13 @@ private fun EdgeDrawerOverlay(
             animationSpec = tween(durationMillis = 240),
             label = "padDrawerSlide",
         )
-        if (android.os.Build.VERSION.SDK_INT <= 30) {
-            // 只在抽屉完全移出屏幕后暂停呈现，展开前先恢复，避免动画中显示旧画面。
-            val presentPad = expanded || slide < 0.999f
-            LaunchedEffect(presentPad) {
-                NativeEmulation.setPadPresentationVisible(presentPad)
-            }
-            DisposableEffect(Unit) {
-                onDispose { NativeEmulation.setPadPresentationVisible(true) }
-            }
+        // 只在抽屉完全移出屏幕后暂停隐藏 PAD 呈现，展开前先恢复，避免动画中显示旧画面或每帧白白双重合成。
+        val presentPad = expanded || slide < 0.999f
+        LaunchedEffect(presentPad) {
+            NativeEmulation.setPadPresentationVisible(presentPad)
+        }
+        DisposableEffect(Unit) {
+            onDispose { NativeEmulation.setPadPresentationVisible(true) }
         }
         val padLeftPx = with(density) { (padLeftOpen + (padLeftClosed - padLeftOpen) * slide).toPx() }
         val padTopPx = with(density) { padTop.toPx() }
