@@ -132,6 +132,7 @@ VKFUNC_DEVICE(vkDestroyPipelineCache);
 VKFUNC_DEVICE(vkCreatePipelineLayout);
 VKFUNC_DEVICE(vkDestroyPipelineLayout);
 VKFUNC_DEVICE(vkCreateGraphicsPipelines);
+VKFUNC_DEVICE(vkCreateComputePipelines);
 VKFUNC_DEVICE(vkDestroyPipeline);
 VKFUNC_DEVICE(vkCmdBindPipeline);
 
@@ -185,6 +186,7 @@ VKFUNC_DEVICE(vkCmdBindDescriptorSets);
 VKFUNC_DEVICE(vkCmdPipelineBarrier);
 VKFUNC_DEVICE(vkCmdClearDepthStencilImage);
 VKFUNC_DEVICE(vkCmdCopyBuffer);
+VKFUNC_DEVICE(vkCmdDispatch);
 VKFUNC_DEVICE(vkCmdCopyImage);
 VKFUNC_DEVICE(vkCmdBlitImage);
 VKFUNC_DEVICE(vkCmdPushConstants);

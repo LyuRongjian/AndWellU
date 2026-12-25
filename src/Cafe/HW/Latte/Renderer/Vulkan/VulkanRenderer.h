@@ -858,6 +858,21 @@ private:
 	uint32 m_wyRingScratchUsed = 0;
 	void wyBarrierRingCopyBegin(); // OE375: wait prior shader/transfer accesses before overwriting ring/mirror bytes
 	void wyBarrierRingCopyDone();  // OE375: publish transfer writes to later copies and shader/vertex reads
+	// r123: optional compute-shader scatter for coalesced ring->bufferCache writebacks (debug.andwellu.ringscatter=1)
+	static constexpr uint32 kWyRingScatterSpanCap = 65536;
+	bool m_wyRingScatterReady = false;
+	VkShaderModule m_wyRingScatterMod = VK_NULL_HANDLE;
+	VkDescriptorSetLayout m_wyRingScatterDSL = VK_NULL_HANDLE;
+	VkPipelineLayout m_wyRingScatterPipeLayout = VK_NULL_HANDLE;
+	VkPipeline m_wyRingScatterPipe = VK_NULL_HANDLE;
+	VkDescriptorPool m_wyRingScatterPool = VK_NULL_HANDLE;
+	VkDescriptorSet m_wyRingScatterDS = VK_NULL_HANDLE;
+	VkBuffer m_wyRingScatterSpanBuf = VK_NULL_HANDLE;
+	VkDeviceMemory m_wyRingScatterSpanMem = VK_NULL_HANDLE;
+	uint32* m_wyRingScatterSpanPtr = nullptr;
+	uint32 m_wyRingScatterSpanCur = 0;
+	void wyRingScatterInit();
+	void wyRingScatterShutdown();
 	// OE349fix2-diag: last frame whose CPU write landed in each host-visible cache page, so the
 	// in-place memcpy fast path can report writes into bytes an unfinished frame may still read.
 	uint16* m_bchPageFrame = nullptr;

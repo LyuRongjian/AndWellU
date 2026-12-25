@@ -146,6 +146,95 @@ bool WySpvB2Enabled()
 	return s_enabled;
 }
 
+static bool WySpvCubeSelectEnabled()
+{
+	static const bool s_enabled = WySpvFlagEnabled("debug.andwellu.cubeselect");
+	return s_enabled;
+}
+
+static bool WySpvRewriteCubeSelect(std::string& src)
+{
+	bool changed = false;
+	const char* oldCube =
+		"void redcCUBE(vec4 src0, vec4 src1, out vec3 stm, out int faceId)\r\n"
+		"{\r\n"
+		"float x = src1.y, y = src1.x, z = src0.x;\r\n"
+		"float ax = abs(x);\r\n"
+		"float ay = abs(y);\r\n"
+		"float az = abs(z);\r\n"
+		"if (az >= ax && az >= ay)\r\n"
+		"{\r\n"
+		"stm = vec3(-y, z < 0.0 ? -x : x, z * 2.0);\r\n"
+		"faceId = z < 0.0 ? 5 : 4;\r\n"
+		"}\r\n"
+		"else if (ay >= ax)\r\n"
+		"{\r\n"
+		"stm = vec3(y < 0.0 ? -z : z, x, y * 2.0);\r\n"
+		"faceId = y < 0.0 ? 3 : 2;\r\n"
+		"}\r\n"
+		"else\r\n"
+		"{\r\n"
+		"stm = vec3(-y, x < 0.0 ? z : -z, x * 2.0);\r\n"
+		"faceId = x < 0.0 ? 1 : 0;\r\n"
+		"}\r\n"
+		"}\r\n";
+	const char* newCube =
+		"void redcCUBE(vec4 src0, vec4 src1, out vec3 stm, out int faceId)\r\n"
+		"{\r\n"
+		"float x = src1.y, y = src1.x, z = src0.x;\r\n"
+		"float ax = abs(x), ay = abs(y), az = abs(z);\r\n"
+		"bool useZ = all(bvec2(az >= ax, az >= ay));\r\n"
+		"bool useY = all(bvec2(!useZ, ay >= ax));\r\n"
+		"bool xn = (x < 0.0), yn = (y < 0.0), zn = (z < 0.0);\r\n"
+		"vec3 stmX = vec3(-y, mix(-z, z, xn), x * 2.0);\r\n"
+		"vec3 stmY = vec3(mix(z, -z, yn), x, y * 2.0);\r\n"
+		"vec3 stmZ = vec3(-y, mix(x, -x, zn), z * 2.0);\r\n"
+		"stm = mix(mix(stmX, stmY, bvec3(useY)), stmZ, bvec3(useZ));\r\n"
+		"float fX = float(xn);\r\n"
+		"float fY = 2.0 + float(yn);\r\n"
+		"float fZ = 4.0 + float(zn);\r\n"
+		"faceId = int(mix(mix(fX, fY, useY), fZ, useZ));\r\n"
+		"}\r\n";
+	size_t p = src.find(oldCube);
+	if (p != std::string::npos)
+	{
+		src.replace(p, strlen(oldCube), newCube);
+		changed = true;
+	}
+	const char* oldRev =
+		"vec3 redcCUBEReverse(vec2 st, int faceId)\r\n"
+		"{\r\n"
+		"vec2 tc = (st - vec2(1.5)) * 2.0;\r\n"
+		"if (faceId == 0) return vec3(1.0, -tc.y, -tc.x);\r\n"
+		"if (faceId == 1) return vec3(-1.0, -tc.y, tc.x);\r\n"
+		"if (faceId == 2) return vec3(tc.x, 1.0, tc.y);\r\n"
+		"if (faceId == 3) return vec3(tc.x, -1.0, -tc.y);\r\n"
+		"if (faceId == 4) return vec3(tc.x, -tc.y, 1.0);\r\n"
+		"return vec3(-tc.x, -tc.y, -1.0);\r\n"
+		"}\r\n";
+	const char* newRev =
+		"vec3 redcCUBEReverse(vec2 st, int faceId)\r\n"
+		"{\r\n"
+		"vec2 tc = (st - vec2(1.5)) * 2.0;\r\n"
+		"bool f0 = (faceId == 0), f1 = (faceId == 1), f2 = (faceId == 2);\r\n"
+		"bool f3 = (faceId == 3), f4 = (faceId == 4);\r\n"
+		"vec3 r = vec3(-tc.x, -tc.y, -1.0);\r\n"
+		"r = mix(r, vec3(tc.x, -tc.y, 1.0), bvec3(f4));\r\n"
+		"r = mix(r, vec3(tc.x, -1.0, -tc.y), bvec3(f3));\r\n"
+		"r = mix(r, vec3(tc.x, 1.0, tc.y), bvec3(f2));\r\n"
+		"r = mix(r, vec3(-1.0, -tc.y, tc.x), bvec3(f1));\r\n"
+		"r = mix(r, vec3(1.0, -tc.y, -tc.x), bvec3(f0));\r\n"
+		"return r;\r\n"
+		"}\r\n";
+	p = src.find(oldRev);
+	if (p != std::string::npos)
+	{
+		src.replace(p, strlen(oldRev), newRev);
+		changed = true;
+	}
+	return changed;
+}
+
 uint64 WySpvCacheFlagSalt()
 {
 	uint64 salt = 0;
@@ -157,6 +246,8 @@ uint64 WySpvCacheFlagSalt()
 		salt ^= 0xA5A55A5A3333CCCCULL;
 	if (WySpvFastMath2Enabled())
 		salt ^= 0x517CC1B727220A95ULL;
+	if (WySpvCubeSelectEnabled())
+		salt ^= 0x3D6A4E19B2C85F07ULL;
 	salt ^= 0x9F4B2D81C3E7A015ULL; // G-2B Round 64 (G40): macro-inlined mul_nonIEEE/clampFI32 + const bitcast fold
 	return salt;
 }
@@ -532,6 +623,14 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 		static std::atomic<uint32> s_wyFm2Log{ 0 };
 		if (WySpvRewriteFastMath2(l_compileSource) && s_wyFm2Log.fetch_add(1) < 4)
 			cemuLog_log(LogType::Force, "WYFASTMATH2 rewrite type={} base={:016x}", (int)m_type, m_baseHash);
+	}
+	if (WySpvCubeSelectEnabled())
+	{
+		if (l_compileSource.empty())
+			l_compileSource = m_glslCode;
+		static std::atomic<uint32> s_wyCsLog{ 0 };
+		if (WySpvRewriteCubeSelect(l_compileSource) && s_wyCsLog.fetch_add(1) < 32)
+			cemuLog_log(LogType::Force, "WYCUBESELECT rewrite type={} base={:016x}", (int)m_type, m_baseHash);
 	}
 	const std::string& l_source = l_compileSource.empty() ? m_glslCode : l_compileSource;
 
