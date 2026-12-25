@@ -29,6 +29,23 @@ static bool WySpvFlagEnabled(const char* propName)
 #endif
 }
 
+static bool WySpvOptEnabled()
+{
+#if defined(WY_ENABLE_SPIRV_OPT) && WY_ENABLE_SPIRV_OPT
+	static const bool s_enabled = []() {
+#if defined(__ANDROID__)
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.spvopt", p) > 0 && p[0] == '0')
+			return false;
+#endif
+		return true;
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
 bool WySpvB1Enabled()
 {
 	// G-2B Round 57: default ON (opt-out via debug.andwellu.spvb1=0). Disables glslang optimizeSize
@@ -590,6 +607,8 @@ uint64 WySpvCacheFlagSalt()
 	const int fp16Mode = WySpvFp16Mode();
 	if (fp16Mode != 0)
 		salt ^= (0xD6E8FEB86659FD93ULL * (uint64)fp16Mode) ^ 0x243F6A8885A308D3ULL; // v2: +Input/Phi/6-hop UV guard
+	if (WySpvOptEnabled())
+		salt ^= 0x7A91C3E5B8D2F041ULL; // real Khronos SPIRV-Tools optimizer enabled
 	salt ^= 0x9F4B2D81C3E7A015ULL; // G-2B Round 64 (G40): macro-inlined mul_nonIEEE/clampFI32 + const bitcast fold
 	return salt;
 }
@@ -1052,7 +1071,8 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 	spv::SpvBuildLogger logger;
 
 	glslang::SpvOptions spvOptions;
-	spvOptions.disableOptimizer = false;
+	const bool l_spvOpt = WySpvOptEnabled();
+	spvOptions.disableOptimizer = !l_spvOpt;
 	spvOptions.validate = false;
 	spvOptions.optimizeSize = !WySpvB1Enabled();
 	spvOptions.stripDebugInfo = !compileWithDebugInfo;
@@ -1069,6 +1089,15 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 	//auto beginTime = benchmarkTimer_start();
 
 	GlslangToSpv(*Program.getIntermediate(state), spirvBuffer, &logger, &spvOptions);
+#if defined(WY_ENABLE_SPIRV_OPT) && WY_ENABLE_SPIRV_OPT
+	{
+		static std::atomic<uint32> s_optLog{ 0 };
+		const uint32 li = s_optLog.fetch_add(1, std::memory_order_relaxed);
+		if (li < 16)
+			cemuLog_log(LogType::Force, "WYSPVOPT #{}: opt={} optSize={} type={} hash={:016x}_{:016x} words={}",
+				li, l_spvOpt ? 1 : 0, spvOptions.optimizeSize ? 1 : 0, (int)m_type, m_baseHash, m_auxHash, (uint32)spirvBuffer.size());
+	}
+#endif
 
 	if (m_type == ShaderType::kFragment)
 	{
@@ -1159,7 +1188,13 @@ void RendererShaderVk::ShaderCacheLoading_begin(uint64 cacheTitleId)
 	uint32 spirvCacheMagic = GeneratePrecompiledCacheId();
 	const std::string cacheFilename = fmt::format("{:016x}_spirv.bin", cacheTitleId);
 	const fs::path cachePath = ActiveSettings::GetCachePath("shaderCache/precompiled/{}", cacheFilename);
-	cemuLog_log(LogType::Force, "SPVEXP b1={} b2={}", WySpvB1Enabled() ? 1 : 0, WySpvB2Enabled() ? 1 : 0);
+	cemuLog_log(LogType::Force, "SPVEXP b1={} b2={} opt={} builtOpt={}", WySpvB1Enabled() ? 1 : 0, WySpvB2Enabled() ? 1 : 0, WySpvOptEnabled() ? 1 : 0,
+#if defined(WY_ENABLE_SPIRV_OPT) && WY_ENABLE_SPIRV_OPT
+		1
+#else
+		0
+#endif
+	);
 	s_spirvCache = FileCache::Open(cachePath, true, spirvCacheMagic);
 	if (s_spirvCache == nullptr)
 		cemuLog_log(LogType::Force, "Unable to open SPIR-V cache {}", cacheFilename);
