@@ -10,6 +10,9 @@
 
 #include <glslang/Public/ShaderLang.h>
 #include <glslang/SPIRV/GlslangToSpv.h>
+#if defined(WY_ENABLE_SPIRV_OPT) && WY_ENABLE_SPIRV_OPT
+#include <spirv-tools/optimizer.hpp>
+#endif
 #include "util/helpers/helpers.h"
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
@@ -40,6 +43,16 @@ static bool WySpvOptEnabled()
 #endif
 		return true;
 	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
+static bool WySpvXEnabled()
+{
+#if defined(WY_ENABLE_SPIRV_OPT) && WY_ENABLE_SPIRV_OPT
+	static const bool s_enabled = WySpvFlagEnabled("debug.andwellu.spvx");
 	return s_enabled;
 #else
 	return false;
@@ -176,7 +189,7 @@ static int WySpvFp16Mode()
 		if (__system_property_get("debug.andwellu.spvfp16", p) <= 0 || p[0] == '\0')
 			return 0;
 		const int v = std::atoi(p);
-		return (v == 1 || v == 2) ? v : 0;
+		return (v >= 1 && v <= 5) ? v : 0;
 	}();
 	return s_mode;
 #else
@@ -493,6 +506,353 @@ static uint32 WySpvInjectRelaxedPrecision(std::vector<uint32>& spv, int mode)
 	return added;
 }
 
+// Strict fixed-point dataflow-safe RelaxedPrecision (FP16) pass intended for SPIRV-Tools-optimized SSA.
+// Mode 3: pure safe color ALU whitelist only (no Output/Input/Sample/Phi/Div/Trig/Pow/Exp/Log/Sqrt/Floor/Fract).
+// Mode 4: mode 3 + non-tainted Sample* results, Sqrt/InverseSqrt/Normalize, OpPhi, non-BuiltIn Output.
+// Mode 5: mode 4 + non-tainted Input varying loads.
+// Any value transitively feeding BuiltIn, image coordinates/dref/grad/lod/offset/sample, OpBitcast,
+// float->int conversions, float comparisons/branches/kill, memory stores, or excluded transcendental/div ops
+// is protected to full fixed-point convergence across the whole module.
+static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode)
+{
+	if (mode < 3 || spv.size() < 5 || spv[0] != 0x07230203u)
+		return 0;
+	const uint32 bound = spv[3];
+	if (bound == 0 || bound > (1u << 20))
+		return 0;
+
+	std::vector<uint8> isF32Type(bound, 0);
+	std::vector<uint8> isF32OutPtr(bound, 0);
+	std::vector<uint8> isF32InPtr(bound, 0);
+	std::vector<uint8> isF32FuncPtr(bound, 0);
+	std::vector<uint8> isNonLocalNonInputPtr(bound, 0);
+	std::vector<uint8> isVarPtr(bound, 0);
+	std::vector<uint8> isInVar(bound, 0);
+	std::vector<uint8> isOutVar(bound, 0);
+	std::vector<uint8> alreadyRelaxed(bound, 0);
+	std::vector<uint8> protectedId(bound, 0);
+	std::vector<uint8> candidateId(bound, 0);
+	std::vector<uint8> isBuiltIn(bound, 0);
+	std::vector<uint32> ptrSC(bound, 0xFFu);
+	std::vector<uint32> ptrTypeSC(bound, 0xFFu);
+	uint32 glslExtId = 0;
+	size_t annotationInsertPos = 5;
+	bool foundTypeSection = false;
+
+	struct InstRef { size_t off; uint16 op; uint16 wc; };
+	std::vector<InstRef> funcInsts;
+	bool inFunction = false;
+
+	auto markProt = [&](uint32 id) {
+		if (id > 0 && id < bound)
+			protectedId[id] = 1;
+	};
+	auto isExcludedExtOp = [&](uint32 extOp) -> bool {
+		switch (extOp)
+		{
+		case 4:  // FAbs
+		case 37: // FMin
+		case 40: // FMax
+		case 43: // FClamp
+		case 46: // FMix
+		case 48: // Step
+		case 49: // SmoothStep
+		case 50: // Fma
+		case 71: // Reflect
+			return false;
+		case 31: // Sqrt
+		case 32: // InverseSqrt
+		case 69: // Normalize
+			return (mode < 4);
+		default:
+			return true; // Floor, Fract, Ceil, Sin, Cos, Pow, Exp2, Log2, Mod, Atan, etc.
+		}
+	};
+	auto isAllowedSafeAlu = [&](uint16 op, size_t off, uint16 wc) -> bool {
+		switch (op)
+		{
+		case 127: // OpFNegate
+		case 129: // OpFAdd
+		case 131: // OpFSub
+		case 133: // OpFMul
+		case 142: // OpVectorTimesScalar
+		case 143: // OpMatrixTimesScalar
+		case 144: // OpVectorTimesMatrix
+		case 145: // OpMatrixTimesVector
+		case 148: // OpDot
+		case 79:  // OpVectorShuffle
+		case 80:  // OpCompositeConstruct
+		case 81:  // OpCompositeExtract
+		case 169: // OpSelect
+		case 83:  // OpCopyObject
+			return true;
+		case 245: // OpPhi
+			return (mode >= 4);
+		case 87:  // OpImageSampleImplicitLod
+		case 88:  // OpImageSampleExplicitLod
+		case 91:  // OpImageSampleProjImplicitLod
+		case 92:  // OpImageSampleProjExplicitLod
+			return (mode >= 4);
+		case 61:  // OpLoad from non-protected Input varying
+			if (mode >= 5 && wc >= 4)
+			{
+				const uint32 pId = spv[off + 3];
+				return (pId < bound && isInVar[pId] && !protectedId[pId]);
+			}
+			return false;
+		case 12:  // OpExtInst
+			return (wc >= 5 && glslExtId != 0 && spv[off + 3] == glslExtId && !isExcludedExtOp(spv[off + 4]));
+		default:
+			return false;
+		}
+	};
+
+	size_t pos = 5;
+	while (pos < spv.size())
+	{
+		const uint32 header = spv[pos];
+		const uint16 wc = (uint16)(header >> 16);
+		const uint16 op = (uint16)(header & 0xFFFFu);
+		if (wc == 0 || pos + wc > spv.size())
+			return 0;
+
+		if (!foundTypeSection && (op == 19 || op == 20 || op == 21 || op == 22 || op == 23 || op == 24 ||
+			op == 32 || op == 41 || op == 43 || op == 54 || op == 59))
+		{
+			annotationInsertPos = pos;
+			foundTypeSection = true;
+		}
+
+		if (op == 11 && wc >= 3)
+		{
+			const uint32 id = spv[pos + 1];
+			const char* name = (const char*)&spv[pos + 2];
+			if ((size_t)(wc - 2) * 4 >= 12 && strncmp(name, "GLSL.std.450", 12) == 0)
+				glslExtId = id;
+		}
+		else if (op == 71 && wc >= 3) // OpDecorate
+		{
+			const uint32 target = spv[pos + 1];
+			const uint32 dec = spv[pos + 2];
+			if (target < bound)
+			{
+				if (dec == 0) alreadyRelaxed[target] = 1;
+				else if (dec == 11) { isBuiltIn[target] = 1; protectedId[target] = 1; }
+			}
+		}
+		else if (op == 22 && wc >= 3 && spv[pos + 1] < bound && spv[pos + 2] == 32u)
+			isF32Type[spv[pos + 1]] = 1;
+		else if (op == 23 && wc >= 4 && spv[pos + 1] < bound && spv[pos + 3] > 0 && spv[pos + 2] < bound && isF32Type[spv[pos + 2]])
+			isF32Type[spv[pos + 1]] = 1;
+		else if (op == 24 && wc >= 4 && spv[pos + 1] < bound && spv[pos + 2] < bound && isF32Type[spv[pos + 2]])
+			isF32Type[spv[pos + 1]] = 1;
+		else if (op == 32 && wc >= 4)
+		{
+			const uint32 id = spv[pos + 1], sc = spv[pos + 2], pt = spv[pos + 3];
+			if (id < bound)
+			{
+				ptrTypeSC[id] = sc;
+				if (pt < bound && isF32Type[pt])
+				{
+					if (sc == 3u) isF32OutPtr[id] = 1;
+					else if (sc == 1u) isF32InPtr[id] = 1;
+					else if (sc == 7u) isF32FuncPtr[id] = 1;
+				}
+			}
+		}
+		else if (op == 59 && wc >= 4)
+		{
+			const uint32 resType = spv[pos + 1], resId = spv[pos + 2], sc = spv[pos + 3];
+			if (resId < bound && resType < bound)
+			{
+				ptrSC[resId] = sc;
+				isVarPtr[resId] = 1;
+				if (sc == 1u && isF32InPtr[resType] && !isBuiltIn[resId]) isInVar[resId] = 1;
+				else if (sc == 3u && isF32OutPtr[resType] && !isBuiltIn[resId]) isOutVar[resId] = 1;
+				else if (sc != 1u && sc != 3u && sc != 7u) isNonLocalNonInputPtr[resId] = 1;
+			}
+		}
+		else if (op == 54) inFunction = true;
+		else if (op == 56) inFunction = false;
+		else if (inFunction)
+		{
+			funcInsts.push_back({ pos, op, wc });
+			if ((op == 65 || op == 66) && wc >= 4) // OpAccessChain
+			{
+				const uint32 resId = spv[pos + 2], baseId = spv[pos + 3];
+				if (resId < bound && baseId < bound)
+				{
+					ptrSC[resId] = ptrSC[baseId];
+					if (isBuiltIn[baseId]) { isBuiltIn[resId] = 1; protectedId[resId] = 1; }
+					if (isInVar[baseId]) isInVar[resId] = 1;
+					if (isOutVar[baseId]) isOutVar[resId] = 1;
+					for (uint32 k = 4; k < wc; ++k) markProt(spv[pos + k]);
+				}
+			}
+			else if (op == 55 && wc >= 3) // OpFunctionParameter
+			{
+				if (spv[pos + 1] < bound && spv[pos + 2] < bound && ptrTypeSC[spv[pos + 1]] != 0xFFu)
+					ptrSC[spv[pos + 2]] = ptrTypeSC[spv[pos + 1]];
+			}
+			// Seed exact protection roots
+			if ((op >= 87 && op <= 98) || op == 100 || op == 101 || op == 102)
+			{
+				// All image ops: protect coordinate + Dref + all optional image operands (Bias/Lod/Grad/Offset/Sample).
+				if (wc >= 5) markProt(spv[pos + 4]);
+				if ((op == 89 || op == 90 || op == 97) && wc >= 6) markProt(spv[pos + 5]);
+				const uint32 extraStart = (op == 89 || op == 90 || op == 97) ? 7u : 6u;
+				for (uint32 k = extraStart; k < wc; ++k) markProt(spv[pos + k]);
+			}
+			else if (op == 99) // OpImageWrite: protect coord, texel, operands
+			{
+				for (uint32 k = 2; k < wc; ++k) markProt(spv[pos + k]);
+			}
+			else if (op == 124 || op == 109 || op == 110 || op == 111 || op == 112 || op == 115 || op == 116 ||
+				op == 180 || op == 181 || op == 182 || op == 183 || op == 184 || op == 185 || op == 186 || op == 187 ||
+				op == 188 || op == 189 || op == 190 || op == 191 || op == 156 || op == 157 || op == 207 || op == 208 || op == 209)
+			{
+				// Bitcast, Convert, all float comparisons, IsNan/IsInf, derivatives: protect result & operands
+				if (wc >= 4)
+				{
+					markProt(spv[pos + 2]);
+					for (uint32 k = 3; k < wc; ++k) markProt(spv[pos + k]);
+				}
+			}
+			else if (op == 136 || op == 138 || op == 139 || op == 140)
+			{
+				// OpFDiv / OpFRem / OpFMod: protect result & operands
+				if (wc >= 4)
+				{
+					markProt(spv[pos + 2]);
+					for (uint32 k = 3; k < wc; ++k) markProt(spv[pos + k]);
+				}
+			}
+			else if (op == 12 && wc >= 5 && glslExtId != 0 && spv[pos + 3] == glslExtId && isExcludedExtOp(spv[pos + 4]))
+			{
+				markProt(spv[pos + 2]);
+				for (uint32 k = 5; k < wc; ++k) markProt(spv[pos + k]);
+			}
+			else if (op == 62 && wc >= 3) // OpStore
+			{
+				const uint32 ptrId = spv[pos + 1], objId = spv[pos + 2];
+				if (ptrId < bound && (isBuiltIn[ptrId] || (ptrSC[ptrId] != 7u && ptrSC[ptrId] != 6u && ptrSC[ptrId] != 3u)))
+					markProt(objId);
+			}
+			else if (op == 61 && wc >= 4) // OpLoad from BuiltIn
+			{
+				if (spv[pos + 3] < bound && isBuiltIn[spv[pos + 3]])
+					markProt(spv[pos + 2]);
+			}
+			else if (op == 250 && wc >= 2) // OpBranchConditional
+				markProt(spv[pos + 1]);
+			else if (op == 245 && mode < 4 && wc >= 4)
+			{
+				markProt(spv[pos + 2]);
+				for (uint32 k = 3; k < wc; k += 2) markProt(spv[pos + k]);
+			}
+			else if (op == 254 && wc >= 2) // OpReturnValue
+				markProt(spv[pos + 1]);
+			else if (op == 57 && wc >= 4) // OpFunctionCall
+			{
+				markProt(spv[pos + 2]);
+				for (uint32 k = 4; k < wc; ++k) markProt(spv[pos + k]);
+			}
+		}
+		pos += wc;
+	}
+	if (!foundTypeSection)
+		return 0;
+
+	// Full fixed-point backward taint closure (capped at 64 iterations for safety).
+	for (int iter = 0; iter < 64; ++iter)
+	{
+		bool changed = false;
+		auto taint = [&](uint32 id) {
+			if (id > 0 && id < bound && !protectedId[id])
+			{
+				protectedId[id] = 1;
+				changed = true;
+			}
+		};
+		for (auto it = funcInsts.rbegin(); it != funcInsts.rend(); ++it)
+		{
+			const uint16 op = it->op, wc = it->wc;
+			if (op == 62 && wc >= 3) // OpStore: if destination ptr tainted, taint value
+			{
+				const uint32 ptrId = spv[it->off + 1], objId = spv[it->off + 2];
+				if (ptrId < bound && protectedId[ptrId]) taint(objId);
+				continue;
+			}
+			if (wc < 4) continue;
+			const uint32 resId = spv[it->off + 2];
+			if (resId >= bound || !protectedId[resId]) continue;
+			if (op == 61) taint(spv[it->off + 3]);
+			else if (op == 65 || op == 66) taint(spv[it->off + 3]);
+			else if (op == 12 && wc >= 5)
+			{
+				for (uint32 k = 5; k < wc; ++k) taint(spv[it->off + k]);
+			}
+			else if (op == 79) // OpVectorShuffle: only vector operands 3 and 4
+			{
+				taint(spv[it->off + 3]);
+				if (wc >= 5) taint(spv[it->off + 4]);
+			}
+			else if (op == 81) // OpCompositeExtract: only composite operand 3
+				taint(spv[it->off + 3]);
+			else if (op == 245) // OpPhi: even positions are value operands
+			{
+				for (uint32 k = 3; k < wc; k += 2) taint(spv[it->off + k]);
+			}
+			else if (op == 83 || op == 127 || op == 129 || op == 131 || op == 133 || op == 136 ||
+				op == 142 || op == 143 || op == 144 || op == 145 || op == 148 || op == 80 || op == 169)
+			{
+				for (uint32 k = 3; k < wc; ++k) taint(spv[it->off + k]);
+			}
+		}
+		if (!changed) break;
+	}
+
+	if (mode >= 4)
+	{
+		for (uint32 id = 1; id < bound; ++id)
+			if (isOutVar[id] && !protectedId[id] && !alreadyRelaxed[id])
+				candidateId[id] = 1;
+	}
+	if (mode >= 5)
+	{
+		for (uint32 id = 1; id < bound; ++id)
+			if (isInVar[id] && !protectedId[id] && !alreadyRelaxed[id])
+				candidateId[id] = 1;
+	}
+	for (const auto& ir : funcInsts)
+	{
+		if (ir.wc < 4) continue;
+		const uint32 resType = spv[ir.off + 1];
+		const uint32 resId = spv[ir.off + 2];
+		if (resType >= bound || resId >= bound || !isF32Type[resType] || protectedId[resId] || alreadyRelaxed[resId])
+			continue;
+		if (isAllowedSafeAlu(ir.op, ir.off, ir.wc))
+			candidateId[resId] = 1;
+	}
+
+	std::vector<uint32> decWords;
+	uint32 added = 0;
+	for (uint32 id = 1; id < bound; ++id)
+	{
+		if (candidateId[id] && !alreadyRelaxed[id] && !protectedId[id])
+		{
+			decWords.push_back((3u << 16) | 71u);
+			decWords.push_back(id);
+			decWords.push_back(0u);
+			added++;
+		}
+	}
+	if (added == 0)
+		return 0;
+	spv.insert(spv.begin() + (ptrdiff_t)annotationInsertPos, decWords.begin(), decWords.end());
+	return added;
+}
+
 static bool WySpvCubeSelectEnabled()
 {
 	static const bool s_enabled = []() {
@@ -606,9 +966,11 @@ uint64 WySpvCacheFlagSalt()
 		salt ^= 0x3D6A4E19B2C85F07ULL;
 	const int fp16Mode = WySpvFp16Mode();
 	if (fp16Mode != 0)
-		salt ^= (0xD6E8FEB86659FD93ULL * (uint64)fp16Mode) ^ 0x243F6A8885A308D3ULL; // v2: +Input/Phi/6-hop UV guard
+		salt ^= (0xD6E8FEB86659FD93ULL * (uint64)fp16Mode) ^ 0xA35D19C7E4B2081FULL; // v3: fixed-point taint modes 3/4/5
 	if (WySpvOptEnabled())
 		salt ^= 0x7A91C3E5B8D2F041ULL; // real Khronos SPIRV-Tools optimizer enabled
+	if (WySpvXEnabled())
+		salt ^= 0x4F2E8B6D1A9C3057ULL; // extra SPIRV-Tools passes
 	salt ^= 0x9F4B2D81C3E7A015ULL; // G-2B Round 64 (G40): macro-inlined mul_nonIEEE/clampFI32 + const bitcast fold
 	return salt;
 }
@@ -894,11 +1256,14 @@ void RendererShaderVk::CreateVkShaderModule(std::span<uint32> spirvBuffer)
 		m_depthOnlyRejectReason = m_isPureColorOutputOnly ? "ok" : (rejectReason ? rejectReason : "unknown");
 		m_depthOnlyRejectDetail = m_isPureColorOutputOnly ? 0u : rejectDetail;
 		m_fragFullWriteMask = m_isPureColorOutputOnly ? WySpirvAnalyzeFragFullWriteMask(spvSpan) : 0u;
+		m_hasNoMemSideEffects = m_isPureColorOutputOnly || WySpirvModuleHasNoMemorySideEffects(spvSpan, true);
 	}
 	else if (m_type == ShaderType::kVertex)
 	{
+		const std::span<const uint32_t> spvSpan(spirvBuffer.data(), spirvBuffer.size());
+		m_hasNoMemSideEffects = WySpirvModuleHasNoMemorySideEffects(spvSpan, false);
 		auto prog = std::make_unique<WySpirvPosProgram>();
-		prog->CompileFromSpirv(std::span<const uint32_t>(spirvBuffer.data(), spirvBuffer.size()));
+		prog->CompileFromSpirv(spvSpan);
 		m_posProgram = std::move(prog);
 	}
 
@@ -1090,12 +1455,37 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 
 	GlslangToSpv(*Program.getIntermediate(state), spirvBuffer, &logger, &spvOptions);
 #if defined(WY_ENABLE_SPIRV_OPT) && WY_ENABLE_SPIRV_OPT
+	const uint32 l_wordsBeforeX = (uint32)spirvBuffer.size();
+	if (WySpvXEnabled() && spirvBuffer.size() >= 5)
+	{
+		spvtools::Optimizer opt(SPV_ENV_VULKAN_1_1);
+		opt.RegisterPass(spvtools::CreateCCPPass());
+		opt.RegisterPass(spvtools::CreateRedundancyEliminationPass());
+		opt.RegisterPass(spvtools::CreateCombineAccessChainsPass());
+		opt.RegisterPass(spvtools::CreateCopyPropagateArraysPass());
+		opt.RegisterPass(spvtools::CreateLocalMultiStoreElimPass());
+		opt.RegisterPass(spvtools::CreateStrengthReductionPass());
+		opt.RegisterPass(spvtools::CreateLoopInvariantCodeMotionPass());
+		opt.RegisterPass(spvtools::CreateSimplificationPass());
+		opt.RegisterPass(spvtools::CreateEliminateDeadInputComponentsSafePass());
+		opt.RegisterPass(spvtools::CreateAggressiveDCEPass());
+		opt.RegisterPass(spvtools::CreateVectorDCEPass());
+		opt.RegisterPass(spvtools::CreateDeadInsertElimPass());
+		opt.RegisterPass(spvtools::CreateBlockMergePass());
+		opt.RegisterPass(spvtools::CreateCFGCleanupPass());
+		opt.RegisterPass(spvtools::CreateCompactIdsPass());
+		spvtools::OptimizerOptions oo;
+		oo.set_run_validator(false);
+		std::vector<uint32> outSpv;
+		if (opt.Run(spirvBuffer.data(), spirvBuffer.size(), &outSpv, oo) && outSpv.size() >= 5)
+			spirvBuffer.swap(outSpv);
+	}
 	{
 		static std::atomic<uint32> s_optLog{ 0 };
 		const uint32 li = s_optLog.fetch_add(1, std::memory_order_relaxed);
 		if (li < 16)
-			cemuLog_log(LogType::Force, "WYSPVOPT #{}: opt={} optSize={} type={} hash={:016x}_{:016x} words={}",
-				li, l_spvOpt ? 1 : 0, spvOptions.optimizeSize ? 1 : 0, (int)m_type, m_baseHash, m_auxHash, (uint32)spirvBuffer.size());
+			cemuLog_log(LogType::Force, "WYSPVOPT #{}: opt={} spvx={} optSize={} type={} hash={:016x}_{:016x} words={}->{}",
+				li, l_spvOpt ? 1 : 0, WySpvXEnabled() ? 1 : 0, spvOptions.optimizeSize ? 1 : 0, (int)m_type, m_baseHash, m_auxHash, l_wordsBeforeX, (uint32)spirvBuffer.size());
 	}
 #endif
 
@@ -1104,10 +1494,12 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 		const int fp16Mode = WySpvFp16Mode();
 		if (fp16Mode > 0)
 		{
-			const uint32 decorated = WySpvInjectRelaxedPrecision(spirvBuffer, fp16Mode);
+			const uint32 decorated = (fp16Mode >= 3)
+				? WySpvInjectRelaxedPrecisionSafe(spirvBuffer, fp16Mode)
+				: WySpvInjectRelaxedPrecision(spirvBuffer, fp16Mode);
 			static std::atomic<uint32> s_fp16Log{ 0 };
 			const uint32 li = s_fp16Log.fetch_add(1, std::memory_order_relaxed);
-			if (li < 12)
+			if (li < 16)
 				cemuLog_log(LogType::Force, "WYSPVFP16 #{}: mode={} ps={:016x} aux={:016x} relaxed={} words={}",
 					li, fp16Mode, m_baseHash, m_auxHash, decorated, (uint32)spirvBuffer.size());
 		}

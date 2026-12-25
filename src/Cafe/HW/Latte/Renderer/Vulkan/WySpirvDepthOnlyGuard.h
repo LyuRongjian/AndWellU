@@ -523,3 +523,125 @@ inline bool WySpirvIsPureColorOutputFragmentShader(std::span<const uint32_t> wor
 
 	return true;
 }
+
+// Returns true ONLY when the entire SPIR-V shader module (VS or PS) is proven free of
+// persistent memory side effects (no StorageBuffer/Image/Atomic writes, no BuiltIn output
+// writes in fragment stage, no unrecognized memory/store opcodes). Allows OpKill/demote in PS.
+inline bool WySpirvModuleHasNoMemorySideEffects(std::span<const uint32_t> words, bool isFragment)
+{
+	if (words.size() < 5 || words[0] != 0x07230203u)
+		return false;
+	const uint32_t bound = words[3];
+	if (bound == 0 || bound > (1u << 22))
+		return false;
+	std::unordered_set<uint32_t> builtInIds;
+	std::unordered_map<uint32_t, uint32_t> ptrTypeSC;
+	std::unordered_map<uint32_t, uint32_t> ptrSC;
+	size_t pos = 5;
+	while (pos < words.size())
+	{
+		const uint32_t insn = words[pos];
+		const uint32_t wc = insn >> 16;
+		const uint32_t op = insn & 0xFFFFu;
+		if (wc == 0 || pos + wc > words.size())
+			return false;
+		switch (op)
+		{
+		case 71: // OpDecorate
+			if (wc >= 3 && words[pos + 2] == 11u /*BuiltIn*/)
+				builtInIds.insert(words[pos + 1]);
+			break;
+		case 32: // OpTypePointer
+			if (wc >= 4)
+				ptrTypeSC[words[pos + 1]] = words[pos + 2];
+			break;
+		case 59: // OpVariable
+			if (wc >= 4)
+			{
+				const uint32_t sc = words[pos + 3];
+				if (sc == 12u /*StorageBuffer*/ || sc == 11u /*PhysicalStorageBuffer*/ || sc == 5349u /*AtomicCounter*/)
+					return false;
+				ptrSC[words[pos + 2]] = sc;
+			}
+			break;
+		case 55: // OpFunctionParameter
+			if (wc >= 3)
+			{
+				auto it = ptrTypeSC.find(words[pos + 1]);
+				if (it != ptrTypeSC.end())
+				{
+					const uint32_t sc = it->second;
+					if (sc != 7u /*Function*/ && sc != 6u /*Private*/)
+						return false;
+					ptrSC[words[pos + 2]] = sc;
+				}
+			}
+			break;
+		case 65: // OpAccessChain
+		case 66: // OpInBoundsAccessChain
+			if (wc >= 4)
+			{
+				auto it = ptrSC.find(words[pos + 3]);
+				if (it != ptrSC.end())
+				{
+					ptrSC[words[pos + 2]] = it->second;
+					if (builtInIds.count(words[pos + 3]))
+						builtInIds.insert(words[pos + 2]);
+				}
+			}
+			break;
+		case 83: // OpCopyObject
+			if (wc == 4)
+			{
+				auto it = ptrSC.find(words[pos + 3]);
+				if (it != ptrSC.end())
+				{
+					ptrSC[words[pos + 2]] = it->second;
+					if (builtInIds.count(words[pos + 3]))
+						builtInIds.insert(words[pos + 2]);
+				}
+			}
+			break;
+		case 62: // OpStore
+			if (wc >= 3)
+			{
+				auto it = ptrSC.find(words[pos + 1]);
+				if (it == ptrSC.end())
+					return false;
+				const uint32_t sc = it->second;
+				if (sc != 7u /*Function*/ && sc != 6u /*Private*/ && sc != 3u /*Output*/)
+					return false;
+				if (isFragment && sc == 3u && builtInIds.count(words[pos + 1]))
+					return false;
+			}
+			break;
+		case 99:  // OpImageWrite
+		case 103: // OpImageTexelPointer
+		case 225: // OpAtomicLoad
+		case 226: // OpAtomicStore
+		case 227: // OpAtomicExchange
+		case 228: // OpAtomicCompareExchange
+		case 229: // OpAtomicCompareExchangeWeak
+		case 230: // OpAtomicIIncrement
+		case 231: // OpAtomicIDecrement
+		case 232: // OpAtomicIAdd
+		case 233: // OpAtomicISub
+		case 234: // OpAtomicSMin
+		case 235: // OpAtomicUMin
+		case 236: // OpAtomicSMax
+		case 237: // OpAtomicUMax
+		case 238: // OpAtomicAnd
+		case 239: // OpAtomicOr
+		case 240: // OpAtomicXor
+		case 218: // OpEmitVertex
+		case 219: // OpEndPrimitive
+		case 220: // OpEmitStreamVertex
+		case 221: // OpEndStreamPrimitive
+			return false;
+		default:
+			break;
+		}
+		pos += wc;
+	}
+	return true;
+}

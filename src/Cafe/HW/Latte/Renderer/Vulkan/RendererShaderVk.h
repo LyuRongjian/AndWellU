@@ -41,6 +41,7 @@ public:
 
 	VkShaderModule& GetShaderModule() { return m_shader_module; }
 	bool IsPureColorOutputOnly() const { return m_isPureColorOutputOnly; }
+	bool HasNoMemorySideEffects() const { return m_hasNoMemSideEffects; }
 	uint32 GetFragFullWriteMask() const { return m_fragFullWriteMask; }
 	const WySpirvPosProgram* GetPosProgram() const { return m_posProgram.get(); }
 	const char* GetDepthOnlyRejectReason() const { return m_depthOnlyRejectReason; }
@@ -73,6 +74,7 @@ private:
 
 	VkShaderModule m_shader_module = nullptr;
 	bool m_isPureColorOutputOnly = false;
+	bool m_hasNoMemSideEffects = false;
 	uint32 m_fragFullWriteMask = 0;
 	std::unique_ptr<WySpirvPosProgram> m_posProgram;
 	const char* m_depthOnlyRejectReason = "unchecked";

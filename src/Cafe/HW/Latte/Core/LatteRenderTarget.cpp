@@ -10,6 +10,7 @@
 #include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/G2BEventLog.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyDrcSkip.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "util/highresolutiontimer/HighResolutionTimer.h"
 #include "Cafe/GraphicPack/GraphicPack2.h"
@@ -1350,6 +1351,31 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 	togglePressedLast = togglePressed;
 
 	bool showDRC = swkbd_hasKeyboardInputHook() == false && (isDRCPrimary ^ altScreenRequested);
+	const uint32 l_drcFrame = LatteGPUState.frameCounter;
+	WyDrcSkip_SetDrcVisible(showDRC || g_renderer->IsPadWindowActive());
+	if ((renderTarget & RENDER_TARGET_DRC) && !(renderTarget & RENDER_TARGET_TV))
+		WyDrcSkip_NoteDrcPresent(texView->baseTexture->physAddress, l_drcFrame);
+	if (renderTarget & RENDER_TARGET_TV)
+		WyDrcSkip_NoteTvPresent(texView->baseTexture->physAddress, l_drcFrame);
+	{
+		static std::atomic<uint32> s_drcLogFrame{ 0 };
+		if (l_drcFrame > 0 && (l_drcFrame % 1000u) == 0u && s_drcLogFrame.exchange(l_drcFrame) != l_drcFrame)
+		{
+			auto& dst = WyDrcSkip_GetState();
+			cemuLog_log(LogType::Force, "WYDRCSKIP sum: f={} en={} vis={} probe={} shot={} tracked={} skipDraws={} skipCopies={} taints={}",
+				l_drcFrame, WyDrcSkip_Enabled() ? 1 : 0, dst.drcVisible.load() ? 1 : 0,
+				dst.padProbePending.load() ? 1 : 0, dst.screenshotPending.load() ? 1 : 0,
+				dst.activeTrackedCount.load(), dst.skipDraws.load(), dst.skipCopies.load(), dst.taints.load());
+			std::lock_guard<std::mutex> lk(dst.mtx);
+			for (uint32 i = 0; i < WyDrcSkipState::kMaxEntries; ++i)
+			{
+				const auto& e = dst.entries[i];
+				if (e.phys != 0)
+					cemuLog_log(LogType::Force, "WYDRCSKIP ent[{}]: phys={:08x} streak={} drc={} tv={} rd={}",
+						i, e.phys, e.drcStreak, e.lastDrcFrame, e.lastTvFrame, e.lastNonDrcReadFrame);
+			}
+		}
+	}
 
 	if (renderTarget & RENDER_TARGET_DRC)
 	{

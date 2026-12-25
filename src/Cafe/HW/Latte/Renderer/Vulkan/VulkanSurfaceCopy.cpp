@@ -1,6 +1,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h" // OE349o56
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyDrcSkip.h"
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
 #endif
@@ -1118,6 +1119,18 @@ bool vkIsBitCompatibleColorDepthFormat(VkFormat format1, VkFormat format2)
 
 void VulkanRenderer::surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* sourceTexture, sint32 srcMip, sint32 srcSlice, LatteTexture* destinationTexture, sint32 dstMip, sint32 dstSlice, sint32 width, sint32 height)
 {
+	if (sourceTexture && destinationTexture && WyDrcSkip_GetState().activeTrackedCount.load(std::memory_order_relaxed) > 0)
+	{
+		const uint32 l_drcFc = LatteGPUState.frameCounter;
+		if (!destinationTexture->enableReadback && WyDrcSkip_CanSkipPhys(destinationTexture->physAddress, l_drcFc) &&
+			(sourceTexture->physAddress == destinationTexture->physAddress || WyDrcSkip_CanSkipPhys(sourceTexture->physAddress, l_drcFc)))
+		{
+			WyDrcSkip_GetState().skipCopies.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		if (sourceTexture->physAddress != destinationTexture->physAddress)
+			WyDrcSkip_NoteNonDrcRead(sourceTexture->physAddress, l_drcFc);
+	}
 	if (WyPerf_ClrBreakProfEnabled())
 	{
 		const uint64 l_cmdId = GetCurrentCommandBufferId();

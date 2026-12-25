@@ -5,6 +5,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WySpirvPosEval.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyDrcSkip.h"
 #include "Cafe/HW/Latte/Core/WyCpuShadowBits.h"
 
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
@@ -516,11 +517,22 @@ bool LatteRenderTarget_isPadContentActive()
 	return last != 0 && now >= last && (now - last) < 3000;
 }
 
+bool WyDrcSkip_ReadPropEnabled()
+{
+#if defined(__ANDROID__)
+	char p[PROP_VALUE_MAX] = { 0 };
+	return !(__system_property_get("debug.andwellu.drcskip", p) > 0 && p[0] == '0');
+#else
+	return false;
+#endif
+}
+
 void LatteRenderTarget_requestPadContentProbe()
 {
 	static std::atomic<uint32> s_requestLogCount{0};
 	if (s_requestLogCount.fetch_add(1) < 5)
 		cemuLog_log(LogType::Force, "PadProbe: request");
+	WyDrcSkip_SetPadProbePending(true);
 	s_padProbeRequested.store(true);
 }
 
@@ -540,7 +552,12 @@ void LatteRenderTarget_probePadContentFromDRCSurface()
 	if (s_probeEntryLogCount.fetch_add(1) < 5)
 		cemuLog_log(LogType::Force, "PadProbe: swap entry requested={}", s_padProbeRequested.load() ? "yes" : "no");
 	if (!s_padProbeRequested.exchange(false))
+	{
+		WyDrcSkip_SetPadProbePending(false);
 		return;
+	}
+	WyDrcSkip_SetPadProbePending(true);
+	struct WyProbeClearGuard { ~WyProbeClearGuard() { WyDrcSkip_SetPadProbePending(false); } } l_wyProbeGuard;
 	uint32 padPhys = s_padSurfacePhys.load();
 	if (padPhys == 0)
 	{
@@ -2752,6 +2769,48 @@ void VulkanRenderer::SurfaceSync(Latte::E_COHER_CNTL coher, MPTR address, uint32
 
 void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass)
 {
+	if (!withinFeedbackLoopRenderPass && WyDrcSkip_GetState().activeTrackedCount.load(std::memory_order_relaxed) > 0)
+	{
+		// Do not self-taint a DRC scanbuffer when a pass writes solely to that same DRC physAddress.
+		auto isSameOnlyFboTarget = [&](uint32 p) -> bool {
+			CachedFBOVk* fbo = m_state.activeFBO;
+			if (!fbo || p == 0) return false;
+			uint32 n = 0;
+			for (uint32 i = 0; i < 8; ++i)
+			{
+				LatteTextureView* v = fbo->colorBuffer[i].texture;
+				if (!v || !v->baseTexture) continue;
+				if (v->baseTexture->physAddress != p) return false;
+				++n;
+			}
+			if (fbo->depthBuffer.texture && fbo->depthBuffer.texture->baseTexture &&
+				fbo->depthBuffer.texture->baseTexture->physAddress != p)
+				return false;
+			return n > 0;
+		};
+		const VkDescriptorSetInfo* l_taintDs[3] = { m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS };
+		const uint32 l_taintFc = LatteGPUState.frameCounter;
+		for (const VkDescriptorSetInfo* l_ds : l_taintDs)
+		{
+			if (!l_ds) continue;
+			auto noteRead = [&](const LatteTexture* t) {
+				if (!t || isSameOnlyFboTarget(t->physAddress)) return;
+				if (WyDrcSkip_NoteNonDrcRead(t->physAddress, l_taintFc))
+				{
+					static std::atomic<uint32> s_tLog{ 0 };
+					if (s_tLog.fetch_add(1, std::memory_order_relaxed) < 8)
+					{
+						const VkExtent2D e = m_state.activeFBO ? m_state.activeFBO->GetExtend() : VkExtent2D{0,0};
+						cemuLog_log(LogType::Force, "WYDRCSKIP taint(sample): f={} src={:08x} fbo={}x{}", l_taintFc, t->physAddress, e.width, e.height);
+					}
+				}
+			};
+			for (LatteTextureView* l_view : l_ds->list_referencedViews)
+				if (l_view) noteRead(l_view->baseTexture);
+			for (const auto& l_tb : l_ds->wyTexBindings)
+				noteRead(l_tb.baseTexture);
+		}
+	}
 	// G-2B optimal layout: batch-transition any newly created sampled subresources from UNDEFINED
 	// to their resting optimal layout once (zero steady-state barriers; only outside a render pass).
 	if (!withinFeedbackLoopRenderPass && m_state.activeRenderpassFBO == nullptr && UseG2BOptLayout())
@@ -5461,6 +5520,56 @@ void VulkanRenderer::draw_beginSequence()
 
 	// apply render target
 	LatteMRT::ApplyCurrentState();
+	// Generic fail-closed skip for unpresented GamePad DRC-only render targets (debug.andwellu.drcskip=0 opts out).
+	if (!streamoutEnable && m_occlusionQueries.list_currentlyActiveQueries.empty() && WyDrcSkip_GlobalAllowed() && m_state.activeFBO)
+	{
+		CachedFBOVk* l_drcFbo = static_cast<CachedFBOVk*>(m_state.activeFBO);
+		bool l_drcEligible = true;
+		uint32 l_drcColorCount = 0;
+		const uint32 l_fc = LatteGPUState.frameCounter;
+		for (uint32 i = 0; i < 8; ++i)
+		{
+			LatteTextureView* v = l_drcFbo->colorBuffer[i].texture;
+			if (!v || !v->baseTexture) continue;
+			++l_drcColorCount;
+			if (v->baseTexture->enableReadback || !WyDrcSkip_CanSkipPhys(v->baseTexture->physAddress, l_fc))
+			{
+				l_drcEligible = false;
+				break;
+			}
+		}
+		if (l_drcEligible && l_drcColorCount > 0 && l_drcFbo->depthBuffer.texture && l_drcFbo->depthBuffer.texture->baseTexture)
+		{
+			LatteTexture* dt = l_drcFbo->depthBuffer.texture->baseTexture;
+			if (dt->enableReadback || !WyDrcSkip_CanSkipPhys(dt->physAddress, l_fc))
+				l_drcEligible = false;
+		}
+		if (l_drcEligible && l_drcColorCount > 0)
+		{
+			auto* vs = LatteSHRC_GetActiveVertexShader();
+			auto* ps = LatteSHRC_GetActivePixelShader();
+			auto* gs = LatteSHRC_GetActiveGeometryShader();
+			auto* vsVk = (vs && vs->shader) ? static_cast<RendererShaderVk*>(vs->shader) : nullptr;
+			auto* psVk = (ps && ps->shader) ? static_cast<RendererShaderVk*>(ps->shader) : nullptr;
+			if (!gs && vsVk && vsVk->IsCompiled() && vsVk->HasNoMemorySideEffects() &&
+				(!ps || (psVk && psVk->IsCompiled() && psVk->HasNoMemorySideEffects())))
+			{
+				m_state.drawSequenceSkip = true;
+				m_state.drawSequenceSkipReason = 5; // unpresented DRC-only target
+				WyDrcSkip_GetState().skipDraws.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+			else
+			{
+				static std::atomic<uint32> s_drcRejLog{ 0 };
+				const uint32 ri = s_drcRejLog.fetch_add(1, std::memory_order_relaxed);
+				if (ri < 12)
+					cemuLog_log(LogType::Force, "WYDRCSKIP rej #{}: f={} gs={} vsComp={} vsNM={} ps={} psComp={} psNM={}",
+						ri, l_fc, gs ? 1 : 0, (vsVk && vsVk->IsCompiled()) ? 1 : 0, (vsVk && vsVk->HasNoMemorySideEffects()) ? 1 : 0,
+						ps ? 1 : 0, (psVk && psVk->IsCompiled()) ? 1 : 0, (psVk && psVk->HasNoMemorySideEffects()) ? 1 : 0);
+			}
+		}
+	}
 	// G-2B Round 31 (G22) + Round 41 (G28): General depth-attachment retention merge.
 	// When switching from an open color+depth render pass to a color-only FBO with identical
 	// color attachments and extent, retain the open FBO unconditionally. By API semantics,

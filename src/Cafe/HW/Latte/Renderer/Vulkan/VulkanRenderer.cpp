@@ -12,6 +12,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/CocoaSurface.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyRingScatterSpv.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyDrcSkip.h"
 
 #include <atomic>
 #include <chrono>
@@ -4497,6 +4498,7 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 	// swapchain exists. The Pad surface is only created after the floating window
 	// appears, so gating the probe on swapDRC would deadlock: no probe -> no window
 	// -> no Pad surface -> no DRC swap.
+	WyDrcSkip_SetScreenshotPending(m_screenshot_requested || m_screenshot_state != ScreenshotState::None);
 	LatteRenderTarget_probePadContentFromDRCSurface();
 	// Some titles stop issuing GX2CopySurface for the DRC once the Pad is no
 	// longer TV-only, even though they keep drawing the DRC texture. Present the
@@ -8051,6 +8053,18 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 {
 	if (!src || !dst || effectiveCopyWidth <= 0 || effectiveCopyHeight <= 0 || srcDepth <= 0)
 		return;
+	if (WyDrcSkip_GetState().activeTrackedCount.load(std::memory_order_relaxed) > 0)
+	{
+		const uint32 l_drcFc = LatteGPUState.frameCounter;
+		if (!dst->enableReadback && WyDrcSkip_CanSkipPhys(dst->physAddress, l_drcFc) &&
+			(src->physAddress == dst->physAddress || WyDrcSkip_CanSkipPhys(src->physAddress, l_drcFc)))
+		{
+			WyDrcSkip_GetState().skipCopies.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		if (src->physAddress != dst->physAddress)
+			WyDrcSkip_NoteNonDrcRead(src->physAddress, l_drcFc);
+	}
 	if (src->overwriteInfo.hasResolutionOverwrite || dst->overwriteInfo.hasResolutionOverwrite)
 	{
 		sint32 srcEffW = 0, srcEffH = 0, dstEffW = 0, dstEffH = 0;
