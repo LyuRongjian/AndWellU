@@ -455,6 +455,8 @@ private:
 		// renderpass
 		CachedFBOVk* activeRenderpassFBO{}; // the FBO of the currently active Vulkan renderpass
 		bool wyPassDepthReadOnly{}; // true when activeRenderpassFBO was opened with kWyRpMaskDepthReadOnly
+		uint64 wyTransferWriteSeq{}; // monotonic counter incremented on image transfer/clear writes
+		uint64 wyVsGsTransferSyncSeq{}; // last wyTransferWriteSeq synced to VS/GS stages
 
 		// drawcall state
 		PipelineInfo* activePipelineInfo{ nullptr };

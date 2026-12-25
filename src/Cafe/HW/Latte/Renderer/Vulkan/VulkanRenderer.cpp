@@ -4559,7 +4559,7 @@ void VulkanRenderer::ClearColorImageRaw(VkImage image, uint32 sliceIndex, uint32
 			WyPerf_CopyShadowOnBarrier(0);
 		vkCmdPipelineBarrier(m_state.currentCommandBuffer,
 			VK_PIPELINE_STAGE_TRANSFER_BIT,
-			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 			0, 0, nullptr, 0, nullptr, 1, &b);
 	}
 	else
@@ -4620,6 +4620,7 @@ void VulkanRenderer::ClearColorImage(LatteTextureVk* vkTexture, uint32 sliceInde
 	if (WyPerf_B1ShadowEnabled())
 		WyPerf_B1ShadowNoteClear((uint64)(uintptr_t)vkTexture, sliceIndex, mipIndex, 1, 1);
 	vkTexture->SetImageLayout(subresourceRange, outputLayout);
+	vkTexture->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq;
 }
 
 void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter, sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight, bool padView, bool clearBackground, sint32 sourceVisibleWidth, sint32 sourceVisibleHeight)
@@ -5858,6 +5859,38 @@ void VulkanRenderer::wyFlushG2BConflictingClearsForRange(uint32 rangeStart, uint
 	s_wyG2BFlushingClears = false;
 }
 
+// Discard any deferred clears targeting an exact subresource that is about to be 100% overwritten
+// by a full-subresource vkCmdCopyImage (avoids issuing a dead clear + barrier immediately before overwrite).
+static void WyG2BDiscardOverwrittenClears(LatteTextureVk* dstVk, sint32 dstMip, sint32 effectiveDstX, sint32 effectiveDstY,
+	sint32 dstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight, sint32 srcDepth)
+{
+	if (s_wyG2BPendingClears.empty() || !dstVk || dstVk->IsCompressedFormat())
+		return;
+	const sint32 dstMipW = std::max(dstVk->width >> dstMip, 1);
+	const sint32 dstMipH = std::max(dstVk->height >> dstMip, 1);
+	const sint32 dstMipD = dstVk->Is3DTexture() ? std::max(dstVk->depth >> dstMip, 1) : 1;
+	const bool fullDst = (effectiveDstX == 0 && effectiveDstY == 0 &&
+		effectiveCopyWidth >= dstMipW && effectiveCopyHeight >= dstMipH &&
+		(!dstVk->Is3DTexture() || (dstSlice == 0 && srcDepth >= dstMipD)));
+	if (!fullDst)
+		return;
+	const sint32 layerStart = dstVk->Is3DTexture() ? 0 : dstSlice;
+	const sint32 layerEnd = dstVk->Is3DTexture() ? 1 : (dstSlice + std::max(srcDepth, 1));
+	for (size_t i = 0; i < s_wyG2BPendingClears.size();)
+	{
+		const auto& pc = s_wyG2BPendingClears[i];
+		if (pc.tex == dstVk && (sint32)pc.mip == dstMip &&
+			(sint32)pc.slice >= layerStart && (sint32)pc.slice < layerEnd)
+		{
+			s_wyG2BPendingClears.erase(s_wyG2BPendingClears.begin() + i);
+		}
+		else
+		{
+			++i;
+		}
+	}
+}
+
 void VulkanRenderer::wyFlushG2BConflictingClearsForTexture(LatteTexture* tex, uint8 reason, bool exactTexOnly)
 {
 	if (s_wyG2BPendingClears.empty() || s_wyG2BFlushingClears)
@@ -6099,6 +6132,8 @@ void VulkanRenderer::wyFlushG2BPendingCopies(const char* why)
 			{
 				wyFlushAttachClears(4, c.srcVk);
 				wyFlushAttachClears(4, c.dstVk);
+				WyG2BDiscardOverwrittenClears(c.dstVk, c.dstMip, c.effectiveDstX, c.effectiveDstY, c.dstSlice,
+					c.effectiveCopyWidth, c.effectiveCopyHeight, c.srcDepth);
 				wyG2BAnyPendingOverlapsTexture(c.srcVk, "image-copy-src");
 				wyG2BAnyPendingOverlapsTexture(c.dstVk, "image-copy-dst");
 			}
@@ -6110,7 +6145,7 @@ void VulkanRenderer::wyFlushG2BPendingCopies(const char* why)
 			post.reserve(n * 2);
 			regions.reserve(n);
 			VkPipelineStageFlags preSrcMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
-			VkPipelineStageFlags postDstMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+			VkPipelineStageFlags postDstMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
 
 			for (const auto& c : local)
 			{
@@ -6266,6 +6301,9 @@ void VulkanRenderer::wyFlushG2BPendingCopies(const char* why)
 			vkCmdPipelineBarrier(m_state.currentCommandBuffer,
 				VK_PIPELINE_STAGE_TRANSFER_BIT, postDstMask,
 				0, 0, nullptr, 0, nullptr, (uint32)post.size(), post.data());
+			const uint64 l_tSeq = ++m_state.wyTransferWriteSeq;
+			for (const auto& c : local)
+				c.dstVk->m_wyTransferWriteSeq = l_tSeq;
 
 			for (uint32 i = 0; i < n; ++i)
 			{
@@ -7570,7 +7608,36 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 	subresourceRange.baseArrayLayer = sliceIndex;
 	subresourceRange.layerCount = 1;
 	const VkImageLayout l_clrDepthLayout = UseG2BOptLayout() ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-	barrier_image<ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE, ANY_TRANSFER>(vkTexture, subresourceRange, l_clrDepthLayout);
+	const bool l_clrAllDepthAspects = clearDepth && (!vkTexture->hasStencil || clearStencil);
+	VkImageSubresourceRange l_depthFullRange{};
+	l_depthFullRange.aspectMask = vkTexture->GetImageAspect();
+	l_depthFullRange.baseMipLevel = mipIndex;
+	l_depthFullRange.levelCount = 1;
+	l_depthFullRange.baseArrayLayer = sliceIndex;
+	l_depthFullRange.layerCount = 1;
+	if (WyG2BNarrowBarrierEnabled())
+	{
+		VkImageMemoryBarrier b{};
+		b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = imageObj->m_image;
+		b.subresourceRange = l_depthFullRange;
+		b.oldLayout = l_clrAllDepthAspects ? VK_IMAGE_LAYOUT_UNDEFINED : vkTexture->GetImageLayout(l_depthFullRange);
+		b.newLayout = l_clrDepthLayout;
+		b.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(m_state.currentCommandBuffer,
+			VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT,
+			0, 0, nullptr, 0, nullptr, 1, &b);
+		vkTexture->SetImageLayout(l_depthFullRange, l_clrDepthLayout);
+	}
+	else
+	{
+		barrier_image<ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE, ANY_TRANSFER>(vkTexture, subresourceRange, l_clrDepthLayout);
+	}
 
 	VkClearDepthStencilValue depthStencilValue{};
 	depthStencilValue.depth = effectiveDepthValue;
@@ -7590,7 +7657,31 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 		WyPerf_B1ShadowNoteClear((uint64)(uintptr_t)vkTexture, sliceIndex, mipIndex, 2,
 			(clearDepth && (aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) ? 1 : 0);
 
-	barrier_image<ANY_TRANSFER, ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE>(vkTexture, subresourceRange, vkTexture->GetDefaultLayout());
+	if (WyG2BNarrowBarrierEnabled())
+	{
+		VkImageMemoryBarrier b{};
+		b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = imageObj->m_image;
+		b.subresourceRange = l_depthFullRange;
+		b.oldLayout = l_clrDepthLayout;
+		b.newLayout = vkTexture->GetDefaultLayout();
+		b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		b.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+			VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(m_state.currentCommandBuffer,
+			VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			0, 0, nullptr, 0, nullptr, 1, &b);
+		vkTexture->SetImageLayout(l_depthFullRange, vkTexture->GetDefaultLayout());
+		vkTexture->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq;
+	}
+	else
+	{
+		barrier_image<ANY_TRANSFER, ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE>(vkTexture, subresourceRange, vkTexture->GetDefaultLayout());
+	}
 
 	// AndWellU fix: record pending clear for in-pass re-issue (see texture_setPendingDepthClear)
 	// Gated by debug.andwellu.inpassclear. Mode 0 keeps only the out-of-pass
@@ -7821,6 +7912,8 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 		wyFlushG2BPendingCopies("nested-copy");
 	wyFlushAttachClears(4, src);
 	wyFlushAttachClears(4, dst);
+	WyG2BDiscardOverwrittenClears(static_cast<LatteTextureVk*>(dst), dstMip, effectiveDstX, effectiveDstY, dstSlice,
+		effectiveCopyWidth, effectiveCopyHeight, srcDepth);
 	wyG2BAnyPendingOverlapsTexture(src, "image-copy-src");
 	wyG2BAnyPendingOverlapsTexture(dst, "image-copy-dst");
 	if (WyPerf_ClrBreakProfEnabled())
@@ -8203,10 +8296,11 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 			WyPerf_CopyShadowOnBarrier(0);
 		vkCmdPipelineBarrier(m_state.currentCommandBuffer,
 			VK_PIPELINE_STAGE_TRANSFER_BIT,
-			srcAttStg | dstAttStg | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			srcAttStg | dstAttStg | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 			0, 0, nullptr, 0, nullptr, 2, post);
 		srcVk->SetImageLayout(srcRange, srcVk->GetDefaultLayout());
 		dstVk->SetImageLayout(dstRange, dstVk->GetDefaultLayout());
+		dstVk->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq;
 	}
 	else
 	{

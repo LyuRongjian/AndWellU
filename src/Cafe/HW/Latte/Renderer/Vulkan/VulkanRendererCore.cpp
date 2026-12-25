@@ -2817,9 +2817,24 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 	bool l_psRead = false;
 	bool l_srcColor = false;
 	bool l_srcDepth = false;
+	bool l_srcTransfer = false;
 
+	auto wyDsHasPendingTransferWrite = [&](const VkDescriptorSetInfo* ds) -> bool {
+		if (!ds || m_state.wyVsGsTransferSyncSeq >= m_state.wyTransferWriteSeq)
+			return false;
+		for (LatteTextureView* v : ds->list_referencedViews)
+			if (v && v->baseTexture && static_cast<LatteTextureVk*>(v->baseTexture)->m_wyTransferWriteSeq > m_state.wyVsGsTransferSyncSeq)
+				return true;
+		return false;
+	};
 	if (m_state.activeVertexDS)
 	{
+		if (!withinFeedbackLoopRenderPass && m_state.activeRenderpassFBO == nullptr && wyDsHasPendingTransferWrite(m_state.activeVertexDS))
+		{
+			writeFlushRequired = true;
+			l_vsRead = true;
+			l_srcTransfer = true;
+		}
 		for (auto& tex : m_state.activeVertexDS->list_fboCandidates)
 		{
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
@@ -2835,6 +2850,12 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 	}
 	if (m_state.activeGeometryDS)
 	{
+		if (!withinFeedbackLoopRenderPass && m_state.activeRenderpassFBO == nullptr && wyDsHasPendingTransferWrite(m_state.activeGeometryDS))
+		{
+			writeFlushRequired = true;
+			l_gsRead = true;
+			l_srcTransfer = true;
+		}
 		for (auto& tex : m_state.activeGeometryDS->list_fboCandidates)
 		{
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
@@ -2883,7 +2904,7 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		VkPipelineStageFlags dstStage = 0;
 
 		// src
-		if (WyG2BNarrowBarrierEnabled() && !withinFeedbackLoopRenderPass && (l_srcColor || l_srcDepth))
+		if (WyG2BNarrowBarrierEnabled() && !withinFeedbackLoopRenderPass && (l_srcColor || l_srcDepth || l_srcTransfer))
 		{
 			if (l_srcColor)
 			{
@@ -2894,6 +2915,12 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 			{
 				srcStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 				memoryBarrier.srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+			}
+			if (l_srcTransfer)
+			{
+				srcStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+				memoryBarrier.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+				m_state.wyVsGsTransferSyncSeq = m_state.wyTransferWriteSeq;
 			}
 		}
 		else
@@ -3568,7 +3595,17 @@ void VulkanRenderer::draw_setRenderPass()
 	bool feedbackLoopHandlesSelfDependency = UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.HasSelfDependency() && !currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency();
 	bool selfDependencyNeedsPassSplit = currentSelfDependencyInfo.HasSelfDependency() && !feedbackLoopHandlesSelfDependency && !wyRelaxDepthDep && !wyDepthROHandlesSelfDep;
 	// if the current renderpass is already the one we want to use, we dont have to do anything
-	bool overridePassReuse = wyForceSplitForWrite || wyRelaxNeedsInPassBarrier || (selfDependencyNeedsPassSplit && (GetConfig().vk_accurate_barriers || m_state.activePipelineInfo->neverSkipAccurateBarrier));
+	auto wyDsHasPendingTransferWriteRp = [&](const VkDescriptorSetInfo* ds) -> bool {
+		if (!ds || m_state.wyVsGsTransferSyncSeq >= m_state.wyTransferWriteSeq)
+			return false;
+		for (LatteTextureView* v : ds->list_referencedViews)
+			if (v && v->baseTexture && static_cast<LatteTextureVk*>(v->baseTexture)->m_wyTransferWriteSeq > m_state.wyVsGsTransferSyncSeq)
+				return true;
+		return false;
+	};
+	const bool wyNeedVsGsTransferSync = wyDsHasPendingTransferWriteRp(m_state.activeVertexDS) ||
+		wyDsHasPendingTransferWriteRp(m_state.activeGeometryDS);
+	bool overridePassReuse = wyForceSplitForWrite || wyRelaxNeedsInPassBarrier || wyNeedVsGsTransferSync || (selfDependencyNeedsPassSplit && (GetConfig().vk_accurate_barriers || m_state.activePipelineInfo->neverSkipAccurateBarrier));
 
 	// OE383k: B shadow model decision for this draw. Mirrors the reuse branch above but
 	// evaluates it against the hypothetical shadow pass/depth history, never the actual
