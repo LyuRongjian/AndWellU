@@ -225,6 +225,8 @@ public:
 	VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
 	VkPipeline m_wySubpass0Pipe = VK_NULL_HANDLE;
 	VkFormat m_wySubpass0Fmt = VK_FORMAT_UNDEFINED;
+	VkPipeline m_wySubpass1Pipe = VK_NULL_HANDLE;
+	VkFormat m_wySubpass1Fmt = VK_FORMAT_UNDEFINED;
 
 private:
 	VkPipeline m_pipeline = VK_NULL_HANDLE;

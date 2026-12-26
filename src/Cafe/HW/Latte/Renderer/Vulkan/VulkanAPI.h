@@ -113,6 +113,7 @@ VKFUNC_DEVICE(vkDestroyRenderPass);
 VKFUNC_DEVICE(vkCmdBeginRenderPass);
 VKFUNC_DEVICE(vkCmdEndRenderPass);
 VKFUNC_DEVICE(vkCmdNextSubpass);
+VKFUNC_DEVICE(vkCmdExecuteCommands);
 
 // command buffers
 VKFUNC_DEVICE(vkCreateCommandPool);

@@ -29,6 +29,19 @@ namespace WySubpassPp
 #endif
 	}
 
+	inline bool ReorderEnabled()
+	{
+#if defined(__ANDROID__)
+		static const bool s_en = []() {
+			char p[PROP_VALUE_MAX] = { 0 };
+			return (__system_property_get("debug.andwellu.subpassreorder", p) > 0 && p[0] == '1');
+		}();
+		return s_en;
+#else
+		return false;
+#endif
+	}
+
 	// Minimal SPIR-V opcodes used by analyzer/rewriter.
 	constexpr uint32_t kSpvMagic = 0x07230203u;
 	constexpr uint32_t kOpCapability = 17u;

@@ -2717,6 +2717,7 @@ void VulkanRenderer::InitFirstCommandBuffer()
 
 	m_state.currentCommandBuffer = m_commandBuffers[m_commandBufferIndex];
 	vkResetFences(m_logicalDevice, 1, &m_cmdBufferFences[m_commandBufferIndex]);
+	m_wySubpassReorderSecUsed[m_commandBufferIndex] = 0;
 	VkCommandBufferBeginInfo beginInfo{};
 	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -3105,6 +3106,7 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	if (l_c1stats)
 		performanceMonitor.c1SubTotal.fetch_add(1, std::memory_order_relaxed);
 	draw_endRenderPass(WyFboBrkSubmit); // OE381v
+	wySubpassReorderFlush("submit");
 	wyEndSwapchainPassIfOpen();
 	wyRingFlushIfPossible(); // G-2B Round 8: ensure any batched non-pass ring uploads are mirrored before submit
 	m_wyPendingThresholdSubmit = false;
@@ -3264,6 +3266,7 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 
 	m_state.currentCommandBuffer = m_commandBuffers[m_commandBufferIndex];
 	vkResetFences(m_logicalDevice, 1, &m_cmdBufferFences[m_commandBufferIndex]);
+	m_wySubpassReorderSecUsed[m_commandBufferIndex] = 0;
 	const uint64 l_rstT0 = l_c1stats ? WyPerf_GetThreadCpuNs() : 0;
 	if (WyCmdPoolEnabled())
 	{
@@ -8331,6 +8334,8 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 			}
 		}
 		draw_endRenderPass(WyFboBrkCopy, l_wyCopyAttr); // OE381v: vkCmdCopyImage must be called outside of a renderpass
+		wySubpassReorderCheckConflictTex(src, false, "cpy_src");
+		wySubpassReorderCheckConflictTex(dst, true, "cpy_dst");
 		if (l_wyCsA)
 		{
 			l_wyCsGuard.active = true;
@@ -13526,6 +13531,11 @@ VKRObjectPipeline::~VKRObjectPipeline()
 	{
 		vkDestroyPipeline(vkr->GetLogicalDevice(), m_wySubpass0Pipe, nullptr);
 		m_wySubpass0Pipe = VK_NULL_HANDLE;
+	}
+	if (m_wySubpass1Pipe != VK_NULL_HANDLE)
+	{
+		vkDestroyPipeline(vkr->GetLogicalDevice(), m_wySubpass1Pipe, nullptr);
+		m_wySubpass1Pipe = VK_NULL_HANDLE;
 	}
 	if (m_pipelineLayout != VK_NULL_HANDLE)
 		vkDestroyPipelineLayout(vkr->GetLogicalDevice(), m_pipelineLayout, nullptr);

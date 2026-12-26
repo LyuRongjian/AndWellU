@@ -3474,6 +3474,7 @@ static bool wyFsOvwPpEnabled()
 
 void VulkanRenderer::wyPpDiscard(LatteTextureVk* tex)
 {
+	wySubpassReorderCheckConflictTex(tex, true, "pp_discard");
 	if (!tex || !tex->WyIsPpAltActive())
 		return;
 	tex->WySetPpAltActive(false);
@@ -3481,6 +3482,7 @@ void VulkanRenderer::wyPpDiscard(LatteTextureVk* tex)
 
 void VulkanRenderer::wyPpMaterialize(LatteTextureVk* tex)
 {
+	wySubpassReorderCheckConflictTex(tex, true, "pp_mat");
 	if (!tex || !tex->WyIsPpAltActive())
 		return;
 	auto* ppObj = tex->WyGetPpTexObj();
@@ -3954,6 +3956,22 @@ void VulkanRenderer::wySubpassPpShutdown()
 	m_wySubpassPpFbDS[0] = m_wySubpassPpFbDS[1] = VK_NULL_HANDLE;
 	m_wySubpassPpFbTex = nullptr;
 	m_wySubpassPpFbTexUid = 0;
+	m_wySubpassPpLastColorOpen.clear();
+	if (m_wySubpassReorderPool != VK_NULL_HANDLE)
+	{
+		vkDestroyCommandPool(m_logicalDevice, m_wySubpassReorderPool, nullptr);
+		m_wySubpassReorderPool = VK_NULL_HANDLE;
+	}
+	for (auto& slot : m_wySubpassReorderSecCbs)
+		slot.fill(VK_NULL_HANDLE);
+	std::memset(m_wySubpassReorderSecUsed, 0, sizeof(m_wySubpassReorderSecUsed));
+	m_wySubpassReorderRecording = false;
+	m_wySubpassReorderDeferred = false;
+	m_wySubpassReorderSavedPrimary = VK_NULL_HANDLE;
+	m_wySubpassReorderActiveSec = VK_NULL_HANDLE;
+	m_wySubpassReorderFbo = nullptr;
+	m_wySubpassReorderTarget = nullptr;
+	m_wySubpassReorderReads.clear();
 }
 
 bool VulkanRenderer::wySubpassPpEnsurePoolAndFallback(VkFormat colorFmt)
@@ -3964,11 +3982,11 @@ bool VulkanRenderer::wySubpassPpEnsurePoolAndFallback(VkFormat colorFmt)
 	{
 		VkDescriptorPoolSize sizes[2]{};
 		sizes[0] = { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 64 };
-		sizes[1] = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32 };
+		sizes[1] = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128 };
 		VkDescriptorPoolCreateInfo ci{};
 		ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 		ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-		ci.maxSets = 64;
+		ci.maxSets = 128;
 		ci.poolSizeCount = 2;
 		ci.pPoolSizes = sizes;
 		if (vkCreateDescriptorPool(m_logicalDevice, &ci, nullptr, &m_wySubpassPpPool) != VK_SUCCESS)
@@ -4118,7 +4136,7 @@ void VulkanRenderer::wySubpassPpFallbackCopy()
 	m_state.currentPipeline = VK_NULL_HANDLE;
 	m_state.currentViewport = {};
 	m_state.currentScissorRect = {};
-	const uint64 planKey = (((uint64)(uintptr_t)fboVk) << 1) | (uint64)(srcParity & 1);
+	const uint64 planKey = (((uint64)(uintptr_t)fboVk) << 2) | ((uint64)(srcParity & 1) << 1);
 	if (auto it = m_wySubpassPpPlans.find(planKey); it != m_wySubpassPpPlans.end())
 	{
 		it->second.missStreak++;
@@ -4135,22 +4153,50 @@ void VulkanRenderer::wySubpassPpFallbackCopy()
 			n, LatteGPUState.frameCounter, tex->physAddress, ext.width, ext.height, srcParity);
 }
 
+static bool WyFindUniqueSubpassTargetBinding(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex, uint32& outTargetBinding)
+{
+	if (!pixelDS || !targetTex || pixelDS->wyTexBindings.empty() || pixelDS->wyBindings.empty())
+		return false;
+	// Every binding in pixelDS must be a texture binding (no UBO/SSBO/storage image in the rewritten set).
+	if (pixelDS->wyBindings.size() != pixelDS->wyTexBindings.size())
+		return false;
+	uint32 hits = 0;
+	uint32 foundBinding = 0xFFFFFFFFu;
+	for (const auto& tb : pixelDS->wyTexBindings)
+	{
+		if (tb.baseTexture == targetTex)
+		{
+			hits++;
+			foundBinding = tb.binding;
+		}
+		else if (tb.baseTexture && tb.baseTexture->physAddress == targetTex->physAddress)
+		{
+			// Conservative: reject aliased physical address sampled at a different binding.
+			return false;
+		}
+	}
+	if (hits != 1u || foundBinding == 0xFFFFFFFFu)
+		return false;
+	outTargetBinding = foundBinding;
+	return true;
+}
+
 void VulkanRenderer::wySubpassPpRecordCandidate(CachedFBOVk* fboVk, LatteTextureVk* targetTex, int srcParity, VkDescriptorSetInfo* pixelDS)
 {
 	if (!WySubpassPp::Enabled() || !fboVk || !targetTex || !pixelDS)
 		return;
-	if (m_state.activeRenderpassFBO != fboVk || m_state.wyPassDepthReadOnly || m_state.wyPassHasPartialRenderArea || m_state.wySubpassPpActive)
+	if (m_state.wyPassDepthReadOnly || m_state.wyPassHasPartialRenderArea || m_state.wySubpassPpActive)
+		return;
+	const bool isAdjacent = (m_state.activeRenderpassFBO == fboVk);
+	if (!isAdjacent && !WySubpassPp::ReorderEnabled())
 		return;
 	PipelineInfo* pi = m_state.activePipelineInfo;
 	if (!pi || !pi->vertexShader || !pi->pixelShader || !pi->vertexShaderVk || !pi->pixelShaderVk)
 		return;
 	if (pi->vertexShaderVk->GetWySubpassSpv().empty() || pi->pixelShaderVk->GetWySubpassSpv().empty())
 		return;
-	// Scope v1: single binding in pixel set == self-sampled targetTex.
-	if (pixelDS->wyBindings.size() != 1 || pixelDS->wyTexBindings.size() != 1)
-		return;
-	const auto& tb = pixelDS->wyTexBindings[0];
-	if (tb.baseTexture != targetTex || tb.binding != pixelDS->wyBindings[0])
+	uint32 targetBinding = 0;
+	if (!WyFindUniqueSubpassTargetBinding(pixelDS, targetTex, targetBinding))
 		return;
 	const VkFormat colorFmt = static_cast<LatteTextureViewVk*>(fboVk->colorBuffer[0].texture)->GetFormat();
 	if (!wySubpassPpEnsurePoolAndFallback(colorFmt))
@@ -4158,11 +4204,11 @@ void VulkanRenderer::wySubpassPpRecordCandidate(CachedFBOVk* fboVk, LatteTexture
 	uint32 uvLoc = 0, attrLoc = 0;
 	bool byteSwapped = false;
 	const char* r = nullptr;
-	if (!WySubpassPp::AnalyzeFragSimpleSample(pi->pixelShaderVk->GetWySubpassSpv(), tb.binding, uvLoc, &r))
+	if (!WySubpassPp::AnalyzeFragSimpleSample(pi->pixelShaderVk->GetWySubpassSpv(), targetBinding, uvLoc, &r))
 	{
 		static std::atomic<uint32> s_rcnt{ 0 };
 		if (s_rcnt.fetch_add(1) < 8)
-			cemuLog_log(LogType::Force, "WYSUBPASSPP cand_rej frag ps={:016x} b={} reason={}", pi->pixelShader->baseHash, tb.binding, r ? r : "?");
+			cemuLog_log(LogType::Force, "WYSUBPASSPP cand_rej frag ps={:016x} b={} reason={}", pi->pixelShader->baseHash, targetBinding, r ? r : "?");
 		return;
 	}
 	if (!WySubpassPp::AnalyzeVsUvPassthrough(pi->vertexShaderVk->GetWySubpassSpv(), uvLoc, attrLoc, byteSwapped, &r))
@@ -4172,29 +4218,57 @@ void VulkanRenderer::wySubpassPpRecordCandidate(CachedFBOVk* fboVk, LatteTexture
 			cemuLog_log(LogType::Force, "WYSUBPASSPP cand_rej vs vs={:016x} uvLoc={} reason={}", pi->vertexShader->baseHash, uvLoc, r ? r : "?");
 		return;
 	}
-	const uint64 planKey = (((uint64)(uintptr_t)fboVk) << 1) | (uint64)(srcParity & 1);
+	const uint64 lastKey = (((uint64)(uintptr_t)fboVk) << 1) | (uint64)(srcParity & 1);
+	uint64 openVs = m_state.wyPassOpenVsHash;
+	uint64 openPs = m_state.wyPassOpenPsHash;
+	bool isReorder = false;
+	if (!isAdjacent || (openVs == pi->vertexShader->baseHash && openPs == pi->pixelShader->baseHash))
+	{
+		// This pass opened directly on the self-sampling flip draw (non-adjacent case like #37+#40).
+		// Learn the preceding non-self-sampling color pass on the same (fboVk, srcParity) if seen this frame.
+		if (!WySubpassPp::ReorderEnabled())
+			return;
+		auto lIt = m_wySubpassPpLastColorOpen.find(lastKey);
+		if (lIt == m_wySubpassPpLastColorOpen.end() || !lIt->second.valid ||
+			lIt->second.frame != LatteGPUState.frameCounter || !lIt->second.sawOtherPass)
+		{
+			static std::atomic<uint32> s_lrCnt{ 0 };
+			if (s_lrCnt.fetch_add(1, std::memory_order_relaxed) < 8)
+				cemuLog_log(LogType::Force, "WYSUBPASSREORDER cand_skip_last: f={} phys={:08x} p={} ps={:016x} hasLast={} sameF={} sawOth={}",
+					LatteGPUState.frameCounter, targetTex->physAddress, srcParity, pi->pixelShader->baseHash,
+					(lIt != m_wySubpassPpLastColorOpen.end() && lIt->second.valid) ? 1 : 0,
+					(lIt != m_wySubpassPpLastColorOpen.end() && lIt->second.frame == LatteGPUState.frameCounter) ? 1 : 0,
+					(lIt != m_wySubpassPpLastColorOpen.end() && lIt->second.sawOtherPass) ? 1 : 0);
+			return;
+		}
+		openVs = lIt->second.openVs;
+		openPs = lIt->second.openPs;
+		isReorder = true;
+	}
+	const uint64 planKey = (((uint64)(uintptr_t)fboVk) << 2) | ((uint64)(srcParity & 1) << 1) | (isReorder ? 1ULL : 0ULL);
 	auto& plan = m_wySubpassPpPlans[planKey];
 	if (plan.cooldownUntilFrame > LatteGPUState.frameCounter)
 		return;
-	const uint32 packedSw = WyPackCompSel(targetTex->format, tb.samplerSwizzle);
-	const uint64 openVs = m_state.wyPassOpenVsHash;
-	const uint64 openPs = m_state.wyPassOpenPsHash;
-	if (!plan.valid || plan.psHash != pi->pixelShader->baseHash || plan.vsHash != pi->vertexShader->baseHash ||
-		plan.targetBinding != tb.binding || plan.compSelPacked != packedSw)
+	uint32 packedSw = 0;
+	for (const auto& tb : pixelDS->wyTexBindings)
+		if (tb.binding == targetBinding) { packedSw = WyPackCompSel(targetTex->format, tb.samplerSwizzle); break; }
+	if (!plan.valid || plan.isReorderPlan != isReorder || plan.psHash != pi->pixelShader->baseHash || plan.vsHash != pi->vertexShader->baseHash ||
+		plan.targetBinding != targetBinding || plan.compSelPacked != packedSw)
 	{
 		plan.valid = true;
+		plan.isReorderPlan = isReorder;
 		plan.openPairs[0][0] = openVs;
 		plan.openPairs[0][1] = openPs;
 		plan.openCount = 1;
 		plan.openNext = 1;
 		plan.vsHash = pi->vertexShader->baseHash;
 		plan.psHash = pi->pixelShader->baseHash;
-		plan.targetBinding = tb.binding;
+		plan.targetBinding = targetBinding;
 		plan.compSelPacked = packedSw;
 		plan.missStreak = 0;
-		cemuLog_log(LogType::Force, "WYSUBPASSPP plan armed: f={} phys={:08x} {}x{} p={} open=({:016x},{:016x}) vs={:016x} ps={:016x} b={} uvLoc={} attrLoc={} bswap={} sw={:04x}",
-			LatteGPUState.frameCounter, targetTex->physAddress, targetTex->m_wyImageExtentW, targetTex->m_wyImageExtentH,
-			srcParity, openVs, openPs, plan.vsHash, plan.psHash, tb.binding, uvLoc, attrLoc, byteSwapped ? 1 : 0, packedSw);
+		cemuLog_log(LogType::Force, "WYSUBPASSPP plan armed: reorder={} f={} phys={:08x} {}x{} p={} nBind={} open=({:016x},{:016x}) vs={:016x} ps={:016x} b={} uvLoc={} attrLoc={} bswap={} sw={:04x}",
+			isReorder ? 1 : 0, LatteGPUState.frameCounter, targetTex->physAddress, targetTex->m_wyImageExtentW, targetTex->m_wyImageExtentH,
+			srcParity, (uint32)pixelDS->wyTexBindings.size(), openVs, openPs, plan.vsHash, plan.psHash, targetBinding, uvLoc, attrLoc, byteSwapped ? 1 : 0, packedSw);
 	}
 	else
 	{
@@ -4232,6 +4306,367 @@ VkPipeline VulkanRenderer::wySubpassPpGetOrBuildSubpass0Pipe(PipelineInfo* pi, C
 	return pipe;
 }
 
+VkPipeline VulkanRenderer::wySubpassPpGetOrBuildSubpass1Pipe(PipelineInfo* pi, CachedFBOVk* fboVk)
+{
+	if (!pi || !pi->m_vkrObjPipeline || !fboVk || !fboVk->colorBuffer[0].texture)
+		return VK_NULL_HANDLE;
+	const VkFormat colorFmt = static_cast<LatteTextureViewVk*>(fboVk->colorBuffer[0].texture)->GetFormat();
+	if (pi->m_vkrObjPipeline->m_wySubpass1Pipe != VK_NULL_HANDLE)
+		return (pi->m_vkrObjPipeline->m_wySubpass1Fmt == colorFmt) ? pi->m_vkrObjPipeline->m_wySubpass1Pipe : VK_NULL_HANDLE;
+	auto* pair = fboVk->GetWySubpassPpPair(0);
+	if (!pair || !pair->renderPass)
+		return VK_NULL_HANDLE;
+	PipelineCompiler pc;
+	const bool robust = PipelineCompiler::CalcRobustBufferAccessRequirement(pi->vertexShader, pi->pixelShader, pi->geometryShader);
+	VkPipeline pipe = pc.BuildWySubpassVariant(pi, LatteGPUState.contextNew, pair->renderPass, 1,
+		pi->m_vkrObjPipeline->m_pipelineLayout, VK_NULL_HANDLE, robust);
+	if (pipe == VK_NULL_HANDLE)
+		return VK_NULL_HANDLE;
+	pi->m_vkrObjPipeline->m_wySubpass1Pipe = pipe;
+	pi->m_vkrObjPipeline->m_wySubpass1Fmt = colorFmt;
+	return pipe;
+}
+
+static bool WyRangesOverlapU32(uint32 aBase, uint32 aSize, uint32 bBase, uint32 bSize)
+{
+	const uint64 a0 = aBase, a1 = (uint64)aBase + (aSize ? aSize : 1u);
+	const uint64 b0 = bBase, b1 = (uint64)bBase + (bSize ? bSize : 1u);
+	return a0 < b1 && b0 < a1;
+}
+
+bool VulkanRenderer::wySubpassReorderEnsurePool()
+{
+	if (m_wySubpassReorderPool != VK_NULL_HANDLE)
+		return true;
+	VkCommandPoolCreateInfo ci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+	ci.queueFamilyIndex = m_indices.graphicsFamily;
+	ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+	if (vkCreateCommandPool(m_logicalDevice, &ci, nullptr, &m_wySubpassReorderPool) != VK_SUCCESS)
+		return false;
+	for (uint32 s = 0; s < kCommandBufferPoolSize; ++s)
+	{
+		VkCommandBufferAllocateInfo ai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+		ai.commandPool = m_wySubpassReorderPool;
+		ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+		ai.commandBufferCount = kWySubpassReorderSecPerSlot;
+		if (vkAllocateCommandBuffers(m_logicalDevice, &ai, m_wySubpassReorderSecCbs[s].data()) != VK_SUCCESS)
+		{
+			vkDestroyCommandPool(m_logicalDevice, m_wySubpassReorderPool, nullptr);
+			m_wySubpassReorderPool = VK_NULL_HANDLE;
+			for (auto& slot : m_wySubpassReorderSecCbs) slot.fill(VK_NULL_HANDLE);
+			return false;
+		}
+	}
+	return true;
+}
+
+void VulkanRenderer::wySubpassReorderNoteColorPassOpen(CachedFBOVk* fboVk, int srcParity, uint64 openVs, uint64 openPs)
+{
+	if (!WySubpassPp::Enabled() || !WySubpassPp::ReorderEnabled() || !fboVk)
+		return;
+	const uint64 curKey = (((uint64)(uintptr_t)fboVk) << 1) | (uint64)(srcParity & 1);
+	for (auto& [k, v] : m_wySubpassPpLastColorOpen)
+	{
+		if (k != curKey && v.valid && v.frame == LatteGPUState.frameCounter)
+			v.sawOtherPass = true;
+	}
+	if (fboVk->depthBuffer.texture == nullptr && fboVk->colorBuffer[0].texture && !fboVk->colorBuffer[1].texture)
+	{
+		auto& e = m_wySubpassPpLastColorOpen[curKey];
+		e.valid = true;
+		e.frame = LatteGPUState.frameCounter;
+		e.openVs = openVs;
+		e.openPs = openPs;
+		e.sawOtherPass = false;
+	}
+}
+
+bool VulkanRenderer::wySubpassReorderHasConflictPhys(uint32 phys, uint32 size, bool isWrite) const
+{
+	if (!m_wySubpassReorderDeferred && !m_wySubpassReorderRecording)
+		return false;
+	// Any write conflicts with P_0's write (WAW) or reads (WAR).
+	// Any read conflicts with P_0's write (RAW).
+	if (WyRangesOverlapU32(phys, size, m_wySubpassReorderWritePhys, m_wySubpassReorderWriteSize))
+		return true;
+	if (isWrite)
+	{
+		for (const auto& r : m_wySubpassReorderReads)
+			if (WyRangesOverlapU32(phys, size, r.phys, r.size))
+				return true;
+	}
+	return false;
+}
+
+bool VulkanRenderer::wySubpassReorderHasConflictTex(LatteTexture* tex, bool isWrite) const
+{
+	if (!tex || (!m_wySubpassReorderDeferred && !m_wySubpassReorderRecording))
+		return false;
+	if (tex == m_wySubpassReorderTarget)
+		return true;
+	if (isWrite)
+	{
+		for (const auto& r : m_wySubpassReorderReads)
+			if (r.tex == tex)
+				return true;
+	}
+	const uint32 sz = (tex->width && tex->height) ? ((uint32)tex->width * (uint32)tex->height * 4u) : 1u;
+	return wySubpassReorderHasConflictPhys(tex->physAddress, sz, isWrite);
+}
+
+void VulkanRenderer::wySubpassReorderCheckConflictTex(LatteTexture* tex, bool isWrite, const char* reason)
+{
+	if ((m_wySubpassReorderDeferred || m_wySubpassReorderRecording) && wySubpassReorderHasConflictTex(tex, isWrite))
+	{
+		static std::atomic<uint32> s_cfCnt{ 0 };
+		if (s_cfCnt.fetch_add(1, std::memory_order_relaxed) < 12)
+			cemuLog_log(LogType::Force, "WYSUBPASSREORDER conflict: f={} rsn={} wr={} tex={:08x} {}x{} tgt={:08x} sz={:x} ps={:016x}",
+				LatteGPUState.frameCounter, reason ? reason : "?", isWrite ? 1 : 0,
+				tex ? tex->physAddress : 0u, tex ? tex->width : 0, tex ? tex->height : 0,
+				m_wySubpassReorderWritePhys, m_wySubpassReorderWriteSize,
+				(m_state.activePipelineInfo && m_state.activePipelineInfo->pixelShader) ? m_state.activePipelineInfo->pixelShader->baseHash : 0ULL);
+		wySubpassReorderFlush(reason);
+	}
+}
+
+void VulkanRenderer::wySubpassReorderCheckConflictFbo(CachedFBOVk* fboVk, const char* reason)
+{
+	if (!fboVk || (!m_wySubpassReorderDeferred && !m_wySubpassReorderRecording))
+		return;
+	for (uint32 i = 0; i < 8; ++i)
+		if (fboVk->colorBuffer[i].texture && wySubpassReorderHasConflictTex(fboVk->colorBuffer[i].texture->baseTexture, true))
+		{
+			wySubpassReorderFlush(reason);
+			return;
+		}
+	if (fboVk->depthBuffer.texture && wySubpassReorderHasConflictTex(fboVk->depthBuffer.texture->baseTexture, true))
+		wySubpassReorderFlush(reason);
+}
+
+void VulkanRenderer::wySubpassReorderRecordReads(VkDescriptorSetInfo* vertexDS, VkDescriptorSetInfo* pixelDS)
+{
+	if (!m_wySubpassReorderRecording)
+		return;
+	auto addSet = [&](VkDescriptorSetInfo* ds) {
+		if (!ds) return;
+		for (const auto& tb : ds->wyTexBindings)
+		{
+			if (!tb.baseTexture) continue;
+			bool exists = false;
+			for (const auto& r : m_wySubpassReorderReads)
+				if (r.tex == tb.baseTexture) { exists = true; break; }
+			if (!exists)
+			{
+				const uint32 sz = (tb.baseTexture->m_wyImageExtentW && tb.baseTexture->m_wyImageExtentH)
+					? (tb.baseTexture->m_wyImageExtentW * tb.baseTexture->m_wyImageExtentH * 4u) : 1u;
+				m_wySubpassReorderReads.push_back({ tb.baseTexture, tb.baseTexture->physAddress, sz });
+			}
+		}
+	};
+	addSet(vertexDS);
+	addSet(pixelDS);
+}
+
+bool VulkanRenderer::wySubpassReorderTryBegin(CachedFBOVk* fboVk)
+{
+	if (!WySubpassPp::Enabled() || !WySubpassPp::ReorderEnabled() || !fboVk || m_state.activeGeometryDS)
+		return false;
+	if (m_wySubpassReorderRecording || m_wySubpassReorderDeferred || m_wySubpassReorderInFlush)
+		return false;
+	if (fboVk->depthBuffer.texture != nullptr || !fboVk->colorBuffer[0].texture || !fboVk->colorBuffer[0].texture->baseTexture)
+		return false;
+	for (uint32 i = 1; i < 8; ++i)
+		if (fboVk->colorBuffer[i].texture != nullptr)
+			return false;
+	auto* c0t = static_cast<LatteTextureVk*>(fboVk->colorBuffer[0].texture->baseTexture);
+	if (c0t->isDepth || c0t->enableReadback || c0t->IsCompressedFormat() ||
+		c0t->dim != Latte::E_DIM::DIM_2D || c0t->mipLevels != 1 || c0t->depth != 1)
+		return false;
+	const int srcParity = c0t->WyIsPpAltActive() ? 1 : 0;
+	const uint64 planKey = (((uint64)(uintptr_t)fboVk) << 2) | ((uint64)srcParity << 1) | 1ULL;
+	auto pIt = m_wySubpassPpPlans.find(planKey);
+	if (pIt == m_wySubpassPpPlans.end() || !pIt->second.valid || !pIt->second.isReorderPlan ||
+		pIt->second.cooldownUntilFrame > LatteGPUState.frameCounter)
+		return false;
+	const uint64 openVs = (m_state.activePipelineInfo && m_state.activePipelineInfo->vertexShader) ? m_state.activePipelineInfo->vertexShader->baseHash : 0ULL;
+	const uint64 openPs = (m_state.activePipelineInfo && m_state.activePipelineInfo->pixelShader) ? m_state.activePipelineInfo->pixelShader->baseHash : 0ULL;
+	bool openMatch = false;
+	for (uint32 i = 0; i < pIt->second.openCount; ++i)
+		if (pIt->second.openPairs[i][0] == openVs && pIt->second.openPairs[i][1] == openPs) { openMatch = true; break; }
+	if (!openMatch)
+		return false;
+	if (m_wySubpassReorderSecUsed[m_commandBufferIndex] >= kWySubpassReorderSecPerSlot)
+		return false;
+	const VkFormat colorFmt = static_cast<LatteTextureViewVk*>(fboVk->colorBuffer[0].texture)->GetFormat();
+	if (!wySubpassPpEnsurePoolAndFallback(colorFmt) || !wySubpassReorderEnsurePool())
+		return false;
+	auto* pair = fboVk->GetWySubpassPpPair(srcParity);
+	if (!pair || !pair->renderPass || !pair->framebuffer)
+		return false;
+	if (wySubpassPpGetOrBuildSubpass0Pipe(m_state.activePipelineInfo, fboVk) == VK_NULL_HANDLE)
+		return false;
+	VkCommandBuffer secCb = m_wySubpassReorderSecCbs[m_commandBufferIndex][m_wySubpassReorderSecUsed[m_commandBufferIndex]++];
+	if (vkResetCommandBuffer(secCb, 0) != VK_SUCCESS)
+		return false;
+	VkCommandBufferInheritanceInfo inh{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO };
+	inh.renderPass = pair->renderPass->m_renderPass;
+	inh.subpass = 0;
+	inh.framebuffer = pair->framebuffer->m_frameBuffer;
+	VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+	bi.pInheritanceInfo = &inh;
+	if (vkBeginCommandBuffer(secCb, &bi) != VK_SUCCESS)
+		return false;
+	pair->renderPass->flagForCurrentCommandBuffer();
+	pair->framebuffer->flagForCurrentCommandBuffer();
+	if (srcParity)
+	{
+		c0t->WyGetPpTexObj()->flagForCurrentCommandBuffer();
+		c0t->WyGetPpViewObj()->flagForCurrentCommandBuffer();
+		c0t->WySetPpAltLayout(c0t->GetDefaultLayout());
+	}
+	m_wySubpassReorderRecording = true;
+	m_wySubpassReorderDeferred = false;
+	m_wySubpassReorderSavedPrimary = m_state.currentCommandBuffer;
+	m_wySubpassReorderActiveSec = secCb;
+	m_state.currentCommandBuffer = secCb;
+	m_wySubpassReorderFbo = fboVk;
+	m_wySubpassReorderTarget = c0t;
+	m_wySubpassReorderSrcParity = srcParity;
+	m_wySubpassReorderWritePhys = c0t->physAddress;
+	m_wySubpassReorderWriteSize = (c0t->width && c0t->height) ? ((uint32)c0t->width * (uint32)c0t->height * 4u) : 1u;
+	m_wySubpassReorderReads.clear();
+	m_state.wySubpassPpActive = true;
+	m_state.wySubpassPpStage = 0;
+	m_state.wySubpassPpSrcParity = srcParity;
+	m_state.wySubpassPpFbo = fboVk;
+	m_state.wySubpassPpTarget = c0t;
+	m_state.resetCommandBufferState();
+	m_state.currentViewport = {};
+	m_state.currentScissorRect = {};
+	return true;
+}
+
+void VulkanRenderer::wySubpassReorderEndRecording()
+{
+	if (!m_wySubpassReorderRecording)
+		return;
+	vkEndCommandBuffer(m_wySubpassReorderActiveSec);
+	m_state.currentCommandBuffer = m_wySubpassReorderSavedPrimary;
+	m_wySubpassReorderSavedPrimary = VK_NULL_HANDLE;
+	m_wySubpassReorderRecording = false;
+	m_wySubpassReorderDeferred = true;
+	m_state.wySubpassPpActive = false;
+	m_state.wySubpassPpStage = 0;
+	m_state.wySubpassPpFbo = nullptr;
+	m_state.wySubpassPpTarget = nullptr;
+	m_state.resetCommandBufferState();
+	m_state.currentViewport = {};
+	m_state.currentScissorRect = {};
+}
+
+void VulkanRenderer::wySubpassReorderFlush(const char* reason)
+{
+	if (m_wySubpassReorderInFlush)
+		return;
+	if (!m_wySubpassReorderRecording && !m_wySubpassReorderDeferred)
+		return;
+	m_wySubpassReorderInFlush = true;
+	if (m_wySubpassReorderRecording)
+	{
+		m_state.activeRenderpassFBO = nullptr;
+		wySubpassReorderEndRecording();
+	}
+	else if (m_state.activeRenderpassFBO != nullptr)
+	{
+		// Must close any open primary render pass before beginning our 2-subpass RP for secCb.
+		draw_endRenderPass(WyFboBrkSetSwitch);
+	}
+	if (m_wySubpassReorderDeferred && m_wySubpassReorderActiveSec != VK_NULL_HANDLE && m_wySubpassReorderFbo && m_wySubpassReorderTarget)
+	{
+		CachedFBOVk* fboVk = m_wySubpassReorderFbo;
+		LatteTextureVk* c0t = m_wySubpassReorderTarget;
+		const int srcParity = m_wySubpassReorderSrcParity;
+		auto* pair = fboVk->GetWySubpassPpPair(srcParity);
+		if (pair && pair->renderPass && pair->framebuffer)
+		{
+			VkRenderPassBeginInfo rpBi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+			rpBi.renderPass = pair->renderPass->m_renderPass;
+			rpBi.framebuffer = pair->framebuffer->m_frameBuffer;
+			rpBi.renderArea.offset = { 0, 0 };
+			rpBi.renderArea.extent = fboVk->GetExtend();
+			vkCmdBeginRenderPass(m_state.currentCommandBuffer, &rpBi, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+			vkCmdExecuteCommands(m_state.currentCommandBuffer, 1, &m_wySubpassReorderActiveSec);
+			m_state.wySubpassPpActive = true;
+			m_state.wySubpassPpStage = 0;
+			m_state.wySubpassPpSrcParity = srcParity;
+			m_state.wySubpassPpFbo = fboVk;
+			m_state.wySubpassPpTarget = c0t;
+			wySubpassPpFallbackCopy();
+			vkCmdEndRenderPass(m_state.currentCommandBuffer);
+			m_state.wySubpassPpActive = false;
+			m_state.wySubpassPpStage = 0;
+			m_state.wySubpassPpFbo = nullptr;
+			m_state.wySubpassPpTarget = nullptr;
+			m_state.resetCommandBufferState();
+		}
+		static std::atomic<uint32> s_flCnt{ 0 };
+		const uint32 fn = s_flCnt.fetch_add(1, std::memory_order_relaxed);
+		if (fn < 16 || (fn % 500) == 0)
+			cemuLog_log(LogType::Force, "WYSUBPASSREORDER flush #{}: f={} phys={:08x} p={} reason={}",
+				fn, LatteGPUState.frameCounter, c0t->physAddress, srcParity, reason ? reason : "?");
+	}
+	m_wySubpassReorderDeferred = false;
+	m_wySubpassReorderActiveSec = VK_NULL_HANDLE;
+	m_wySubpassReorderFbo = nullptr;
+	m_wySubpassReorderTarget = nullptr;
+	m_wySubpassReorderReads.clear();
+	m_wySubpassReorderInFlush = false;
+}
+
+bool VulkanRenderer::wySubpassReorderTryMergeWithFlip(CachedFBOVk* fboVk, LatteTextureVk* targetTex, int srcParity)
+{
+	if (!m_wySubpassReorderDeferred || m_wySubpassReorderRecording || !m_wySubpassReorderActiveSec)
+		return false;
+	if (fboVk != m_wySubpassReorderFbo || targetTex != m_wySubpassReorderTarget || srcParity != m_wySubpassReorderSrcParity)
+		return false;
+	auto* pair = fboVk->GetWySubpassPpPair(srcParity);
+	if (!pair || !pair->renderPass || !pair->framebuffer)
+		return false;
+	if (m_state.activeRenderpassFBO != nullptr)
+		draw_endRenderPass(WyFboBrkSetSwitch);
+	pair->renderPass->flagForCurrentCommandBuffer();
+	pair->framebuffer->flagForCurrentCommandBuffer();
+	VkRenderPassBeginInfo rpBi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+	rpBi.renderPass = pair->renderPass->m_renderPass;
+	rpBi.framebuffer = pair->framebuffer->m_frameBuffer;
+	rpBi.renderArea.offset = { 0, 0 };
+	rpBi.renderArea.extent = fboVk->GetExtend();
+	vkCmdBeginRenderPass(m_state.currentCommandBuffer, &rpBi, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+	vkCmdExecuteCommands(m_state.currentCommandBuffer, 1, &m_wySubpassReorderActiveSec);
+	m_state.activeRenderpassFBO = fboVk;
+	m_state.wySubpassPpActive = true;
+	m_state.wySubpassPpStage = 0;
+	m_state.wySubpassPpSrcParity = srcParity;
+	m_state.wySubpassPpFbo = fboVk;
+	m_state.wySubpassPpTarget = targetTex;
+	// Clear deferred state before calling wySubpassPpTryFlipDraw.
+	m_wySubpassReorderDeferred = false;
+	m_wySubpassReorderActiveSec = VK_NULL_HANDLE;
+	m_wySubpassReorderFbo = nullptr;
+	m_wySubpassReorderTarget = nullptr;
+	m_wySubpassReorderReads.clear();
+	const uint64 l_area = (uint64)rpBi.renderArea.extent.width * (uint64)rpBi.renderArea.extent.height;
+	const uint64 l_bytes = l_area * WyVkFormatBpp(static_cast<LatteTextureViewVk*>(fboVk->colorBuffer[0].texture)->GetFormat());
+	performanceMonitor.wyAttLoadEstBytes += l_bytes;
+	performanceMonitor.wyAttStoreEstBytes += l_bytes;
+	static std::atomic<uint32> s_mgCnt{ 0 };
+	const uint32 mn = s_mgCnt.fetch_add(1, std::memory_order_relaxed);
+	if (mn < 16 || (mn % 2000) == 0)
+		cemuLog_log(LogType::Force, "WYSUBPASSREORDER begin_merge #{}: f={} phys={:08x} p={}", mn, LatteGPUState.frameCounter, targetTex->physAddress, srcParity);
+	return true;
+}
+
 bool VulkanRenderer::wySubpassPpTryOpenPass(CachedFBOVk* fboVk, VkRenderPass& outRp, VkFramebuffer& outFb)
 {
 	if (!WySubpassPp::Enabled() || !fboVk || m_state.activeGeometryDS)
@@ -4246,9 +4681,9 @@ bool VulkanRenderer::wySubpassPpTryOpenPass(CachedFBOVk* fboVk, VkRenderPass& ou
 		c0t->dim != Latte::E_DIM::DIM_2D || c0t->mipLevels != 1 || c0t->depth != 1)
 		return false;
 	const int srcParity = c0t->WyIsPpAltActive() ? 1 : 0;
-	const uint64 planKey = (((uint64)(uintptr_t)fboVk) << 1) | (uint64)srcParity;
+	const uint64 planKey = (((uint64)(uintptr_t)fboVk) << 2) | ((uint64)srcParity << 1);
 	auto pIt = m_wySubpassPpPlans.find(planKey);
-	if (pIt == m_wySubpassPpPlans.end() || !pIt->second.valid || pIt->second.cooldownUntilFrame > LatteGPUState.frameCounter)
+	if (pIt == m_wySubpassPpPlans.end() || !pIt->second.valid || pIt->second.isReorderPlan || pIt->second.cooldownUntilFrame > LatteGPUState.frameCounter)
 		return false;
 	const uint64 openVs = (m_state.activePipelineInfo && m_state.activePipelineInfo->vertexShader) ? m_state.activePipelineInfo->vertexShader->baseHash : 0ULL;
 	const uint64 openPs = (m_state.activePipelineInfo && m_state.activePipelineInfo->pixelShader) ? m_state.activePipelineInfo->pixelShader->baseHash : 0ULL;
@@ -4508,17 +4943,25 @@ bool VulkanRenderer::wySubpassPpTryFlipDraw(PipelineInfo* pi, VkDescriptorSetInf
 	if (!fboVk || fboVk != m_state.activeFBO || targetTex != m_state.wySubpassPpTarget || m_state.activeGeometryDS)
 		return frej("fbo_tgt");
 	const int srcParity = m_state.wySubpassPpSrcParity;
-	const uint64 planKey = (((uint64)(uintptr_t)fboVk) << 1) | (uint64)(srcParity & 1);
-	auto planIt = m_wySubpassPpPlans.find(planKey);
+	const uint64 planKeyAdj = (((uint64)(uintptr_t)fboVk) << 2) | ((uint64)(srcParity & 1) << 1);
+	const uint64 planKeyRe = planKeyAdj | 1ULL;
+	auto planIt = m_wySubpassPpPlans.find(planKeyRe);
+	if (planIt == m_wySubpassPpPlans.end() || !planIt->second.valid ||
+		!pi->pixelShader || planIt->second.psHash != pi->pixelShader->baseHash)
+		planIt = m_wySubpassPpPlans.find(planKeyAdj);
 	if (planIt == m_wySubpassPpPlans.end() || !planIt->second.valid)
 		return frej("no_plan");
-	if (pixelDS->wyBindings.size() != 1 || pixelDS->wyTexBindings.size() != 1 || numDynPS != 0 || useMirrorPS)
+	uint32 targetBinding = 0;
+	if (!WyFindUniqueSubpassTargetBinding(pixelDS, targetTex, targetBinding) || numDynPS != 0 || useMirrorPS)
 		return frej("ps_binds");
-	const auto& tb = pixelDS->wyTexBindings[0];
-	if (tb.baseTexture != targetTex || tb.binding != pixelDS->wyBindings[0] || !tb.view ||
-		tb.view->firstMip != 0 || tb.view->numMip != 1 || tb.view->firstSlice != 0 || tb.view->numSlice != 1 ||
-		tb.view->format != targetTex->format)
+	const VkDescriptorSetInfo::WyTexBinding* targetTb = nullptr;
+	for (const auto& tbi : pixelDS->wyTexBindings)
+		if (tbi.binding == targetBinding) { targetTb = &tbi; break; }
+	if (!targetTb || !targetTb->view ||
+		targetTb->view->firstMip != 0 || targetTb->view->numMip != 1 || targetTb->view->firstSlice != 0 || targetTb->view->numSlice != 1 ||
+		targetTb->view->format != targetTex->format)
 		return frej("tb_view");
+	const auto& tb = *targetTb;
 	if (targetTex->WyIsPpAltActive() != (srcParity == 1))
 		return frej("parity");
 	for (const auto& vtb : vertexDS->wyTexBindings)
@@ -4589,14 +5032,23 @@ bool VulkanRenderer::wySubpassPpTryFlipDraw(PipelineInfo* pi, VkDescriptorSetInf
 			entry.failed = true;
 			return false;
 		}
-		VkDescriptorSetLayoutBinding b{};
-		b.binding = tb.binding;
-		b.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-		b.descriptorCount = 1;
-		b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+		std::vector<VkDescriptorSetLayoutBinding> layoutBinds;
+		layoutBinds.reserve(pixelDS->wyTexBindings.size());
+		entry.allBindings.clear();
+		entry.allBindings.reserve(pixelDS->wyTexBindings.size());
+		for (const auto& tbi : pixelDS->wyTexBindings)
+		{
+			VkDescriptorSetLayoutBinding b{};
+			b.binding = tbi.binding;
+			b.descriptorType = (tbi.binding == tb.binding) ? VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			b.descriptorCount = 1;
+			b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+			layoutBinds.push_back(b);
+			entry.allBindings.push_back(tbi.binding);
+		}
 		VkDescriptorSetLayoutCreateInfo dci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-		dci.bindingCount = 1;
-		dci.pBindings = &b;
+		dci.bindingCount = (uint32)layoutBinds.size();
+		dci.pBindings = layoutBinds.data();
 		if (vkCreateDescriptorSetLayout(m_logicalDevice, &dci, nullptr, &entry.pixelDSL) != VK_SUCCESS)
 		{
 			entry.failed = true;
@@ -4636,38 +5088,118 @@ bool VulkanRenderer::wySubpassPpTryFlipDraw(PipelineInfo* pi, VkDescriptorSetInf
 	}
 
 	const uint64 texUid = static_cast<LatteTextureViewVk*>(fboVk->colorBuffer[0].texture)->GetUniqueId();
-	if (entry.boundTex != targetTex || entry.boundTexUid != texUid || entry.inputAttDS[srcParity] == VK_NULL_HANDLE)
+	VkDescriptorSet chosenPsSet = VK_NULL_HANDLE;
+	if (entry.allBindings.size() <= 1)
 	{
-		if (entry.inputAttDS[0] != VK_NULL_HANDLE) { vkFreeDescriptorSets(m_logicalDevice, m_wySubpassPpPool, 1, &entry.inputAttDS[0]); entry.inputAttDS[0] = VK_NULL_HANDLE; }
-		if (entry.inputAttDS[1] != VK_NULL_HANDLE) { vkFreeDescriptorSets(m_logicalDevice, m_wySubpassPpPool, 1, &entry.inputAttDS[1]); entry.inputAttDS[1] = VK_NULL_HANDLE; }
-		VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-		ai.descriptorPool = m_wySubpassPpPool;
-		ai.descriptorSetCount = 2;
-		VkDescriptorSetLayout dsls[2] = { entry.pixelDSL, entry.pixelDSL };
-		ai.pSetLayouts = dsls;
-		if (vkAllocateDescriptorSets(m_logicalDevice, &ai, entry.inputAttDS) != VK_SUCCESS)
-			return false;
-		VKRObjectTextureView* v0 = static_cast<LatteTextureViewVk*>(fboVk->colorBuffer[0].texture)->GetIdentityView();
-		VKRObjectTextureView* v1 = targetTex->WyGetPpViewObj();
-		if (!v0 || !v1) return false;
-	v0->flagForCurrentCommandBuffer();
-	v1->flagForCurrentCommandBuffer();
-		VkDescriptorImageInfo ii[2]{};
-		ii[0] = { VK_NULL_HANDLE, v0->m_textureImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-		ii[1] = { VK_NULL_HANDLE, v1->m_textureImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-		VkWriteDescriptorSet w[2]{};
-		for (int i = 0; i < 2; ++i)
+		if (entry.boundTex != targetTex || entry.boundTexUid != texUid || entry.inputAttDS[srcParity] == VK_NULL_HANDLE)
 		{
-			w[i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-			w[i].dstSet = entry.inputAttDS[i];
-			w[i].dstBinding = entry.targetBinding;
-			w[i].descriptorCount = 1;
-			w[i].descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-			w[i].pImageInfo = &ii[i];
+			if (entry.inputAttDS[0] != VK_NULL_HANDLE) { vkFreeDescriptorSets(m_logicalDevice, m_wySubpassPpPool, 1, &entry.inputAttDS[0]); entry.inputAttDS[0] = VK_NULL_HANDLE; }
+			if (entry.inputAttDS[1] != VK_NULL_HANDLE) { vkFreeDescriptorSets(m_logicalDevice, m_wySubpassPpPool, 1, &entry.inputAttDS[1]); entry.inputAttDS[1] = VK_NULL_HANDLE; }
+			VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+			ai.descriptorPool = m_wySubpassPpPool;
+			ai.descriptorSetCount = 2;
+			VkDescriptorSetLayout dsls[2] = { entry.pixelDSL, entry.pixelDSL };
+			ai.pSetLayouts = dsls;
+			if (vkAllocateDescriptorSets(m_logicalDevice, &ai, entry.inputAttDS) != VK_SUCCESS)
+				return false;
+			VKRObjectTextureView* v0 = static_cast<LatteTextureViewVk*>(fboVk->colorBuffer[0].texture)->GetIdentityView();
+			VKRObjectTextureView* v1 = targetTex->WyGetPpViewObj();
+			if (!v0 || !v1) return false;
+			v0->flagForCurrentCommandBuffer();
+			v1->flagForCurrentCommandBuffer();
+			VkDescriptorImageInfo ii[2]{};
+			ii[0] = { VK_NULL_HANDLE, v0->m_textureImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+			ii[1] = { VK_NULL_HANDLE, v1->m_textureImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+			VkWriteDescriptorSet w[2]{};
+			for (int i = 0; i < 2; ++i)
+			{
+				w[i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+				w[i].dstSet = entry.inputAttDS[i];
+				w[i].dstBinding = entry.targetBinding;
+				w[i].descriptorCount = 1;
+				w[i].descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+				w[i].pImageInfo = &ii[i];
+			}
+			vkUpdateDescriptorSets(m_logicalDevice, 2, w, 0, nullptr);
+			entry.boundTex = targetTex;
+			entry.boundTexUid = texUid;
 		}
-		vkUpdateDescriptorSets(m_logicalDevice, 2, w, 0, nullptr);
-		entry.boundTex = targetTex;
-		entry.boundTexUid = texUid;
+		chosenPsSet = entry.inputAttDS[srcParity];
+	}
+	else
+	{
+		// Multi-binding path: cache immutable descriptor sets per (srcParity, targetUid, otherViews, otherSamplers)
+		// so we never mutate a descriptor set referenced by an in-flight CB.
+		std::vector<uint32> oBinds;
+		std::vector<VkImageView> oViews;
+		std::vector<VkSampler> oSamps;
+		std::vector<VkDescriptorImageInfo> oInfos;
+		for (const auto& tbi : pixelDS->wyTexBindings)
+		{
+			if (tbi.binding == entry.targetBinding) continue;
+			oBinds.push_back(tbi.binding);
+			oViews.push_back(tbi.imageInfo.imageView);
+			oSamps.push_back(tbi.imageInfo.sampler);
+			oInfos.push_back(tbi.imageInfo);
+		}
+		auto& vec = entry.multiDS[srcParity];
+		for (const auto& c : vec)
+		{
+			if (c.boundTexUid == texUid && c.otherBindings == oBinds && c.otherViews == oViews && c.otherSamplers == oSamps)
+			{
+				chosenPsSet = c.ds;
+				break;
+			}
+		}
+		if (chosenPsSet == VK_NULL_HANDLE)
+		{
+			if (vec.size() >= 16)
+				return frej("multi_ds_cap");
+			VkDescriptorSet ds = VK_NULL_HANDLE;
+			VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+			ai.descriptorPool = m_wySubpassPpPool;
+			ai.descriptorSetCount = 1;
+			ai.pSetLayouts = &entry.pixelDSL;
+			if (vkAllocateDescriptorSets(m_logicalDevice, &ai, &ds) != VK_SUCCESS)
+				return false;
+			VKRObjectTextureView* v0 = static_cast<LatteTextureViewVk*>(fboVk->colorBuffer[0].texture)->GetIdentityView();
+			VKRObjectTextureView* v1 = targetTex->WyGetPpViewObj();
+			if (!v0 || !v1) { vkFreeDescriptorSets(m_logicalDevice, m_wySubpassPpPool, 1, &ds); return false; }
+			v0->flagForCurrentCommandBuffer();
+			v1->flagForCurrentCommandBuffer();
+			VkDescriptorImageInfo targetIi{ VK_NULL_HANDLE, (srcParity == 0) ? v0->m_textureImageView : v1->m_textureImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+			std::vector<VkWriteDescriptorSet> writes;
+			writes.reserve(1 + oBinds.size());
+			VkWriteDescriptorSet wt{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+			wt.dstSet = ds;
+			wt.dstBinding = entry.targetBinding;
+			wt.descriptorCount = 1;
+			wt.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+			wt.pImageInfo = &targetIi;
+			writes.push_back(wt);
+			for (size_t k = 0; k < oBinds.size(); ++k)
+			{
+				VkWriteDescriptorSet wo{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+				wo.dstSet = ds;
+				wo.dstBinding = oBinds[k];
+				wo.descriptorCount = 1;
+				wo.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+				wo.pImageInfo = &oInfos[k];
+				writes.push_back(wo);
+			}
+			vkUpdateDescriptorSets(m_logicalDevice, (uint32)writes.size(), writes.data(), 0, nullptr);
+			WySubpassPpMultiDS rec{};
+			rec.ds = ds;
+			rec.boundTexUid = texUid;
+			rec.otherBindings = std::move(oBinds);
+			rec.otherViews = std::move(oViews);
+			rec.otherSamplers = std::move(oSamps);
+			vec.push_back(std::move(rec));
+			chosenPsSet = ds;
+		}
+		for (const auto& tbi : pixelDS->wyTexBindings)
+			if (tbi.binding != entry.targetBinding && tbi.baseTexture)
+				tbi.baseTexture->GetImageObj()->flagForCurrentCommandBuffer();
 	}
 
 	planIt->second.missStreak = 0;
@@ -4682,7 +5214,7 @@ bool VulkanRenderer::wySubpassPpTryFlipDraw(PipelineInfo* pi, VkDescriptorSetInf
 	if (auto* pv = targetTex->WyGetPpViewObj()) pv->flagForCurrentCommandBuffer();
 	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, entry.pipe);
 	m_state.currentPipeline = entry.pipe;
-	VkDescriptorSet sets[2] = { vsSet, entry.inputAttDS[srcParity] };
+	VkDescriptorSet sets[2] = { vsSet, chosenPsSet };
 	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, entry.pipeLayout, 0, 2, sets, (uint32)numDynVS, dynOffsetsVS);
 	buffer_wyRebindIfOrphaned();
 	if (hostIndexType != INDEX_TYPE::NONE)
@@ -6205,10 +6737,26 @@ void VulkanRenderer::draw_setRenderPass()
 			}
 			if (!(l_wyClearMask & ~CachedFBOVk::kWyRpMaskPpAlt) && !l_wyWantPartDc && !l_wyUseDepthROVariant && !m_state.wyFirstDrawUsesPp && !selfDependencyNeedsPassSplit)
 			{
-				wySubpassPpTryOpenPass(fboVk, renderPass, framebuffer);
+				if (!wySubpassPpTryOpenPass(fboVk, renderPass, framebuffer))
+				{
+					m_state.wyPassOpenVsHash = (m_state.activePipelineInfo && m_state.activePipelineInfo->vertexShader) ? m_state.activePipelineInfo->vertexShader->baseHash : 0ULL;
+					m_state.wyPassOpenPsHash = (m_state.activePipelineInfo && m_state.activePipelineInfo->pixelShader) ? m_state.activePipelineInfo->pixelShader->baseHash : 0ULL;
+					if (wySubpassReorderTryBegin(fboVk))
+					{
+						m_state.activeRenderpassFBO = fboVk;
+						return;
+					}
+				}
 			}
 			m_state.wyPassOpenVsHash = (m_state.activePipelineInfo && m_state.activePipelineInfo->vertexShader) ? m_state.activePipelineInfo->vertexShader->baseHash : 0ULL;
 			m_state.wyPassOpenPsHash = (m_state.activePipelineInfo && m_state.activePipelineInfo->pixelShader) ? m_state.activePipelineInfo->pixelShader->baseHash : 0ULL;
+			if (!m_state.wySubpassPpActive)
+			{
+				wySubpassReorderCheckConflictFbo(fboVk, "rp_open");
+				const int l_wyP0 = (fboVk->colorBuffer[0].texture && fboVk->colorBuffer[0].texture->baseTexture &&
+					static_cast<LatteTextureVk*>(fboVk->colorBuffer[0].texture->baseTexture)->WyIsPpAltActive()) ? 1 : 0;
+				wySubpassReorderNoteColorPassOpen(fboVk, l_wyP0, m_state.wyPassOpenVsHash, m_state.wyPassOpenPsHash);
+			}
 			VkRenderPassBeginInfo renderPassInfo{};
 			renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
 			renderPassInfo.renderPass = renderPass;
@@ -6453,6 +7001,8 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 	}
 	if (!m_state.activeRenderpassFBO)
 	{
+		if (m_wySubpassReorderDeferred && wyReason == WyFboBrkClear)
+			wySubpassReorderFlush("clear");
 		if (WyPerf_B1ShadowEnabled())
 			WyPerf_B1ShadowNoteGapDirty((uint32)wyReason);
 		// OE383i: record no-op end calls (draw_setRenderPass pass request, copy/clear/readback no-ops)
@@ -6598,6 +7148,15 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 		vkCmdEndRenderingKHR(m_state.currentCommandBuffer);
 	else
 	{
+		if (m_wySubpassReorderRecording)
+		{
+			wySubpassReorderEndRecording();
+			m_state.activeRenderpassFBO = nullptr;
+			m_state.wyPassDepthReadOnly = false;
+			m_state.wyPassHasPartialRenderArea = false;
+			m_state.resetCommandBufferState();
+			return;
+		}
 		if (m_state.wySubpassPpActive && m_state.wySubpassPpStage == 0)
 			wySubpassPpFallbackCopy();
 		vkCmdEndRenderPass(m_state.currentCommandBuffer);
@@ -7879,8 +8438,11 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 			}
 			if (selfTex)
 			{
-				if (m_state.wySubpassPpActive && m_state.wySubpassPpStage == 0 &&
-					m_state.activeFBO == m_state.wySubpassPpFbo && selfTex == m_state.wySubpassPpTarget && !m_state.activeGeometryDS)
+				if (((m_state.wySubpassPpActive && m_state.wySubpassPpStage == 0 &&
+					  m_state.activeFBO == m_state.wySubpassPpFbo && selfTex == m_state.wySubpassPpTarget) ||
+					 (m_wySubpassReorderDeferred &&
+					  m_state.activeFBO == m_wySubpassReorderFbo && selfTex == m_wySubpassReorderTarget)) &&
+					!m_state.activeGeometryDS)
 				{
 					l_wyDeferSubpassPpTex = selfTex;
 				}
@@ -7941,6 +8503,11 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		useMirrorG = draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY, dynamicOffsetsG, numDynOffsetsG, pipeline_info, geometryDS);
 	if (l_wyDeferSubpassPpTex != nullptr)
 	{
+		if (!m_state.wySubpassPpActive && m_wySubpassReorderDeferred)
+		{
+			const int curParity = l_wyDeferSubpassPpTex->WyIsPpAltActive() ? 1 : 0;
+			wySubpassReorderTryMergeWithFlip(m_state.activeFBO, l_wyDeferSubpassPpTex, curParity);
+		}
 		if (m_state.wySubpassPpActive && m_state.wySubpassPpStage == 0 &&
 			wySubpassPpTryFlipDraw(pipeline_info, vertexDS, pixelDS, l_wyDeferSubpassPpTex,
 				dynamicOffsets, numDynOffsetsVS, useMirrorVS,
@@ -8062,6 +8629,15 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	m_wyFirstDrawInfo.useMirrorVS = useMirrorVS;
 	m_wyFirstDrawInfo.dynamicOffsetsVS = dynamicOffsets;
 	m_wyFirstDrawInfo.numDynOffsetsVS = numDynOffsetsVS;
+	if (m_wySubpassReorderDeferred)
+	{
+		if (pixelDS)
+			for (const auto& tb : pixelDS->wyTexBindings)
+				wySubpassReorderCheckConflictTex(tb.baseTexture, false, "ps_read");
+		if (vertexDS)
+			for (const auto& tb : vertexDS->wyTexBindings)
+				wySubpassReorderCheckConflictTex(tb.baseTexture, false, "vs_read");
+	}
 	draw_setRenderPass();
 	m_wyFirstDrawInfo.valid = false;
 	m_state.wyFirstDrawUsesPp = false;
@@ -8071,6 +8647,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[6] += l_wyDpT7 - l_wyDpT6;
 
+	if (m_wySubpassReorderRecording)
+		wySubpassReorderRecordReads(vertexDS, pixelDS);
 	VkPipeline l_wyBindPipeFirst = vkObjPipeline->GetPipeline();
 	if (m_state.wySubpassPpActive && m_state.wySubpassPpStage == 0)
 	{
@@ -8557,9 +9135,11 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	uint64 l_wyDpT6 = l_wyDp ? PPCTimer_getRawTsc() : 0;
 	if (l_wyDp)
 		performanceMonitor.wyDpContStageNs[5] += l_wyDpT6 - l_wyDpT5;
-	if (m_state.wySubpassPpActive && (m_state.wySubpassPpStage == 1 || m_state.activeFBO != m_state.wySubpassPpFbo || m_state.activeGeometryDS != nullptr))
+	if (m_state.wySubpassPpActive && (m_state.activeFBO != m_state.wySubpassPpFbo || m_state.activeGeometryDS != nullptr))
 		draw_endRenderPass(WyFboBrkSetSwitch);
 	draw_setRenderPass();
+	if (m_wySubpassReorderRecording)
+		wySubpassReorderRecordReads(vertexDS, pixelDS);
 	uint64 l_wyDpT7 = l_wyDp ? PPCTimer_getRawTsc() : 0;
 	if (l_wyDp)
 		performanceMonitor.wyDpContStageNs[6] += l_wyDpT7 - l_wyDpT6;
@@ -8571,6 +9151,26 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 		if (sp0 != VK_NULL_HANDLE)
 		{
 			l_wyBindPipeCont = sp0;
+		}
+		else
+		{
+			draw_endRenderPass(WyFboBrkSetSwitch);
+			draw_setRenderPass();
+		}
+	}
+	else if (m_state.wySubpassPpActive && m_state.wySubpassPpStage == 1)
+	{
+		bool samplesTgt = false;
+		if (pixelDS)
+			for (const auto& tb : pixelDS->wyTexBindings)
+				if (tb.baseTexture == m_state.wySubpassPpTarget) { samplesTgt = true; break; }
+		if (vertexDS && !samplesTgt)
+			for (const auto& tb : vertexDS->wyTexBindings)
+				if (tb.baseTexture == m_state.wySubpassPpTarget) { samplesTgt = true; break; }
+		VkPipeline sp1 = samplesTgt ? VK_NULL_HANDLE : wySubpassPpGetOrBuildSubpass1Pipe(pipeline_info, m_state.wySubpassPpFbo);
+		if (sp1 != VK_NULL_HANDLE)
+		{
+			l_wyBindPipeCont = sp1;
 		}
 		else
 		{

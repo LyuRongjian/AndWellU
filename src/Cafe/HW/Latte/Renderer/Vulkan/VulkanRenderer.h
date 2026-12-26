@@ -773,6 +773,18 @@ private:
 		INDEX_TYPE hostIndexType, uint32 hostIndexCount, const void* hostIndexMem, uint32 count, uint32 instanceCount, uint32 baseVertex, uint32 baseInstance,
 		Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE primitiveMode);
 	VkPipeline wySubpassPpGetOrBuildSubpass0Pipe(PipelineInfo* pi, CachedFBOVk* fboVk);
+	VkPipeline wySubpassPpGetOrBuildSubpass1Pipe(PipelineInfo* pi, CachedFBOVk* fboVk);
+	bool wySubpassReorderEnsurePool();
+	bool wySubpassReorderTryBegin(CachedFBOVk* fboVk);
+	bool wySubpassReorderTryMergeWithFlip(CachedFBOVk* fboVk, LatteTextureVk* targetTex, int srcParity);
+	void wySubpassReorderRecordReads(VkDescriptorSetInfo* vertexDS, VkDescriptorSetInfo* pixelDS);
+	void wySubpassReorderEndRecording();
+	void wySubpassReorderFlush(const char* reason);
+	bool wySubpassReorderHasConflictTex(LatteTexture* tex, bool isWrite) const;
+	void wySubpassReorderCheckConflictTex(LatteTexture* tex, bool isWrite, const char* reason);
+	bool wySubpassReorderHasConflictPhys(uint32 phys, uint32 size, bool isWrite) const;
+	void wySubpassReorderCheckConflictFbo(CachedFBOVk* fboVk, const char* reason);
+	void wySubpassReorderNoteColorPassOpen(CachedFBOVk* fboVk, int srcParity, uint64 openVs, uint64 openPs);
 	bool wyProveIdentityUvFullscreenTri(PipelineInfo* pi, uint32 attrLoc, bool byteSwapped,
 		const uint32_t* dynOffsetsVS, sint32 numDynVS, bool useMirrorVS,
 		INDEX_TYPE hostIndexType, uint32 hostIndexCount, const void* hostIndexMem, uint32 count, uint32 baseVertex, uint32 baseInstance,
@@ -781,6 +793,7 @@ private:
 	struct WySubpassPpPlan
 	{
 		bool valid = false;
+		bool isReorderPlan = false;
 		uint64 openPairs[4][2]{}; // up to 4 recent (openVsHash, openPsHash) entries
 		uint32 openCount = 0;
 		uint32 openNext = 0;
@@ -791,6 +804,14 @@ private:
 		uint32 missStreak = 0;
 		uint32 cooldownUntilFrame = 0;
 	};
+	struct WySubpassPpMultiDS
+	{
+		VkDescriptorSet ds = VK_NULL_HANDLE;
+		uint64 boundTexUid = 0;
+		std::vector<uint32> otherBindings;
+		std::vector<VkImageView> otherViews;
+		std::vector<VkSampler> otherSamplers;
+	};
 	struct WySubpassPpPipeEntry
 	{
 		bool failed = false;
@@ -799,10 +820,26 @@ private:
 		VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
 		VkPipeline pipe = VK_NULL_HANDLE;
 		VkDescriptorSet inputAttDS[2]{};
+		std::vector<uint32> allBindings;
+		std::vector<WySubpassPpMultiDS> multiDS[2];
 		LatteTextureVk* boundTex = nullptr;
 		uint64 boundTexUid = 0;
 		uint32 targetBinding = 0;
 		uint32 compSelPacked = 0;
+	};
+	struct WySubpassPpLastColorOpen
+	{
+		bool valid = false;
+		uint32 frame = 0;
+		uint64 openVs = 0;
+		uint64 openPs = 0;
+		bool sawOtherPass = false;
+	};
+	struct WySubpassReorderRange
+	{
+		LatteTextureVk* tex = nullptr;
+		uint32 phys = 0;
+		uint32 size = 0;
 	};
 	VkDescriptorPool m_wySubpassPpPool = VK_NULL_HANDLE;
 	VkDescriptorSetLayout m_wySubpassPpFbDSL = VK_NULL_HANDLE;
@@ -815,6 +852,21 @@ private:
 	uint64 m_wySubpassPpFbTexUid = 0;
 	std::unordered_map<uint64, WySubpassPpPlan> m_wySubpassPpPlans;
 	std::unordered_map<uint64, WySubpassPpPipeEntry> m_wySubpassPpPipes;
+	std::unordered_map<uint64, WySubpassPpLastColorOpen> m_wySubpassPpLastColorOpen;
+	// Generic fail-closed non-adjacent pass reordering via secondary CB (RENDER_PASS_CONTINUE_BIT).
+	static constexpr uint32 kWySubpassReorderSecPerSlot = 4;
+	VkCommandPool m_wySubpassReorderPool = VK_NULL_HANDLE;
+	bool m_wySubpassReorderRecording = false;
+	bool m_wySubpassReorderDeferred = false;
+	bool m_wySubpassReorderInFlush = false;
+	VkCommandBuffer m_wySubpassReorderSavedPrimary = VK_NULL_HANDLE;
+	VkCommandBuffer m_wySubpassReorderActiveSec = VK_NULL_HANDLE;
+	CachedFBOVk* m_wySubpassReorderFbo = nullptr;
+	LatteTextureVk* m_wySubpassReorderTarget = nullptr;
+	int m_wySubpassReorderSrcParity = 0;
+	uint32 m_wySubpassReorderWritePhys = 0;
+	uint32 m_wySubpassReorderWriteSize = 0;
+	std::vector<WySubpassReorderRange> m_wySubpassReorderReads;
 	VkDescriptorSet wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex);
 	VkDescriptorSet wy_resolveDepth720Shadow(VkDescriptorSetInfo* pixelDS);
 	void wyD720RetireSnapshot(uint64_t uid);
@@ -1199,6 +1251,8 @@ private:
 	size_t m_commandBufferIDOfPrevFrame = 0;
 	std::array<size_t, kCommandBufferPoolSize> m_cmdBufferUniformRingbufIndices {}; // read index in the uniform ringbuffer after the command buffer finishes
 	std::array<VkFence, kCommandBufferPoolSize> m_cmdBufferFences;
+	std::array<std::array<VkCommandBuffer, kWySubpassReorderSecPerSlot>, kCommandBufferPoolSize> m_wySubpassReorderSecCbs{};
+	uint32 m_wySubpassReorderSecUsed[kCommandBufferPoolSize]{};
 	std::array<VkCommandBuffer, kCommandBufferPoolSize> m_commandBuffers;
 	std::array<VkSemaphore, kCommandBufferPoolSize> m_commandBufferSemaphores;
 
