@@ -32,12 +32,15 @@ public:
 	// selected by clearMask (bits 0..7 colour slots, bit 8 depth, bit 9 stencil) and optional
 	// bit 10 (kWyRpMaskDepthReadOnly) for read-only depth/stencil layout (DEPTH_STENCIL_READ_ONLY_OPTIMAL).
 	static constexpr uint32 kWyRpMaskDepthReadOnly = (1u << 10);
+	static constexpr uint32 kWyRpMaskPpAlt = (1u << 24);
+	static constexpr uint32 kWyRpMaskKeepInitLayout = (1u << 25);
 	struct WyRenderPassVariant
 	{
 		VKRObjectRenderPass* renderPass{};
 		VKRObjectFramebuffer* framebuffer{};
 	};
 	WyRenderPassVariant* GetWyRenderPassVariant(uint32 clearMask);
+	WyRenderPassVariant* GetWySubpassPpPair(int srcParity);
 
 	// for KHR_dynamic_rendering
 	VkRenderingInfoKHR* GetRenderingInfo()
@@ -111,6 +114,7 @@ private:
 	WyInlineVariantEntry m_wyInlineVariants[kWyInlineVariantCount]{};
 	uint32 m_wyInlineVariantCount{ 0 };
 	std::unordered_map<uint32, WyRenderPassVariant> m_wyRenderPassVariants;
+	WyRenderPassVariant m_wySubpassPp[2]{};
 
 	VkExtent2D m_extend;
 

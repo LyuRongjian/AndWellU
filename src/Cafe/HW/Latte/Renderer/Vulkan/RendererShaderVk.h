@@ -14,6 +14,7 @@ struct WySpirvPosProgram;
 bool WySpvB1Enabled();
 bool WySpvB2Enabled();
 uint64 WySpvCacheFlagSalt();
+bool WyCompileGlslToSpirv(bool isFrag, const char* glsl, std::vector<uint32>& outSpv);
 
 class RendererShaderVk : public RendererShader
 {
@@ -44,6 +45,7 @@ public:
 	bool HasNoMemorySideEffects() const { return m_hasNoMemSideEffects; }
 	uint32 GetFragFullWriteMask() const { return m_fragFullWriteMask; }
 	const WySpirvPosProgram* GetPosProgram() const { return m_posProgram.get(); }
+	const std::vector<uint32>& GetWySubpassSpv() const { return m_wySubpassSpv; }
 	const char* GetDepthOnlyRejectReason() const { return m_depthOnlyRejectReason; }
 	uint32 GetDepthOnlyRejectDetail() const { return m_depthOnlyRejectDetail; }
 
@@ -77,6 +79,7 @@ private:
 	bool m_hasNoMemSideEffects = false;
 	uint32 m_fragFullWriteMask = 0;
 	std::unique_ptr<WySpirvPosProgram> m_posProgram;
+	std::vector<uint32> m_wySubpassSpv;
 	const char* m_depthOnlyRejectReason = "unchecked";
 	uint32 m_depthOnlyRejectDetail = 0;
 

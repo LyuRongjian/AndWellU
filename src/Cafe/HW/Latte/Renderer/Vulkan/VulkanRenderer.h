@@ -81,6 +81,13 @@ struct VkDescriptorSetInfo
 	VkDescriptorSet wyMirrorDS{ VK_NULL_HANDLE };
 	VkDescriptorSet wyShadowMirrorDS{ VK_NULL_HANDLE };
 	LatteTextureVk* wyShadowMirrorTarget{};
+	// Standard-Vulkan fsovw ping-pong descriptor variants (zero cost when unused).
+	VkDescriptorSet wyPpReadDS[2]{};
+	VkDescriptorSet wyPpReadMirrorDS[2]{};
+	LatteTextureVk* wyPpReadTarget[2]{};
+	VkDescriptorSet wyPpAltDS{ VK_NULL_HANDLE };
+	VkDescriptorSet wyPpAltMirrorDS{ VK_NULL_HANDLE };
+	uint64 wyPpAltKey{ 0 };
 };
 
 class VkException : public std::runtime_error
@@ -455,6 +462,16 @@ private:
 		// renderpass
 		CachedFBOVk* activeRenderpassFBO{}; // the FBO of the currently active Vulkan renderpass
 		bool wyPassDepthReadOnly{}; // true when activeRenderpassFBO was opened with kWyRpMaskDepthReadOnly
+		bool wyFirstDrawUsesPp{}; // true when wy_tryFsOvwPingPong flipped colorBuffer[0] for this draw
+		bool wyPassHasPartialRenderArea{}; // true when activeRenderpassFBO was opened with partial renderArea + DONT_CARE
+		VkRect2D wyPassRenderArea{};
+		bool wySubpassPpActive{};
+		uint8 wySubpassPpStage{}; // 0 = writing srcImg (att 0), 1 = writing dstImg (att 1)
+		int wySubpassPpSrcParity{};
+		CachedFBOVk* wySubpassPpFbo{};
+		LatteTextureVk* wySubpassPpTarget{};
+		uint64 wyPassOpenVsHash{};
+		uint64 wyPassOpenPsHash{};
 		uint64 wyTransferWriteSeq{}; // monotonic counter incremented on image transfer/clear writes
 		uint64 wyVsGsTransferSyncSeq{}; // last wyTransferWriteSeq synced to VS/GS stages
 
@@ -584,6 +601,7 @@ private:
 		const uint32* dynamicOffsetsVS = nullptr;
 		sint32 numDynOffsetsVS = 0;
 	} m_wyFirstDrawInfo;
+	bool wyProveFirstDrawCoveredRect(CachedFBOVk* fboVk, VKRObjectRenderPass* rp, bool hasUnhandledSelfDep, bool allowPartialVp, sint32& outCovX0, sint32& outCovY0, sint32& outCovX1, sint32& outCovY1, uint32& outMask, const char** outReason, uint32& outDetail);
 	bool wyCanDontCareFullscreenColorPass(CachedFBOVk* fboVk, VKRObjectRenderPass* rp, bool hasUnhandledSelfDep, uint32& outMask, const char** outReason, uint32& outDetail);
 	bool m_wyPrevDrawUsedDepthShadow{}; // next continued draw must reapply/bind the shadow
 	bool m_wyPrevVertexShadowBound{}; // OE403 V3.2: previous continued/current draw bound an opt vertex shadow
@@ -739,6 +757,64 @@ private:
 	VkDescriptorSet wyEnsureMirrorDescriptorSet(VkDescriptorSetInfo* dsInfo); // OE375
 	VkDescriptorSetInfo* draw_getOrCreateDescriptorSet(PipelineInfo* pipeline_info, LatteDecompilerShader* shader);
 	VkDescriptorSet wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex);
+	VkDescriptorSet wy_tryFsOvwPingPong(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex, VkDescriptorSet& outMirrorDS);
+	VkDescriptorSet wyResolvePpAltDS(VkDescriptorSetInfo* ds, bool useMirror);
+	bool wyHasPendingG2BForTexture(LatteTexture* tex);
+	void wyPpMaterialize(LatteTextureVk* tex);
+	void wyPpDiscard(LatteTextureVk* tex);
+	void wySubpassPpShutdown();
+	bool wySubpassPpEnsurePoolAndFallback(VkFormat colorFmt);
+	void wySubpassPpFallbackCopy();
+	void wySubpassPpRecordCandidate(CachedFBOVk* fboVk, LatteTextureVk* targetTex, int srcParity, VkDescriptorSetInfo* pixelDS);
+	bool wySubpassPpTryOpenPass(CachedFBOVk* fboVk, VkRenderPass& outRp, VkFramebuffer& outFb);
+	bool wySubpassPpTryFlipDraw(PipelineInfo* pi, VkDescriptorSetInfo* vertexDS, VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex,
+		const uint32_t* dynOffsetsVS, sint32 numDynVS, bool useMirrorVS,
+		const uint32_t* dynOffsetsPS, sint32 numDynPS, bool useMirrorPS,
+		INDEX_TYPE hostIndexType, uint32 hostIndexCount, const void* hostIndexMem, uint32 count, uint32 instanceCount, uint32 baseVertex, uint32 baseInstance,
+		Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE primitiveMode);
+	VkPipeline wySubpassPpGetOrBuildSubpass0Pipe(PipelineInfo* pi, CachedFBOVk* fboVk);
+	bool wyProveIdentityUvFullscreenTri(PipelineInfo* pi, uint32 attrLoc, bool byteSwapped,
+		const uint32_t* dynOffsetsVS, sint32 numDynVS, bool useMirrorVS,
+		INDEX_TYPE hostIndexType, uint32 hostIndexCount, const void* hostIndexMem, uint32 count, uint32 baseVertex, uint32 baseInstance,
+		Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE primitiveMode,
+		float outDebugVerts[3][4]);
+	struct WySubpassPpPlan
+	{
+		bool valid = false;
+		uint64 openPairs[4][2]{}; // up to 4 recent (openVsHash, openPsHash) entries
+		uint32 openCount = 0;
+		uint32 openNext = 0;
+		uint64 vsHash = 0;
+		uint64 psHash = 0;
+		uint32 targetBinding = 0;
+		uint32 compSelPacked = 0;
+		uint32 missStreak = 0;
+		uint32 cooldownUntilFrame = 0;
+	};
+	struct WySubpassPpPipeEntry
+	{
+		bool failed = false;
+		VkShaderModule fragMod = VK_NULL_HANDLE;
+		VkDescriptorSetLayout pixelDSL = VK_NULL_HANDLE;
+		VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
+		VkPipeline pipe = VK_NULL_HANDLE;
+		VkDescriptorSet inputAttDS[2]{};
+		LatteTextureVk* boundTex = nullptr;
+		uint64 boundTexUid = 0;
+		uint32 targetBinding = 0;
+		uint32 compSelPacked = 0;
+	};
+	VkDescriptorPool m_wySubpassPpPool = VK_NULL_HANDLE;
+	VkDescriptorSetLayout m_wySubpassPpFbDSL = VK_NULL_HANDLE;
+	VkPipelineLayout m_wySubpassPpFbLayout = VK_NULL_HANDLE;
+	VkShaderModule m_wySubpassPpFbVs = VK_NULL_HANDLE;
+	VkShaderModule m_wySubpassPpFbPs = VK_NULL_HANDLE;
+	std::unordered_map<uint32, VkPipeline> m_wySubpassPpFbPipeByFmt;
+	VkDescriptorSet m_wySubpassPpFbDS[2]{};
+	LatteTextureVk* m_wySubpassPpFbTex = nullptr;
+	uint64 m_wySubpassPpFbTexUid = 0;
+	std::unordered_map<uint64, WySubpassPpPlan> m_wySubpassPpPlans;
+	std::unordered_map<uint64, WySubpassPpPipeEntry> m_wySubpassPpPipes;
 	VkDescriptorSet wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex);
 	VkDescriptorSet wy_resolveDepth720Shadow(VkDescriptorSetInfo* pixelDS);
 	void wyD720RetireSnapshot(uint64_t uid);

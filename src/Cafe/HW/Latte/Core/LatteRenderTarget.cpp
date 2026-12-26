@@ -318,6 +318,24 @@ LatteTextureView* LatteMRT::GetColorAttachmentTexture(uint32 index, bool createN
 			colorBufferWidth = scissorBoxWidth;
 		if (((colorBufferHeight + 31) & ~31) == colorBufferHeight)
 			colorBufferHeight = scissorBoxHeight;
+#ifdef __ANDROID__
+		static const int s_wyRtPadFix = []() {
+			char p[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.rtpadfix", p) > 0)
+				return atoi(p);
+			return 2;
+		}();
+		if (s_wyRtPadFix >= 1 && scissorBoxHeight > 0 && scissorBoxHeight < colorBufferHeight &&
+			((scissorBoxHeight + 15) & ~15) == colorBufferHeight)
+		{
+			static std::atomic<uint32> s_padLog{ 0 };
+			const uint32 n = s_padLog.fetch_add(1, std::memory_order_relaxed);
+			if (n < 12)
+				cemuLog_log(LogType::Force, "WYRTPADFIX color #{}: phys={:08x} {}x{} -> {}x{}",
+					n, colorBufferPhysMem, colorBufferWidth, colorBufferHeight, colorBufferWidth, scissorBoxHeight);
+			colorBufferHeight = scissorBoxHeight;
+		}
+#endif
 	}
 
 	// log resolution changes if the above heuristic takes effect
@@ -364,7 +382,10 @@ LatteTextureView* LatteMRT::GetColorAttachmentTexture(uint32 index, bool createN
 		static std::atomic<uint32> s_wyRtEntryLog{0};
 		if (s_wyRtEntryLog.fetch_add(1) < 6)
 			cemuLog_log(LogType::Force, "AndWellURTEntry#{}: GetColorAttachmentTexture addr {:08x} {}x{} tile {} rb {} dyn {}", s_wyRtEntryLog.load(), colorBufferView->baseTexture->physAddress, colorBufferView->baseTexture->width, colorBufferView->baseTexture->height, (uint32)colorBufferView->baseTexture->tileMode, colorBufferView->baseTexture->enableReadback, colorBufferView->baseTexture->wyDynSynced);
-		LatteTexture_UpdateDataToLatest(colorBufferView->baseTexture);
+		if (index == 0)
+			LatteTexture_UpdateDataToLatestDeferRt(colorBufferView->baseTexture);
+		else
+			LatteTexture_UpdateDataToLatest(colorBufferView->baseTexture);
 	}
 	// mark as used
 	LatteTC_MarkTextureStillInUse(colorBufferView->baseTexture);
@@ -623,6 +644,25 @@ bool LatteMRT::UpdateCurrentFBO()
 
 		if (blockDepthBuffer == false)
 		{
+#ifdef __ANDROID__
+			static const int s_wyRtPadFixD = []() {
+				char p[PROP_VALUE_MAX] = { 0 };
+				if (__system_property_get("debug.andwellu.rtpadfix", p) > 0)
+					return atoi(p);
+				return 2;
+			}();
+			if (s_wyRtPadFixD >= 2 && LatteGPUState.allowFramebufferSizeOptimization &&
+				scissorAccessHeight > 0 && scissorAccessHeight < depthBufferHeight &&
+				((scissorAccessHeight + 15) & ~15) == depthBufferHeight)
+			{
+				static std::atomic<uint32> s_dpadLog{ 0 };
+				const uint32 n = s_dpadLog.fetch_add(1, std::memory_order_relaxed);
+				if (n < 12)
+					cemuLog_log(LogType::Force, "WYRTPADFIX depth #{}: phys={:08x} {}x{} -> {}x{}",
+						n, depthBufferPhysMem, depthBufferWidth, depthBufferHeight, depthBufferWidth, scissorAccessHeight);
+				depthBufferHeight = scissorAccessHeight;
+			}
+#endif
 			if (rtRealSize->width == 0)
 			{
 				rtRealSize->width = depthBufferWidth;

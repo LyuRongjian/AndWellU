@@ -194,6 +194,8 @@ public:
 
 public:
 	VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint32 colorAttachmentCount = Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS, uint32 wyClearMask = 0);
+	struct WySubpassPpTag {};
+	VKRObjectRenderPass(WySubpassPpTag, VkFormat colorFmt);
 	~VKRObjectRenderPass() override;
 	VkRenderPass m_renderPass{ VK_NULL_HANDLE };
 	VkFormat m_colorAttachmentFormat[Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS];
@@ -221,6 +223,8 @@ public:
 
 	VkDescriptorSetLayout m_vertexDSL = VK_NULL_HANDLE, m_pixelDSL = VK_NULL_HANDLE, m_geometryDSL = VK_NULL_HANDLE;
 	VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
+	VkPipeline m_wySubpass0Pipe = VK_NULL_HANDLE;
+	VkFormat m_wySubpass0Fmt = VK_FORMAT_UNDEFINED;
 
 private:
 	VkPipeline m_pipeline = VK_NULL_HANDLE;

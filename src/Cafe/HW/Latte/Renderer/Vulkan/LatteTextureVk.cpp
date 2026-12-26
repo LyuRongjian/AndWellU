@@ -3,6 +3,7 @@
 #include <atomic>
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureViewVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WySubpassPp.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 
@@ -87,7 +88,11 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 	else
 	{
 		if (l_colorAttachmentCapable)
+		{
 			imageInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+			if (WySubpassPp::Enabled() && dim == Latte::E_DIM::DIM_2D && mipLevels == 1 && depth == 1)
+				imageInfo.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+		}
 	}
 
 	if (m_vkr->UseAttachmentFeedbackLoop() && (imageInfo.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0)
@@ -277,10 +282,125 @@ bool LatteTextureVk::wyD720NoteEvents()
 	return changed;
 }
 
+void LatteTextureVk::WySetPpAltActive(bool active)
+{
+	if (m_wyPpAltActive == active)
+		return;
+	m_wyPpAltActive = active;
+	if (active)
+		s_wyAnyPpAltActiveCount.fetch_add(1, std::memory_order_relaxed);
+	else
+		s_wyAnyPpAltActiveCount.fetch_sub(1, std::memory_order_relaxed);
+}
+
+bool LatteTextureVk::WyEnsurePpImage()
+{
+	if (m_wyPpTexObj && m_wyPpViewObj)
+		return true;
+	if (isDepth || dim != Latte::E_DIM::DIM_2D || mipLevels != 1 || depth != 1 || !vkObjTex || vkObjTex->m_image == VK_NULL_HANDLE)
+		return false;
+	VkImageCreateInfo imageInfo{};
+	imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	imageInfo.imageType = VK_IMAGE_TYPE_2D;
+	imageInfo.format = vkObjTex->m_format;
+	imageInfo.extent = { m_wyImageExtentW, m_wyImageExtentH, 1 };
+	imageInfo.mipLevels = 1;
+	imageInfo.arrayLayers = 1;
+	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+	imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+	imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	if (WySubpassPp::Enabled())
+		imageInfo.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+	imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	imageInfo.flags = m_wyOptMutableDropped ? 0u : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+
+	auto* ppTex = new VKRObjectTexture();
+	ppTex->m_format = imageInfo.format;
+	ppTex->m_imageAspect = vkObjTex->m_imageAspect;
+	ppTex->m_flags = imageInfo.flags;
+	if (vkCreateImage(m_vkr->GetLogicalDevice(), &imageInfo, nullptr, &ppTex->m_image) != VK_SUCCESS)
+	{
+		delete ppTex;
+		return false;
+	}
+	ppTex->m_allocation = m_vkr->GetMemoryManager()->imageMemoryAllocate(ppTex->m_image);
+	if (!ppTex->m_allocation)
+	{
+		vkDestroyImage(m_vkr->GetLogicalDevice(), ppTex->m_image, nullptr);
+		delete ppTex;
+		return false;
+	}
+	VkImageViewCreateInfo viewInfo{};
+	viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	viewInfo.image = ppTex->m_image;
+	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	viewInfo.format = ppTex->m_format;
+	viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	viewInfo.subresourceRange.baseMipLevel = 0;
+	viewInfo.subresourceRange.levelCount = 1;
+	viewInfo.subresourceRange.baseArrayLayer = 0;
+	viewInfo.subresourceRange.layerCount = 1;
+	VkImageView idView = VK_NULL_HANDLE;
+	if (vkCreateImageView(m_vkr->GetLogicalDevice(), &viewInfo, nullptr, &idView) != VK_SUCCESS)
+	{
+		m_vkr->ReleaseDestructibleObject(ppTex);
+		return false;
+	}
+	m_wyPpTexObj = ppTex;
+	m_wyPpViewObj = new VKRObjectTextureView(ppTex, idView);
+	m_wyPpAltLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	return true;
+}
+
+VKRObjectTextureView* LatteTextureVk::WyGetPpSamplerView(uint32 samplerSwizzle)
+{
+	if (!m_wyPpTexObj || !baseView)
+		return nullptr;
+	const uint32 key = samplerSwizzle & 0x0FFF0000u;
+	for (const auto& kv : m_wyPpSamplerViews)
+	{
+		if (kv.first == key)
+			return kv.second;
+	}
+	VkImageViewCreateInfo viewInfo{};
+	viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	viewInfo.image = m_wyPpTexObj->m_image;
+	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	viewInfo.format = m_wyPpTexObj->m_format;
+	viewInfo.components = static_cast<LatteTextureViewVk*>(baseView)->wyGetSamplerComponentMapping(key);
+	viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	viewInfo.subresourceRange.baseMipLevel = 0;
+	viewInfo.subresourceRange.levelCount = 1;
+	viewInfo.subresourceRange.baseArrayLayer = 0;
+	viewInfo.subresourceRange.layerCount = 1;
+	VkImageView sView = VK_NULL_HANDLE;
+	if (vkCreateImageView(m_vkr->GetLogicalDevice(), &viewInfo, nullptr, &sView) != VK_SUCCESS)
+		return nullptr;
+	auto* obj = new VKRObjectTextureView(m_wyPpTexObj, sView);
+	m_wyPpSamplerViews.emplace_back(key, obj);
+	return obj;
+}
+
 LatteTextureVk::~LatteTextureVk()
 {
 	cemu_assert_debug(views.empty());
 
+	if (m_wyPpAltActive)
+		WySetPpAltActive(false);
+	for (auto& kv : m_wyPpSamplerViews)
+		VulkanRenderer::GetInstance()->ReleaseDestructibleObject(kv.second);
+	m_wyPpSamplerViews.clear();
+	if (m_wyPpViewObj)
+	{
+		VulkanRenderer::GetInstance()->ReleaseDestructibleObject(m_wyPpViewObj);
+		m_wyPpViewObj = nullptr;
+	}
+	if (m_wyPpTexObj)
+	{
+		VulkanRenderer::GetInstance()->ReleaseDestructibleObject(m_wyPpTexObj);
+		m_wyPpTexObj = nullptr;
+	}
 	if (WyPerf_CopyShadowEnabled())
 		WyPerf_CopyShadowOnTextureDestroyed(this, 0);
 	m_vkr->surfaceCopy_notifyTextureRelease(this);

@@ -664,8 +664,242 @@ void LatteTexture_SyncSlice(LatteTexture* srcTexture, sint32 srcSliceIndex, sint
 
 }
 
-void LatteTexture_UpdateTextureFromDynamicChanges(LatteTexture* texture)
+static std::vector<LatteTexture*> s_wyDeferredRtSyncs;
+static std::atomic<bool> s_wyHasDeferredRtSync{ false };
+static thread_local bool s_wyInDeferredSyncFlush = false;
+
+static bool WySyncDedupEnabled()
 {
+#ifdef __ANDROID__
+	static const bool s_wySyncDedup = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return !(__system_property_get("debug.andwellu.syncdedup", p) > 0 && p[0] == '0');
+	}();
+	return s_wySyncDedup;
+#else
+	return false;
+#endif
+}
+
+static bool WySyncClipEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_wySyncClip = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return !(__system_property_get("debug.andwellu.syncclip", p) > 0 && p[0] == '0');
+	}();
+	return s_wySyncClip;
+#else
+	return false;
+#endif
+}
+
+static void WyUnregisterDeferredRtSync(LatteTexture* tex)
+{
+	if (!tex || !tex->wySyncDeferred)
+		return;
+	tex->wySyncDeferred = false;
+	auto it = std::find(s_wyDeferredRtSyncs.begin(), s_wyDeferredRtSyncs.end(), tex);
+	if (it != s_wyDeferredRtSyncs.end())
+		s_wyDeferredRtSyncs.erase(it);
+	s_wyHasDeferredRtSync.store(!s_wyDeferredRtSyncs.empty(), std::memory_order_relaxed);
+}
+
+bool LatteTexture_HasAnyDeferredRtSync()
+{
+	return s_wyHasDeferredRtSync.load(std::memory_order_relaxed);
+}
+
+static bool WyCanDeferRtSync(LatteTexture* texture)
+{
+	if (!WySyncClipEnabled() || !texture || !texture->reloadFromDynamicTextures)
+		return false;
+	if (texture->isDepth || texture->enableReadback || texture->IsCompressedFormat() ||
+		texture->dim != Latte::E_DIM::DIM_2D || texture->mipLevels != 1 || texture->depth != 1)
+		return false;
+	if (texture->list_compatibleRelations.empty())
+		return false;
+	bool anyPending = false;
+	sint32 dstEffW = 0, dstEffH = 0;
+	texture->GetEffectiveSize(dstEffW, dstEffH, 0);
+	if (dstEffW <= 0 || dstEffH <= 0)
+		return false;
+	for (auto& texRel : texture->list_compatibleRelations)
+	{
+		LatteTexture* baseTexture = texRel->baseTexture;
+		LatteTexture* subTexture = texRel->subTexture;
+		for (sint32 cMipIndex = 0; cMipIndex < texRel->mipCount; cMipIndex++)
+		{
+			sint32 mipSliceCount = texRel->sliceCount;
+			if (baseTexture->Is3DTexture())
+				mipSliceCount >>= cMipIndex;
+			for (sint32 cSliceIndex = 0; cSliceIndex < mipSliceCount; cSliceIndex++)
+			{
+				const sint32 bSlice = texRel->baseSliceIndex + cSliceIndex;
+				const sint32 bMip = texRel->baseMipIndex + cMipIndex;
+				LatteTextureSliceMipInfo* baseInfo = baseTexture->sliceMipInfo + baseTexture->GetSliceMipArrayIndex(bSlice, bMip);
+				LatteTextureSliceMipInfo* subInfo = subTexture->sliceMipInfo + subTexture->GetSliceMipArrayIndex(cSliceIndex, cMipIndex);
+				LatteTexture* srcTex = (texture == baseTexture) ? subTexture : baseTexture;
+				const sint32 srcSlice = (texture == baseTexture) ? cSliceIndex : bSlice;
+				const sint32 srcMip = (texture == baseTexture) ? cMipIndex : bMip;
+				const sint32 dstSlice = (texture == baseTexture) ? bSlice : cSliceIndex;
+				const sint32 dstMip = (texture == baseTexture) ? bMip : cMipIndex;
+				const uint64 srcLdu = (texture == baseTexture) ? subInfo->lastDynamicUpdate : baseInfo->lastDynamicUpdate;
+				const uint64 dstLdu = (texture == baseTexture) ? baseInfo->lastDynamicUpdate : subInfo->lastDynamicUpdate;
+				if (dstLdu >= srcLdu)
+					continue;
+				if (srcTex->isDepth || srcTex->IsCompressedFormat() ||
+					srcTex->physAddress != texture->physAddress ||
+					srcSlice != 0 || dstSlice != 0 || srcMip != 0 || dstMip != 0 ||
+					srcTex->overwriteInfo.hasFormatOverwrite != texture->overwriteInfo.hasFormatOverwrite ||
+					(srcTex->overwriteInfo.hasFormatOverwrite && srcTex->overwriteInfo.format != texture->overwriteInfo.format) ||
+					!LatteTexture_doesEffectiveRescaleRatioMatch(texture, 0, srcTex, 0))
+					return false;
+				sint32 srcEffW = 0, srcEffH = 0;
+				srcTex->GetEffectiveSize(srcEffW, srcEffH, 0);
+				if (srcEffW != dstEffW || srcEffH != dstEffH)
+					return false;
+				anyPending = true;
+			}
+		}
+	}
+	return anyPending;
+}
+
+static void WyUpdateTextureFromDynamicChangesImpl(LatteTexture* texture, bool hasClip, sint32 covX0, sint32 covY0, sint32 covX1, sint32 covY1)
+{
+	if ((WySyncDedupEnabled() && texture->list_compatibleRelations.size() >= 2) || hasClip)
+	{
+		struct PendingSyncEntry
+		{
+			LatteTexture* srcTex;
+			sint32 srcSlice;
+			sint32 srcMip;
+			sint32 dstSlice;
+			sint32 dstMip;
+			uint64 srcLdu;
+			bool fullDstCover;
+			bool virtualSlice;
+		};
+		std::vector<PendingSyncEntry> pending;
+		pending.reserve(8);
+		for (auto& texRel : texture->list_compatibleRelations)
+		{
+			LatteTexture* baseTexture = texRel->baseTexture;
+			LatteTexture* subTexture = texRel->subTexture;
+			for (sint32 cMipIndex = 0; cMipIndex < texRel->mipCount; cMipIndex++)
+			{
+				sint32 mipSliceCount = texRel->sliceCount;
+				if (baseTexture->Is3DTexture())
+					mipSliceCount >>= cMipIndex;
+				for (sint32 cSliceIndex = 0; cSliceIndex < mipSliceCount; cSliceIndex++)
+				{
+					const sint32 bSlice = texRel->baseSliceIndex + cSliceIndex;
+					const sint32 bMip = texRel->baseMipIndex + cMipIndex;
+					LatteTextureSliceMipInfo* baseInfo = baseTexture->sliceMipInfo + baseTexture->GetSliceMipArrayIndex(bSlice, bMip);
+					LatteTextureSliceMipInfo* subInfo = subTexture->sliceMipInfo + subTexture->GetSliceMipArrayIndex(cSliceIndex, cMipIndex);
+					LatteTexture* srcTex = (texture == baseTexture) ? subTexture : baseTexture;
+					const sint32 srcSlice = (texture == baseTexture) ? cSliceIndex : bSlice;
+					const sint32 srcMip = (texture == baseTexture) ? cMipIndex : bMip;
+					const sint32 dstSlice = (texture == baseTexture) ? bSlice : cSliceIndex;
+					const sint32 dstMip = (texture == baseTexture) ? bMip : cMipIndex;
+					const uint64 srcLdu = (texture == baseTexture) ? subInfo->lastDynamicUpdate : baseInfo->lastDynamicUpdate;
+					const uint64 dstLdu = (texture == baseTexture) ? baseInfo->lastDynamicUpdate : subInfo->lastDynamicUpdate;
+					if (dstLdu >= srcLdu)
+						continue;
+					bool fullCover = false;
+					bool virtualSlice = false;
+					if (srcTex->isDepth == texture->isDepth &&
+						srcTex->overwriteInfo.hasFormatOverwrite == texture->overwriteInfo.hasFormatOverwrite &&
+						(!srcTex->overwriteInfo.hasFormatOverwrite || srcTex->overwriteInfo.format == texture->overwriteInfo.format) &&
+						srcTex->IsCompressedFormat() == texture->IsCompressedFormat() &&
+						LatteTexture_doesEffectiveRescaleRatioMatch(texture, dstMip, srcTex, srcMip))
+					{
+						const sint32 sw = std::max(srcTex->width >> srcMip, 1);
+						const sint32 sh = std::max(srcTex->height >> srcMip, 1);
+						const sint32 dw = std::max(texture->width >> dstMip, 1);
+						const sint32 dh = std::max(texture->height >> dstMip, 1);
+						virtualSlice = (srcMip == 0 && dstMip == 0 &&
+							(srcTex->tileMode == Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED || (srcTex->tileMode == Latte::E_HWTILEMODE::TM_1D_TILED_THIN1 && srcTex->width == 32)) &&
+							srcTex->height > texture->height && (srcTex->height % texture->height) == 0 &&
+							!srcTex->IsCompressedFormat() && !texture->IsCompressedFormat());
+						fullCover = (!virtualSlice && sw >= dw && sh >= dh);
+					}
+					pending.push_back({ srcTex, srcSlice, srcMip, dstSlice, dstMip, srcLdu, fullCover, virtualSlice });
+				}
+			}
+		}
+		static std::atomic<uint64> s_dedupDropped{ 0 };
+		static std::atomic<uint64> s_clipCount{ 0 };
+		for (size_t i = 0; i < pending.size(); ++i)
+		{
+			const auto& e = pending[i];
+			bool shadowedByNewer = false;
+			if (WySyncDedupEnabled())
+			{
+				for (size_t j = 0; j < pending.size(); ++j)
+				{
+					if (i == j) continue;
+					const auto& n = pending[j];
+					if (n.dstSlice == e.dstSlice && n.dstMip == e.dstMip && n.fullDstCover &&
+						(n.srcLdu > e.srcLdu || (n.srcLdu == e.srcLdu && !e.fullDstCover)))
+					{
+						shadowedByNewer = true;
+						break;
+					}
+				}
+			}
+			LatteTextureSliceMipInfo* dstInfo = texture->sliceMipInfo + texture->GetSliceMipArrayIndex(e.dstSlice, e.dstMip);
+			if (shadowedByNewer)
+			{
+				const uint64 d = s_dedupDropped.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (d <= 8 || (d % 1000) == 0)
+					cemuLog_log(LogType::Force, "WYSYNCDEDUP drop #{}: f={} dst={:08x}({}x{} fmt={}) skipped stale src={:08x}({}x{} fmt={})",
+						d, LatteGPUState.frameCounter, texture->physAddress, texture->width, texture->height, (uint32)texture->format,
+						e.srcTex->physAddress, e.srcTex->width, e.srcTex->height, (uint32)e.srcTex->format);
+				continue;
+			}
+			// Preserve sequential loop semantics: an earlier entry for this exact (dstSlice, dstMip)
+			// with equal or greater srcLdu already satisfied this entry.
+			if (dstInfo->lastDynamicUpdate >= e.srcLdu)
+				continue;
+
+			bool didClip = false;
+			if (hasClip && e.fullDstCover && !e.virtualSlice && !texture->isDepth && !e.srcTex->isDepth &&
+				e.srcTex->physAddress == texture->physAddress &&
+				e.srcSlice == 0 && e.dstSlice == 0 && e.srcMip == 0 && e.dstMip == 0)
+			{
+				sint32 dstEffW = 0, dstEffH = 0, srcEffW = 0, srcEffH = 0;
+				texture->GetEffectiveSize(dstEffW, dstEffH, 0);
+				e.srcTex->GetEffectiveSize(srcEffW, srcEffH, 0);
+				if (dstEffW > 0 && dstEffH > 0 && srcEffW == dstEffW && srcEffH == dstEffH &&
+					covX0 == 0 && covY0 == 0 && covX1 == dstEffW && covY1 > 0 && covY1 <= dstEffH)
+				{
+					didClip = true;
+					const sint32 remH = dstEffH - covY1;
+					if (remH > 0)
+					{
+						WyPerf_AccountSurfaceCopy(0, (uint32)dstEffW, (uint32)remH);
+						g_renderer->texture_copyImageSubData(e.srcTex, 0, 0, covY1, 0, texture, 0, 0, covY1, 0, dstEffW, remH, 1);
+					}
+					const uint64 cc = s_clipCount.fetch_add(1, std::memory_order_relaxed) + 1;
+					if (cc <= 12 || (cc % 2000) == 0)
+						cemuLog_log(LogType::Force, "WYSYNCCLIP clip #{}: f={} phys={:08x} {}x{} -> {}x{} (srcF={} dstF={})",
+							cc, LatteGPUState.frameCounter, texture->physAddress, dstEffW, dstEffH, dstEffW, remH,
+							(uint32)e.srcTex->format, (uint32)texture->format);
+				}
+			}
+			if (!didClip)
+				LatteTexture_SyncSlice(e.srcTex, e.srcSlice, e.srcMip, texture, e.dstSlice, e.dstMip);
+			if (dstInfo->lastDynamicUpdate < e.srcLdu)
+				dstInfo->lastDynamicUpdate = e.srcLdu;
+			if (e.srcTex->isUpdatedOnGPU)
+				LatteTC_FlagSliceAsGPUUpdated(texture, dstInfo->sliceIndex, dstInfo->mipIndex);
+			if (texture != e.srcTex && e.dstMip == 0 && e.dstSlice == 0 && e.srcTex->physAddress == texture->physAddress && e.srcLdu > 0 && !texture->wyDynSynced)
+				texture->wyDynSynced = true;
+		}
+		return;
+	}
 	// note: Currently this function assumes that only one other texture is updated per slice/mip (if multiple overlap, we should merge the one with the latest timestamp the latest of each individually)
 	for (auto& texRel : texture->list_compatibleRelations)
 	{
@@ -1352,8 +1586,78 @@ LatteTextureView* LatteTC_GetTextureSliceViewOrTryCreate(MPTR srcImagePtr, MPTR 
 	return LatteTexture_CreateMapping(srcImagePtr, srcMipPtr, srcWidth, srcHeight, srcDepth, srcPitch, srcTileMode, srcSwizzle, srcMip, 1, srcSlice, 1, srcFormat, srcDepth > 1 ? Latte::E_DIM::DIM_2D_ARRAY : Latte::E_DIM::DIM_2D, Latte::E_DIM::DIM_2D, false, false);
 }
 
+void LatteTexture_UpdateTextureFromDynamicChanges(LatteTexture* texture)
+{
+	if (!s_wyInDeferredSyncFlush && s_wyHasDeferredRtSync.load(std::memory_order_relaxed))
+		LatteTexture_FlushAllDeferredRtSyncs(texture);
+	WyUnregisterDeferredRtSync(texture);
+	WyUpdateTextureFromDynamicChangesImpl(texture, false, 0, 0, 0, 0);
+}
+
+void LatteTexture_FlushDeferredRtSync(LatteTexture* tex)
+{
+	if (!tex || !tex->wySyncDeferred || s_wyInDeferredSyncFlush)
+		return;
+	s_wyInDeferredSyncFlush = true;
+	WyUnregisterDeferredRtSync(tex);
+	if (tex->reloadFromDynamicTextures)
+	{
+		WyUpdateTextureFromDynamicChangesImpl(tex, false, 0, 0, 0, 0);
+		tex->reloadFromDynamicTextures = false;
+	}
+	s_wyInDeferredSyncFlush = false;
+}
+
+void LatteTexture_FlushAllDeferredRtSyncs(LatteTexture* exceptTex)
+{
+	if (s_wyInDeferredSyncFlush || !s_wyHasDeferredRtSync.load(std::memory_order_relaxed))
+		return;
+	s_wyInDeferredSyncFlush = true;
+	size_t idx = 0;
+	while (idx < s_wyDeferredRtSyncs.size())
+	{
+		LatteTexture* t = s_wyDeferredRtSyncs[idx];
+		if (!t || !t->wySyncDeferred)
+		{
+			s_wyDeferredRtSyncs.erase(s_wyDeferredRtSyncs.begin() + idx);
+			continue;
+		}
+		if (t == exceptTex)
+		{
+			++idx;
+			continue;
+		}
+		s_wyDeferredRtSyncs.erase(s_wyDeferredRtSyncs.begin() + idx);
+		t->wySyncDeferred = false;
+		s_wyHasDeferredRtSync.store(!s_wyDeferredRtSyncs.empty(), std::memory_order_relaxed);
+		if (t->reloadFromDynamicTextures)
+		{
+			WyUpdateTextureFromDynamicChangesImpl(t, false, 0, 0, 0, 0);
+			t->reloadFromDynamicTextures = false;
+		}
+	}
+	s_wyHasDeferredRtSync.store(!s_wyDeferredRtSyncs.empty(), std::memory_order_relaxed);
+	s_wyInDeferredSyncFlush = false;
+}
+
+void LatteTexture_ConsumeDeferredRtSyncClipped(LatteTexture* tex, sint32 covX0, sint32 covY0, sint32 covX1, sint32 covY1)
+{
+	if (!tex || !tex->wySyncDeferred || s_wyInDeferredSyncFlush)
+		return;
+	s_wyInDeferredSyncFlush = true;
+	WyUnregisterDeferredRtSync(tex);
+	if (tex->reloadFromDynamicTextures)
+	{
+		WyUpdateTextureFromDynamicChangesImpl(tex, true, covX0, covY0, covX1, covY1);
+		tex->reloadFromDynamicTextures = false;
+	}
+	s_wyInDeferredSyncFlush = false;
+}
+
 void LatteTexture_UpdateDataToLatest(LatteTexture* texture)
 {
+	if (s_wyHasDeferredRtSync.load(std::memory_order_relaxed))
+		LatteTexture_FlushAllDeferredRtSyncs(nullptr);
 	// AndWellU: skip RAM reload when content was populated via relation-sync from a GPU-written same-phys counterpart (RAM is stale by design)
 	// Isaac compose surfaces (1024-wide RGBA8, the room background chain) are CPU-composited
 	// every frame from readback content; their light hash (32 samples) never detects the writes
@@ -1384,6 +1688,35 @@ void LatteTexture_UpdateDataToLatest(LatteTexture* texture)
 	{
 		LatteTexture_UpdateCacheFromDynamicTextures(texture);
 		texture->reloadFromDynamicTextures = false;
+	}
+}
+
+void LatteTexture_UpdateDataToLatestDeferRt(LatteTexture* texture)
+{
+	if (s_wyHasDeferredRtSync.load(std::memory_order_relaxed))
+		LatteTexture_FlushAllDeferredRtSyncs(texture);
+	if (LatteTC_HasTextureChanged(texture) && (!texture->wyDynSynced || texture->enableReadback))
+	{
+		WyUnregisterDeferredRtSync(texture);
+		LatteTexture_ReloadData(texture);
+	}
+	if (texture->reloadFromDynamicTextures)
+	{
+		if (WyCanDeferRtSync(texture))
+		{
+			if (!texture->wySyncDeferred)
+			{
+				texture->wySyncDeferred = true;
+				s_wyDeferredRtSyncs.push_back(texture);
+				s_wyHasDeferredRtSync.store(true, std::memory_order_relaxed);
+			}
+		}
+		else
+		{
+			WyUnregisterDeferredRtSync(texture);
+			LatteTexture_UpdateCacheFromDynamicTextures(texture);
+			texture->reloadFromDynamicTextures = false;
+		}
 	}
 }
 
@@ -1651,6 +1984,7 @@ LatteTexture::LatteTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddre
 
 LatteTexture::~LatteTexture()
 {
+	WyUnregisterDeferredRtSync(this);
 	_RemoveTextureFromGlobalList(this);
 	cemu_assert_debug(baseView == nullptr);
 	cemu_assert_debug(views.empty());

@@ -993,6 +993,99 @@ bool PipelineCompiler::InitFromCurrentGPUState(PipelineInfo* pipelineInfo, const
 	return true;
 }
 
+VkPipeline PipelineCompiler::BuildWySubpassVariant(PipelineInfo* pipelineInfo, const LatteContextRegister& latteRegister, VKRObjectRenderPass* rp2, uint32 subpassIdx, VkPipelineLayout layoutOverride, VkShaderModule fragOverride, bool requireRobustBufferAccess)
+{
+	if (!pipelineInfo || !rp2 || rp2->m_renderPass == VK_NULL_HANDLE || layoutOverride == VK_NULL_HANDLE)
+		return VK_NULL_HANDLE;
+	VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();
+	const auto primitiveMode = latteRegister.VGT_PRIMITIVE_TYPE.get_PRIMITIVE_MODE();
+	if (primitiveMode == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::RECTS || pipelineInfo->geometryShaderVk || pipelineInfo->rectEmulationGS)
+		return VK_NULL_HANDLE;
+	if (!pipelineInfo->vertexShaderVk || !pipelineInfo->pixelShaderVk ||
+		!pipelineInfo->vertexShaderVk->IsCompiled() || !pipelineInfo->pixelShaderVk->IsCompiled())
+		return VK_NULL_HANDLE;
+
+	// Use temporary dummy flags so PipelineInfo is never mutated by variant compilation.
+	const bool savedUsesBlend = pipelineInfo->usesBlendConstants;
+	const bool savedUsesBias = pipelineInfo->usesDepthBias;
+	const auto savedPrim = pipelineInfo->primitiveMode;
+
+	m_fetchShader = pipelineInfo->fetchShader;
+	m_vkVertexShader = pipelineInfo->vertexShaderVk;
+	m_vkPixelShader = pipelineInfo->pixelShaderVk;
+	m_vkGeometryShader = nullptr;
+	m_vkrObjPipeline = nullptr; // do not incRef/decRef or overwrite main pipeline
+	m_renderPassObj = nullptr;
+	m_requestRobustBufferAccess = requireRobustBufferAccess;
+
+	InitVertexInputState(latteRegister, pipelineInfo->vertexShader, pipelineInfo->fetchShader);
+	InitInputAssemblyState(primitiveMode);
+	InitViewportState();
+	bool usesDepthBias = false;
+	InitRasterizerState(latteRegister, vkRenderer, false, usesDepthBias);
+	bool usesBlendConstants = false;
+	InitBlendState(latteRegister, pipelineInfo, usesBlendConstants, rp2);
+	colorBlending.attachmentCount = 1; // 2-subpass ping-pong RP has exactly 1 color attachment per subpass
+	InitDepthStencilState();
+	depthStencilState.depthTestEnable = VK_FALSE;
+	depthStencilState.depthWriteEnable = VK_FALSE;
+	depthStencilState.stencilTestEnable = VK_FALSE;
+	InitDynamicState(pipelineInfo, usesBlendConstants, usesDepthBias);
+
+	pipelineInfo->usesBlendConstants = savedUsesBlend;
+	pipelineInfo->usesDepthBias = savedUsesBias;
+	pipelineInfo->primitiveMode = savedPrim;
+
+	if (usesBlendConstants != savedUsesBlend || usesDepthBias != savedUsesBias)
+		return VK_NULL_HANDLE;
+
+	shaderStages.clear();
+	VkShaderModule vsMod = m_vkVertexShader->GetShaderModule();
+	VkShaderModule psMod = (fragOverride != VK_NULL_HANDLE) ? fragOverride : m_vkPixelShader->GetShaderModule();
+	if (vsMod == VK_NULL_HANDLE || psMod == VK_NULL_HANDLE)
+		return VK_NULL_HANDLE;
+	shaderStages.emplace_back(vkRenderer->CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_VERTEX_BIT, vsMod, "main"));
+	shaderStages.emplace_back(vkRenderer->CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_FRAGMENT_BIT, psMod, "main"));
+
+	VkGraphicsPipelineCreateInfo pci{};
+	pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	pci.stageCount = (uint32)shaderStages.size();
+	pci.pStages = shaderStages.data();
+	pci.pVertexInputState = &vertexInputInfo;
+	pci.pInputAssemblyState = &inputAssembly;
+	pci.pViewportState = &viewportState;
+	pci.pDynamicState = &dynamicState;
+	pci.pRasterizationState = &rasterizer;
+	pci.pMultisampleState = &multisampling;
+	pci.pColorBlendState = &colorBlending;
+	pci.layout = layoutOverride;
+	pci.renderPass = rp2->m_renderPass;
+	pci.pDepthStencilState = &depthStencilState;
+	pci.subpass = subpassIdx;
+
+	VkPipelineRobustnessCreateInfoEXT robustness{};
+	if (vkRenderer->m_featureControl.deviceExtensions.pipeline_robustness && m_requestRobustBufferAccess)
+	{
+		robustness.sType = VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT;
+		robustness.storageBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+		robustness.uniformBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+		robustness.vertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
+		robustness.images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT;
+		pci.pNext = &robustness;
+	}
+
+	VkPipeline outPipe = VK_NULL_HANDLE;
+	std::shared_lock lock(vkRenderer->m_pipeline_cache_save_mutex);
+	VkResult res = vkCreateGraphicsPipelines(vkRenderer->m_logicalDevice, vkRenderer->m_pipeline_cache, 1, &pci, nullptr, &outPipe);
+	lock.unlock();
+	if (res != VK_SUCCESS)
+	{
+		cemuLog_log(LogType::Force, "WYSUBPASSPP: vkCreateGraphicsPipelines failed res={} subpass={}", (int)res, subpassIdx);
+		return VK_NULL_HANDLE;
+	}
+	return outPipe;
+}
+
 bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool showInOverlay)
 {
 	VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();

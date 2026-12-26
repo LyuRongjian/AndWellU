@@ -153,6 +153,7 @@ public:
 	bool isUpdatedOnGPU{ false }; // set if any GPU-side operation modified this texture and strict one-way RAM->VRAM memory mirroring no longer applies
 	bool enableReadback{ false }; // if true, texture will be mirrored back to CPU RAM under specific circumstances
 	bool wyDynSynced{ false }; // AndWellU: set when content was populated via relation-sync from a GPU-written same-phys counterpart; RAM copy is stale by design and must not be reloaded over it
+	bool wySyncDeferred{ false }; // AndWellU: deferred same-phys color RT sync waiting for first-draw coverage check
 	// OE381m: source-side update attribution between successive depth->color alias syncs (0=readonly draw,1=depth-write draw,2=other write,3=unknown)
 	uint32 wyAliasUpdEv[4]{};
 	uint8 wyAliasLastKind{ 4 };
@@ -376,3 +377,8 @@ void LatteTexture_MarkDynamicTextureAsChanged(LatteTextureView* textureView, sin
 void LatteTexture_UpdateTextureFromDynamicChanges(LatteTexture* texture);
 
 void LatteTexture_UpdateDataToLatest(LatteTexture* texture);
+void LatteTexture_UpdateDataToLatestDeferRt(LatteTexture* texture);
+bool LatteTexture_HasAnyDeferredRtSync();
+void LatteTexture_FlushDeferredRtSync(LatteTexture* tex);
+void LatteTexture_FlushAllDeferredRtSyncs(LatteTexture* exceptTex = nullptr);
+void LatteTexture_ConsumeDeferredRtSyncClipped(LatteTexture* tex, sint32 covX0, sint32 covY0, sint32 covX1, sint32 covY1);

@@ -50,6 +50,12 @@ CachedFBOVk::~CachedFBOVk()
 		vkr->ReleaseDestructibleObject(it.second.renderPass);
 	}
 	m_wyRenderPassVariants.clear();
+	for (int p = 0; p < 2; ++p)
+	{
+		if (m_wySubpassPp[p].framebuffer) vkr->ReleaseDestructibleObject(m_wySubpassPp[p].framebuffer);
+		if (m_wySubpassPp[p].renderPass) vkr->ReleaseDestructibleObject(m_wySubpassPp[p].renderPass);
+		m_wySubpassPp[p] = {};
+	}
 	vkr->ReleaseDestructibleObject(m_vkrObjFramebuffer);
 	m_vkrObjFramebuffer = nullptr;
 	vkr->ReleaseDestructibleObject(m_vkrObjRenderPass);
@@ -88,6 +94,12 @@ CachedFBOVk::WyRenderPassVariant* CachedFBOVk::GetWyRenderPassVariant(uint32 cle
 	for (uint32 i = 0; i < 8; ++i)
 	{
 		VKRObjectTextureView* cbView = GetColorBufferImageView(i);
+		if (i == 0 && cbView && (clearMask & kWyRpMaskPpAlt) != 0 && colorBuffer[0].texture && colorBuffer[0].texture->baseTexture)
+		{
+			auto* ppView = static_cast<LatteTextureVk*>(colorBuffer[0].texture->baseTexture)->WyGetPpViewObj();
+			if (ppView)
+				cbView = ppView;
+		}
 		if (cbView)
 			imageViews[imageViewIndex++] = cbView;
 	}
@@ -103,6 +115,51 @@ CachedFBOVk::WyRenderPassVariant* CachedFBOVk::GetWyRenderPassVariant(uint32 cle
 		m_wyInlineVariants[m_wyInlineVariantCount++] = { clearMask, ptr };
 	}
 	return ptr;
+}
+
+CachedFBOVk::WyRenderPassVariant* CachedFBOVk::GetWySubpassPpPair(int srcParity)
+{
+	if (srcParity != 0 && srcParity != 1)
+		return nullptr;
+	if (m_wySubpassPp[srcParity].renderPass && m_wySubpassPp[srcParity].framebuffer)
+		return &m_wySubpassPp[srcParity];
+	if (depthBuffer.texture != nullptr || !colorBuffer[0].texture || !colorBuffer[0].texture->baseTexture)
+		return nullptr;
+	for (uint32 i = 1; i < 8; ++i)
+		if (colorBuffer[i].texture != nullptr)
+			return nullptr;
+	auto* baseTex = static_cast<LatteTextureVk*>(colorBuffer[0].texture->baseTexture);
+	if (baseTex->isDepth || baseTex->IsCompressedFormat() || baseTex->dim != Latte::E_DIM::DIM_2D ||
+		baseTex->mipLevels != 1 || baseTex->depth != 1)
+		return nullptr;
+	if (!baseTex->WyEnsurePpImage())
+		return nullptr;
+	VKRObjectTextureView* baseView = GetColorBufferImageView(0);
+	VKRObjectTextureView* ppView = baseTex->WyGetPpViewObj();
+	if (!baseView || !ppView)
+		return nullptr;
+	const VkFormat colorFmt = static_cast<LatteTextureViewVk*>(colorBuffer[0].texture)->GetFormat();
+	// Both parities share one renderPass (created once on slot 0 or slot 1).
+	VKRObjectRenderPass* rp = m_wySubpassPp[0].renderPass ? m_wySubpassPp[0].renderPass : m_wySubpassPp[1].renderPass;
+	if (!rp)
+	{
+		rp = new VKRObjectRenderPass(VKRObjectRenderPass::WySubpassPpTag{}, colorFmt);
+		if (rp->m_renderPass == VK_NULL_HANDLE)
+		{
+			delete rp;
+			return nullptr;
+		}
+	}
+	else
+	{
+		rp->incRef();
+	}
+	std::array<VKRObjectTextureView*, 2> views{};
+	views[0] = (srcParity == 0) ? baseView : ppView;
+	views[1] = (srcParity == 0) ? ppView : baseView;
+	auto* fb = new VKRObjectFramebuffer(rp, std::span<VKRObjectTextureView*>(views.data(), 2), m_size);
+	m_wySubpassPp[srcParity] = { rp, fb };
+	return &m_wySubpassPp[srcParity];
 }
 
 VKRObjectTextureView* CachedFBOVk::GetColorBufferImageView(uint32 index)

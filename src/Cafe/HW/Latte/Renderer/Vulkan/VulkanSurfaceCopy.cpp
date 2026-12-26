@@ -587,6 +587,8 @@ VKRObjectDescriptorSet* VulkanRenderer::surfaceCopy_getOrCreateDescriptorSet(VkC
 
 void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint32 texSrcMip, sint32 texSrcSlice, LatteTextureVk* dstTextureVk, sint32 texDstMip, sint32 texDstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight)
 {
+	if (LatteTexture_HasAnyDeferredRtSync())
+		LatteTexture_FlushAllDeferredRtSyncs(nullptr);
 	if (WyPerf_ClrBreakProfEnabled())
 	{
 		const uint64 l_cmdId = GetCurrentCommandBufferId();
@@ -1160,6 +1162,10 @@ void VulkanRenderer::surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* s
 
 	LatteTextureVk* srcTextureVk = (LatteTextureVk*)sourceTexture;
 	LatteTextureVk* dstTextureVk = (LatteTextureVk*)destinationTexture;
+	if (srcTextureVk && srcTextureVk->WyIsPpAltActive())
+		wyPpMaterialize(srcTextureVk);
+	if (dstTextureVk && dstTextureVk->WyIsPpAltActive())
+		wyPpMaterialize(dstTextureVk);
 
 	// check if texture rescale ratios match
 	// todo - if not, we have to use drawcall based copying

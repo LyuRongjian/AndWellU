@@ -1162,6 +1162,7 @@ VulkanRenderer::~VulkanRenderer()
 	// still alive (the tail loop after pool destruction would free sets into a dead pool).
 	while (!m_destructionQueue.empty() || !m_wyDeferredDescriptorSetFree.empty())
 		ProcessDestructionQueue();
+	wySubpassPpShutdown();
 
 	G2B::DsPoolDestroy((uint64_t)(uintptr_t)m_descriptorPool);
 	vkDestroyDescriptorPool(m_logicalDevice, m_descriptorPool, nullptr);
@@ -4714,7 +4715,13 @@ void VulkanRenderer::ClearColorImage(LatteTextureVk* vkTexture, uint32 sliceInde
 
 	// OE403 V3.2: end any active render pass before reading the tracked layout so ClearColorImageRaw
 // never leaves an active render pass with a stale inputLayout.
+	if (LatteTexture_HasAnyDeferredRtSync())
+		LatteTexture_FlushAllDeferredRtSyncs(nullptr);
 	draw_endRenderPass(WyFboBrkClear);
+	if (vkTexture->WyIsPpAltActive() && mipIndex == 0 && sliceIndex == 0 && vkTexture->mipLevels == 1 && vkTexture->depth == 1)
+		wyPpDiscard(vkTexture);
+	else if (vkTexture->WyIsPpAltActive())
+		wyPpMaterialize(vkTexture);
 	VkImageLayout inputLayout = vkTexture->GetImageLayout(subresourceRange);
 	ClearColorImageRaw(imageObj->m_image, sliceIndex, mipIndex, color, inputLayout, outputLayout);
 	if (WyPerf_B1ShadowEnabled())
@@ -4731,6 +4738,8 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	auto& chainInfo = GetChainInfo(!padView);
 	LatteTextureViewVk* texViewVk = (LatteTextureViewVk*)texView;
+	if (LatteTexture_HasAnyDeferredRtSync())
+		LatteTexture_FlushAllDeferredRtSyncs(nullptr);
 	draw_endRenderPass();
 
 	// barrier for input texture
@@ -4882,7 +4891,21 @@ void VulkanRenderer::CreateDescriptorPool()
 
 VkDescriptorSet VulkanRenderer::backbufferBlit_createDescriptorSet(VkDescriptorSetLayout descriptor_set_layout, LatteTextureViewVk* texViewVk, bool useLinearTexFilter)
 {
-	auto* view = texViewVk->GetSamplerView(LatteTextureViewVk::LATTE_RGBA_SWIZZLE);
+	VKRObjectTextureView* view = texViewVk->GetSamplerView(LatteTextureViewVk::LATTE_RGBA_SWIZZLE);
+	if (texViewVk->baseTexture)
+	{
+		auto* ltex = static_cast<LatteTextureVk*>(texViewVk->baseTexture);
+		if (ltex->WyIsPpAltActive())
+		{
+			if (auto* ppView = ltex->WyGetPpSamplerView(LatteTextureViewVk::LATTE_RGBA_SWIZZLE))
+			{
+				view = ppView;
+				if (auto* ppObj = ltex->WyGetPpTexObj())
+					ppObj->flagForCurrentCommandBuffer();
+				ppView->flagForCurrentCommandBuffer();
+			}
+		}
+	}
 	VkSampler sampler = texViewVk->GetDefaultTextureSampler(useLinearTexFilter);
 	uint64 hash = 0;
 	hash += (uint64)view;
@@ -4990,6 +5013,12 @@ void VulkanRenderer::rendertarget_deleteCachedFBO(LatteCachedFBO* cfbo)
 {
 	if (cfbo == m_state.activeFBO)
 		m_state.activeFBO = nullptr;
+	if (!m_wySubpassPpPlans.empty())
+	{
+		const uint64 k0 = ((uint64)(uintptr_t)cfbo) << 1;
+		m_wySubpassPpPlans.erase(k0);
+		m_wySubpassPpPlans.erase(k0 | 1u);
+	}
 }
 
 void VulkanRenderer::rendertarget_bindFramebufferObject(LatteCachedFBO* cfbo)
@@ -5102,6 +5131,29 @@ VkDescriptorSetInfo::~VkDescriptorSetInfo()
 	{
 		renderer->wyReleaseDescriptorSetLater(wyMirrorDS);
 		wyMirrorDS = VK_NULL_HANDLE;
+	}
+	for (int i = 0; i < 2; ++i)
+	{
+		if (wyPpReadDS[i] != VK_NULL_HANDLE)
+		{
+			renderer->wyReleaseDescriptorSetLater(wyPpReadDS[i]);
+			wyPpReadDS[i] = VK_NULL_HANDLE;
+		}
+		if (wyPpReadMirrorDS[i] != VK_NULL_HANDLE)
+		{
+			renderer->wyReleaseDescriptorSetLater(wyPpReadMirrorDS[i]);
+			wyPpReadMirrorDS[i] = VK_NULL_HANDLE;
+		}
+	}
+	if (wyPpAltDS != VK_NULL_HANDLE)
+	{
+		renderer->wyReleaseDescriptorSetLater(wyPpAltDS);
+		wyPpAltDS = VK_NULL_HANDLE;
+	}
+	if (wyPpAltMirrorDS != VK_NULL_HANDLE)
+	{
+		renderer->wyReleaseDescriptorSetLater(wyPpAltMirrorDS);
+		wyPpAltMirrorDS = VK_NULL_HANDLE;
 	}
 	renderer->ReleaseDestructibleObject(m_vkObjDescriptorSet);
 	m_vkObjDescriptorSet = nullptr;
@@ -6139,6 +6191,19 @@ static bool WyG2BCopySubresourceRange(LatteTexture* tex, sint32 mip, sint32 slic
 	return outEnd > outStart;
 }
 
+bool VulkanRenderer::wyHasPendingG2BForTexture(LatteTexture* tex)
+{
+	if (!tex)
+		return true;
+	for (const auto& pc : s_wyG2BPendingClears)
+		if (pc.tex == tex || (pc.tex && pc.tex->physAddress == tex->physAddress))
+			return true;
+	for (const auto& cp : s_wyG2BPendingCopies)
+		if (cp.srcVk == tex || cp.dstVk == tex)
+			return true;
+	return false;
+}
+
 bool VulkanRenderer::wyTryDeferG2BCopyImage(LatteTextureVk* srcVk, sint32 srcMip, sint32 effectiveSrcX, sint32 effectiveSrcY, sint32 srcSlice,
 	LatteTextureVk* dstVk, sint32 dstMip, sint32 effectiveDstX, sint32 effectiveDstY, sint32 dstSlice,
 	sint32 effectiveCopyWidth, sint32 effectiveCopyHeight, sint32 srcDepth)
@@ -6147,6 +6212,8 @@ bool VulkanRenderer::wyTryDeferG2BCopyImage(LatteTextureVk* srcVk, sint32 srcMip
 		return false;
 	CachedFBOVk* l_fbo = m_state.activeRenderpassFBO;
 	if (!l_fbo || !srcVk || !dstVk || srcVk == dstVk || !m_state.currentCommandBuffer)
+		return false;
+	if (srcVk->WyIsPpAltActive() || dstVk->WyIsPpAltActive())
 		return false;
 	if (s_wyG2BPendingCopies.size() >= kWyG2BPendingCopyMax)
 		return false;
@@ -8057,6 +8124,8 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 {
 	if (!src || !dst || effectiveCopyWidth <= 0 || effectiveCopyHeight <= 0 || srcDepth <= 0)
 		return;
+	if (LatteTexture_HasAnyDeferredRtSync())
+		LatteTexture_FlushAllDeferredRtSyncs(nullptr);
 	if (WyDrcSkip_GetState().activeTrackedCount.load(std::memory_order_relaxed) > 0)
 	{
 		const uint32 l_drcFc = LatteGPUState.frameCounter;
@@ -8117,6 +8186,10 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 	}
 	LatteTextureVk* srcVk = static_cast<LatteTextureVk*>(src);
 	LatteTextureVk* dstVk = static_cast<LatteTextureVk*>(dst);
+	if (srcVk->WyIsPpAltActive())
+		wyPpMaterialize(srcVk);
+	if (dstVk->WyIsPpAltActive())
+		wyPpMaterialize(dstVk);
 
 	// OE381L: bounded per-frame copy sampling for both surface copy paths (debug.andwellu.copysample=1)
 	if (WyPerf_CopySampleEnabled())
@@ -13103,7 +13176,8 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 		entry.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 		entry.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 		entry.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-		entry.initialLayout = (l_clearColor || l_dontCareColor) ? VK_IMAGE_LAYOUT_UNDEFINED : l_colorLayout;
+		const bool l_keepInit = (wyClearMask & CachedFBOVk::kWyRpMaskKeepInitLayout) != 0;
+		entry.initialLayout = (l_clearColor || (l_dontCareColor && !l_keepInit)) ? VK_IMAGE_LAYOUT_UNDEFINED : l_colorLayout;
 		entry.finalLayout = l_colorLayout;
 		attachments_descriptions.emplace_back(entry);
 
@@ -13267,6 +13341,103 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 	performanceMonitor.vk.numRenderPass.increment();
 }
 
+VKRObjectRenderPass::VKRObjectRenderPass(WySubpassPpTag, VkFormat colorFmt)
+{
+	VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();
+	for (int i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; ++i)
+		m_colorAttachmentFormat[i] = (i == 0) ? colorFmt : VK_FORMAT_UNDEFINED;
+	m_depthAttachmentFormat = VK_FORMAT_UNDEFINED;
+	m_hashForPipeline = std::rotl<uint64>((uint64)colorFmt, 7);
+
+	// 2-subpass TBDR GMEM ping-pong render pass:
+	// - att 0 (srcImg): LOAD -> subpass 0 color write -> subpass 1 inputAttachment read -> DONT_CARE
+	// - att 1 (dstImg): DONT_CARE -> subpass 1 color write -> STORE
+	VkAttachmentDescription atts[2]{};
+	atts[0].format = colorFmt;
+	atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
+	atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	atts[0].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	atts[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	atts[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	atts[0].initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	atts[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	atts[1].format = colorFmt;
+	atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+	atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	atts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	atts[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	atts[1].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	VkAttachmentReference sp0ColorRef{ 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+	VkAttachmentReference sp1InputRef{ 0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+	VkAttachmentReference sp1ColorRef{ 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+
+	VkSubpassDescription subpasses[2]{};
+	subpasses[0].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	subpasses[0].colorAttachmentCount = 1;
+	subpasses[0].pColorAttachments = &sp0ColorRef;
+
+	subpasses[1].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	subpasses[1].inputAttachmentCount = 1;
+	subpasses[1].pInputAttachments = &sp1InputRef;
+	subpasses[1].colorAttachmentCount = 1;
+	subpasses[1].pColorAttachments = &sp1ColorRef;
+
+	VkSubpassDependency deps[4]{};
+	// Wait for prior writers/transfers of att 0 before subpass 0 writes/loads it.
+	deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+	deps[0].dstSubpass = 0;
+	deps[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	deps[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	deps[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+	// Subpass 0 color write -> Subpass 1 inputAttachment read (kept on-chip in GMEM).
+	deps[1].srcSubpass = 0;
+	deps[1].dstSubpass = 1;
+	deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	deps[1].dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+	deps[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+	// Wait for prior readers/transfers of att 1 before subpass 1 discards/overwrites it.
+	deps[2].srcSubpass = VK_SUBPASS_EXTERNAL;
+	deps[2].dstSubpass = 1;
+	deps[2].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+	deps[2].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	deps[2].srcAccessMask = 0;
+	deps[2].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	deps[2].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+	// Make att 1 visible to subsequent readers/transfers/color passes.
+	deps[3].srcSubpass = 1;
+	deps[3].dstSubpass = VK_SUBPASS_EXTERNAL;
+	deps[3].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	deps[3].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	deps[3].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	deps[3].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	deps[3].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+
+	VkRenderPassCreateInfo rpCi{};
+	rpCi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+	rpCi.attachmentCount = 2;
+	rpCi.pAttachments = atts;
+	rpCi.subpassCount = 2;
+	rpCi.pSubpasses = subpasses;
+	rpCi.dependencyCount = 4;
+	rpCi.pDependencies = deps;
+
+	if (vkCreateRenderPass(vkRenderer->GetLogicalDevice(), &rpCi, nullptr, &m_renderPass) != VK_SUCCESS)
+	{
+		cemuLog_log(LogType::Force, "WYSUBPASSPP: vkCreateRenderPass failed fmt={}", (uint32)colorFmt);
+		m_renderPass = VK_NULL_HANDLE;
+		return;
+	}
+	performanceMonitor.vk.numRenderPass.increment();
+}
+
 VKRObjectRenderPass::~VKRObjectRenderPass()
 {
 	if (m_renderPass != VK_NULL_HANDLE)
@@ -13351,6 +13522,11 @@ VKRObjectPipeline::~VKRObjectPipeline()
 		vkDestroyDescriptorSetLayout(vkr->GetLogicalDevice(), m_pixelDSL, nullptr);
 	if (m_geometryDSL != VK_NULL_HANDLE)
 		vkDestroyDescriptorSetLayout(vkr->GetLogicalDevice(), m_geometryDSL, nullptr);
+	if (m_wySubpass0Pipe != VK_NULL_HANDLE)
+	{
+		vkDestroyPipeline(vkr->GetLogicalDevice(), m_wySubpass0Pipe, nullptr);
+		m_wySubpass0Pipe = VK_NULL_HANDLE;
+	}
 	if (m_pipelineLayout != VK_NULL_HANDLE)
 		vkDestroyPipelineLayout(vkr->GetLogicalDevice(), m_pipelineLayout, nullptr);
 }

@@ -1,6 +1,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WySpirvDepthOnlyGuard.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WySpirvPosEval.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WySubpassPp.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "config/ActiveSettings.h"
@@ -1393,6 +1394,8 @@ void RendererShaderVk::CreateVkShaderModule(std::span<uint32> spirvBuffer)
 		m_depthOnlyRejectDetail = m_isPureColorOutputOnly ? 0u : rejectDetail;
 		m_fragFullWriteMask = m_isPureColorOutputOnly ? WySpirvAnalyzeFragFullWriteMask(spvSpan) : 0u;
 		m_hasNoMemSideEffects = m_isPureColorOutputOnly || WySpirvModuleHasNoMemorySideEffects(spvSpan, true);
+		if (WySubpassPp::Enabled() && m_isPureColorOutputOnly && spirvBuffer.size() <= 2048u)
+			m_wySubpassSpv.assign(spirvBuffer.begin(), spirvBuffer.end());
 	}
 	else if (m_type == ShaderType::kVertex)
 	{
@@ -1400,6 +1403,8 @@ void RendererShaderVk::CreateVkShaderModule(std::span<uint32> spirvBuffer)
 		m_hasNoMemSideEffects = WySpirvModuleHasNoMemorySideEffects(spvSpan, false);
 		auto prog = std::make_unique<WySpirvPosProgram>();
 		prog->CompileFromSpirv(spvSpan);
+		if (WySubpassPp::Enabled() && prog->valid && spirvBuffer.size() <= 2048u)
+			m_wySubpassSpv.assign(spirvBuffer.begin(), spirvBuffer.end());
 		m_posProgram = std::move(prog);
 	}
 
@@ -1430,6 +1435,39 @@ void RendererShaderVk::FinishCompilation()
 {
 	m_glslCode.clear();
 	m_glslCode.shrink_to_fit();
+}
+
+bool WyCompileGlslToSpirv(bool isFrag, const char* glsl, std::vector<uint32>& outSpv)
+{
+	outSpv.clear();
+	if (!glsl) return false;
+	const EShLanguage stage = isFrag ? EShLangFragment : EShLangVertex;
+	glslang::TShader shader(stage);
+	shader.setStrings(&glsl, 1);
+	shader.setEnvInput(glslang::EShSourceGlsl, stage, glslang::EShClientVulkan, 100);
+	shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetClientVersion::EShTargetVulkan_1_1);
+	shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetLanguageVersion::EShTargetSpv_1_3);
+	TBuiltInResource resources = GetDefaultBuiltInResource();
+	const EShMessages msgs = (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules);
+	if (!shader.parse(&resources, 450, ENoProfile, false, false, msgs))
+	{
+		cemuLog_log(LogType::Force, "WyCompileGlslToSpirv parse failed: {}", shader.getInfoLog());
+		return false;
+	}
+	glslang::TProgram prog;
+	prog.addShader(&shader);
+	if (!prog.link(msgs) || !prog.mapIO())
+	{
+		cemuLog_log(LogType::Force, "WyCompileGlslToSpirv link failed: {}", prog.getInfoLog());
+		return false;
+	}
+	spv::SpvBuildLogger logger;
+	glslang::SpvOptions opts;
+	opts.disableOptimizer = false;
+	opts.validate = false;
+	opts.stripDebugInfo = true;
+	GlslangToSpv(*prog.getIntermediate(stage), outSpv, &logger, &opts);
+	return outSpv.size() >= 5;
 }
 
 void RendererShaderVk::CompileInternal(bool isRenderThread)

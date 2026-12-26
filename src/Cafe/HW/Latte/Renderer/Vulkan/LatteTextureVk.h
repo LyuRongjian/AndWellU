@@ -98,6 +98,17 @@ public:
 
 	bool HasAnyUndefinedLayout() const { return m_wyUndefinedSubresourceCount != 0; }
 
+	// Generic standard-Vulkan 1.0 double-buffered ping-pong for proven fsovw self-overwrite color passes.
+	bool WyIsPpAltActive() const { return m_wyPpAltActive; }
+	void WySetPpAltActive(bool active);
+	bool WyEnsurePpImage();
+	VKRObjectTexture* WyGetPpTexObj() const { return m_wyPpTexObj; }
+	VKRObjectTextureView* WyGetPpViewObj() const { return m_wyPpViewObj; }
+	VKRObjectTextureView* WyGetPpSamplerView(uint32 samplerSwizzle);
+	VkImageLayout WyGetPpAltLayout() const { return m_wyPpAltLayout; }
+	void WySetPpAltLayout(VkImageLayout layout) { m_wyPpAltLayout = layout; }
+	static inline std::atomic<uint32> s_wyAnyPpAltActiveCount{ 0 };
+
 protected:
 	LatteTextureView* CreateView(Latte::E_DIM dim, Latte::E_GX2SURFFMT format, sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount) override;
 
@@ -172,4 +183,9 @@ private:
 	uint32 m_layoutsMips;
 	uint32 m_layoutsDepth;
 	uint32 m_wyUndefinedSubresourceCount{ 0 };
+	VKRObjectTexture* m_wyPpTexObj{};
+	VKRObjectTextureView* m_wyPpViewObj{};
+	VkImageLayout m_wyPpAltLayout{ VK_IMAGE_LAYOUT_UNDEFINED };
+	bool m_wyPpAltActive{ false };
+	std::vector<std::pair<uint32, VKRObjectTextureView*>> m_wyPpSamplerViews;
 };
