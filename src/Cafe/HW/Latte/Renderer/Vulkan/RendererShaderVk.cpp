@@ -525,7 +525,7 @@ static uint32 WySpvInjectRelaxedPrecision(std::vector<uint32>& spv, int mode)
 // Mode 7: mode 6 + non-tainted Sample* results, Sqrt/InverseSqrt/Normalize, OpPhi, non-BuiltIn Output.
 // Mode 8: mode 7 + non-tainted Input varying loads.
 // Mode 9: mode 8 + non-tainted Function-local OpLoad (R0f..R127f) and non-tainted int->float OpBitcast (uf_remappedPS/const loads) to eliminate cov.f32f16/cov.f16f32 round-trips inside safe color blocks.
-// Mode 10: mode 9 + OpImageSample*Dref* results (shadow factor 0..1) + unprotected Function-local float OpVariables (so R0f..R127f slots allocate in half regs).
+// Mode 10: mode 9 + OpImageSample*Dref* results (opcodes 89/90/93/94, shadow factor 0..1) + memory-safe unprotected Function-local float OpVariables (so R0f..R127f slots allocate in half regs).
 // Mode 11: mode 10 + do not backward-taint through OpFOrd*/OpFUnord* comparisons (ops themselves stay FP32; safe when not feeding OpKill/image coords).
 static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode)
 {
@@ -552,6 +552,7 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 	std::vector<uint8> isInVar(bound, 0);
 	std::vector<uint8> isOutVar(bound, 0);
 	std::vector<uint8> isFuncVar(bound, 0);
+	std::vector<uint32> funcVarRoot(bound, 0);
 	std::vector<uint8> alreadyRelaxed(bound, 0);
 	std::vector<uint8> protectedId(bound, 0);
 	std::vector<uint8> candidateId(bound, 0);
@@ -616,10 +617,10 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 		case 91:  // OpImageSampleProjImplicitLod
 		case 92:  // OpImageSampleProjExplicitLod
 			return allowSamplePhiOut;
-		case 93:  // OpImageSampleDrefImplicitLod (shadow compare result 0..1)
-		case 94:  // OpImageSampleDrefExplicitLod
-		case 95:  // OpImageSampleProjDrefImplicitLod
-		case 96:  // OpImageSampleProjDrefExplicitLod
+		case 89:  // OpImageSampleDrefImplicitLod (shadow compare result 0..1)
+		case 90:  // OpImageSampleDrefExplicitLod
+		case 93:  // OpImageSampleProjDrefImplicitLod
+		case 94:  // OpImageSampleProjDrefExplicitLod
 			return allowDrefAndFuncVar;
 		case 61:  // OpLoad from non-protected Input varying (mode >= 8) or Function-local reg (mode >= 9)
 			if (wc >= 4)
@@ -630,7 +631,11 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 					if (allowInput && isInVar[pId])
 						return true;
 					if (allowFuncLoadBitcast && ptrSC[pId] == 7u)
-						return true;
+					{
+						const uint32 root = funcVarRoot[pId];
+						if (root != 0 && !protectedId[root])
+							return true;
+					}
 				}
 			}
 			return false;
@@ -705,7 +710,7 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 				isVarPtr[resId] = 1;
 				if (sc == 1u && isF32InPtr[resType] && !isBuiltIn[resId]) isInVar[resId] = 1;
 				else if (sc == 3u && isF32OutPtr[resType] && !isBuiltIn[resId]) isOutVar[resId] = 1;
-				else if (sc == 7u && isF32FuncPtr[resType]) isFuncVar[resId] = 1;
+				else if (sc == 7u && isF32FuncPtr[resType]) { isFuncVar[resId] = 1; funcVarRoot[resId] = resId; }
 				else if (sc != 1u && sc != 3u && sc != 7u) isNonLocalNonInputPtr[resId] = 1;
 			}
 		}
@@ -723,6 +728,7 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 					if (isBuiltIn[baseId]) { isBuiltIn[resId] = 1; protectedId[resId] = 1; }
 					if (isInVar[baseId]) isInVar[resId] = 1;
 					if (isOutVar[baseId]) isOutVar[resId] = 1;
+					if (funcVarRoot[baseId] != 0) funcVarRoot[resId] = funcVarRoot[baseId];
 					for (uint32 k = 4; k < wc; ++k) markProt(spv[pos + k]);
 				}
 			}
@@ -809,8 +815,8 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 		if ((op >= 87 && op <= 98) || op == 100 || op == 101 || op == 102)
 		{
 			if (wc >= 5) markProt(spv[p + 4]);
-			if ((op == 89 || op == 90 || op == 97) && wc >= 6) markProt(spv[p + 5]);
-			const uint32 extraStart = (op == 89 || op == 90 || op == 97) ? 7u : 6u;
+			if ((op == 89 || op == 90 || op == 93 || op == 94 || op == 97) && wc >= 6) markProt(spv[p + 5]);
+			const uint32 extraStart = (op == 89 || op == 90 || op == 93 || op == 94 || op == 97) ? 7u : 6u;
 			for (uint32 k = extraStart; k < wc; ++k) markProt(spv[p + k]);
 		}
 		else if (op == 99)
@@ -911,11 +917,30 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 			{
 				const uint32 ptrId = spv[it->off + 1], objId = spv[it->off + 2];
 				if (ptrId < bound && protectedId[ptrId]) taint(objId);
+				if (ptrId < bound && objId < bound && !isBuiltIn[ptrId] && ptrSC[ptrId] == 7u &&
+					protectedId[objId] && funcVarRoot[ptrId] != 0)
+				{
+					// Function-local variables inherit FP32 protection from any value stored into them,
+					// otherwise an FP32-required result can be truncated on load via the half variable.
+					taint(ptrId);
+					taint(funcVarRoot[ptrId]);
+				}
 				continue;
 			}
 			if (wc < 4) continue;
 			const uint32 resId = spv[it->off + 2];
-			if (resId >= bound || !protectedId[resId]) continue;
+			if (resId >= bound) continue;
+			if (op == 65 || op == 66)
+			{
+				const uint32 baseId = spv[it->off + 3];
+				if (baseId < bound && protectedId[baseId]) taint(resId);
+			}
+			else if (op == 59)
+			{
+				const uint32 initId = spv[it->off + 3];
+				if (initId > 0 && initId < bound && protectedId[initId]) taint(resId);
+			}
+			if (!protectedId[resId]) continue;
 			if (skipOpBackProp[resId]) continue;
 			if (op == 61 || op == 65 || op == 66) taint(spv[it->off + 3]);
 			else if (op == 124 && recoverBitcast) taint(spv[it->off + 3]);
@@ -1103,7 +1128,7 @@ uint64 WySpvCacheFlagSalt()
 		salt ^= 0x3D6A4E19B2C85F07ULL;
 	const int fp16Mode = WySpvFp16Mode();
 	if (fp16Mode != 0)
-		salt ^= (0xD6E8FEB86659FD93ULL * (uint64)fp16Mode) ^ 0xA35D19C7E4B2081FULL; // v3: fixed-point taint modes 3/4/5
+		salt ^= (0xD6E8FEB86659FD93ULL * (uint64)fp16Mode) ^ 0xA35D19C7E4B2082FULL; // v4: fix SPIR-V Dref opcode allow-list + Function-local load/store taint
 	if (WySpvOptEnabled())
 		salt ^= 0x7A91C3E5B8D2F041ULL; // real Khronos SPIRV-Tools optimizer enabled
 	if (WySpvXEnabled())

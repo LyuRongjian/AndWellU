@@ -1022,6 +1022,15 @@ private:
 	VkDeviceMemory m_wyRingScatterSpanMem = VK_NULL_HANDLE;
 	uint32* m_wyRingScatterSpanPtr = nullptr;
 	uint32 m_wyRingScatterSpanCur = 0;
+	uint64 m_wyRingScatterLastCmdId = 0;
+	// RingScatter validation diagnostics (cumulative since init).
+	uint64 m_wyRingScatterDispatchCalls = 0;
+	uint64 m_wyRingScatterDispatchSpans = 0;
+	uint64 m_wyRingScatterSpanResets = 0;
+	uint64 m_wyRingScatterFallbackCalls = 0;
+	uint64 m_wyRingScatterPassOpenSkips = 0;
+	uint32 m_wyRingScatterMaxSpanCur = 0;
+	uint64 m_wyRingScatterStatFrame = 0;
 	void wyRingScatterInit();
 	void wyRingScatterShutdown();
 	// OE349fix2-diag: last frame whose CPU write landed in each host-visible cache page, so the
@@ -1060,6 +1069,7 @@ private:
 	void wyRingShadowBanProcess(uint32 ringOff, uint32 size, bool coalesce);
 	bool m_wyRingActive = false;
 	uint32 m_wyRingCacheSize = 0; // OE349o66b: cache extent, for flush range checks
+	uint64 m_wyRingAllocSize = 0;
 	bool m_wyRingAlias = false; // OE349o68: ring == 1:1 host-visible alias of the cache (no cursor, no fill/spill)
 	bool m_wyRingCpuFill = false; // OE402-A: direct CPU-shadow->ring/scratch uniform fill (debug.andwellu.ringshadow=1)
 	bool m_wyRingCached = false; // OE402-A: ring memory type is HOST_CACHED (and HOST_COHERENT)
