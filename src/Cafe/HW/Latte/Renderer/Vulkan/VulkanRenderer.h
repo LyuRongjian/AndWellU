@@ -582,6 +582,11 @@ private:
 
 		// invalidation / flushing
 		uint64 currentFlushIndex{0};
+		// Read-after-write visibility per shader stage (VS=0, GS=1, FS=2). A narrow barrier may only
+		// cover a subset of reader stages, so treating currentFlushIndex as globally synchronized is
+		// only valid for stages recorded here. ~0ull means no barrier has synchronized this class yet.
+		uint64 wyColorReadSyncEpoch[3]{ ~0ull, ~0ull, ~0ull };
+		uint64 wyDepthReadSyncEpoch[3]{ ~0ull, ~0ull, ~0ull };
 		bool colorBufferSyncPending{false}; // guest color-buffer sync since the previous draw; survives command-buffer resets
 		bool requestFlush{ false }; // flush after every draw operation. The renderpass dependencies dont handle dependencies across multiple drawcalls inside a single renderpass
 

@@ -574,7 +574,7 @@ void decodeBC5Block_SNORM(uint8* blockStorage, float* rgOutput) // todo - can me
 	}
 }
 
-void LatteTextureLoader_loadTextureDataIntoSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, sint32 mipLevels, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize)
+void LatteTextureLoader_loadTextureDataIntoSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, sint32 mipLevels, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize, sint32 decodedBytesPerTexel)
 {
 	if (mipIndex == 0)
 	{
@@ -583,22 +583,61 @@ void LatteTextureLoader_loadTextureDataIntoSlice(LatteTexture* hostTexture, sint
 		cemu_assert_debug(depth == hostTexture->depth);
 	}
 	cemu_assert_debug(mipLevels == hostTexture->mipLevels);
-	if (hostTexture->overwriteInfo.hasResolutionOverwrite || hostTexture->overwriteInfo.hasFormatOverwrite)
+	if (hostTexture->overwriteInfo.hasFormatOverwrite)
 	{
 		static std::atomic<uint32> s_wyOvClrLog{ 0 };
 		const uint32 li = s_wyOvClrLog.fetch_add(1, std::memory_order_relaxed);
 		if (li < 24 || (li % 500) == 0)
-			cemuLog_log(LogType::Force, "WyRenderScale: CPU upload cleared due to overwrite #{}: phys={:08x} {}x{} -> {}x{} fmt={:04x} dep={} tm={}",
+			cemuLog_log(LogType::Force, "WyRenderScale: CPU upload cleared due to format overwrite #{}: phys={:08x} {}x{} -> {}x{} fmt={:04x} dep={} tm={}",
 				li, hostTexture->physAddress, hostTexture->width, hostTexture->height,
 				hostTexture->overwriteInfo.width, hostTexture->overwriteInfo.height,
 				(uint32)hostTexture->format, hostTexture->isDepth ? 1 : 0, (int)hostTexture->tileMode);
-		// todo - ideally, we should scale/convert the data to the new format and resolution
+		// Format conversion/replacement still falls back to clear; resolution-only overwrite is scaled below.
 		g_renderer->texture_clearSlice(hostTexture, sliceIndex, mipIndex);
+		return;
 	}
-	else
+	if (hostTexture->overwriteInfo.hasResolutionOverwrite && !Latte::IsCompressedFormat(hostTexture->format) &&
+		decodedBytesPerTexel > 0 && width > 0 && height > 0)
 	{
-		g_renderer->texture_loadSlice(hostTexture, width, height, depth, pixelData, sliceIndex, mipIndex, compressedImageSize);
+		const sint32 l_mipShift = std::min<sint32>(std::max<sint32>(mipIndex, 0), 30);
+		const sint32 dstW = std::max<sint32>(1, hostTexture->overwriteInfo.width >> l_mipShift);
+		const sint32 dstH = std::max<sint32>(1, hostTexture->overwriteInfo.height >> l_mipShift);
+		if (dstW == width && dstH == height)
+		{
+			g_renderer->texture_loadSlice(hostTexture, width, height, depth, pixelData, sliceIndex, mipIndex, compressedImageSize);
+			return;
+		}
+		const uint64 srcRowBytes = (uint64)width * (uint64)decodedBytesPerTexel;
+		const uint64 srcBytes = srcRowBytes * (uint64)height;
+		if (srcBytes == compressedImageSize)
+		{
+			// CPU upload into a render-scaled texture: nearest-neighbor resample into the host extent
+			// so textured content is preserved instead of being discarded.
+			const uint64 dstRowBytes = (uint64)dstW * (uint64)decodedBytesPerTexel;
+			std::vector<uint8> scaled((size_t)(dstRowBytes * (uint64)dstH));
+			for (sint32 y = 0; y < dstH; ++y)
+			{
+				const uint32 sy = std::min<uint32>((uint32)height - 1, (uint32)(((uint64)y * (uint64)height) / (uint64)dstH));
+				const uint8* srcRow = (const uint8*)pixelData + (size_t)sy * (size_t)srcRowBytes;
+				uint8* dstRow = scaled.data() + (size_t)y * (size_t)dstRowBytes;
+				for (sint32 x = 0; x < dstW; ++x)
+				{
+					const uint32 sx = std::min<uint32>((uint32)width - 1, (uint32)(((uint64)x * (uint64)width) / (uint64)dstW));
+					memcpy(dstRow + (size_t)x * (size_t)decodedBytesPerTexel, srcRow + (size_t)sx * (size_t)decodedBytesPerTexel, (size_t)decodedBytesPerTexel);
+				}
+			}
+			g_renderer->texture_loadSlice(hostTexture, dstW, dstH, depth, scaled.data(), sliceIndex, mipIndex, (uint32)scaled.size());
+			return;
+		}
 	}
+	if (hostTexture->overwriteInfo.hasResolutionOverwrite)
+	{
+		// Resolution overwrite could not be represented safely at guest dimensions (compressed or
+		// unexpected decoder layout): clear instead of issuing an out-of-bounds image upload.
+		g_renderer->texture_clearSlice(hostTexture, sliceIndex, mipIndex);
+		return;
+	}
+	g_renderer->texture_loadSlice(hostTexture, width, height, depth, pixelData, sliceIndex, mipIndex, compressedImageSize);
 }
 
 static bool LatteTextureLoader_IsSourceInRam(uint32 offset, uint32 size, uint32& regionEnd)
@@ -703,7 +742,7 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 	LARGE_INTEGER benchmark_freq;
 	QueryPerformanceCounter(&benchmark_begin);
 #endif
-	if (tex->overwriteInfo.hasFormatOverwrite == false && tex->overwriteInfo.hasResolutionOverwrite == false)
+	if (tex->overwriteInfo.hasFormatOverwrite == false)
 	{
 		texDecoder->decode(&textureLoader, pixelData);
 	}
@@ -742,7 +781,7 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 	}
 	// load slice
 	//debug_printf("[Load Slice] Addr: %08x MIP: %02d Slice: %02d Res %04x/%04x Texel Res %04x/%04x Fmt %04x Tm %d\n", textureLoader.physAddress, mipIndex, sliceIndex, textureLoader.width, textureLoader.height, textureLoader.texelCountX, textureLoader.texelCountY, (int)format, tileMode);
-	LatteTextureLoader_loadTextureDataIntoSlice(tex, textureLoader.width, textureLoader.height, depth, mipLevels, pixelData, sliceIndex, mipIndex, imageSize);
+	LatteTextureLoader_loadTextureDataIntoSlice(tex, textureLoader.width, textureLoader.height, depth, mipLevels, pixelData, sliceIndex, mipIndex, imageSize, texDecoder->getBytesPerTexel(&textureLoader));
 	// write texture dump
 	if (textureLoader.dump)
 	{

@@ -3,11 +3,35 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 
+static bool wyReadbackUsesHostExtent(LatteTextureView* textureView)
+{
+	auto* baseTexture = textureView->baseTexture;
+	return baseTexture->overwriteInfo.hasResolutionOverwrite && !Latte::IsCompressedFormat(baseTexture->format);
+}
+
+static uint32 wyReadbackHostMipDim(sint32 baseDim, sint32 mipIndex)
+{
+	return (uint32)std::max<sint32>(1, baseDim >> std::min<sint32>(std::max<sint32>(mipIndex, 0), 30));
+}
+
 LatteTextureReadbackInfoVk::LatteTextureReadbackInfoVk(VkDevice device, LatteTextureView* textureView)
 	: LatteTextureReadbackInfo(textureView, textureView->firstMip), m_device(device)
 {
-	m_image_size = GetImageSize(textureView);
-	m_rowPitch = GetReadbackRowPitch(textureView);
+	if (wyReadbackUsesHostExtent(textureView))
+	{
+		auto* baseTexture = textureView->baseTexture;
+		const uint32 l_bpp = std::max<uint32>(WyVkFormatBpp(static_cast<LatteTextureVk*>(baseTexture)->GetFormat()), 1);
+		m_readbackWidth = wyReadbackHostMipDim(baseTexture->overwriteInfo.width, textureView->firstMip);
+		m_readbackHeight = wyReadbackHostMipDim(baseTexture->overwriteInfo.height, textureView->firstMip);
+		m_readbackBytesPerTexel = l_bpp;
+		m_rowPitch = m_readbackWidth * l_bpp;
+		m_image_size = m_rowPitch * m_readbackHeight;
+	}
+	else
+	{
+		m_image_size = GetImageSize(textureView);
+		m_rowPitch = GetReadbackRowPitch(textureView);
+	}
 }
 
 LatteTextureReadbackInfoVk::~LatteTextureReadbackInfoVk()
@@ -38,8 +62,16 @@ void LatteTextureReadbackInfoVk::StartTransfer()
 
 	VkBufferImageCopy region{};
 	region.bufferOffset = m_buffer_offset;
-	region.bufferRowLength = baseTexture->GetMipWidth(m_firstMip);
-	region.bufferImageHeight = baseTexture->GetMipHeight(m_firstMip);
+	if (wyReadbackUsesHostExtent(m_textureView))
+	{
+		region.bufferRowLength = m_readbackWidth;
+		region.bufferImageHeight = m_readbackHeight;
+	}
+	else
+	{
+		region.bufferRowLength = baseTexture->GetMipWidth(m_firstMip);
+		region.bufferImageHeight = baseTexture->GetMipHeight(m_firstMip);
+	}
 
 	region.imageSubresource.aspectMask = baseTexture->GetImageAspect();
 	region.imageSubresource.baseArrayLayer = m_firstSlice;

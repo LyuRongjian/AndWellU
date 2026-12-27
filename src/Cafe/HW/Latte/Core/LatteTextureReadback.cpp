@@ -245,9 +245,37 @@ bool LatteTextureReadback_ReadbackToLinearBlocking(LatteTextureView* sourceView,
 		dstWidth = (dstWidth + 3) / 4;
 		dstHeight = (dstHeight + 3) / 4;
 	}
-	uint32 dstRowBytes = dstWidth * bpp;
-	for (uint32 y = 0; y < dstHeight; y++)
-		memcpy(dstPtr + y * dstPitch * bpp, data + y * srcRowBytes, dstRowBytes);
+	const bool l_scaled = sourceView->baseTexture->overwriteInfo.hasResolutionOverwrite &&
+		!Latte::IsCompressedFormat(sourceView->baseTexture->format);
+	if (l_scaled)
+	{
+		// GPU image is rendered at the host resolution; resample back to the guest destination extent.
+		if (info->m_readbackWidth == 0 || info->m_readbackHeight == 0 || info->m_readbackBytesPerTexel == 0 ||
+			dstWidth == 0 || dstHeight == 0)
+		{
+			info->ReleaseData();
+			delete info;
+			return false;
+		}
+		bpp = info->m_readbackBytesPerTexel;
+		for (uint32 y = 0; y < dstHeight; y++)
+		{
+			const uint32 sy = std::min<uint32>(info->m_readbackHeight - 1, (uint32)(((uint64)y * info->m_readbackHeight) / dstHeight));
+			const uint8* srcRow = data + (size_t)sy * srcRowBytes;
+			uint8* dstRow = dstPtr + (size_t)y * dstPitch * bpp;
+			for (uint32 x = 0; x < dstWidth; x++)
+			{
+				const uint32 sx = std::min<uint32>(info->m_readbackWidth - 1, (uint32)(((uint64)x * info->m_readbackWidth) / dstWidth));
+				memcpy(dstRow + (size_t)x * bpp, srcRow + (size_t)sx * bpp, bpp);
+			}
+		}
+	}
+	else
+	{
+		uint32 dstRowBytes = dstWidth * bpp;
+		for (uint32 y = 0; y < dstHeight; y++)
+			memcpy(dstPtr + y * dstPitch * bpp, data + y * srcRowBytes, dstRowBytes);
+	}
 
 	info->ReleaseData();
 	delete info;

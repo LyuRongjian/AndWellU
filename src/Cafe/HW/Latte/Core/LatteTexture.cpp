@@ -728,7 +728,7 @@ void LatteTexture_GetPhysicalRange(const LatteTexture* texture, uint32& outStart
 	if (!texture || texture->physAddress == 0)
 		return;
 	uint64 minAddr = texture->physAddress;
-	uint64 maxAddr = minAddr + 1;
+	uint64 maxAddr = minAddr;
 	if (texture->sliceMipInfo)
 	{
 		const sint32 count = std::max<sint32>(texture->depth, 1) * std::max<sint32>(texture->mipLevels, 1);

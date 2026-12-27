@@ -995,12 +995,9 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 		if (!changed) break;
 	}
 
-	if (allowSamplePhiOut)
-	{
-		for (uint32 id = 1; id < bound; ++id)
-			if (isOutVar[id] && !protectedId[id] && !alreadyRelaxed[id])
-				candidateId[id] = 1;
-	}
+	// Keep fragment output variables strictly FP32: decorating an Output pointer with
+	// RelaxedPrecision lets the driver lower the exported color to FP16.
+	(void)allowSamplePhiOut;
 	if (allowInput)
 	{
 		for (uint32 id = 1; id < bound; ++id)

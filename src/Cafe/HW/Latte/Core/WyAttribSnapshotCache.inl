@@ -1035,11 +1035,9 @@ void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, M
 	if (l_mode == 4)
 	{
 		WyAdaptMaybeLogStats();
-		if (WyAdaptIsRangeStaticAndClean(address, size))
-		{
-			s_wyAdaptTrySkip.fetch_add(1, std::memory_order_relaxed);
-			return;
-		}
+		// Always validate recorded snapshots through the watch/byte-check path below.
+		// The static-page bitmap has no dedicated CPU write invalidation hook, so skipping
+		// replay solely on it could reuse a stale snapshot after guest RAM changes.
 		s_wyAdaptTryRun.fetch_add(1, std::memory_order_relaxed);
 	}
 	const bool l_wyProfOn = WyCpProfIsActive();

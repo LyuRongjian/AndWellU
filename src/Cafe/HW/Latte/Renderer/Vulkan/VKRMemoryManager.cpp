@@ -620,10 +620,32 @@ bool VKRMemoryManager::imageMemoryAllocateDedicated(VkImage image, VkDeviceMemor
 	VkMemoryRequirements memRequirements;
 	vkGetImageMemoryRequirements(m_vkr->GetLogicalDevice(), image, &memRequirements);
 	uint32 memoryTypeIndex = 0;
-	if (!FindMemoryType(memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memoryTypeIndex) &&
-		!FindMemoryType(memRequirements.memoryTypeBits, 0, memoryTypeIndex))
+	VkPhysicalDeviceMemoryProperties l_memProps;
+	vkGetPhysicalDeviceMemoryProperties(m_vkr->GetPhysicalDevice(), &l_memProps);
+	auto l_findType = [&](VkMemoryPropertyFlags l_req, VkMemoryPropertyFlags l_forbid, uint32& l_outIdx) -> bool {
+		for (uint32 l_i = 0; l_i < l_memProps.memoryTypeCount; ++l_i)
+		{
+			if (!(memRequirements.memoryTypeBits & (1u << l_i)))
+				continue;
+			const VkMemoryPropertyFlags l_flags = l_memProps.memoryTypes[l_i].propertyFlags;
+			if ((l_flags & l_req) != l_req || (l_flags & l_forbid) != 0)
+				continue;
+			l_outIdx = l_i;
+			return true;
+		}
 		return false;
+	};
+	// Dedicated images must not land in lazily allocated memory.
+	if (!l_findType(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, memoryTypeIndex) &&
+		!l_findType(0, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, memoryTypeIndex))
+		return false;
+	VkMemoryDedicatedAllocateInfo dedicatedInfo{};
+	dedicatedInfo.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+	dedicatedInfo.pNext = nullptr;
+	dedicatedInfo.image = image;
+	dedicatedInfo.buffer = VK_NULL_HANDLE;
 	VkMemoryAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	allocInfo.pNext = &dedicatedInfo;
 	allocInfo.allocationSize = memRequirements.size;
 	allocInfo.memoryTypeIndex = memoryTypeIndex;
 	VkDeviceMemory mem = VK_NULL_HANDLE;

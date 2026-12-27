@@ -650,19 +650,18 @@ namespace coreinit
 					headWaiter->requestFlags != OSThread_t::REQUEST_FLAG_CANCEL;
 				if (l_canHandoff)
 				{
-					// Direct ownership handoff: wake the first waiter and make it the owner right away.
-					// This prevents a higher-priority thread from immediately re-acquiring the mutex on
-					// the same core before the woken lower-priority waiter ever gets scheduled
-					// (seen in Pikmin 3: render loop holds its global lock across GX2DrawDone waits,
-					// starving Prepare Thread). The woken thread observes owner == itself and bumps
-					// lockCount from 0 to 1 in OSLockMutexInternal.
+					// Wake the first waiter and keep the mutex reserved for it via the fairness window.
+					// Never transfer owner before the waiter actually claims the lock in OSLockMutexInternal:
+					// if the woken thread is suspended/cancelled in between, a pre-assigned owner with
+					// lockCount==0 would otherwise stay owned by a non-runnable thread forever.
 					OSThread_t* waiter = mutex->threadQueue.wakeupFirstThreadWaitQueueNoReschedule();
 					if (waiter)
 					{
 						if (s_wyMutexFairActive != 0)
 							wyMutexFairClearAll(mutex);
-						mutex->owner = waiter;
-						// lockCount stays 0 until the woken waiter resumes in OSLockMutexInternal
+						wyMutexFairMarkStarving(mutex, waiter);
+						wyMutexFairReserveOnWake(mutex, waiter);
+						mutex->owner = nullptr;
 					}
 					else
 					{

@@ -2977,6 +2977,14 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 				return true;
 		return false;
 	};
+	// A texture write is visible to a given reader stage only after a barrier whose destination
+	// side covered that stage (or if it was never written after the last such barrier). Checking
+	// write epoch equality against currentFlushIndex alone is stale when narrow barriers only
+	// cover a subset of VS/GS/FS.
+	auto wyTexReadNeedsSync = [&](LatteTextureVk* tex, int stageIdx) -> bool {
+		const uint64 l_syncedEpoch = tex->isDepth ? m_state.wyDepthReadSyncEpoch[stageIdx] : m_state.wyColorReadSyncEpoch[stageIdx];
+		return l_syncedEpoch == ~0ull || tex->m_vkFlushIndex_write > l_syncedEpoch;
+	};
 	if (m_state.activeVertexDS)
 	{
 		if (!withinFeedbackLoopRenderPass && m_state.activeRenderpassFBO == nullptr && wyDsHasPendingTransferWrite(m_state.activeVertexDS, true))
@@ -2988,7 +2996,7 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		for (auto& tex : m_state.activeVertexDS->list_fboCandidates)
 		{
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
-			if (tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
+			if (wyTexReadNeedsSync(tex, 0))
 			{
 				writeFlushRequired = true;
 				l_vsRead = true;
@@ -3009,7 +3017,7 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		for (auto& tex : m_state.activeGeometryDS->list_fboCandidates)
 		{
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
-			if (tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
+			if (wyTexReadNeedsSync(tex, 1))
 			{
 				writeFlushRequired = true;
 				l_gsRead = true;
@@ -3026,7 +3034,7 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 			if (m_wyDepthShadowTarget && tex == (LatteTexture*)m_wyDepthShadowTarget)
 				continue; // OE382: sampled through independent shadow copy, not the live attachment
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
-			if (tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
+			if (wyTexReadNeedsSync(tex, 2))
 			{
 				writeFlushRequired = true;
 				l_psRead = true;
@@ -3139,7 +3147,26 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		VkDependencyFlags dependencyFlags = withinFeedbackLoopRenderPass ? VK_DEPENDENCY_BY_REGION_BIT : 0;
 		if (WyPerf_CopyShadowEnabled())
 			WyPerf_CopyShadowOnBarrier(GetCurrentCommandBufferId());
+		const uint64 l_completedEpoch = m_state.currentFlushIndex;
 		vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStage, dstStage, dependencyFlags, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
+		if (memoryBarrier.srcAccessMask & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+		{
+			if (dstStage & VK_PIPELINE_STAGE_VERTEX_SHADER_BIT)
+				m_state.wyColorReadSyncEpoch[0] = l_completedEpoch;
+			if (dstStage & VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT)
+				m_state.wyColorReadSyncEpoch[1] = l_completedEpoch;
+			if (dstStage & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+				m_state.wyColorReadSyncEpoch[2] = l_completedEpoch;
+		}
+		if (memoryBarrier.srcAccessMask & VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+		{
+			if (dstStage & VK_PIPELINE_STAGE_VERTEX_SHADER_BIT)
+				m_state.wyDepthReadSyncEpoch[0] = l_completedEpoch;
+			if (dstStage & VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT)
+				m_state.wyDepthReadSyncEpoch[1] = l_completedEpoch;
+			if (dstStage & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+				m_state.wyDepthReadSyncEpoch[2] = l_completedEpoch;
+		}
 		if (WyPerf_FboSwDiagEnabled())
 			WyPerf_FboSwTopoBarrierHit(false);
 
@@ -3279,7 +3306,24 @@ void VulkanRenderer::sync_RenderPassLoadTextures(CachedFBOVk* fboVk, bool depthR
 
 		if (WyPerf_CopyShadowEnabled())
 			WyPerf_CopyShadowOnBarrier(GetCurrentCommandBufferId());
+		const uint64 l_completedEpoch = m_state.currentFlushIndex;
 		vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStage, dstStage, 0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
+		if ((memoryBarrier.srcAccessMask & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) &&
+			(dstStage & VK_PIPELINE_STAGE_VERTEX_SHADER_BIT) && (dstStage & VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT) &&
+			(dstStage & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT))
+		{
+			m_state.wyColorReadSyncEpoch[0] = l_completedEpoch;
+			m_state.wyColorReadSyncEpoch[1] = l_completedEpoch;
+			m_state.wyColorReadSyncEpoch[2] = l_completedEpoch;
+		}
+		if ((memoryBarrier.srcAccessMask & VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) &&
+			(dstStage & VK_PIPELINE_STAGE_VERTEX_SHADER_BIT) && (dstStage & VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT) &&
+			(dstStage & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT))
+		{
+			m_state.wyDepthReadSyncEpoch[0] = l_completedEpoch;
+			m_state.wyDepthReadSyncEpoch[1] = l_completedEpoch;
+			m_state.wyDepthReadSyncEpoch[2] = l_completedEpoch;
+		}
 		if (WyPerf_FboSwDiagEnabled())
 			WyPerf_FboSwTopoBarrierHit(true);
 
@@ -5252,8 +5296,15 @@ bool VulkanRenderer::wyProveIdentityUvFullscreenTri(PipelineInfo* pi, uint32 att
 			if (self->m_wyRing != VK_NULL_HANDLE && buf == self->m_wyRing)
 			{
 				if ((uint64)off + sz > kWyRingSize) return false;
-				if (self->wyRingShadowActive() && self->wyRingShadowRangeValid(off, sz))
+				if (self->wyRingShadowActive())
+				{
+					// When the CPU shadow is active, a pending GPU write invalidates the shadow range.
+					// Never fall back to mapped ring memory in that case: the GPU copy may still be
+					// in flight, so the coverage proof must fail instead of reading stale/in-flight bytes.
+					if (!self->wyRingShadowRangeValid(off, sz))
+						return false;
 					std::memcpy(out, self->m_wyRingShadow + off, sz);
+				}
 				else if (self->m_wyRingPtr != nullptr)
 					std::memcpy(out, self->m_wyRingPtr + off, sz);
 				else
@@ -6101,8 +6152,15 @@ bool VulkanRenderer::wyProveFirstDrawCoveredRect(CachedFBOVk* fboVk, VKRObjectRe
 			if (self->m_wyRing != VK_NULL_HANDLE && buf == self->m_wyRing)
 			{
 				if ((uint64)off + sz > kWyRingSize) return false;
-				if (self->wyRingShadowActive() && self->wyRingShadowRangeValid(off, sz))
+				if (self->wyRingShadowActive())
+				{
+					// When the CPU shadow is active, a pending GPU write invalidates the shadow range.
+					// Never fall back to mapped ring memory in that case: the GPU copy may still be
+					// in flight, so the coverage proof must fail instead of reading stale/in-flight bytes.
+					if (!self->wyRingShadowRangeValid(off, sz))
+						return false;
 					std::memcpy(out, self->m_wyRingShadow + off, sz);
+				}
 				else if (self->m_wyRingPtr != nullptr)
 					std::memcpy(out, self->m_wyRingPtr + off, sz);
 				else
@@ -6446,14 +6504,16 @@ void VulkanRenderer::draw_setRenderPass()
 		bool any = false;
 		bool anyOther = false;
 		const VkDescriptorSetInfo* l_dsList[3] = { m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS };
-		for (const VkDescriptorSetInfo* l_ds : l_dsList)
+		for (int l_stageIdx = 0; l_stageIdx < 3; ++l_stageIdx)
 		{
+			const VkDescriptorSetInfo* l_ds = l_dsList[l_stageIdx];
 			if (!l_ds) continue;
 			for (const auto& l_tex : l_ds->list_fboCandidates)
 			{
 				if (l_ds == m_state.activePixelDS && m_wyDepthShadowTarget && l_tex == (LatteTexture*)m_wyDepthShadowTarget)
 					continue; // OE382: redirected to independent shadow copy
-				if (l_tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
+				const uint64 l_syncedEpoch = l_tex->isDepth ? m_state.wyDepthReadSyncEpoch[l_stageIdx] : m_state.wyColorReadSyncEpoch[l_stageIdx];
+				if (l_syncedEpoch == ~0ull || l_tex->m_vkFlushIndex_write > l_syncedEpoch)
 				{
 					any = true;
 					if (l_wyD720)
