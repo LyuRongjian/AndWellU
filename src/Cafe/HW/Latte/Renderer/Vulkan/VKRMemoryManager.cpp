@@ -614,6 +614,30 @@ VkImageMemAllocation* VKRMemoryManager::imageMemoryAllocate(VkImage image)
 	return new VkImageMemAllocation(typeFilter, mem, allocationSize);
 }
 
+bool VKRMemoryManager::imageMemoryAllocateDedicated(VkImage image, VkDeviceMemory& outMemory)
+{
+	outMemory = VK_NULL_HANDLE;
+	VkMemoryRequirements memRequirements;
+	vkGetImageMemoryRequirements(m_vkr->GetLogicalDevice(), image, &memRequirements);
+	uint32 memoryTypeIndex = 0;
+	if (!FindMemoryType(memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memoryTypeIndex) &&
+		!FindMemoryType(memRequirements.memoryTypeBits, 0, memoryTypeIndex))
+		return false;
+	VkMemoryAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	allocInfo.allocationSize = memRequirements.size;
+	allocInfo.memoryTypeIndex = memoryTypeIndex;
+	VkDeviceMemory mem = VK_NULL_HANDLE;
+	if (vkAllocateMemory(m_vkr->GetLogicalDevice(), &allocInfo, nullptr, &mem) != VK_SUCCESS)
+		return false;
+	if (vkBindImageMemory(m_vkr->GetLogicalDevice(), image, mem, 0) != VK_SUCCESS)
+	{
+		vkFreeMemory(m_vkr->GetLogicalDevice(), mem, nullptr);
+		return false;
+	}
+	outMemory = mem;
+	return true;
+}
+
 void VKRMemoryManager::imageMemoryFree(VkImageMemAllocation* imageMemAllocation)
 {
 	auto heapItr = map_textureHeap.find(imageMemAllocation->typeFilter);

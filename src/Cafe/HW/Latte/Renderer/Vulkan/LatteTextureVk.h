@@ -107,6 +107,7 @@ public:
 	VKRObjectTextureView* WyGetPpSamplerView(uint32 samplerSwizzle);
 	VkImageLayout WyGetPpAltLayout() const { return m_wyPpAltLayout; }
 	void WySetPpAltLayout(VkImageLayout layout) { m_wyPpAltLayout = layout; }
+	uint64 WyGetPpFlipGen() const { return m_wyPpFlipGen; }
 	static inline std::atomic<uint32> s_wyAnyPpAltActiveCount{ 0 };
 
 protected:
@@ -185,7 +186,9 @@ private:
 	uint32 m_wyUndefinedSubresourceCount{ 0 };
 	VKRObjectTexture* m_wyPpTexObj{};
 	VKRObjectTextureView* m_wyPpViewObj{};
+	uint64 m_wyPpMirrorBytes{ 0 };
 	VkImageLayout m_wyPpAltLayout{ VK_IMAGE_LAYOUT_UNDEFINED };
 	bool m_wyPpAltActive{ false };
+	uint64 m_wyPpFlipGen{ 0 };
 	std::vector<std::pair<uint32, VKRObjectTextureView*>> m_wyPpSamplerViews;
 };

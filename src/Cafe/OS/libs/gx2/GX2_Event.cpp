@@ -231,20 +231,22 @@ namespace GX2
 			if (__system_property_get("debug.andwellu.novsync", l_p) > 0 && l_p[0] == '1')
 				return;
 		}
-		// G-2B Round 35 (G24): prevent double GX2WaitForVsync sleeps (25-28ms) on the same guest frame.
-		// Preserves 1 real vsync wait per frame; opt-out via debug.andwellu.vsyncdedup=0.
+		// G-2B Round 35 (G24): experimental same-frame vsync dedup. Opt-in only via
+		// debug.andwellu.vsyncdedup=1: it shortens waits and must not be the default.
 		static const bool s_wyVsyncDedup = []() {
 			char l_p[PROP_VALUE_MAX] = { 0 };
-			if (__system_property_get("debug.andwellu.vsyncdedup", l_p) > 0 && l_p[0] == '0')
-				return false;
-			return true;
+			if (__system_property_get("debug.andwellu.vsyncdedup", l_p) > 0 && l_p[0] == '1')
+				return true;
+			return false;
 		}();
 		if (s_wyVsyncDedup)
 		{
-			static thread_local uint32 s_lastVsyncFrame = UINT32_MAX;
-			static thread_local uint32 s_sameFramePolls = 0;
-			const uint32 l_curF = LatteGPUState.frameCounter;
-			if (s_lastVsyncFrame == l_curF)
+			// Use the atomic notify sequence instead of reading non-atomic frameCounter/sharedArea
+			// to avoid data races with the renderer/vsync thread.
+			static thread_local uint64 s_lastVsyncSeq = UINT64_MAX;
+			static thread_local uint32 s_sameSeqPolls = 0;
+			const uint64 l_seq = s_wyVsyncSeq.load(std::memory_order_acquire);
+			if (s_lastVsyncSeq == l_seq)
 			{
 				static const bool s_wyVsyncBackoff = []() {
 					char l_p[PROP_VALUE_MAX] = { 0 };
@@ -252,21 +254,17 @@ namespace GX2
 						return false;
 					return true;
 				}();
-				if (s_wyVsyncBackoff && ++s_sameFramePolls >= 2 && LatteGPUState.sharedArea)
+				if (s_wyVsyncBackoff && ++s_sameSeqPolls >= 2)
 				{
-					const uint32 l_origExec = _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE);
-					const uint64 l_seq = s_wyVsyncSeq.load(std::memory_order_acquire);
 					std::unique_lock<std::mutex> lk(s_wyVsyncCvMtx);
 					s_wyVsyncCv.wait_for(lk, std::chrono::microseconds(250), [&]() {
-						return s_wyVsyncSeq.load(std::memory_order_acquire) != l_seq ||
-							LatteGPUState.frameCounter != l_curF ||
-							_swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE) != l_origExec;
+						return s_wyVsyncSeq.load(std::memory_order_acquire) != l_seq;
 					});
 				}
 				return;
 			}
-			s_lastVsyncFrame = l_curF;
-			s_sameFramePolls = 0;
+			s_lastVsyncSeq = l_seq;
+			s_sameSeqPolls = 0;
 		}
 		// G-2B Round 68 (vsynclate=2 with 30Hz-safe hysteresis): Only yield instead of sleeping
 		// an extra dead 60Hz quantization tick when sustainably slower than 30fps (elapsed >= 35ms
@@ -366,8 +364,14 @@ namespace GX2
 				s_lastCallMs = nowMs;
 			}
 		}
-		if ((sint32)(_swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) == _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE)))
+		// Check pending request and enqueue under the scheduler lock so a flip completion
+		// cannot be consumed between the check and queueAndWait (lost wakeup).
+		__OSLockScheduler();
+		const bool l_pendingFlip = LatteGPUState.sharedArea &&
+			_swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) != _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE);
+		if (!l_pendingFlip)
 		{
+			__OSUnlockScheduler();
 			if (_p8movie) FPSTrace_VideoEvent(23, 2, (uint32)((int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - _p8t0), (uint32)_p8prev);
 			return; // dont wait if no flip is requested
 		}
@@ -377,7 +381,6 @@ namespace GX2
 			cemuLog_log(LogType::Force, "GX2WaitForFlip: wait #{}", idx);
 		const bool wyOn = WyPerf_WaitProfEnabled() || WyPerf_FrameCorrEnabled();
 		const uint64 wyT0 = wyOn ? PPCTimer_getRawTsc() : 0;
-		__OSLockScheduler();
 		g_flipThreadQueue.GetPtr()->queueAndWait(coreinit::OSGetCurrentThread());
 		__OSUnlockScheduler();
 		if (wyOn)

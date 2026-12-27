@@ -128,6 +128,9 @@ namespace coreinit
 		void cancelWait(OSThread_t* thread);
 		void wakeupEntireWaitQueue(bool reschedule, bool sharedPriorityAndAffinityWorkaround = false);
 		void wakeupSingleThreadWaitQueue(bool reschedule, bool sharedPriorityAndAffinityWorkaround = false);
+		// Pops the first waiter and marks it ready without deciding whether to reschedule.
+		// Used for direct mutex ownership handoff in OSUnlockMutexInternal.
+		OSThread_t* wakeupFirstThreadWaitQueueNoReschedule();
 
 	private:
 		OSThread_t* takeFirstFromQueue(size_t linkOffset)

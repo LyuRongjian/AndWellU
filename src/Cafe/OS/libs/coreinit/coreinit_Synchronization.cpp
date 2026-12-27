@@ -495,6 +495,23 @@ namespace coreinit
 		OSInitMutexEx(mutex, nullptr);
 	}
 
+	// While holding the scheduler lock, release a direct-handoff ownership reservation
+		// (owner set, lockCount still 0) if the woken thread is about to be cancelled.
+		static void wyMutexReleaseUnclaimedHandoffIfCancelling(OSMutex* mutex, OSThread_t* thread)
+		{
+			if (!thread || thread->requestFlags != OSThread_t::REQUEST_FLAG_CANCEL)
+				return;
+			if (mutex->owner != thread || mutex->lockCount != 0)
+				return;
+			mutex->owner = nullptr;
+			if (!mutex->threadQueue.isEmpty())
+			{
+				if (s_wyMutexFairActive != 0)
+					wyMutexFairReserveAnyInQueue(mutex);
+				mutex->threadQueue.wakeupEntireWaitQueue(false);
+			}
+		}
+
 	void OSLockMutexInternal(OSMutex* mutex)
 	{
 		OSThread_t* currentThread = OSGetCurrentThread();
@@ -523,6 +540,13 @@ namespace coreinit
 			}
 			else if (mutex->owner == currentThread)
 			{
+				if (mutex->lockCount == 0)
+				{
+					// Ownership was handed off by OSUnlockMutex while this thread was waking up
+					currentThread->mutexQueue.addMutex(mutex);
+					if (s_wyMutexFairActive != 0)
+						wyMutexFairClearThread(mutex, currentThread);
+				}
 				mutex->lockCount = mutex->lockCount + 1;
 				break;
 			}
@@ -554,6 +578,7 @@ namespace coreinit
 	void OSLockMutex(OSMutex* mutex)
 	{
 		__OSLockScheduler();
+		wyMutexReleaseUnclaimedHandoffIfCancelling(mutex, OSGetCurrentThread());
 		OSTestThreadCancelInternal();
 		OSLockMutexInternal(mutex);
 		__OSUnlockScheduler();
@@ -563,6 +588,7 @@ namespace coreinit
 	{
 		OSThread_t* currentThread = OSGetCurrentThread();
 		__OSLockScheduler();
+		wyMutexReleaseUnclaimedHandoffIfCancelling(mutex, currentThread);
 		OSTestThreadCancelInternal();
 		if (mutex->owner == nullptr)
 		{
@@ -583,6 +609,12 @@ namespace coreinit
 		}
 		else if (mutex->owner == currentThread)
 		{
+			if (mutex->lockCount == 0)
+			{
+				currentThread->mutexQueue.addMutex(mutex);
+				if (s_wyMutexFairActive != 0)
+					wyMutexFairClearThread(mutex, currentThread);
+			}
 			mutex->lockCount = mutex->lockCount + 1;
 		}
 		else
@@ -611,12 +643,45 @@ namespace coreinit
 		if (mutex->lockCount == 0)
 		{
 			currentThread->mutexQueue.removeMutex(mutex);
-			mutex->owner = nullptr;
 			if (!mutex->threadQueue.isEmpty())
 			{
-				if (s_wyMutexFairActive != 0)
-					wyMutexFairReserveOnWake(mutex, mutex->threadQueue.head.GetPtr());
-				mutex->threadQueue.wakeupSingleThreadWaitQueue(true, true);
+				OSThread_t* headWaiter = mutex->threadQueue.head.GetPtr();
+				const bool l_canHandoff = headWaiter && headWaiter->suspendCounter == 0 &&
+					headWaiter->requestFlags != OSThread_t::REQUEST_FLAG_CANCEL;
+				if (l_canHandoff)
+				{
+					// Direct ownership handoff: wake the first waiter and make it the owner right away.
+					// This prevents a higher-priority thread from immediately re-acquiring the mutex on
+					// the same core before the woken lower-priority waiter ever gets scheduled
+					// (seen in Pikmin 3: render loop holds its global lock across GX2DrawDone waits,
+					// starving Prepare Thread). The woken thread observes owner == itself and bumps
+					// lockCount from 0 to 1 in OSLockMutexInternal.
+					OSThread_t* waiter = mutex->threadQueue.wakeupFirstThreadWaitQueueNoReschedule();
+					if (waiter)
+					{
+						if (s_wyMutexFairActive != 0)
+							wyMutexFairClearAll(mutex);
+						mutex->owner = waiter;
+						// lockCount stays 0 until the woken waiter resumes in OSLockMutexInternal
+					}
+					else
+					{
+						mutex->owner = nullptr;
+					}
+				}
+				else
+				{
+					// Head waiter is suspended or pending cancellation: do not hand ownership to a thread
+					// that cannot claim it. Release the mutex and wake the queue so another waiter can run.
+					mutex->owner = nullptr;
+					if (s_wyMutexFairActive != 0)
+						wyMutexFairReserveAnyInQueue(mutex);
+					mutex->threadQueue.wakeupEntireWaitQueue(false);
+				}
+			}
+			else
+			{
+				mutex->owner = nullptr;
 			}
 		}
 		// currentThread->cancelState = currentThread->cancelState & ~0x10000;

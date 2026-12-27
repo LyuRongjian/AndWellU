@@ -52,9 +52,17 @@ namespace WySubpassPp
 	constexpr uint32_t kOpTypeImage = 25u;
 	constexpr uint32_t kOpTypeSampledImage = 27u;
 	constexpr uint32_t kOpTypePointer = 32u;
+	constexpr uint32_t kOpConstantTrue = 41u;
+	constexpr uint32_t kOpConstantFalse = 42u;
 	constexpr uint32_t kOpConstant = 43u;
 	constexpr uint32_t kOpConstantComposite = 44u;
+	constexpr uint32_t kOpConstantSampler = 45u;
+	constexpr uint32_t kOpConstantNull = 46u;
+	constexpr uint32_t kOpSpecConstant = 48u;
+	constexpr uint32_t kOpSpecConstantComposite = 49u;
+	constexpr uint32_t kOpSpecConstantOp = 50u;
 	constexpr uint32_t kOpFunction = 54u;
+	constexpr uint32_t kOpFunctionCall = 57u;
 	constexpr uint32_t kOpVariable = 59u;
 	constexpr uint32_t kOpLoad = 61u;
 	constexpr uint32_t kOpStore = 62u;
@@ -66,6 +74,11 @@ namespace WySubpassPp
 	constexpr uint32_t kOpImageSampleImplicitLod = 87u;
 	constexpr uint32_t kOpImageRead = 98u;
 	constexpr uint32_t kOpImageWrite = 99u;
+	constexpr uint32_t kOpPhi = 245u;
+	constexpr uint32_t kOpLoopMerge = 246u;
+	constexpr uint32_t kOpSelectionMerge = 247u;
+	constexpr uint32_t kOpBranchConditional = 250u;
+	constexpr uint32_t kOpSwitch = 251u;
 	constexpr uint32_t kOpBitcast = 124u;
 	constexpr uint32_t kOpShiftRightLogical = 194u;
 	constexpr uint32_t kOpShiftLeftLogical = 196u;
@@ -104,6 +117,7 @@ namespace WySubpassPp
 
 		std::unordered_map<uint32_t, uint32_t> decSet, decBinding, decLoc;
 		std::unordered_map<uint32_t, uint32_t> intConstVal;
+		std::unordered_set<uint32_t> constantIds;
 		std::unordered_map<uint32_t, uint32_t> varStorage, varType;
 		std::unordered_map<uint32_t, uint32_t> ptrPointee;
 		std::unordered_map<uint32_t, uint32_t> sampledImgInner;
@@ -155,7 +169,14 @@ namespace WySubpassPp
 			else if (op == kOpTypePointer && wc == 4)
 				ptrPointee[spv[pos + 2] == kStorageFunction ? spv[pos + 1] : spv[pos + 1]] = spv[pos + 3];
 			else if (op == kOpConstant && wc == 4)
+			{
 				intConstVal[spv[pos + 2]] = spv[pos + 3];
+				constantIds.insert(spv[pos + 2]);
+			}
+			else if ((op == kOpConstantTrue || op == kOpConstantFalse || op == kOpConstantComposite ||
+				op == kOpConstantSampler || op == kOpConstantNull || op == kOpSpecConstant ||
+				op == kOpSpecConstantComposite || op == kOpSpecConstantOp) && wc >= 3)
+				constantIds.insert(spv[pos + 2]);
 			else if (op == kOpVariable && wc >= 4)
 			{
 				varType[spv[pos + 2]] = spv[pos + 1];
@@ -281,7 +302,8 @@ namespace WySubpassPp
 					}
 					if (vs->second == kStorageFunction)
 					{
-						// Expect initial zero-composite store + exactly 1 Input store (or 1 comp store).
+						// Expect constant initialization stores + exactly 1 non-constant Input load store.
+						// Any store of a non-load/non-constant value would make the passthrough proof invalid.
 						uint32_t srcVal = 0;
 						uint32_t nonConstStores = 0;
 						for (uint32_t sv : funcVarStores[ptr])
@@ -291,6 +313,8 @@ namespace WySubpassPp
 								srcVal = sv;
 								nonConstStores++;
 							}
+							else if (constantIds.find(sv) == constantIds.end())
+								return false;
 						}
 						if (nonConstStores != 1) return false;
 						// Must not be overwritten per-component before sample (for comp wantComp).
@@ -397,6 +421,7 @@ namespace WySubpassPp
 		uint32_t int0Id = 0, float0Id = 0, float1Id = 0;
 		uint32_t targetVar = 0, targetLoadId = 0, targetSampleResId = 0;
 		size_t firstFuncPos = src.size();
+		size_t firstTypePos = src.size();
 		size_t lastCapPos = 5;
 		size_t lastDecoratePos = 5;
 
@@ -436,6 +461,8 @@ namespace WySubpassPp
 				varStorage[src[pos + 2]] = src[pos + 3];
 			else if (op == kOpFunction && firstFuncPos == src.size())
 				firstFuncPos = pos;
+			if (firstTypePos == src.size() && op >= 19 && op < 71 && op != 59)
+				firstTypePos = pos;
 			pos += wc;
 		}
 		if (!float32Ty || !v4floatTy || firstFuncPos == src.size())
@@ -487,8 +514,10 @@ namespace WySubpassPp
 			}
 		}
 
-		// Ensure decorations go before types/vars; if no OpDecorate existed, place right after OpEntryPoint/OpExecutionMode.
-		const size_t decInsertPos = (lastDecoratePos > 5) ? lastDecoratePos : firstFuncPos;
+		// Ensure decorations go before types/vars; if no OpDecorate existed, place right before the first type/constant
+		// declaration (never after types/globals, which violates SPIR-V logical module layout).
+		const size_t decInsertPos = (lastDecoratePos > 5) ? lastDecoratePos :
+			(firstTypePos < src.size() ? firstTypePos : firstFuncPos);
 		const bool resRelaxed = (relaxedIds.find(targetSampleResId) != relaxedIds.end());
 
 		outSpv.reserve(src.size() + 64);
@@ -776,6 +805,44 @@ namespace WySubpassPp
 		auto outIt = outVarByLoc.find(uvOutLoc);
 		if (outIt == outVarByLoc.end()) return rej("no_out_loc");
 		const uint32_t targetOutVar = outIt->second;
+
+		// Require a single straight-line function that writes targetOutVar exactly once.
+		// This rejects conditional writes, loops, helper calls and component-wise overwrites
+		// that a linear instruction scan would otherwise miss.
+		{
+			uint32_t functionCount = 0;
+			uint32_t targetStoreCount = 0;
+			size_t scan = 5;
+			while (scan < spv.size())
+			{
+				const uint32_t wc = spv[scan] >> 16;
+				const uint32_t op = spv[scan] & 0xFFFFu;
+				if (wc == 0 || scan + wc > spv.size()) return rej("trunc");
+				if (op == kOpFunction)
+				{
+					if (++functionCount > 1) return rej("multi_func");
+				}
+				else if (op == kOpFunctionCall || op == kOpPhi || op == kOpLoopMerge || op == kOpSelectionMerge ||
+					op == kOpBranchConditional || op == kOpSwitch)
+					return rej("control_flow");
+				else if (op == kOpAccessChain && wc >= 4 && spv[scan + 3] == targetOutVar)
+					return rej("out_access_chain");
+				else if (op == kOpStore && wc >= 3 && spv[scan + 1] == targetOutVar)
+				{
+					targetStoreCount++;
+					for (uint32_t i = 2; i < wc; ++i)
+						if (spv[scan + i] == targetOutVar) return rej("out_self_store");
+				}
+				else if (op != kOpVariable && op != kOpDecorate && op > 16u)
+				{
+					for (uint32_t i = 1; i < wc; ++i)
+						if (spv[scan + i] == targetOutVar) return rej("out_other_use");
+				}
+				scan += wc;
+			}
+			if (functionCount != 1 || targetStoreCount != 1)
+				return rej("out_store_count");
+		}
 
 		// Vector-component aware bswap tracker: tracks per-component (kind, attrLoc, comp)
 		// plus bitcast chains. Note vs_c1178e4e uses v2uint shifts/masks directly before extracting 0/1.

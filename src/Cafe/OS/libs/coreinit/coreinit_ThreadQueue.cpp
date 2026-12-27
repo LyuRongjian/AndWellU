@@ -252,4 +252,23 @@ namespace coreinit
 			PPCCore_switchToSchedulerWithLock();
 	}
 
+	OSThread_t* OSThreadQueueInternal::wakeupFirstThreadWaitQueueNoReschedule()
+	{
+		{
+			uint32 o30q = memory_getVirtualOffsetFromPointer(this);
+			if (o30q >= 0x11000000 && o30q < 0x30000000)
+				oe349o30_RecordWake(o30q);
+		}
+		cemu_assert_debug(__OSHasSchedulerLock());
+		OSThread_t* thread = takeFirstFromQueue(offsetof(OSThread_t, waitQueueLink));
+		if (thread)
+		{
+			cemu_assert_debug(thread->state == OSThread_t::THREAD_STATE::STATE_WAITING);
+			thread->state = OSThread_t::THREAD_STATE::STATE_READY;
+			thread->currentWaitQueue = nullptr;
+			coreinit::__OSAddReadyThreadToRunQueue(thread);
+		}
+		return thread;
+	}
+
 }

@@ -1394,9 +1394,20 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 	const uint32 l_drcFrame = LatteGPUState.frameCounter;
 	WyDrcSkip_SetDrcVisible(showDRC || g_renderer->IsPadWindowActive());
 	if ((renderTarget & RENDER_TARGET_DRC) && !(renderTarget & RENDER_TARGET_TV))
-		WyDrcSkip_NoteDrcPresent(texView->baseTexture->physAddress, l_drcFrame);
+	{
+		if (LatteTexture_IsDrcTrackable(texView->baseTexture))
+		{
+			uint32 l_drcStart = 0, l_drcSize = 0;
+			LatteTexture_GetPhysicalRange(texView->baseTexture, l_drcStart, l_drcSize);
+			WyDrcSkip_NoteDrcPresent(l_drcStart, l_drcSize, l_drcFrame);
+		}
+	}
 	if (renderTarget & RENDER_TARGET_TV)
-		WyDrcSkip_NoteTvPresent(texView->baseTexture->physAddress, l_drcFrame);
+	{
+		uint32 l_tvStart = 0, l_tvSize = 0;
+		LatteTexture_GetPhysicalRange(texView->baseTexture, l_tvStart, l_tvSize);
+		WyDrcSkip_NoteTvPresent(l_tvStart, l_tvSize, l_drcFrame);
+	}
 	{
 		static std::atomic<uint32> s_drcLogFrame{ 0 };
 		if (l_drcFrame > 0 && (l_drcFrame % 1000u) == 0u && s_drcLogFrame.exchange(l_drcFrame) != l_drcFrame)

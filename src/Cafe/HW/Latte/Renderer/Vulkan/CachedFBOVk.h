@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include "Cafe/HW/Latte/Core/LatteCachedFBO.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VKRBase.h"
 
@@ -9,6 +10,7 @@ public:
 	CachedFBOVk(uint64 key, VkDevice device)
 		: LatteCachedFBO(key), m_device(device)
 	{
+		m_wyInstanceId = s_wyNextInstanceId.fetch_add(1, std::memory_order_relaxed);
 		CreateRenderPass();
 		CreateFramebuffer();
 		InitDynamicRenderingData();
@@ -17,6 +19,9 @@ public:
 	~CachedFBOVk();
 
 	static inline FSpinlock s_spinlockDependency;
+
+	// Unique, never reused id so pointer-address reuse cannot alias cached subpass plans.
+	uint64 WyGetInstanceId() const { return m_wyInstanceId; }
 
 	VKRObjectFramebuffer* GetFramebufferObj() const
 	{
@@ -102,7 +107,9 @@ private:
 	VKRObjectTextureView* GetColorBufferImageView(uint32 index);
 	VKRObjectTextureView* GetDepthStencilBufferImageView(bool& hasStencil);
 
-	VkDevice m_device;
+	VkDevice m_device{};
+	uint64 m_wyInstanceId{ 0 };
+	static std::atomic<uint64> s_wyNextInstanceId;
 	VKRObjectRenderPass* m_vkrObjRenderPass{};
 	VKRObjectFramebuffer* m_vkrObjFramebuffer{};
 	static constexpr uint32 kWyInlineVariantCount = 4;

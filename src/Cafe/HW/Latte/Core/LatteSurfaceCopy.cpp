@@ -176,15 +176,16 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
 			}
 			const uint64 eventCounter = LatteTexture_getNextUpdateEventCounter();
 			LatteTexture_MarkDynamicTextureAsChanged(destinationTexture->baseView, destinationView->firstSlice, destinationView->firstMip, eventCounter);
+			LatteTC_ResetTextureChangeTracker(destinationTexture);
+			// flag texture as updated
+			destinationTexture->lastUpdateEventCounter = LatteTexture_getNextUpdateEventCounter();
+			LatteTC_FlagSliceAsGPUUpdated(destinationTexture, destinationView->firstSlice, destinationView->firstMip);
 		}
 		else
 		{
 			debug_printf("gx2CP_itHLECopySurface(): Copy texture with non-matching effective size\n");
+			// The copy was not issued; do not mark the destination as GPU-updated with valid content.
 		}
-		LatteTC_ResetTextureChangeTracker(destinationTexture);
-		// flag texture as updated
-		destinationTexture->lastUpdateEventCounter = LatteTexture_getNextUpdateEventCounter();
-		LatteTC_FlagSliceAsGPUUpdated(destinationTexture, destinationView->firstSlice, destinationView->firstMip);
 	}
 	else
 		debug_printf("Source or destination texture does not exist\n");

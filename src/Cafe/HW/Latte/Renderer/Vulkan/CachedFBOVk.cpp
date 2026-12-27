@@ -2,6 +2,8 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/CachedFBOVk.h"
 
+std::atomic<uint64> CachedFBOVk::s_wyNextInstanceId{ 1 };
+
 void CachedFBOVk::CreateRenderPass()
 {
 	VKRObjectRenderPass::AttachmentInfo_t attachmentInfo;

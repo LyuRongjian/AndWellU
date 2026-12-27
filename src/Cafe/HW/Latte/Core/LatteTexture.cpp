@@ -9,6 +9,7 @@
 
 #include "Cafe/GraphicPack/GraphicPack2.h"
 
+#include <mutex>
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
 #endif
@@ -666,14 +667,16 @@ void LatteTexture_SyncSlice(LatteTexture* srcTexture, sint32 srcSliceIndex, sint
 
 static std::vector<LatteTexture*> s_wyDeferredRtSyncs;
 static std::atomic<bool> s_wyHasDeferredRtSync{ false };
+static std::recursive_mutex s_wyDeferredRtSyncMutex;
 static thread_local bool s_wyInDeferredSyncFlush = false;
 
 static bool WySyncDedupEnabled()
 {
 #ifdef __ANDROID__
+	// Experimental sync dedup is opt-in only: skipping synchronization must be explicitly requested.
 	static const bool s_wySyncDedup = []() {
 		char p[PROP_VALUE_MAX] = { 0 };
-		return !(__system_property_get("debug.andwellu.syncdedup", p) > 0 && p[0] == '0');
+		return __system_property_get("debug.andwellu.syncdedup", p) > 0 && p[0] == '1';
 	}();
 	return s_wySyncDedup;
 #else
@@ -696,9 +699,10 @@ static bool WySyncClipEnabled()
 
 static void WyUnregisterDeferredRtSync(LatteTexture* tex)
 {
-	if (!tex || !tex->wySyncDeferred)
+	std::lock_guard<std::recursive_mutex> lk(s_wyDeferredRtSyncMutex);
+	if (!tex || !tex->wySyncDeferred.load(std::memory_order_relaxed))
 		return;
-	tex->wySyncDeferred = false;
+	tex->wySyncDeferred.store(false, std::memory_order_relaxed);
 	auto it = std::find(s_wyDeferredRtSyncs.begin(), s_wyDeferredRtSyncs.end(), tex);
 	if (it != s_wyDeferredRtSyncs.end())
 		s_wyDeferredRtSyncs.erase(it);
@@ -708,6 +712,52 @@ static void WyUnregisterDeferredRtSync(LatteTexture* tex)
 bool LatteTexture_HasAnyDeferredRtSync()
 {
 	return s_wyHasDeferredRtSync.load(std::memory_order_relaxed);
+}
+
+bool LatteTexture_IsDrcTrackable(const LatteTexture* texture)
+{
+	if (!texture || texture->physAddress == 0)
+		return false;
+	return texture->dim == Latte::E_DIM::DIM_2D && texture->mipLevels == 1 && texture->depth == 1;
+}
+
+void LatteTexture_GetPhysicalRange(const LatteTexture* texture, uint32& outStart, uint32& outSize)
+{
+	outStart = 0;
+	outSize = 0;
+	if (!texture || texture->physAddress == 0)
+		return;
+	uint64 minAddr = texture->physAddress;
+	uint64 maxAddr = minAddr + 1;
+	if (texture->sliceMipInfo)
+	{
+		const sint32 count = std::max<sint32>(texture->depth, 1) * std::max<sint32>(texture->mipLevels, 1);
+		for (sint32 i = 0; i < count; ++i)
+		{
+			const auto& e = texture->sliceMipInfo[i];
+			if (e.addrEnd > e.addrStart)
+			{
+				minAddr = std::min<uint64>(minAddr, e.addrStart);
+				maxAddr = std::max<uint64>(maxAddr, e.addrEnd);
+			}
+		}
+	}
+	if (maxAddr <= minAddr)
+	{
+		const uint32 bits = std::max<uint32>(Latte::GetFormatBits(texture->format), 8u);
+		const uint64 rowBytes = ((uint64)std::max<uint32>(texture->pitch, texture->width) * bits + 7u) / 8u;
+		uint64 total = rowBytes * std::max<sint32>(texture->height, 1) *
+			std::max<sint32>(texture->depth, 1) * std::max<sint32>(texture->mipLevels, 1);
+		if (total == 0)
+			total = 1;
+		maxAddr = minAddr + total;
+	}
+	if (minAddr > 0xFFFFFFFFULL)
+		return;
+	if (maxAddr > 0xFFFFFFFFULL)
+		maxAddr = 0xFFFFFFFFULL;
+	outStart = (uint32)minAddr;
+	outSize = (uint32)(maxAddr > minAddr ? (maxAddr - minAddr) : 1);
 }
 
 static bool WyCanDeferRtSync(LatteTexture* texture)
@@ -1596,30 +1646,40 @@ void LatteTexture_UpdateTextureFromDynamicChanges(LatteTexture* texture)
 
 void LatteTexture_FlushDeferredRtSync(LatteTexture* tex)
 {
-	if (!tex || !tex->wySyncDeferred || s_wyInDeferredSyncFlush)
+	// Hold the recursive mutex for the whole flush so texture destruction (which unregisters under
+	// the same mutex) cannot free the texture between unlocking and processing it.
+	std::lock_guard<std::recursive_mutex> lk(s_wyDeferredRtSyncMutex);
+	if (!tex || !tex->wySyncDeferred.load(std::memory_order_relaxed) || s_wyInDeferredSyncFlush)
+		return;
+	tex->wySyncDeferred.store(false, std::memory_order_relaxed);
+	auto it = std::find(s_wyDeferredRtSyncs.begin(), s_wyDeferredRtSyncs.end(), tex);
+	if (it != s_wyDeferredRtSyncs.end())
+		s_wyDeferredRtSyncs.erase(it);
+	s_wyHasDeferredRtSync.store(!s_wyDeferredRtSyncs.empty(), std::memory_order_relaxed);
+	if (!tex->reloadFromDynamicTextures)
 		return;
 	s_wyInDeferredSyncFlush = true;
-	WyUnregisterDeferredRtSync(tex);
-	if (tex->reloadFromDynamicTextures)
-	{
-		WyUpdateTextureFromDynamicChangesImpl(tex, false, 0, 0, 0, 0);
-		tex->reloadFromDynamicTextures = false;
-	}
+	WyUpdateTextureFromDynamicChangesImpl(tex, false, 0, 0, 0, 0);
+	tex->reloadFromDynamicTextures = false;
 	s_wyInDeferredSyncFlush = false;
 }
 
 void LatteTexture_FlushAllDeferredRtSyncs(LatteTexture* exceptTex)
 {
-	if (s_wyInDeferredSyncFlush || !s_wyHasDeferredRtSync.load(std::memory_order_relaxed))
+	if (s_wyInDeferredSyncFlush)
 		return;
-	s_wyInDeferredSyncFlush = true;
+	// Keep the mutex held while syncing so destructors wait instead of freeing a pending texture.
+	std::lock_guard<std::recursive_mutex> lk(s_wyDeferredRtSyncMutex);
+	if (!s_wyHasDeferredRtSync.load(std::memory_order_relaxed))
+		return;
+	std::vector<LatteTexture*> toSync;
 	size_t idx = 0;
 	while (idx < s_wyDeferredRtSyncs.size())
 	{
 		LatteTexture* t = s_wyDeferredRtSyncs[idx];
-		if (!t || !t->wySyncDeferred)
+		if (!t || !t->wySyncDeferred.load(std::memory_order_relaxed))
 		{
-			s_wyDeferredRtSyncs.erase(s_wyDeferredRtSyncs.begin() + idx);
+			s_wyDeferredRtSyncs.erase(s_wyDeferredRtSyncs.begin() + (ptrdiff_t)idx);
 			continue;
 		}
 		if (t == exceptTex)
@@ -1627,30 +1687,38 @@ void LatteTexture_FlushAllDeferredRtSyncs(LatteTexture* exceptTex)
 			++idx;
 			continue;
 		}
-		s_wyDeferredRtSyncs.erase(s_wyDeferredRtSyncs.begin() + idx);
-		t->wySyncDeferred = false;
-		s_wyHasDeferredRtSync.store(!s_wyDeferredRtSyncs.empty(), std::memory_order_relaxed);
+		s_wyDeferredRtSyncs.erase(s_wyDeferredRtSyncs.begin() + (ptrdiff_t)idx);
+		t->wySyncDeferred.store(false, std::memory_order_relaxed);
+		toSync.push_back(t);
+	}
+	s_wyHasDeferredRtSync.store(!s_wyDeferredRtSyncs.empty(), std::memory_order_relaxed);
+	s_wyInDeferredSyncFlush = true;
+	for (LatteTexture* t : toSync)
+	{
 		if (t->reloadFromDynamicTextures)
 		{
 			WyUpdateTextureFromDynamicChangesImpl(t, false, 0, 0, 0, 0);
 			t->reloadFromDynamicTextures = false;
 		}
 	}
-	s_wyHasDeferredRtSync.store(!s_wyDeferredRtSyncs.empty(), std::memory_order_relaxed);
 	s_wyInDeferredSyncFlush = false;
 }
 
 void LatteTexture_ConsumeDeferredRtSyncClipped(LatteTexture* tex, sint32 covX0, sint32 covY0, sint32 covX1, sint32 covY1)
 {
-	if (!tex || !tex->wySyncDeferred || s_wyInDeferredSyncFlush)
+	std::lock_guard<std::recursive_mutex> lk(s_wyDeferredRtSyncMutex);
+	if (!tex || !tex->wySyncDeferred.load(std::memory_order_relaxed) || s_wyInDeferredSyncFlush)
+		return;
+	tex->wySyncDeferred.store(false, std::memory_order_relaxed);
+	auto it = std::find(s_wyDeferredRtSyncs.begin(), s_wyDeferredRtSyncs.end(), tex);
+	if (it != s_wyDeferredRtSyncs.end())
+		s_wyDeferredRtSyncs.erase(it);
+	s_wyHasDeferredRtSync.store(!s_wyDeferredRtSyncs.empty(), std::memory_order_relaxed);
+	if (!tex->reloadFromDynamicTextures)
 		return;
 	s_wyInDeferredSyncFlush = true;
-	WyUnregisterDeferredRtSync(tex);
-	if (tex->reloadFromDynamicTextures)
-	{
-		WyUpdateTextureFromDynamicChangesImpl(tex, true, covX0, covY0, covX1, covY1);
-		tex->reloadFromDynamicTextures = false;
-	}
+	WyUpdateTextureFromDynamicChangesImpl(tex, true, covX0, covY0, covX1, covY1);
+	tex->reloadFromDynamicTextures = false;
 	s_wyInDeferredSyncFlush = false;
 }
 
@@ -1704,11 +1772,16 @@ void LatteTexture_UpdateDataToLatestDeferRt(LatteTexture* texture)
 	{
 		if (WyCanDeferRtSync(texture))
 		{
-			if (!texture->wySyncDeferred)
+			if (!texture->wySyncDeferred.load(std::memory_order_relaxed))
 			{
-				texture->wySyncDeferred = true;
-				s_wyDeferredRtSyncs.push_back(texture);
-				s_wyHasDeferredRtSync.store(true, std::memory_order_relaxed);
+				std::lock_guard<std::recursive_mutex> lk(s_wyDeferredRtSyncMutex);
+				if (!texture->wySyncDeferred.load(std::memory_order_relaxed))
+				{
+					texture->wySyncDeferred.store(true, std::memory_order_relaxed);
+					if (std::find(s_wyDeferredRtSyncs.begin(), s_wyDeferredRtSyncs.end(), texture) == s_wyDeferredRtSyncs.end())
+						s_wyDeferredRtSyncs.push_back(texture);
+					s_wyHasDeferredRtSync.store(true, std::memory_order_relaxed);
+				}
 			}
 		}
 		else
@@ -1918,15 +1991,35 @@ LatteTexture::LatteTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddre
 		{
 			const sint32 newW = std::max(1, (sint32)std::floor((double)width * (double)s_wyRenderScale + 1e-4));
 			const sint32 newH = std::max(1, (sint32)std::floor((double)height * (double)s_wyRenderScale + 1e-4));
-			this->overwriteInfo.hasResolutionOverwrite = true;
-			this->overwriteInfo.width = newW;
-			this->overwriteInfo.height = newH;
-			this->overwriteInfo.depth = depth;
-			static std::atomic<uint32> s_rsLogN{ 0 };
-			const uint32 li = s_rsLogN.fetch_add(1, std::memory_order_relaxed);
-			if (li < 48)
-				cemuLog_log(LogType::Force, "WyRenderScale #{}: phys={:08x} {}x{} -> {}x{} fmt={:04x} dep={} tm={} dim={} d={} m={}",
-					li, physAddress, width, height, newW, newH, (uint32)format, isDepth ? 1 : 0, (int)tileMode, (int)dim, depth, mipLevels);
+			// A scaled-down image must still be able to hold the original mip chain
+			// (e.g. 16x16 with 5 mips cannot shrink to 8x8: that image only supports 4 mips).
+			int maxMipLevels = 1;
+			sint32 minDim = std::min(newW, newH);
+			while (minDim > 1)
+			{
+				minDim >>= 1;
+				maxMipLevels++;
+			}
+			if ((uint32)maxMipLevels >= mipLevels)
+			{
+				this->overwriteInfo.hasResolutionOverwrite = true;
+				this->overwriteInfo.width = newW;
+				this->overwriteInfo.height = newH;
+				this->overwriteInfo.depth = depth;
+				static std::atomic<uint32> s_rsLogN{ 0 };
+				const uint32 li = s_rsLogN.fetch_add(1, std::memory_order_relaxed);
+				if (li < 48)
+					cemuLog_log(LogType::Force, "WyRenderScale #{}: phys={:08x} {}x{} -> {}x{} fmt={:04x} dep={} tm={} dim={} d={} m={}",
+						li, physAddress, width, height, newW, newH, (uint32)format, isDepth ? 1 : 0, (int)tileMode, (int)dim, depth, mipLevels);
+			}
+			else
+			{
+				static std::atomic<uint32> s_rsSkipLogN{ 0 };
+				const uint32 li = s_rsSkipLogN.fetch_add(1, std::memory_order_relaxed);
+				if (li < 16)
+					cemuLog_log(LogType::Force, "WyRenderScale skip mip-chain: phys={:08x} {}x{} scale={:.3f} m={} maxMips={}",
+						physAddress, width, height, s_wyRenderScale, mipLevels, (uint32)maxMipLevels);
+			}
 		}
 	}
 	// OE-A2 diagnostic only: opt-in 720->540 internal main-screen RT area A/B (GamePad textures are not 1280x720)

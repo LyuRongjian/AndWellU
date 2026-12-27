@@ -108,6 +108,8 @@ private:
 	uint64 m_lastCmdBufferId{};
 };
 
+void WyPpMirrorBudgetRelease(uint64 bytes);
+
 /* Vulkan objects */
 
 class VKRObjectTexture : public VKRDestructibleObject
@@ -121,6 +123,8 @@ public:
 	VkImageCreateFlags m_flags;
 	VkImageAspectFlags m_imageAspect;
 	struct VkImageMemAllocation* m_allocation{};
+	VkDeviceMemory m_wyDedicatedMem{ VK_NULL_HANDLE }; // optional non-fatal dedicated allocation (pp mirror)
+	uint64 m_wyPpMirrorBudgetBytes{ 0 }; // PP mirror bytes accounted in the global budget until real destruction
 
 };
 
@@ -223,10 +227,14 @@ public:
 
 	VkDescriptorSetLayout m_vertexDSL = VK_NULL_HANDLE, m_pixelDSL = VK_NULL_HANDLE, m_geometryDSL = VK_NULL_HANDLE;
 	VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
-	VkPipeline m_wySubpass0Pipe = VK_NULL_HANDLE;
-	VkFormat m_wySubpass0Fmt = VK_FORMAT_UNDEFINED;
-	VkPipeline m_wySubpass1Pipe = VK_NULL_HANDLE;
-	VkFormat m_wySubpass1Fmt = VK_FORMAT_UNDEFINED;
+	// Per-color-format caches for the 2-subpass ping-pong pipeline variants.
+	static constexpr uint32 kWySubpassPipeCacheCap = 4;
+	VkPipeline m_wySubpass0Pipes[kWySubpassPipeCacheCap]{};
+	VkFormat m_wySubpass0Fmts[kWySubpassPipeCacheCap]{};
+	uint32 m_wySubpass0PipeCount = 0;
+	VkPipeline m_wySubpass1Pipes[kWySubpassPipeCacheCap]{};
+	VkFormat m_wySubpass1Fmts[kWySubpassPipeCacheCap]{};
+	uint32 m_wySubpass1PipeCount = 0;
 
 private:
 	VkPipeline m_pipeline = VK_NULL_HANDLE;

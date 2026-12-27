@@ -287,11 +287,20 @@ void LatteTextureVk::WySetPpAltActive(bool active)
 	if (m_wyPpAltActive == active)
 		return;
 	m_wyPpAltActive = active;
+	m_wyPpFlipGen++;
 	if (active)
 		s_wyAnyPpAltActiveCount.fetch_add(1, std::memory_order_relaxed);
 	else
 		s_wyAnyPpAltActiveCount.fetch_sub(1, std::memory_order_relaxed);
 }
+
+static std::atomic<uint64> s_wyPpMirrorBytes{ 0 };
+void WyPpMirrorBudgetRelease(uint64 bytes)
+{
+	if (bytes != 0)
+		s_wyPpMirrorBytes.fetch_sub(bytes, std::memory_order_relaxed);
+}
+static constexpr uint64 kWyPpMirrorBudgetBytes = 256ULL << 20;
 
 bool LatteTextureVk::WyEnsurePpImage()
 {
@@ -314,6 +323,16 @@ bool LatteTextureVk::WyEnsurePpImage()
 	imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	imageInfo.flags = m_wyOptMutableDropped ? 0u : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+	const uint64 mirrorBytes = (uint64)m_wyImageExtentW * (uint64)m_wyImageExtentH * (uint64)std::max<uint32>(WyVkFormatBpp(imageInfo.format), 1);
+	if (s_wyPpMirrorBytes.fetch_add(mirrorBytes, std::memory_order_relaxed) + mirrorBytes > kWyPpMirrorBudgetBytes)
+	{
+		s_wyPpMirrorBytes.fetch_sub(mirrorBytes, std::memory_order_relaxed);
+		static std::atomic<uint32> s_budgetLog{ 0 };
+		const uint32 n = s_budgetLog.fetch_add(1, std::memory_order_relaxed);
+		if (n < 8 || (n % 500) == 0)
+			cemuLog_log(LogType::Force, "WYSUBPASSPP pp mirror budget exceeded #{}: {}x{} bytes={} cap={}", n, m_wyImageExtentW, m_wyImageExtentH, mirrorBytes, kWyPpMirrorBudgetBytes);
+		return false;
+	}
 
 	auto* ppTex = new VKRObjectTexture();
 	ppTex->m_format = imageInfo.format;
@@ -321,13 +340,14 @@ bool LatteTextureVk::WyEnsurePpImage()
 	ppTex->m_flags = imageInfo.flags;
 	if (vkCreateImage(m_vkr->GetLogicalDevice(), &imageInfo, nullptr, &ppTex->m_image) != VK_SUCCESS)
 	{
+		s_wyPpMirrorBytes.fetch_sub(mirrorBytes, std::memory_order_relaxed);
 		delete ppTex;
 		return false;
 	}
-	ppTex->m_allocation = m_vkr->GetMemoryManager()->imageMemoryAllocate(ppTex->m_image);
-	if (!ppTex->m_allocation)
+	if (!m_vkr->GetMemoryManager()->imageMemoryAllocateDedicated(ppTex->m_image, ppTex->m_wyDedicatedMem))
 	{
-		vkDestroyImage(m_vkr->GetLogicalDevice(), ppTex->m_image, nullptr);
+		s_wyPpMirrorBytes.fetch_sub(mirrorBytes, std::memory_order_relaxed);
+		// VKRObjectTexture::~VKRObjectTexture destroys the image; do not destroy it twice here.
 		delete ppTex;
 		return false;
 	}
@@ -344,12 +364,15 @@ bool LatteTextureVk::WyEnsurePpImage()
 	VkImageView idView = VK_NULL_HANDLE;
 	if (vkCreateImageView(m_vkr->GetLogicalDevice(), &viewInfo, nullptr, &idView) != VK_SUCCESS)
 	{
+		s_wyPpMirrorBytes.fetch_sub(mirrorBytes, std::memory_order_relaxed);
 		m_vkr->ReleaseDestructibleObject(ppTex);
 		return false;
 	}
 	m_wyPpTexObj = ppTex;
+	ppTex->m_wyPpMirrorBudgetBytes = mirrorBytes;
 	m_wyPpViewObj = new VKRObjectTextureView(ppTex, idView);
 	m_wyPpAltLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	m_wyPpMirrorBytes = mirrorBytes;
 	return true;
 }
 
@@ -388,6 +411,7 @@ LatteTextureVk::~LatteTextureVk()
 
 	if (m_wyPpAltActive)
 		WySetPpAltActive(false);
+	VulkanRenderer::GetInstance()->wySubpassPpOnTextureDestroyed(this);
 	for (auto& kv : m_wyPpSamplerViews)
 		VulkanRenderer::GetInstance()->ReleaseDestructibleObject(kv.second);
 	m_wyPpSamplerViews.clear();
@@ -398,6 +422,9 @@ LatteTextureVk::~LatteTextureVk()
 	}
 	if (m_wyPpTexObj)
 	{
+		// Mirror budget is released in VKRObjectTexture::~VKRObjectTexture when the image is
+		// actually destroyed (ReleaseDestructibleObject may defer it until GPU completion).
+		m_wyPpMirrorBytes = 0;
 		VulkanRenderer::GetInstance()->ReleaseDestructibleObject(m_wyPpTexObj);
 		m_wyPpTexObj = nullptr;
 	}

@@ -294,6 +294,7 @@ public:
 	// image memory allocation
 	void imageMemoryFree(VkImageMemAllocation* imageMemAllocation);
 	VkImageMemAllocation* imageMemoryAllocate(VkImage image);
+	bool imageMemoryAllocateDedicated(VkImage image, VkDeviceMemory& outMemory); // non-fatal optional allocation, never throws/deletes other textures
 
 	// buffer management
 	size_t GetTotalMemoryForBufferType(VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, size_t minimumBufferSize = 16 * 1024 * 1024);

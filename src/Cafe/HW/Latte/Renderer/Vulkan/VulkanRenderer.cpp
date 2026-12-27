@@ -5016,11 +5016,27 @@ void VulkanRenderer::rendertarget_deleteCachedFBO(LatteCachedFBO* cfbo)
 {
 	if (cfbo == m_state.activeFBO)
 		m_state.activeFBO = nullptr;
+	if (!cfbo)
+		return;
+	const uint64 fboId = static_cast<CachedFBOVk*>(cfbo)->WyGetInstanceId();
 	if (!m_wySubpassPpPlans.empty())
 	{
-		const uint64 k0 = ((uint64)(uintptr_t)cfbo) << 1;
-		m_wySubpassPpPlans.erase(k0);
-		m_wySubpassPpPlans.erase(k0 | 1u);
+		const uint64 k0 = fboId << 2;
+		for (uint64 tail = 0; tail < 4; ++tail)
+			m_wySubpassPpPlans.erase(k0 | tail);
+		// Also sweep any legacy/pointer-keyed leftovers defensively.
+		const uint64 legacy = ((uint64)(uintptr_t)cfbo) << 2;
+		for (uint64 tail = 0; tail < 4; ++tail)
+			m_wySubpassPpPlans.erase(legacy | tail);
+	}
+	if (!m_wySubpassPpLastColorOpen.empty())
+	{
+		const uint64 k0 = fboId << 1;
+		m_wySubpassPpLastColorOpen.erase(k0);
+		m_wySubpassPpLastColorOpen.erase(k0 | 1u);
+		const uint64 legacy = ((uint64)(uintptr_t)cfbo) << 1;
+		m_wySubpassPpLastColorOpen.erase(legacy);
+		m_wySubpassPpLastColorOpen.erase(legacy | 1u);
 	}
 }
 
@@ -5068,7 +5084,8 @@ void VulkanRenderer::ProcessDestructionQueue()
 		if (HasCommandBufferFinished(it->commandBufferId))
 		{
 			VkDescriptorSet ds = it->descriptorSet;
-			vkFreeDescriptorSets(m_logicalDevice, m_descriptorPool, 1, &ds);
+			VkDescriptorPool pool = it->descriptorPool != VK_NULL_HANDLE ? it->descriptorPool : m_descriptorPool;
+			vkFreeDescriptorSets(m_logicalDevice, pool, 1, &ds);
 			it = m_wyDeferredDescriptorSetFree.erase(it);
 			continue;
 		}
@@ -5095,13 +5112,13 @@ void VulkanRenderer::ProcessDestructionQueue()
 // AndWellU: descriptor sets (e.g. the self-feedback shadow descriptor set) can still be referenced
 // by command buffers that are in flight when the CPU-side owner rebuilds or drops them. Freeing
 // them immediately is a use-after-free on the GPU; defer until the recording command buffer finished.
-void VulkanRenderer::wyReleaseDescriptorSetLater(VkDescriptorSet descriptorSet)
+void VulkanRenderer::wyReleaseDescriptorSetLater(VkDescriptorSet descriptorSet, VkDescriptorPool descriptorPool)
 {
 	if (descriptorSet == VK_NULL_HANDLE)
 		return;
 	uint64 cmdId = GetCurrentCommandBufferId();
 	m_spinlockDestructionQueue.lock();
-	m_wyDeferredDescriptorSetFree.push_back({ descriptorSet, cmdId });
+	m_wyDeferredDescriptorSetFree.push_back({ descriptorSet, cmdId, descriptorPool });
 	m_spinlockDestructionQueue.unlock();
 }
 
@@ -6576,6 +6593,14 @@ void VulkanRenderer::wyG2BGuardBeforeDestroy(LatteTexture* tex)
 	wyG2BAnyPendingOverlapsTexture(tex, "destroy");
 }
 
+static float WyClampDepthClearValue(float v)
+{
+	// Vulkan requires the depth clear value to be a finite value in [0,1].
+	if (!(v >= 0.0f))
+		return 0.0f;
+	return v > 1.0f ? 1.0f : v;
+}
+
 bool VulkanRenderer::wyTryDeferG2BNonCurrentClear(LatteTextureVk* vkTexture, sint32 sliceIndex, sint32 mipIndex, uint8 kind,
 	const VkClearColorValue* color, float depth, uint32 stencil, bool clearDepth, bool clearStencil)
 {
@@ -6593,15 +6618,16 @@ bool VulkanRenderer::wyTryDeferG2BNonCurrentClear(LatteTextureVk* vkTexture, sin
 	if (!l_noActivePass && WyTexIsActiveAttachment(l_fbo, vkTexture))
 		return false; // active attachment clears are handled by wyTryInPassColorClear / original path
 	if (kind == 0)
-	{
-		if (vkTexture->isDepth || !WyG2BColorClearFormatSupported(vkTexture->GetFormat()))
-			return false;
-	}
-	else
-	{
-		if (!vkTexture->isDepth)
-			return false;
-	}
+		{
+			if (vkTexture->isDepth || !WyG2BColorClearFormatSupported(vkTexture->GetFormat()))
+				return false;
+		}
+		else
+		{
+			if (!vkTexture->isDepth)
+				return false;
+			depth = WyClampDepthClearValue(depth);
+		}
 	if (vkTexture->dim != Latte::E_DIM::DIM_2D && vkTexture->dim != Latte::E_DIM::DIM_2D_ARRAY)
 		return false;
 	if (sliceIndex < 0 || sliceIndex >= (sint32)vkTexture->depth || mipIndex < 0 || mipIndex >= (sint32)vkTexture->mipLevels)
@@ -6690,10 +6716,17 @@ bool VulkanRenderer::wyTryDeferG2BNonCurrentClear(LatteTextureVk* vkTexture, sin
 			l_pc.color = color ? *color : VkClearColorValue{};
 		else
 		{
-			l_pc.depth = depth;
-			l_pc.stencil = stencil;
-			l_pc.clearDepth = clearDepth;
-			l_pc.clearStencil = clearStencil && vkTexture->hasStencil;
+			// Merge per aspect: a newer stencil-only clear must not drop an older pending depth clear.
+			if (clearDepth)
+			{
+				l_pc.depth = depth;
+				l_pc.clearDepth = true;
+			}
+			if (clearStencil && vkTexture->hasStencil)
+			{
+				l_pc.stencil = stencil;
+				l_pc.clearStencil = true;
+			}
 		}
 		performanceMonitor.wyClrDef++;
 		return true;
@@ -7608,8 +7641,13 @@ struct WyClrProfCallScope
 
 void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex)
 {
-	if (hostTexture && !hostTexture->enableReadback && WyDrcSkip_CanSkipPhys(hostTexture->physAddress, LatteGPUState.frameCounter))
-		return;
+	if (hostTexture && !hostTexture->enableReadback && LatteTexture_IsDrcTrackable(hostTexture))
+	{
+		uint32 l_clrStart = 0, l_clrSize = 0;
+		LatteTexture_GetPhysicalRange(hostTexture, l_clrStart, l_clrSize);
+		if (WyDrcSkip_CanSkipPhys(l_clrStart, l_clrSize, LatteGPUState.frameCounter))
+			return;
+	}
 	auto vkTexture = (LatteTextureVk*)hostTexture;
 	WyClrProfShadowClearScope l_wyShScope;
 	l_wyShScope.token = WyClrProfShadowEnterForClear(hostTexture, sliceIndex, mipIndex);
@@ -7644,8 +7682,13 @@ void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceI
 
 void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex, float r, float g, float b, float a)
 {
-	if (hostTexture && !hostTexture->enableReadback && WyDrcSkip_CanSkipPhys(hostTexture->physAddress, LatteGPUState.frameCounter))
-		return;
+	if (hostTexture && !hostTexture->enableReadback && LatteTexture_IsDrcTrackable(hostTexture))
+	{
+		uint32 l_clrStart = 0, l_clrSize = 0;
+		LatteTexture_GetPhysicalRange(hostTexture, l_clrStart, l_clrSize);
+		if (WyDrcSkip_CanSkipPhys(l_clrStart, l_clrSize, LatteGPUState.frameCounter))
+			return;
+	}
 	if (!s_wyG2BPendingCopies.empty())
 		wyG2BPendingCopiesOverlapTexture(hostTexture, true, true, "color-clear");
 	auto vkTexture = (LatteTextureVk*)hostTexture;
@@ -7724,11 +7767,16 @@ void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 s
 
 void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 sliceIndex, sint32 mipIndex, bool clearDepth, bool clearStencil, float depthValue, uint32 stencilValue)
 {
+	// AndWellU: GX2 games may pass depth clear values outside [0,1], NaN or infinite.
+	// vkCmdClearDepthStencilImage requires a finite depth in [0,1] (The Binding of Isaac
+	// clears with -1000.0, which made Adreno lose the whole scene). Clamp before any
+	// in-pass / deferred / standalone path consumes the value.
+	const float effectiveDepthValue = WyClampDepthClearValue(depthValue);
 	if (!s_wyG2BPendingCopies.empty())
 		wyG2BPendingCopiesOverlapTexture(hostTexture, true, true, "depth-clear");
-	if (wyTryInPassDepthClear((LatteTextureVk*)hostTexture, (sint32)sliceIndex, mipIndex, clearDepth, clearStencil, depthValue, stencilValue))
+	if (wyTryInPassDepthClear((LatteTextureVk*)hostTexture, (sint32)sliceIndex, mipIndex, clearDepth, clearStencil, effectiveDepthValue, stencilValue))
 		return;
-	if (wyTryDeferG2BNonCurrentClear((LatteTextureVk*)hostTexture, (sint32)sliceIndex, mipIndex, 1, nullptr, depthValue, stencilValue, clearDepth, clearStencil))
+	if (wyTryDeferG2BNonCurrentClear((LatteTextureVk*)hostTexture, (sint32)sliceIndex, mipIndex, 1, nullptr, effectiveDepthValue, stencilValue, clearDepth, clearStencil))
 		return;
 	WyClrProfShadowClearScope l_wyShScope;
 	l_wyShScope.token = WyClrProfShadowEnterForClear(hostTexture, (sint32)sliceIndex, mipIndex);
@@ -7739,22 +7787,12 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 	{
 		WyPendingClear pc{};
 		pc.tex = (LatteTextureVk*)hostTexture; pc.slice = sliceIndex; pc.mip = (uint32)mipIndex; pc.kind = 1;
-		pc.depth = depthValue; pc.stencil = stencilValue; pc.clearDepth = clearDepth; pc.clearStencil = clearStencil;
+		pc.depth = effectiveDepthValue; pc.stencil = stencilValue; pc.clearDepth = clearDepth; pc.clearStencil = clearStencil;
 		s_wyPendingClears.push_back(pc);
 		return;
 	}
 #endif
 	auto vkTexture = (LatteTextureVk*)hostTexture;
-
-	// AndWellU: GX2 games may pass depth clear values outside [0,1]
-	// (The Binding of Isaac clears every depth buffer with depthClear=-1000.0).
-	// vkCmdClearDepthStencilImage requires depth in [0,1]; passing -1000 through
-	// caused Adreno to misbehave (entire scene lost). Clamp to the nearest representable value.
-	float effectiveDepthValue = depthValue;
-	if (effectiveDepthValue < 0.0f)
-		effectiveDepthValue = 0.0f;
-	else if (effectiveDepthValue > 1.0f)
-		effectiveDepthValue = 1.0f;
 
 	if (!s_wyFlushingClears && !s_wyAttachFlushing && !wyG2BPassMergeEnabled() && wyClrLoadEnabled() && hostTexture->isDepth &&
 		vkTexture->dim == Latte::E_DIM::DIM_2D && vkTexture->mipLevels == 1 &&
@@ -7768,7 +7806,24 @@ void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 s
 		ac.clearDepth = clearDepth; ac.clearStencil = clearStencil && vkTexture->hasStencil;
 		bool replaced = false;
 		for (auto& e : s_wyAttachClears)
-			if (e.tex == hostTexture && e.kind == 1 && e.slice == sliceIndex) { e = ac; replaced = true; break; }
+		{
+			if (e.tex == hostTexture && e.kind == 1 && e.slice == sliceIndex)
+			{
+				// Merge per aspect instead of overwriting a pending depth clear with a stencil-only one (or vice versa).
+				if (clearDepth)
+				{
+					e.depth = effectiveDepthValue;
+					e.clearDepth = true;
+				}
+				if (clearStencil && vkTexture->hasStencil)
+				{
+					e.stencil = stencilValue;
+					e.clearStencil = true;
+				}
+				replaced = true;
+				break;
+			}
+		}
 		if (!replaced)
 			s_wyAttachClears.push_back(ac);
 		if (WyPerf_Depth720TrackEnabled() && hostTexture->width == 1280 && hostTexture->height == 720)
@@ -8002,6 +8057,12 @@ void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 	if (WyPerf_CopyShadowEnabled())
 		WyPerf_CopyShadowTouchExternalTexture(hostTexture, sliceIndex, mipIndex, false, WyCopyShadowExtResource, GetCurrentCommandBufferId());
 	auto vkTexture = (LatteTextureVk*)hostTexture;
+	if (vkTexture->WyIsPpAltActive())
+	{
+		// CPU upload writes the base image; materialize the current pp mirror first so
+		// earlier rendered content is preserved and the base image becomes authoritative.
+		wyPpMaterialize(vkTexture);
+	}
 	auto vkImageObj = vkTexture->GetImageObj();
 	vkImageObj->flagForCurrentCommandBuffer();
 
@@ -8132,14 +8193,21 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 	if (WyDrcSkip_GetState().activeTrackedCount.load(std::memory_order_relaxed) > 0)
 	{
 		const uint32 l_drcFc = LatteGPUState.frameCounter;
-		if (!dst->enableReadback && WyDrcSkip_CanSkipPhys(dst->physAddress, l_drcFc) &&
-			(src->physAddress == dst->physAddress || WyDrcSkip_CanSkipPhys(src->physAddress, l_drcFc)))
+		uint32 l_dstStart = 0, l_dstSize = 0, l_srcStart = 0, l_srcSize = 0;
+		LatteTexture_GetPhysicalRange(dst, l_dstStart, l_dstSize);
+		LatteTexture_GetPhysicalRange(src, l_srcStart, l_srcSize);
+		const bool l_dstCanSkip = !dst->enableReadback && LatteTexture_IsDrcTrackable(dst) &&
+			WyDrcSkip_CanSkipPhys(l_dstStart, l_dstSize, l_drcFc);
+		const bool l_srcCovered = (l_srcStart == l_dstStart && l_srcSize == l_dstSize) ||
+			(!src->enableReadback && LatteTexture_IsDrcTrackable(src) &&
+				WyDrcSkip_CanSkipPhys(l_srcStart, l_srcSize, l_drcFc));
+		if (l_dstCanSkip && l_srcCovered)
 		{
 			WyDrcSkip_GetState().skipCopies.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
-		if (src->physAddress != dst->physAddress)
-			WyDrcSkip_NoteNonDrcRead(src->physAddress, l_drcFc);
+		if (l_srcStart != l_dstStart || l_srcSize != l_dstSize)
+			WyDrcSkip_NoteNonDrcRead(l_srcStart, l_srcSize, l_drcFc);
 	}
 	if (src->overwriteInfo.hasResolutionOverwrite || dst->overwriteInfo.hasResolutionOverwrite)
 	{
@@ -13024,10 +13092,20 @@ VKRObjectTexture::VKRObjectTexture()
 VKRObjectTexture::~VKRObjectTexture()
 {
 	auto vkr = VulkanRenderer::GetInstance();
+	if (m_wyPpMirrorBudgetBytes != 0)
+	{
+		WyPpMirrorBudgetRelease(m_wyPpMirrorBudgetBytes);
+		m_wyPpMirrorBudgetBytes = 0;
+	}
 	if (m_allocation)
 	{
 		vkr->GetMemoryManager()->imageMemoryFree(m_allocation);
 		m_allocation = nullptr;
+	}
+	if (m_wyDedicatedMem != VK_NULL_HANDLE)
+	{
+		vkFreeMemory(vkr->GetLogicalDevice(), m_wyDedicatedMem, nullptr);
+		m_wyDedicatedMem = VK_NULL_HANDLE;
 	}
 	if (m_image)
 		vkDestroyImage(vkr->GetLogicalDevice(), m_image, nullptr);
@@ -13433,14 +13511,19 @@ VKRObjectRenderPass::VKRObjectRenderPass(WySubpassPpTag, VkFormat colorFmt)
 	subpasses[1].pColorAttachments = &sp1ColorRef;
 
 	VkSubpassDependency deps[4]{};
-	// Wait for prior writers/transfers of att 0 before subpass 0 writes/loads it.
+	// att0: LOAD old content -> subpass 0 color write -> subpass 1 input read -> discard (final layout transition still happens).
+	// att1: discard old content -> subpass 1 color write -> store as shader-readable.
+	// External dependencies may involve vertex-shader sampling / transfer, so they must not use BY_REGION.
+	// Wait for every prior producer or reader of att0 before subpass 0 loads and overwrites it.
 	deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
 	deps[0].dstSubpass = 0;
-	deps[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	deps[0].srcStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+		VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 	deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	deps[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	deps[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+		VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 	deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-	deps[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+	deps[0].dependencyFlags = 0;
 	// Subpass 0 color write -> Subpass 1 inputAttachment read (kept on-chip in GMEM).
 	deps[1].srcSubpass = 0;
 	deps[1].dstSubpass = 1;
@@ -13449,22 +13532,26 @@ VKRObjectRenderPass::VKRObjectRenderPass(WySubpassPpTag, VkFormat colorFmt)
 	deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 	deps[1].dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
 	deps[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	// Wait for prior readers/transfers of att 1 before subpass 1 discards/overwrites it.
+	// Wait for every prior producer/reader of att1 before subpass 1 discards and overwrites it.
 	deps[2].srcSubpass = VK_SUBPASS_EXTERNAL;
 	deps[2].dstSubpass = 1;
-	deps[2].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+	deps[2].srcStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+		VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 	deps[2].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	deps[2].srcAccessMask = 0;
+	deps[2].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+		VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 	deps[2].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-	deps[2].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	// Make att 1 visible to subsequent readers/transfers/color passes.
+	deps[2].dependencyFlags = 0;
+	// Make att1 visible to subsequent readers/transfers/color passes and retire att0's read/discard first.
 	deps[3].srcSubpass = 1;
 	deps[3].dstSubpass = VK_SUBPASS_EXTERNAL;
-	deps[3].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	deps[3].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	deps[3].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-	deps[3].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-	deps[3].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+	deps[3].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	deps[3].dstStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+		VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	deps[3].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+	deps[3].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+		VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	deps[3].dependencyFlags = 0;
 
 	VkRenderPassCreateInfo rpCi{};
 	rpCi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -13540,6 +13627,11 @@ VKRObjectFramebuffer::~VKRObjectFramebuffer()
 
 VKRObjectPipeline::VKRObjectPipeline()
 {
+	for (uint32 i = 0; i < kWySubpassPipeCacheCap; ++i)
+	{
+		m_wySubpass0Fmts[i] = VK_FORMAT_UNDEFINED;
+		m_wySubpass1Fmts[i] = VK_FORMAT_UNDEFINED;
+	}
 }
 
 void VKRObjectPipeline::SetPipeline(VkPipeline newPipeline)
@@ -13568,16 +13660,14 @@ VKRObjectPipeline::~VKRObjectPipeline()
 		vkDestroyDescriptorSetLayout(vkr->GetLogicalDevice(), m_pixelDSL, nullptr);
 	if (m_geometryDSL != VK_NULL_HANDLE)
 		vkDestroyDescriptorSetLayout(vkr->GetLogicalDevice(), m_geometryDSL, nullptr);
-	if (m_wySubpass0Pipe != VK_NULL_HANDLE)
-	{
-		vkDestroyPipeline(vkr->GetLogicalDevice(), m_wySubpass0Pipe, nullptr);
-		m_wySubpass0Pipe = VK_NULL_HANDLE;
-	}
-	if (m_wySubpass1Pipe != VK_NULL_HANDLE)
-	{
-		vkDestroyPipeline(vkr->GetLogicalDevice(), m_wySubpass1Pipe, nullptr);
-		m_wySubpass1Pipe = VK_NULL_HANDLE;
-	}
+	for (uint32 i = 0; i < m_wySubpass0PipeCount && i < kWySubpassPipeCacheCap; ++i)
+		if (m_wySubpass0Pipes[i] != VK_NULL_HANDLE)
+			vkDestroyPipeline(vkr->GetLogicalDevice(), m_wySubpass0Pipes[i], nullptr);
+	for (uint32 i = 0; i < m_wySubpass1PipeCount && i < kWySubpassPipeCacheCap; ++i)
+		if (m_wySubpass1Pipes[i] != VK_NULL_HANDLE)
+			vkDestroyPipeline(vkr->GetLogicalDevice(), m_wySubpass1Pipes[i], nullptr);
+	m_wySubpass0PipeCount = 0;
+	m_wySubpass1PipeCount = 0;
 	if (m_pipelineLayout != VK_NULL_HANDLE)
 		vkDestroyPipelineLayout(vkr->GetLogicalDevice(), m_pipelineLayout, nullptr);
 }

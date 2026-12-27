@@ -68,6 +68,8 @@ struct VkDescriptorSetInfo
 		LatteTextureVk* baseTexture;
 		LatteTextureViewVk* view{};
 		uint32 samplerSwizzle{}; // raw GX2 sampler swizzle word captured when the binding was built
+		VKRObjectTextureView* imageViewObj{}; // actual Vulkan image view object backing imageInfo.imageView
+		VKRObjectSampler* samplerObj{};       // actual Vulkan sampler object backing imageInfo.sampler
 	};
 	std::vector<WyTexBinding> wyTexBindings;
 	std::vector<uint32> wyBindings;
@@ -85,9 +87,12 @@ struct VkDescriptorSetInfo
 	VkDescriptorSet wyPpReadDS[2]{};
 	VkDescriptorSet wyPpReadMirrorDS[2]{};
 	LatteTextureVk* wyPpReadTarget[2]{};
+	std::vector<uint64> wyPpReadSig[2]; // exact descriptor signature for cached ping-pong read DS
+	std::vector<uint64> wyShadowPpSig;   // pp-alt binding signature for wyShadowDS
 	VkDescriptorSet wyPpAltDS{ VK_NULL_HANDLE };
 	VkDescriptorSet wyPpAltMirrorDS{ VK_NULL_HANDLE };
 	uint64 wyPpAltKey{ 0 };
+	std::vector<uint64> wyPpAltSig; // exact binding signature for wyPpAltDS / wyPpAltMirrorDS
 };
 
 class VkException : public std::runtime_error
@@ -322,14 +327,16 @@ public:
 	void ReleaseDestructibleObject(VKRDestructibleObject* destructibleObject);
 	void ProcessDestructionQueue();
 	// AndWellU: defer freeing a descriptor set that may still be referenced by in-flight command buffers
-	void wyReleaseDescriptorSetLater(VkDescriptorSet descriptorSet);
+	void wyReleaseDescriptorSetLater(VkDescriptorSet descriptorSet, VkDescriptorPool descriptorPool = VK_NULL_HANDLE);
 	// OE382: retire depth-shadow snapshots owned by a texture being destroyed (deferred if in flight)
 	void wyD720OnTextureDestroyed(LatteTextureVk* texture);
+	void wySubpassPpOnTextureDestroyed(LatteTextureVk* tex);
 
 	struct WyDeferredDescriptorSetFree
 	{
 		VkDescriptorSet descriptorSet;
 		uint64 commandBufferId;
+		VkDescriptorPool descriptorPool; // null = m_descriptorPool
 	};
 	std::vector<WyDeferredDescriptorSetFree> m_wyDeferredDescriptorSetFree;
 
@@ -473,7 +480,8 @@ private:
 		uint64 wyPassOpenVsHash{};
 		uint64 wyPassOpenPsHash{};
 		uint64 wyTransferWriteSeq{}; // monotonic counter incremented on image transfer/clear writes
-		uint64 wyVsGsTransferSyncSeq{}; // last wyTransferWriteSeq synced to VS/GS stages
+		uint64 wyVsTransferSyncSeq{}; // last wyTransferWriteSeq synced to VERTEX_SHADER stage
+		uint64 wyGsTransferSyncSeq{}; // last wyTransferWriteSeq synced to GEOMETRY_SHADER stage
 
 		// drawcall state
 		PipelineInfo* activePipelineInfo{ nullptr };
@@ -758,11 +766,15 @@ private:
 	VkDescriptorSetInfo* draw_getOrCreateDescriptorSet(PipelineInfo* pipeline_info, LatteDecompilerShader* shader);
 	VkDescriptorSet wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex);
 	VkDescriptorSet wy_tryFsOvwPingPong(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex, VkDescriptorSet& outMirrorDS);
-	VkDescriptorSet wyResolvePpAltDS(VkDescriptorSetInfo* ds, bool useMirror);
+	VkDescriptorSet wyResolvePpAltDS(VkDescriptorSetInfo* ds, bool useMirror, bool allowMaterializeOnFail = true);
 	bool wyHasPendingG2BForTexture(LatteTexture* tex);
 	void wyPpMaterialize(LatteTextureVk* tex);
 	void wyPpDiscard(LatteTextureVk* tex);
 	void wySubpassPpShutdown();
+	bool wySubpassPpCreatePool(uint32 maxSets = 0);
+	VkResult wySubpassPpAllocateSets(const VkDescriptorSetLayout* layouts, uint32 count, VkDescriptorSet* outSets, VkDescriptorPool* outPool);
+	bool wySubpassPpPrepareFallbackDS(CachedFBOVk* fboVk, LatteTextureVk* targetTex, int srcParity);
+	bool wySubpassPpPreparePairLayouts(CachedFBOVk* fboVk, int srcParity);
 	bool wySubpassPpEnsurePoolAndFallback(VkFormat colorFmt);
 	void wySubpassPpFallbackCopy();
 	void wySubpassPpRecordCandidate(CachedFBOVk* fboVk, LatteTextureVk* targetTex, int srcParity, VkDescriptorSetInfo* pixelDS);
@@ -787,7 +799,7 @@ private:
 	void wySubpassReorderNoteColorPassOpen(CachedFBOVk* fboVk, int srcParity, uint64 openVs, uint64 openPs);
 	bool wyProveIdentityUvFullscreenTri(PipelineInfo* pi, uint32 attrLoc, bool byteSwapped,
 		const uint32_t* dynOffsetsVS, sint32 numDynVS, bool useMirrorVS,
-		INDEX_TYPE hostIndexType, uint32 hostIndexCount, const void* hostIndexMem, uint32 count, uint32 baseVertex, uint32 baseInstance,
+		INDEX_TYPE hostIndexType, uint32 hostIndexCount, const void* hostIndexMem, uint32 count, uint32 instanceCount, uint32 baseVertex, uint32 baseInstance,
 		Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE primitiveMode,
 		float outDebugVerts[3][4]);
 	struct WySubpassPpPlan
@@ -807,10 +819,15 @@ private:
 	struct WySubpassPpMultiDS
 	{
 		VkDescriptorSet ds = VK_NULL_HANDLE;
+		VkDescriptorPool pool = VK_NULL_HANDLE;
+		LatteTextureVk* boundTex = nullptr;
 		uint64 boundTexUid = 0;
 		std::vector<uint32> otherBindings;
 		std::vector<VkImageView> otherViews;
 		std::vector<VkSampler> otherSamplers;
+		std::vector<VKRObjectTextureView*> otherViewObjs;
+		std::vector<VKRObjectSampler*> otherSamplerObjs;
+		uint64 lastUseFrame = 0;
 	};
 	struct WySubpassPpPipeEntry
 	{
@@ -820,10 +837,13 @@ private:
 		VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
 		VkPipeline pipe = VK_NULL_HANDLE;
 		VkDescriptorSet inputAttDS[2]{};
-		std::vector<uint32> allBindings;
+		VkDescriptorPool inputAttPool = VK_NULL_HANDLE;
+		VKRObjectTextureView* inputAttViewObjs[2]{};
+		std::vector<uint32> allBindings; // sorted complete binding signature owned by this entry
 		std::vector<WySubpassPpMultiDS> multiDS[2];
 		LatteTextureVk* boundTex = nullptr;
 		uint64 boundTexUid = 0;
+		uint64 vertexDSL = 0;
 		uint32 targetBinding = 0;
 		uint32 compSelPacked = 0;
 	};
@@ -841,13 +861,15 @@ private:
 		uint32 phys = 0;
 		uint32 size = 0;
 	};
-	VkDescriptorPool m_wySubpassPpPool = VK_NULL_HANDLE;
+	VkDescriptorPool m_wySubpassPpPool = VK_NULL_HANDLE; // current allocation pool
+	std::vector<VkDescriptorPool> m_wySubpassPpPools;   // all pools owned by subpasspp (freed at shutdown)
 	VkDescriptorSetLayout m_wySubpassPpFbDSL = VK_NULL_HANDLE;
 	VkPipelineLayout m_wySubpassPpFbLayout = VK_NULL_HANDLE;
 	VkShaderModule m_wySubpassPpFbVs = VK_NULL_HANDLE;
 	VkShaderModule m_wySubpassPpFbPs = VK_NULL_HANDLE;
 	std::unordered_map<uint32, VkPipeline> m_wySubpassPpFbPipeByFmt;
 	VkDescriptorSet m_wySubpassPpFbDS[2]{};
+	VkDescriptorPool m_wySubpassPpFbDSPool = VK_NULL_HANDLE;
 	LatteTextureVk* m_wySubpassPpFbTex = nullptr;
 	uint64 m_wySubpassPpFbTexUid = 0;
 	std::unordered_map<uint64, WySubpassPpPlan> m_wySubpassPpPlans;

@@ -15,6 +15,8 @@
 #include <spirv-tools/optimizer.hpp>
 #endif
 #include "util/helpers/helpers.h"
+#include <cmath>
+#include <cstring>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
 #endif
@@ -80,15 +82,18 @@ bool WySpvB1Enabled()
 // Opt-out via debug.andwellu.fastmul=0.
 static bool WySpvFastMulEnabled()
 {
-	static const bool s_enabled = []() {
+	// These source-to-source float rewrites alter IEEE edge-case semantics; keep them Android-only.
 #if defined(__ANDROID__)
+	static const bool s_enabled = []() {
 		char p[PROP_VALUE_MAX] = { 0 };
 		if (__system_property_get("debug.andwellu.fastmul", p) > 0 && p[0] == '0')
 			return false;
-#endif
 		return true;
 	}();
 	return s_enabled;
+#else
+	return false;
+#endif
 }
 
 // G-2B Round 62 (G39): Replace 1.0 / sqrt(x) with native inversesqrt(x) (1-cycle SFU RSQ)
@@ -96,15 +101,18 @@ static bool WySpvFastMulEnabled()
 // Opt-out via debug.andwellu.fastmath2=0.
 static bool WySpvFastMath2Enabled()
 {
-	static const bool s_enabled = []() {
+	// Keep fast-math GLSL rewrites Android-only so desktop compilers retain exact semantics.
 #if defined(__ANDROID__)
+	static const bool s_enabled = []() {
 		char p[PROP_VALUE_MAX] = { 0 };
 		if (__system_property_get("debug.andwellu.fastmath2", p) > 0 && p[0] == '0')
 			return false;
-#endif
 		return true;
 	}();
 	return s_enabled;
+#else
+	return false;
+#endif
 }
 
 static bool WySpvRewriteFastMath2(std::string& src)
@@ -521,12 +529,12 @@ static uint32 WySpvInjectRelaxedPrecision(std::vector<uint32>& spv, int mode)
 }
 
 // Strict fixed-point dataflow-safe RelaxedPrecision (FP16) pass intended for SPIRV-Tools-optimized SSA.
-// Mode 6: safe color ALU + bitcast round-trip recovery (float->int->float clampFI32) + no spurious backward taint from div/trig/pow/exp/log inputs (ops themselves stay FP32).
+// Mode 6: safe color ALU + bitcast round-trip recovery (float->int->float clampFI32). Div/trig/pow/exp/log stay FP32 and still propagate protection to their inputs.
 // Mode 7: mode 6 + non-tainted Sample* results, Sqrt/InverseSqrt/Normalize, OpPhi, non-BuiltIn Output.
 // Mode 8: mode 7 + non-tainted Input varying loads.
 // Mode 9: mode 8 + non-tainted Function-local OpLoad (R0f..R127f) and non-tainted int->float OpBitcast (uf_remappedPS/const loads) to eliminate cov.f32f16/cov.f16f32 round-trips inside safe color blocks.
 // Mode 10: mode 9 + OpImageSample*Dref* results (opcodes 89/90/93/94, shadow factor 0..1) + memory-safe unprotected Function-local float OpVariables (so R0f..R127f slots allocate in half regs).
-// Mode 11: mode 10 + do not backward-taint through OpFOrd*/OpFUnord* comparisons (ops themselves stay FP32; safe when not feeding OpKill/image coords).
+// Mode 11: kept as an alias of mode 10. Comparison back-taint is always preserved because relaxing comparison operands can change branch/kill/coordinate decisions.
 static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode)
 {
 	if (mode < 3 || spv.size() < 5 || spv[0] != 0x07230203u)
@@ -540,10 +548,10 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 	const bool allowInput = (mode == 5 || mode >= 8);
 	const bool allowFuncLoadBitcast = (mode >= 9);
 	const bool allowDrefAndFuncVar = (mode >= 10);
-	const bool noCmpBackTaint = (mode >= 11);
-	const bool noTranscendentalBackTaint = (mode >= 6);
 
 	std::vector<uint8> isF32Type(bound, 0);
+	std::vector<uint8> hasConstWord32(bound, 0);
+	std::vector<uint32> constWord32(bound, 0);
 	std::vector<uint8> isF32OutPtr(bound, 0);
 	std::vector<uint8> isF32InPtr(bound, 0);
 	std::vector<uint8> isF32FuncPtr(bound, 0);
@@ -681,6 +689,11 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 				else if (dec == 11) { isBuiltIn[target] = 1; protectedId[target] = 1; }
 			}
 		}
+		else if (op == 43 && wc == 4 && spv[pos + 2] < bound) // 32-bit scalar OpConstant
+		{
+			hasConstWord32[spv[pos + 2]] = 1;
+			constWord32[spv[pos + 2]] = spv[pos + 3];
+		}
 		else if (op == 22 && wc >= 3 && spv[pos + 1] < bound && spv[pos + 2] == 32u)
 			isF32Type[spv[pos + 1]] = 1;
 		else if (op == 23 && wc >= 4 && spv[pos + 1] < bound && spv[pos + 3] > 0 && spv[pos + 2] < bound && isF32Type[spv[pos + 2]])
@@ -746,7 +759,6 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 	// For modes >= 6, prove which OpBitcast results are truly consumed by real integer/memory/control-flow ops
 	// (vs harmless float->int->float round-trips emitted by clampFI32 / GPR register storage).
 	std::vector<uint8> realNonFloatUse(bound, 0);
-	std::vector<uint8> skipOpBackProp(bound, 0);
 	if (recoverBitcast)
 	{
 		for (const auto& ir : funcInsts)
@@ -831,6 +843,19 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 				markProt(resId);
 				markProt(srcId);
 			}
+			// An int->float bitcast from a 32-bit constant whose value is not exactly representable
+			// in FP16 (subnormal/overflow) must stay FP32 when it can be selected as a safe-ALU load.
+			if (recoverBitcast && resType < bound && isF32Type[resType] && srcId < bound && hasConstWord32[srcId])
+			{
+				const uint32 bits = constWord32[srcId];
+				float f = 0.0f;
+				std::memcpy(&f, &bits, sizeof(f));
+				if (f != 0.0f && (std::fabs(f) < 6.103515625e-5f || std::fabs(f) > 65504.0f))
+				{
+					markProt(resId);
+					markProt(srcId);
+				}
+			}
 		}
 		else if (op == 180 || op == 181 || op == 182 || op == 183 || op == 184 || op == 185 ||
 			op == 186 || op == 187 || op == 188 || op == 189 || op == 190 || op == 191)
@@ -838,10 +863,7 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 			if (wc >= 4)
 			{
 				markProt(spv[p + 2]);
-				if (noCmpBackTaint && spv[p + 2] < bound)
-					skipOpBackProp[spv[p + 2]] = 1;
-				else
-					for (uint32 k = 3; k < wc; ++k) markProt(spv[p + k]);
+				for (uint32 k = 3; k < wc; ++k) markProt(spv[p + k]);
 			}
 		}
 		else if (op == 109 || op == 110 || op == 111 || op == 112 || op == 115 || op == 116 ||
@@ -858,19 +880,13 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 			if (wc >= 4)
 			{
 				markProt(spv[p + 2]);
-				if (noTranscendentalBackTaint && spv[p + 2] < bound)
-					skipOpBackProp[spv[p + 2]] = 1;
-				else
-					for (uint32 k = 3; k < wc; ++k) markProt(spv[p + k]);
+				for (uint32 k = 3; k < wc; ++k) markProt(spv[p + k]);
 			}
 		}
 		else if (op == 12 && wc >= 5 && glslExtId != 0 && spv[p + 3] == glslExtId && isExcludedExtOp(spv[p + 4]))
 		{
 			markProt(spv[p + 2]);
-			if (noTranscendentalBackTaint && spv[p + 2] < bound)
-				skipOpBackProp[spv[p + 2]] = 1;
-			else
-				for (uint32 k = 5; k < wc; ++k) markProt(spv[p + k]);
+			for (uint32 k = 5; k < wc; ++k) markProt(spv[p + k]);
 		}
 		else if (op == 62 && wc >= 3)
 		{
@@ -937,12 +953,23 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 			}
 			else if (op == 59)
 			{
-				const uint32 initId = spv[it->off + 3];
-				if (initId > 0 && initId < bound && protectedId[initId]) taint(resId);
+				if (wc >= 5)
+				{
+					const uint32 initId = spv[it->off + 4];
+					if (initId > 0 && initId < bound)
+					{
+						if (protectedId[resId]) taint(initId);
+						if (protectedId[initId]) taint(resId);
+					}
+				}
 			}
 			if (!protectedId[resId]) continue;
-			if (skipOpBackProp[resId]) continue;
 			if (op == 61 || op == 65 || op == 66) taint(spv[it->off + 3]);
+			else if (op == 77 || op == 78 || op == 82)
+			{
+				taint(spv[it->off + 3]);
+				if (wc >= 5) taint(spv[it->off + 4]);
+			}
 			else if (op == 124 && recoverBitcast) taint(spv[it->off + 3]);
 			else if (op == 12 && wc >= 5)
 			{
@@ -1128,7 +1155,7 @@ uint64 WySpvCacheFlagSalt()
 		salt ^= 0x3D6A4E19B2C85F07ULL;
 	const int fp16Mode = WySpvFp16Mode();
 	if (fp16Mode != 0)
-		salt ^= (0xD6E8FEB86659FD93ULL * (uint64)fp16Mode) ^ 0xA35D19C7E4B2082FULL; // v4: fix SPIR-V Dref opcode allow-list + Function-local load/store taint
+		salt ^= (0xD6E8FEB86659FD93ULL * (uint64)fp16Mode) ^ 0x8D4C6E2A1F7B9035ULL; // v5: restore div/transcendental/comparison back-taint, fix OpVariable initializer, CompositeInsert/Vector ops, constant bitcast range
 	if (WySpvOptEnabled())
 		salt ^= 0x7A91C3E5B8D2F041ULL; // real Khronos SPIRV-Tools optimizer enabled
 	if (WySpvXEnabled())

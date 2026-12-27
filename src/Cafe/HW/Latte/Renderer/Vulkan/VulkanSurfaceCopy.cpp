@@ -1124,14 +1124,21 @@ void VulkanRenderer::surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* s
 	if (sourceTexture && destinationTexture && WyDrcSkip_GetState().activeTrackedCount.load(std::memory_order_relaxed) > 0)
 	{
 		const uint32 l_drcFc = LatteGPUState.frameCounter;
-		if (!destinationTexture->enableReadback && WyDrcSkip_CanSkipPhys(destinationTexture->physAddress, l_drcFc) &&
-			(sourceTexture->physAddress == destinationTexture->physAddress || WyDrcSkip_CanSkipPhys(sourceTexture->physAddress, l_drcFc)))
+		uint32 l_dstStart = 0, l_dstSize = 0, l_srcStart = 0, l_srcSize = 0;
+		LatteTexture_GetPhysicalRange(destinationTexture, l_dstStart, l_dstSize);
+		LatteTexture_GetPhysicalRange(sourceTexture, l_srcStart, l_srcSize);
+		const bool l_dstCanSkip = !destinationTexture->enableReadback && LatteTexture_IsDrcTrackable(destinationTexture) &&
+			WyDrcSkip_CanSkipPhys(l_dstStart, l_dstSize, l_drcFc);
+		const bool l_srcCovered = (l_srcStart == l_dstStart && l_srcSize == l_dstSize) ||
+			(!sourceTexture->enableReadback && LatteTexture_IsDrcTrackable(sourceTexture) &&
+				WyDrcSkip_CanSkipPhys(l_srcStart, l_srcSize, l_drcFc));
+		if (l_dstCanSkip && l_srcCovered)
 		{
 			WyDrcSkip_GetState().skipCopies.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
-		if (sourceTexture->physAddress != destinationTexture->physAddress)
-			WyDrcSkip_NoteNonDrcRead(sourceTexture->physAddress, l_drcFc);
+		if (l_srcStart != l_dstStart || l_srcSize != l_dstSize)
+			WyDrcSkip_NoteNonDrcRead(l_srcStart, l_srcSize, l_drcFc);
 	}
 	if (WyPerf_ClrBreakProfEnabled())
 	{
