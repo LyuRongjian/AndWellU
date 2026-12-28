@@ -4600,6 +4600,94 @@ void VulkanRenderer::wyGpuProbeEnd(sint32 slot)
 	vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_gpuPassTsPool, (l_buf * kWyGpuPassTsMax + (uint32)slot) * 2 + 1);
 }
 
+// ClearColorImage must decide whether vkCmdClearColorImage is legal from the
+// actual host VkImage format, not the guest GX2 format. On devices without
+// native BC/EAC support the host image is uncompressed RGBA8/R8/RG8 and can
+// be cleared even though the guest descriptor is compressed.
+static bool WyVkFormatIsCompressed(VkFormat fmt)
+{
+	switch (fmt)
+	{
+	case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+	case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+	case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+	case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+	case VK_FORMAT_BC2_UNORM_BLOCK:
+	case VK_FORMAT_BC2_SRGB_BLOCK:
+	case VK_FORMAT_BC3_UNORM_BLOCK:
+	case VK_FORMAT_BC3_SRGB_BLOCK:
+	case VK_FORMAT_BC4_UNORM_BLOCK:
+	case VK_FORMAT_BC4_SNORM_BLOCK:
+	case VK_FORMAT_BC5_UNORM_BLOCK:
+	case VK_FORMAT_BC5_SNORM_BLOCK:
+	case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+	case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+	case VK_FORMAT_BC7_UNORM_BLOCK:
+	case VK_FORMAT_BC7_SRGB_BLOCK:
+	case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
+	case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:
+	case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
+	case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:
+	case VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK:
+	case VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK:
+	case VK_FORMAT_EAC_R11_UNORM_BLOCK:
+	case VK_FORMAT_EAC_R11_SNORM_BLOCK:
+	case VK_FORMAT_EAC_R11G11_UNORM_BLOCK:
+	case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
+	case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
+	case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
+	case VK_FORMAT_ASTC_5x4_UNORM_BLOCK:
+	case VK_FORMAT_ASTC_5x4_SRGB_BLOCK:
+	case VK_FORMAT_ASTC_5x5_UNORM_BLOCK:
+	case VK_FORMAT_ASTC_5x5_SRGB_BLOCK:
+	case VK_FORMAT_ASTC_6x5_UNORM_BLOCK:
+	case VK_FORMAT_ASTC_6x5_SRGB_BLOCK:
+	case VK_FORMAT_ASTC_6x6_UNORM_BLOCK:
+	case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
+	case VK_FORMAT_ASTC_8x5_UNORM_BLOCK:
+	case VK_FORMAT_ASTC_8x5_SRGB_BLOCK:
+	case VK_FORMAT_ASTC_8x6_UNORM_BLOCK:
+	case VK_FORMAT_ASTC_8x6_SRGB_BLOCK:
+	case VK_FORMAT_ASTC_8x8_UNORM_BLOCK:
+	case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
+	case VK_FORMAT_ASTC_10x5_UNORM_BLOCK:
+	case VK_FORMAT_ASTC_10x5_SRGB_BLOCK:
+	case VK_FORMAT_ASTC_10x6_UNORM_BLOCK:
+	case VK_FORMAT_ASTC_10x6_SRGB_BLOCK:
+	case VK_FORMAT_ASTC_10x8_UNORM_BLOCK:
+	case VK_FORMAT_ASTC_10x8_SRGB_BLOCK:
+	case VK_FORMAT_ASTC_10x10_UNORM_BLOCK:
+	case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
+	case VK_FORMAT_ASTC_12x10_UNORM_BLOCK:
+	case VK_FORMAT_ASTC_12x10_SRGB_BLOCK:
+	case VK_FORMAT_ASTC_12x12_UNORM_BLOCK:
+	case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
+#ifdef VK_IMG_format_pvrtc
+	case VK_FORMAT_PVRTC1_2BPP_UNORM_BLOCK_IMG:
+	case VK_FORMAT_PVRTC1_4BPP_UNORM_BLOCK_IMG:
+	case VK_FORMAT_PVRTC2_2BPP_UNORM_BLOCK_IMG:
+	case VK_FORMAT_PVRTC2_4BPP_UNORM_BLOCK_IMG:
+	case VK_FORMAT_PVRTC1_2BPP_SRGB_BLOCK_IMG:
+	case VK_FORMAT_PVRTC1_4BPP_SRGB_BLOCK_IMG:
+	case VK_FORMAT_PVRTC2_2BPP_SRGB_BLOCK_IMG:
+	case VK_FORMAT_PVRTC2_4BPP_SRGB_BLOCK_IMG:
+#endif
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool WyClearDiagEnabled()
+{
+	static const bool s_enabled = []()
+	{
+		char prop[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.cleardiag", prop) > 0 && prop[0] == '1';
+	}();
+	return s_enabled;
+}
+
 void VulkanRenderer::ClearColorImageRaw(VkImage image, uint32 sliceIndex, uint32 mipIndex, const VkClearColorValue& color, VkImageLayout inputLayout, VkImageLayout outputLayout)
 {
 	draw_endRenderPass(WyFboBrkClear); // OE381v
@@ -4679,10 +4767,20 @@ void VulkanRenderer::ClearColorImage(LatteTextureVk* vkTexture, uint32 sliceInde
 		cemu_assert_suspicious();
 		return;
 	}
-	if (vkTexture->IsCompressedFormat())
+	const VkFormat hostFormat = vkTexture->GetFormat();
+	if (WyVkFormatIsCompressed(hostFormat))
 	{
-		// vkCmdClearColorImage cannot be called on compressed formats
-		// for now we ignore affected clears but still transition the image to the correct layout
+		// vkCmdClearColorImage cannot be called on compressed host formats.
+		// Still transition the image to the correct layout; do not skip when only
+		// the guest format is compressed but the host image is an uncompressed fallback.
+		if (WyClearDiagEnabled())
+		{
+			static std::atomic<uint32> s_wyClearHostCompressedCount{0};
+			uint32 compressedCount = s_wyClearHostCompressedCount.fetch_add(1);
+			if (compressedCount < 4 || (compressedCount % 4096) == 0)
+				cemuLog_log(LogType::Force, "AndWellU ClearColorImage: hostCompressedTransition n={} guestFmt={:04x} hostFmt={} {}x{} mip={} slice={} phys={:08x}",
+					compressedCount, (uint32)vkTexture->format, (int)hostFormat, vkTexture->width, vkTexture->height, mipIndex, sliceIndex, vkTexture->physAddress);
+		}
 		auto imageObj = vkTexture->GetImageObj();
 		imageObj->flagForCurrentCommandBuffer();
 		VkImageSubresourceLayers subresourceRange{};
@@ -4727,6 +4825,22 @@ void VulkanRenderer::ClearColorImage(LatteTextureVk* vkTexture, uint32 sliceInde
 		wyPpMaterialize(vkTexture);
 	VkImageLayout inputLayout = vkTexture->GetImageLayout(subresourceRange);
 	ClearColorImageRaw(imageObj->m_image, sliceIndex, mipIndex, color, inputLayout, outputLayout);
+	if (WyClearDiagEnabled())
+	{
+		static std::atomic<uint32> s_wyClearHostIssuedCount{0};
+		uint32 issuedCount = s_wyClearHostIssuedCount.fetch_add(1);
+		if (issuedCount < 4 || (issuedCount % 4096) == 0)
+			cemuLog_log(LogType::Force, "AndWellU ClearColorImage: hostClearIssued n={} guestFmt={:04x} hostFmt={} guestCompressed={} {}x{} mip={} slice={} phys={:08x} color=({},{},{},{})",
+				issuedCount, (uint32)vkTexture->format, (int)hostFormat, vkTexture->IsCompressedFormat() ? 1 : 0, vkTexture->width, vkTexture->height, mipIndex, sliceIndex, vkTexture->physAddress,
+				color.float32[0], color.float32[1], color.float32[2], color.float32[3]);
+		if (vkTexture->IsCompressedFormat() && !WyVkFormatIsCompressed(hostFormat))
+		{
+			static std::atomic<bool> s_wyLoggedGuestCompressedToHostUncompressed{false};
+			if (!s_wyLoggedGuestCompressedToHostUncompressed.exchange(true))
+				cemuLog_log(LogType::Force, "AndWellU ClearColorImage: first guestCompressed->hostUncompressed write guestFmt={:04x} hostFmt={} {}x{} mip={} slice={} phys={:08x}",
+					(uint32)vkTexture->format, (int)hostFormat, vkTexture->width, vkTexture->height, mipIndex, sliceIndex, vkTexture->physAddress);
+		}
+	}
 	if (WyPerf_B1ShadowEnabled())
 		WyPerf_B1ShadowNoteClear((uint64)(uintptr_t)vkTexture, sliceIndex, mipIndex, 1, 1);
 	vkTexture->SetImageLayout(subresourceRange, outputLayout);
