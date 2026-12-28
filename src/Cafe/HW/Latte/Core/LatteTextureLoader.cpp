@@ -643,9 +643,10 @@ void LatteTextureLoader_loadTextureDataIntoSlice(LatteTexture* hostTexture, sint
 
 static bool LatteTextureLoader_IsSourceInRam(uint32 offset, uint32 size, uint32& regionEnd)
 {
-	// Texture data may live in MEM2, MEM1 or the GPU-visible bucket/aperture
-	// aliases. Anything else (low code caves, module text, the MEM1/MEM2 hole)
-	// is not backed texture storage even if the MMU has a mapping for it.
+	// Texture data may live in MEM2, MEM1, the GPU-visible bucket/aperture
+	// aliases or the optional OVERLAY arena. Anything else (low code caves,
+	// module text, the MEM1/MEM2 hole) is not backed texture storage even if
+	// the MMU has a mapping for it.
 	if (offset == 0)
 	{
 		regionEnd = 0x02000000;
@@ -655,6 +656,10 @@ static bool LatteTextureLoader_IsSourceInRam(uint32 offset, uint32 size, uint32&
 	if (offset >= 0x10000000 && offset < 0x50000000) { regionEnd = 0x50000000; return true; }
 	if (offset >= 0xF4000000 && offset < 0xF6000000) { regionEnd = 0xF6000000; return true; }
 	if (offset >= 0xE0000000 && offset < 0xEA000000) { regionEnd = 0xEA000000; return true; }
+	// OVERLAY arena is only mapped after OSEnableOverlayArena; callers still
+	// validate sourceRangeOverflows and memory_isAddressRangeAccessible().
+	const uint32 overlayEnd = MEMORY_OVERLAY_AREA_OFFSET + MEMORY_OVERLAY_AREA_SIZE;
+	if (offset >= MEMORY_OVERLAY_AREA_OFFSET && offset < overlayEnd) { regionEnd = overlayEnd; return true; }
 	return false;
 }
 
@@ -731,6 +736,14 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 		static std::atomic<uint32> s_invalidTextureCount{0};
 		uint32 invalidIndex = s_invalidTextureCount.fetch_add(1);
 		if (cemuLog_spam()) cemuLog_log(LogType::Force, "TexUpload: skipping unbacked source #{} {}x{} fmt={:04x} tile={:02x} phys={:08x} srcOff={:08x} size={} ({} bytes)", invalidIndex, width, height, (uint32)format, (uint32)tileMode, physImagePtr, sourceOffset, sourceSize, imageSize);
+		if (sourceOffset >= MEMORY_OVERLAY_AREA_OFFSET && sourceOffset < MEMORY_OVERLAY_AREA_OFFSET + MEMORY_OVERLAY_AREA_SIZE)
+		{
+			static std::atomic<uint32> s_overlayRejectCount{0};
+			uint32 rejectIndex = s_overlayRejectCount.fetch_add(1);
+			if (rejectIndex < 8 || (rejectIndex % 100) == 0)
+				cemuLog_log(LogType::Force, "AndWellU overlay reject #{}: srcOff={:08x} size={} overflow={} mapped={} accessible={}",
+					rejectIndex, sourceOffset, sourceSize, (int)sourceRangeOverflows, (int)mmuRange_OVERLAY_AREA.isMapped(), (int)memory_isAddressRangeAccessible(sourceOffset, sourceSize));
+		}
 		// Keep whatever the host texture already contains.
 		return;
 	}
