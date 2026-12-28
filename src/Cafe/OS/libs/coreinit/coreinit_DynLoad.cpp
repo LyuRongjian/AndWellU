@@ -4,6 +4,8 @@
 #include "Cafe/OS/RPL/rpl_structs.h"
 #include "Cafe/OS/libs/coreinit/coreinit_DynLoad.h"
 #include "Cafe/OS/libs/coreinit/coreinit_MEM.h"
+#include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
+#include <mutex>
 
 namespace coreinit
 {
@@ -67,30 +69,79 @@ namespace coreinit
 	// Acquire('swkbd.rpl'), depth=2) and RPL loader globals are unprotected -> UAF
 	// crash (PC=libc+0x86c90 twice, x0=x1/x8=freed-memory pointer, x7=0x7f fill).
 	// Owner is the guest thread (hCPU) VA so fibers sharing a host thread are
-	// distinguished; same-guest-thread re-entry is allowed.
-	static std::atomic<uint32> s_o48dLoadOwner{ 0 };
+	// distinguished; same-guest-thread re-entry is allowed and tracked with a
+	// recursion depth so the innermost unlock cannot drop the lock early.
+	// OSDynLoad_Release takes the same lock (dependency updates can unload modules).
+	struct O48dLoadLockState
+	{
+		std::mutex mutex;
+		uint32 owner{0};
+		uint32 depth{0};
+	};
+	static O48dLoadLockState s_o48dLoadLock;
+
+	static uint32 o48dRplLoadOwnerToken()
+	{
+		auto* hCPU = PPCInterpreter_getCurrentInstance();
+		if (!hCPU)
+			return 0; // non-guest context (early boot), nothing to serialize
+		uint32 token = memory_getVirtualOffsetFromPointer(hCPU);
+		return token ? token : 1;
+	}
+
 	static void o48dRplLoadLock()
 	{
-		auto* hCPU = PPCInterpreter_getCurrentInstance();
-		if (!hCPU)
-			return; // non-guest context (early boot), nothing to serialize
-		uint32 self = memory_getVirtualOffsetFromPointer(hCPU);
-		uint32 expected = 0;
-		while (!s_o48dLoadOwner.compare_exchange_weak(expected, self))
+		uint32 self = o48dRplLoadOwnerToken();
+		if (!self)
+			return;
+		while (true)
 		{
-			if (expected == self)
-				return; // re-entry by the same guest thread is legal
-			expected = 0; // spin: owner runs on another host thread
+			{
+				std::lock_guard<std::mutex> lock(s_o48dLoadLock.mutex);
+				if (s_o48dLoadLock.owner == self)
+				{
+					s_o48dLoadLock.depth++;
+					return;
+				}
+				if (s_o48dLoadLock.owner == 0)
+				{
+					s_o48dLoadLock.owner = self;
+					s_o48dLoadLock.depth = 1;
+					return;
+				}
+			}
+			// The owner may be another guest fiber on this same host thread. Do not
+			// block the host thread on a CV; sleep/yield via the guest scheduler so
+			// lower-priority threads on the same core can still run and release the lock.
+			coreinit::OSSleepTicks(ESPRESSO_TIMER_CLOCK / 2000);
 		}
 	}
+
 	static void o48dRplLoadUnlock()
 	{
-		auto* hCPU = PPCInterpreter_getCurrentInstance();
-		if (!hCPU)
+		uint32 self = o48dRplLoadOwnerToken();
+		if (!self)
 			return;
-		uint32 self = memory_getVirtualOffsetFromPointer(hCPU);
-		s_o48dLoadOwner.compare_exchange_strong(self, 0);
+		std::unique_lock<std::mutex> lock(s_o48dLoadLock.mutex);
+		if (s_o48dLoadLock.owner != self || s_o48dLoadLock.depth == 0)
+		{
+			cemuLog_log(LogType::Force, "OSDynLoad: mismatched RPL load unlock (owner={} self={} depth={})", s_o48dLoadLock.owner, self, s_o48dLoadLock.depth);
+			return;
+		}
+		s_o48dLoadLock.depth--;
+		if (s_o48dLoadLock.depth == 0)
+		{
+			s_o48dLoadLock.owner = 0;
+		}
 	}
+
+	struct O48dLoadLockGuard
+	{
+		O48dLoadLockGuard() { o48dRplLoadLock(); }
+		~O48dLoadLockGuard() { o48dRplLoadUnlock(); }
+		O48dLoadLockGuard(const O48dLoadLockGuard&) = delete;
+		O48dLoadLockGuard& operator=(const O48dLoadLockGuard&) = delete;
+	};
 
 	uint32 OSDynLoad_AcquireInternal(const char* libName, uint32be* moduleHandleOut, bool checkOnly)
 	{
@@ -121,33 +172,43 @@ namespace coreinit
 			}
 		}
 		// search for loaded modules with matching name
-		// OE349o48d: check+load under the guest-thread load lock
-		o48dRplLoadLock();
-		uint32 rplHandle = RPLLoader_GetHandleByModuleName(libName);
-		if (rplHandle == RPL_INVALID_HANDLE && !RPLLoader_HasDependency(libName))
+		// OE349o48d: check+load under the guest-thread load lock (recursive depth tracked)
+		uint32 rplHandle = RPL_INVALID_HANDLE;
 		{
-			if (checkOnly)
-			{
-				*moduleHandleOut = 0;
-				o48dRplLoadUnlock();
-				return 0;
-			}
-			cemuLog_log(LogType::Force, "OE349o48b: chain start '{}' dep->upd->link->entry (depth={})", libName, o48bD);
-			RPLLoader_AddDependency(libName);
-			cemuLog_log(LogType::Force, "OE349o48b: chain AddDependency done '{}'", libName);
-			RPLLoader_UpdateDependencies();
-			cemuLog_log(LogType::Force, "OE349o48b: chain UpdateDependencies done '{}'", libName);
-			RPLLoader_Link();
-			cemuLog_log(LogType::Force, "OE349o48b: chain Link done '{}'", libName);
-			RPLLoader_CallEntrypoints();
-			cemuLog_log(LogType::Force, "OE349o48b: chain CallEntrypoints done '{}'", libName);
+			O48dLoadLockGuard loadLock;
 			rplHandle = RPLLoader_GetHandleByModuleName(libName);
+			if (rplHandle == RPL_INVALID_HANDLE && !RPLLoader_HasDependency(libName))
+			{
+				if (checkOnly)
+				{
+					*moduleHandleOut = 0;
+					s_o48b_depth.fetch_sub(1);
+					return 0;
+				}
+				cemuLog_log(LogType::Force, "OE349o48b: chain start '{}' dep->upd->link->entry (depth={})", libName, o48bD);
+				RPLLoader_AddDependency(libName);
+				cemuLog_log(LogType::Force, "OE349o48b: chain AddDependency done '{}'", libName);
+				RPLLoader_UpdateDependencies();
+				cemuLog_log(LogType::Force, "OE349o48b: chain UpdateDependencies done '{}'", libName);
+				bool linkOk = RPLLoader_Link();
+				if (!linkOk)
+				{
+					cemuLog_log(LogType::Force, "OE349o48b: Link failed for '{}', aborting load chain (fail-closed)", libName);
+					rplHandle = RPL_INVALID_HANDLE;
+				}
+				else
+				{
+					cemuLog_log(LogType::Force, "OE349o48b: chain Link done '{}'", libName);
+					RPLLoader_CallEntrypoints();
+					cemuLog_log(LogType::Force, "OE349o48b: chain CallEntrypoints done '{}'", libName);
+					rplHandle = RPLLoader_GetHandleByModuleName(libName);
+				}
+			}
+			if (rplHandle == RPL_INVALID_HANDLE)
+				*moduleHandleOut = 0;
+			else
+				*moduleHandleOut = rplHandle;
 		}
-		o48dRplLoadUnlock(); // OE349o48d: load chain complete
-		if (rplHandle == RPL_INVALID_HANDLE)
-			*moduleHandleOut = 0;
-		else
-			*moduleHandleOut = rplHandle;
 		if (rplHandle == RPL_INVALID_HANDLE)
 		{
 			static std::atomic<uint32> s_o39_failCnt{ 0 };
@@ -205,6 +266,8 @@ namespace coreinit
 	{
 		if (moduleHandle == RPL_INVALID_HANDLE)
 			return;
+		// Serialize dependency/count updates with concurrent Acquire/Release paths
+		O48dLoadLockGuard loadLock;
 
 		for (const auto& cb : notifyCallbacks) 
 		{

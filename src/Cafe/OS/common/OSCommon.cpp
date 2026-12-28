@@ -56,6 +56,12 @@ typedef struct
 
 std::vector<osFunctionEntry_t>* s_osFunctionTable;
 std::vector<osPointerEntry_t> osDataTable;
+static bool s_osFunctionTableOverflow = false;
+
+bool osLib_hasHleTableOverflow()
+{
+	return s_osFunctionTableOverflow;
+}
 
 void osLib_generateHashFromName(const char* name, uint32* hashA, uint32* hashB)
 {
@@ -95,11 +101,25 @@ void osLib_addFunctionInternal(const char* libraryName, const char* functionName
 			it.funcHashA == funcHashA &&
 			it.funcHashB == funcHashB)
 		{
-			it.hleFunc = PPCInterpreter_registerHLECall(osFunction, hleName);
+			HLEIDX hleIndex = PPCInterpreter_registerHLECall(osFunction, hleName);
+			if (hleIndex < 0)
+			{
+				s_osFunctionTableOverflow = true;
+				cemuLog_log(LogType::Force, "osLib_addFunctionInternal: HLE table full, keeping old registration for {}", hleName);
+				return;
+			}
+			it.hleFunc = hleIndex;
 			return;
 		}
 	}
-	s_osFunctionTable->emplace_back(libHashA, libHashB, funcHashA, funcHashB, hleName, PPCInterpreter_registerHLECall(osFunction, hleName));
+	HLEIDX hleIndex = PPCInterpreter_registerHLECall(osFunction, hleName);
+	if (hleIndex < 0)
+	{
+		s_osFunctionTableOverflow = true;
+		cemuLog_log(LogType::Force, "osLib_addFunctionInternal: HLE table full, cannot register {}", hleName);
+		return;
+	}
+	s_osFunctionTable->emplace_back(libHashA, libHashB, funcHashA, funcHashB, hleName, hleIndex);
 }
 
 extern "C" DLLEXPORT void osLib_registerHLEFunction(const char* libraryName, const char* functionName, void(*osFunction)(PPCInterpreter_t * hCPU))

@@ -367,7 +367,7 @@ uint32 LoadSharedData()
 	return mmuRange_SHARED_AREA.getBase() + sizeof(SharedDataEntry) * numEntries;
 }
 
-void cemu_initForGame()
+bool cemu_initForGame()
 {
 	WindowSystem::UpdateWindowTitles(false, true, 0.0);
 	cemuLog_createLogFile(false);
@@ -396,7 +396,11 @@ void cemu_initForGame()
 	// link all modules
 	uint32 linkTimeStart = GetTickCount();
 	RPLLoader_UpdateDependencies();
-	RPLLoader_Link();
+	if (!RPLLoader_Link())
+	{
+		cemuLog_log(LogType::Force, "RPLLoader: Link failed, aborting title startup (fail-closed)");
+		return false;
+	}
 	RPLLoader_NotifyControlPassedToApplication();
 	uint32 linkTime = GetTickCount() - linkTimeStart;
 	cemuLog_log(LogType::Force, "RPL link time: {}ms", linkTime);
@@ -435,6 +439,7 @@ void cemu_initForGame()
 	RPLLoader_CallCoreinitEntrypoint();
 	// init AX and start AX I/O thread
 	snd_core::AXOut_init();
+	return true;
 }
 
 namespace CafeSystem
@@ -975,7 +980,12 @@ namespace CafeSystem
 	{
 		for(auto& module : s_iosuModules)
 			module->TitleStart();
-		cemu_initForGame();
+		if (!cemu_initForGame())
+		{
+			cemuLog_log(LogType::Force, "Title startup aborted due to init failure");
+			sSystemRunning = false;
+			return;
+		}
 		// enter scheduler
 		if ((ActiveSettings::GetCPUMode() == CPUMode::MulticoreRecompiler || LaunchSettings::ForceMultiCoreInterpreter()) && !LaunchSettings::ForceInterpreter())
 			coreinit::OSSchedulerBegin(3);

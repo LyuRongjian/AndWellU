@@ -234,6 +234,7 @@ namespace H264
 		// for now this contains only the fields we care about
 		uint32 pic_width_in_luma_samples{};
 		uint32 pic_height_in_map_units_x16{};
+		uint32 chroma_format_idc{1};
 		uint8 frame_mbs_only_flag{};
 		// raw SPS frame-cropping offsets (2 luma pixels per unit for 4:2:0
 		// progressive); passed through to the guest like the software decoder does
@@ -262,6 +263,7 @@ namespace H264
 	bool H264Dec_parseSequencePS(RBSPInputBitstream& stream, H264Dec_SeqParameterSet& ps)
 	{
 		ps = {};
+		ps.chroma_format_idc = 1; // baseline/main profiles are 4:2:0 by definition
 		uint32 profileIdc = stream.readBits<8>();
 		if (profileIdc != 66 && profileIdc != 77 && profileIdc != 100)
 			return false;
@@ -275,6 +277,7 @@ namespace H264
 			uint32 chromaFormatIdc = stream.readUV_E();
 			if (chromaFormatIdc > 1)
 				return false;
+			ps.chroma_format_idc = chromaFormatIdc;
 			stream.readUV_E(); // bit_depth_luma_minus8
 			stream.readUV_E(); // bit_depth_chroma_minus8
 			stream.readBit(); // qpprime_y_zero_transform_bypass_flag
@@ -442,9 +445,10 @@ namespace o35 {
 }
 
 
-	// OE349o56: helper for the MediaCodec backend — extract coded dimensions and
-	// frame-cropping offsets from an SPS
+	// OE349o56: helper for the MediaCodec backend — extract coded dimensions,
+	// visible (post-crop) dimensions and raw frame-cropping offsets from an SPS
 	bool ParseSPSDimensions(uint8* data, uint32 length, uint32& widthOut, uint32& heightOut,
+		uint32& visibleWidthOut, uint32& visibleHeightOut,
 		uint32& cropTopOut, uint32& cropBottomOut, uint32& cropLeftOut, uint32& cropRightOut)
 	{
 		H264Dec_SeqParameterSet psp;
@@ -459,6 +463,24 @@ namespace o35 {
 		cropBottomOut = psp.crop_bottom_offset;
 		cropLeftOut = psp.crop_left_offset;
 		cropRightOut = psp.crop_right_offset;
+		// H.264 7.4.2.1.1: crop offsets are in CropUnitX/CropUnitY samples. The parser
+		// accepts only monochrome and 4:2:0 here, so the units are known exactly.
+		uint32 cropUnitX;
+		uint32 cropUnitY;
+		if (psp.chroma_format_idc == 0)
+		{
+			cropUnitX = 1;
+			cropUnitY = 2 - psp.frame_mbs_only_flag;
+		}
+		else
+		{
+			cropUnitX = 2;
+			cropUnitY = 2 * (2 - psp.frame_mbs_only_flag);
+		}
+		const uint32 cropWidth = (psp.crop_left_offset + psp.crop_right_offset) * cropUnitX;
+		const uint32 cropHeight = (psp.crop_top_offset + psp.crop_bottom_offset) * cropUnitY;
+		visibleWidthOut = widthOut > cropWidth ? widthOut - cropWidth : widthOut;
+		visibleHeightOut = heightOut > cropHeight ? heightOut - cropHeight : heightOut;
 		return widthOut > 0 && heightOut > 0;
 	}
 

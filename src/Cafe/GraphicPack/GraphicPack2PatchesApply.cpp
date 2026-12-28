@@ -2,6 +2,7 @@
 #include "Common/FileStream.h"
 #include "Cemu/PPCAssembler/ppcAssembler.h"
 #include "Cafe/OS/RPL/rpl_structs.h"
+#include "Cafe/OS/RPL/rpl.h"
 #include "Cafe/OS/RPL/rpl_symbol_storage.h"
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
 #include "Cafe/HW/Espresso/Debugger/DebugSymbolStorage.h"
@@ -282,16 +283,23 @@ PATCH_RESOLVE_RESULT PatchEntryInstruction::resolveReloc(PatchContext_t& ctx, PP
 		{
 			cemu_assert((reloc->m_byteOffset + sizeof(betype<uint32>)) <= m_length);
 			uint32 opcode = *(betype<uint32>*)(m_dataWithRelocs + reloc->m_byteOffset);
+			if ((result & 3) != 0)
+			{
+				ctx.errorHandler.printError(nullptr, m_lineNumber, fmt::format("Target '{}' for branch is not 4-byte aligned", reloc->m_expression.c_str()));
+				return PATCH_RESOLVE_RESULT::VALUE_ERROR;
+			}
 			if (opcode & 2)
 			{
-				// absolute
-				if (result >= 0x3FFFFFC)
+				// absolute: PPC AA=1 encodes a sign-extended 26-bit byte displacement,
+				// so the valid positive range is only 0x00000000..0x01FFFFFC (not 0x03FFFFFC).
+				sint32 absTarget = (sint32)result;
+				if (absTarget < -0x02000000 || absTarget > 0x01FFFFFC)
 				{
-					cemuLog_log(LogType::Force, "Target \'{}\' for branch at line {} out of range", reloc->m_expression, m_lineNumber);
+					cemuLog_log(LogType::Force, "Target '{}' for absolute branch at line {} out of range", reloc->m_expression, m_lineNumber);
 					return PATCH_RESOLVE_RESULT::VALUE_ERROR;
 				}
-				opcode &= ~0x3FFFFFC;
-				opcode |= (result & 0x3FFFFFC);
+				opcode &= ~0x03FFFFFC;
+				opcode |= (result & 0x03FFFFFC);
 			}
 			else
 			{
@@ -301,25 +309,25 @@ PATCH_RESOLVE_RESULT PatchEntryInstruction::resolveReloc(PatchContext_t& ctx, PP
 				{
 					// jump backwards
 					uint32 jumpB = instrAddr - result;
-					if (jumpB > 0x1FFFFFF)
+					if (jumpB > 0x2000000)
 					{
-						ctx.errorHandler.printError(nullptr, m_lineNumber, fmt::format("Target \'{0}\' for branch out of range (use MTCTR + BCTR or similar for long distance branches)", reloc->m_expression.c_str()));
+						ctx.errorHandler.printError(nullptr, m_lineNumber, fmt::format("Target '{0}' for branch out of range (use MTCTR + BCTR or similar for long distance branches)", reloc->m_expression.c_str()));
 						return PATCH_RESOLVE_RESULT::VALUE_ERROR;
 					}
-					opcode &= ~0x3FFFFFC;
-					opcode |= ((~jumpB + 1) & 0x3FFFFFC);
+					opcode &= ~0x03FFFFFC;
+					opcode |= ((~jumpB + 1) & 0x03FFFFFC);
 				}
 				else
 				{
 					// jump forwards
 					uint32 jumpF = result - instrAddr;
-					if (jumpF >= 0x1FFFFFF)
+					if (jumpF > 0x1FFFFFC)
 					{
-						ctx.errorHandler.printError(nullptr, m_lineNumber, fmt::format("Target \'{0}\' for branch out of range (use MTCTR + BCTR or similar for long distance branches)", reloc->m_expression.c_str()));
+						ctx.errorHandler.printError(nullptr, m_lineNumber, fmt::format("Target '{0}' for branch out of range (use MTCTR + BCTR or similar for long distance branches)", reloc->m_expression.c_str()));
 						return PATCH_RESOLVE_RESULT::VALUE_ERROR;
 					}
-					opcode &= ~0x3FFFFFC;
-					opcode |= (jumpF & 0x3FFFFFC);
+					opcode &= ~0x03FFFFFC;
+					opcode |= (jumpF & 0x03FFFFFC);
 				}
 			}
 			*(betype<uint32>*)(m_dataWithRelocs + reloc->m_byteOffset) = opcode;
@@ -422,6 +430,15 @@ void PatchEntryInstruction::undoPatch()
 	PPCRecompiler_invalidateRange(addr, addr + m_length);
 	rplSymbolStorage_removeRange(addr, m_length, RPL_STORED_SYMBOL_PATCH);
 	DebugSymbolStorage::ClearRange(addr, m_length);
+}
+
+void PatchEntryInstruction::resetResolvedState()
+{
+	m_addrRelocated = false;
+	if (m_data && m_dataWithRelocs && m_length > 0)
+		memcpy(m_dataWithRelocs, m_data, m_length);
+	for (auto& reloc : m_relocs)
+		reloc.resetApplied();
 }
 
 // returns true on success, false if variable with same name already exists
@@ -564,24 +581,74 @@ void GraphicPack2::ApplyPatchGroups(std::vector<PatchGroup*>& groups, const RPLM
 			return;
 		}
 	}
+	// fail-closed helper: release every code cave allocated for this group set
+	auto releaseCaves = [&groups]()
+	{
+		for (auto patchGroup : groups)
+		{
+			if (patchGroup->codeCaveMem && !patchGroup->isApplied())
+			{
+				RPLLoader_ReleaseCodeCaveMem(patchGroup->codeCaveMem);
+				patchGroup->codeCaveMem = nullptr;
+			}
+			// Drop any cached relocated addresses / applied-reloc flags so a retry
+			// re-resolves against freshly allocated caves rather than released ones.
+			for (auto& patch : patchGroup->list_patches)
+			{
+				PatchEntryInstruction* patchInstruction = dynamic_cast<PatchEntryInstruction*>(patch);
+				if (patchInstruction)
+					patchInstruction->resetResolvedState();
+			}
+		}
+	};
 	// allocate code cave for every group
 	for (auto patchGroup : groups)
 	{
 		if (patchGroup->codeCaveSize > 0)
 		{
-			auto codeCaveMem = RPLLoader_AllocateCodeCaveMem(256, patchGroup->codeCaveSize);
+			// Place the cave within S26 reach of an instruction patched by this group.
+			// The old fixed code cave pool (0x02200000) is too far from the tail of large
+			// modules such as BOTW's 36MiB text region.
+			MPTR caveHint = rpl ? rpl->regionMappingBase_text.GetMPTR() + rpl->fileInfo.trampolineAdjustment : MPTR_NULL;
+			if (rpl)
+			{
+				uint64 minMapped = UINT64_MAX;
+				uint64 maxMapped = 0;
+				for (PatchEntry* patch : patchGroup->list_patches)
+				{
+					PatchEntryInstruction* patchInstruction = dynamic_cast<PatchEntryInstruction*>(patch);
+					if (!patchInstruction)
+						continue;
+					uint32 patchAddr = patchInstruction->getAddr();
+					if (patchAddr < rpl->regionOrigAddr_text || patchAddr >= rpl->regionOrigAddr_text + rpl->regionSize_text)
+						continue;
+					uint64 mapped = (uint64)rpl->regionMappingBase_text.GetMPTR() + rpl->fileInfo.trampolineAdjustment + (patchAddr - rpl->regionOrigAddr_text);
+					if (mapped >= 0x100000000ULL)
+						continue;
+					minMapped = std::min(minMapped, mapped);
+					maxMapped = std::max(maxMapped, mapped);
+				}
+				if (minMapped != UINT64_MAX)
+				{
+					// Place the cave between the first and last patched instruction so a
+					// group spanning up to the full S26 reach (±32MiB) stays reachable.
+					caveHint = (MPTR)(minMapped + (maxMapped - minMapped) / 2);
+				}
+			}
+			auto codeCaveMem = RPLLoader_AllocateCodeCaveMemNear(caveHint, 256, patchGroup->codeCaveSize);
 			if (!codeCaveMem)
 			{
-				patchContext.errorHandler.printError(patchGroup, -1, fmt::format("Not enough code cave memory for {} bytes, the code caves of all graphic packs share {} bytes", patchGroup->codeCaveSize, MEMORY_CODECAVEAREA_SIZE));
+				patchContext.errorHandler.printError(patchGroup, -1, fmt::format("Not enough reachable code cave memory for {} bytes near patched module {}", patchGroup->codeCaveSize, rpl ? rpl->moduleName.c_str() : "(null)"));
 				patchContext.errorHandler.showStageErrorMessageBox();
+				releaseCaves();
 				return;
 			}
-			cemuLog_log(LogType::Force, "Applying patch group \'{}\' (Codecave: {:08x}-{:08x})", patchGroup->name, codeCaveMem.GetMPTR(), codeCaveMem.GetMPTR() + patchGroup->codeCaveSize);
+			cemuLog_log(LogType::Force, "Applying patch group '{}' (Codecave: {:08x}-{:08x}, hint: {:08x})", patchGroup->name, codeCaveMem.GetMPTR(), codeCaveMem.GetMPTR() + patchGroup->codeCaveSize, caveHint);
 			patchGroup->codeCaveMem = codeCaveMem;
 		}
 		else
 		{
-			cemuLog_log(LogType::Force, "Applying patch group \'{}\'", patchGroup->name);
+			cemuLog_log(LogType::Force, "Applying patch group '{}'", patchGroup->name);
 			patchGroup->codeCaveMem = nullptr;
 		}
 	}
@@ -629,15 +696,37 @@ void GraphicPack2::ApplyPatchGroups(std::vector<PatchGroup*>& groups, const RPLM
 			for (auto& itr : patchContext.unresolvedSymbols)
 				patchContext.errorHandler.printError(itr.patchGroup, itr.lineNumber, fmt::format("Unresolved symbol: {}", itr.symbolName));
 			patchContext.errorHandler.showStageErrorMessageBox();
+			releaseCaves();
 			return;
 		}
 	}
 	if (!isUnresolvedPatchesEmpty() || patchContext.errorHandler.hasError())
 	{
 		patchContext.errorHandler.showStageErrorMessageBox();
+		releaseCaves();
 		return;
 	}
-	// apply relocated patches
+	// Validate every .callback symbol BEFORE any patch bytes are written or code caves are referenced.
+	// If a callback cannot be resolved, nothing has been applied yet, so releasing caves is safe and
+	// the group set remains cleanly undoable/reapplicable.
+	std::vector<std::vector<std::pair<MPTR, GPCallbackType>>> resolvedCallbacks(groups.size());
+	for (size_t g = 0; g < groups.size(); g++)
+	{
+		auto patchGroup = groups[g];
+		for (const auto& [name, type] : patchGroup->list_callbacks)
+		{
+			auto it = patchContext.map_values.find(name);
+			if (it == patchContext.map_values.end())
+			{
+				patchContext.errorHandler.printError(patchGroup, -1, fmt::format("Failed to resolve .callback symbol: {}", name));
+				patchContext.errorHandler.showStageErrorMessageBox();
+				releaseCaves();
+				return;
+			}
+			resolvedCallbacks[g].emplace_back(it->second, type);
+		}
+	}
+	// apply relocated patches (only after all callbacks and relocations successfully resolved)
 	for (auto patchGroup : groups)
 	{
 		for (auto& patch : patchGroup->list_patches)
@@ -647,20 +736,13 @@ void GraphicPack2::ApplyPatchGroups(std::vector<PatchGroup*>& groups, const RPLM
 				continue;
 			patchInstruction->applyPatch();
 		}
-		
-		for (const auto& [name, type] : patchGroup->list_callbacks)
+	}
+	for (size_t g = 0; g < groups.size(); g++)
+	{
+		for (const auto& cb : resolvedCallbacks[g])
 		{
-            auto it = patchContext.map_values.find(name);
-            if (it != patchContext.map_values.end())
-            {
-                m_callbacks.push_back(std::make_pair(it->second, type));
-            }
-            else
-            {
-                patchContext.errorHandler.printError(patchGroup, -1, fmt::format("Failed to resolve .callback symbol: {}", name));
-                patchContext.errorHandler.showStageErrorMessageBox();
-                return;
-            }
+			m_callbacks.push_back(cb);
+			groups[g]->appliedCallbacks.push_back(cb);
 		}
 	}
 	// mark groups as applied
@@ -681,11 +763,28 @@ void GraphicPack2::UndoPatchGroups(std::vector<PatchGroup*>& groups, const RPLMo
 			if (patchInstruction == nullptr)
 				continue;
 			patchInstruction->undoPatch();
+			patchInstruction->resetResolvedState();
 		}
 	}
 	// mark groups as not applied
 	for (auto patchGroup : groups)
+	{
 		patchGroup->resetApplied();
+		// Remove exactly the callbacks this group registered, including those
+		// that point into module code rather than the code cave.
+		for (const auto& cb : patchGroup->appliedCallbacks)
+		{
+			auto it = std::find(m_callbacks.begin(), m_callbacks.end(), cb);
+			if (it != m_callbacks.end())
+				m_callbacks.erase(it);
+		}
+		patchGroup->appliedCallbacks.clear();
+		if (patchGroup->codeCaveMem)
+		{
+			RPLLoader_ReleaseCodeCaveMem(patchGroup->codeCaveMem);
+			patchGroup->codeCaveMem = nullptr;
+		}
+	}
 }
 
 void GraphicPack2::NotifyModuleLoaded(const RPLModule* rpl)

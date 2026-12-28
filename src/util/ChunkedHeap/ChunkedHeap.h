@@ -391,12 +391,76 @@ public:
 		_free((uint32)offset);
 	}
 
+	// Allocate size bytes at the free-range location closest to targetOffset (heap-relative),
+	// but no farther than maxDistance from it. Returns nullptr if no such gap exists.
+	// Scans every free range and considers the full legal placement window inside it
+	// (including the right-most aligned placement), so a large free range is not reduced
+	// to its lowest address.
+	void* allocNear(uint32 targetOffset, uint32 maxDistance, uint32 size, uint32 alignment = 4)
+	{
+		if (!m_heapBase || size == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0)
+			return nullptr;
+		uint64 lo64 = targetOffset > maxDistance ? (uint64)targetOffset - maxDistance : 0;
+		uint64 hi64 = (uint64)targetOffset + maxDistance;
+		if (hi64 > m_heapSize)
+			hi64 = m_heapSize;
+		if (hi64 <= lo64 || (uint64)size > hi64 - lo64)
+			return nullptr;
+		const uint64 alignM1 = (uint64)alignment - 1;
+		allocRange_t* bestRange = nullptr;
+		uint32 bestOffset = 0;
+		uint64 bestDistance = ~0ULL;
+		for (uint32 bucketIndex = 0; bucketIndex < 32; bucketIndex++)
+		{
+			allocRange_t* range = bucketFreeRange[bucketIndex];
+			while (range)
+			{
+				uint64 rangeStart = std::max<uint64>((uint64)range->offset, lo64);
+				uint64 rangeEnd = std::min<uint64>((uint64)range->offset + range->size, hi64);
+				uint64 firstStart = (rangeStart + alignM1) & ~alignM1;
+				if (firstStart <= rangeEnd && rangeEnd - firstStart >= size)
+				{
+					uint64 lastEnd = rangeEnd - size;
+					uint64 lastStart = lastEnd & ~alignM1;
+					uint64 candidate;
+					if ((uint64)targetOffset <= firstStart)
+						candidate = firstStart;
+					else if ((uint64)targetOffset >= lastStart)
+						candidate = lastStart;
+					else
+					{
+						candidate = (uint64)targetOffset & ~alignM1;
+						if (candidate < firstStart)
+							candidate = firstStart;
+						if (candidate > lastStart)
+							candidate = lastStart;
+					}
+					uint64 distance = candidate > targetOffset ? candidate - targetOffset : (uint64)targetOffset - candidate;
+					if (distance < bestDistance)
+					{
+						bestDistance = distance;
+						bestRange = range;
+						bestOffset = (uint32)candidate;
+					}
+				}
+				range = range->nextFree;
+			}
+		}
+		if (!bestRange)
+			return nullptr;
+		_allocFrom(bestRange, ulog2(bestRange->size), bestOffset, size);
+		map_allocatedRange.emplace(bestOffset, bestRange);
+		return m_heapBase + bestOffset;
+	}
+
 	uint32 getAllocationSizeFromAddr(void* addr)
 	{
+		if (!addr || !m_heapBase || addr < m_heapBase || addr >= (m_heapBase + m_heapSize))
+			return 0;
 		uint32 addrOffset = (uint32)((uint8*)addr - m_heapBase);
 		auto it = map_allocatedRange.find(addrOffset);
 		if (it == map_allocatedRange.end())
-			assert_dbg();
+			return 0;
 		return it->second->size;
 	}
 
@@ -611,24 +675,35 @@ public:
 
 	void* alloc(uint32 size, uint32 alignment = 4)
 	{
+		if (size == 0 || size > TChunkSize || alignment == 0 || (alignment & (alignment - 1)) != 0)
+			return nullptr;
 		if (m_currentBlockPtr)
 		{
-			m_currentBlockOffset = (m_currentBlockOffset + alignment - 1) & ~(alignment - 1);
-			if ((m_currentBlockOffset+size) <= TChunkSize)
+			uint32 alignedOffset = (m_currentBlockOffset + alignment - 1) & ~(alignment - 1);
+			if (alignedOffset <= TChunkSize && (TChunkSize - alignedOffset) >= size)
 			{
-				void* allocPtr = m_currentBlockPtr + m_currentBlockOffset;
-				m_currentBlockOffset += size;
+				void* allocPtr = m_currentBlockPtr + alignedOffset;
+				m_currentBlockOffset = alignedOffset + size;
 				return allocPtr;
 			}
 		}
-		allocateAdditionalChunk();
-		return alloc(size, alignment);
+		if (!allocateAdditionalChunk())
+			return nullptr;
+		uint32 alignedOffset = (m_currentBlockOffset + alignment - 1) & ~(alignment - 1);
+		if (alignedOffset > TChunkSize || (TChunkSize - alignedOffset) < size)
+			return nullptr;
+		void* allocPtr = m_currentBlockPtr + alignedOffset;
+		m_currentBlockOffset = alignedOffset + size;
+		return allocPtr;
 	}
 
 	void releaseAll()
 	{
 		for (auto it : m_allocatedBlocks)
-			m_currentBaseAllocator->free(it);
+		{
+			if (it && m_currentBaseAllocator)
+				m_currentBaseAllocator->free(it);
+		}
 		m_allocatedBlocks.clear();
 		m_currentBlockPtr = nullptr;
 		m_currentBlockOffset = 0;
@@ -644,11 +719,17 @@ public:
 	uint8* getCurrentBlockPtr() const { return m_currentBlockPtr; }
 
 private:
-	void allocateAdditionalChunk()
+	bool allocateAdditionalChunk()
 	{
-		m_currentBlockPtr = (uint8*)m_currentBaseAllocator->alloc(TChunkSize, 256);
+		if (!m_currentBaseAllocator)
+			return false;
+		void* block = m_currentBaseAllocator->alloc(TChunkSize, 256);
+		if (!block)
+			return false;
+		m_currentBlockPtr = (uint8*)block;
 		m_currentBlockOffset = 0;
-		m_allocatedBlocks.emplace_back(m_currentBlockPtr);
+		m_allocatedBlocks.emplace_back(block);
+		return true;
 	}
 
 	VGenericHeap* m_currentBaseAllocator{};

@@ -234,6 +234,9 @@ static inline float flushDenormalToZero(float f)
 using HLECALL = void(*)(PPCInterpreter_t*);
 using HLEIDX = sint32;
 
+constexpr size_t PPC_HLE_TABLE_CAPACITY = 0x4000;
+constexpr HLEIDX PPC_HLE_INVALID_INDEX = -1;
+
 HLEIDX PPCInterpreter_registerHLECall(HLECALL hleCall, std::string hleName);
 HLECALL PPCInterpreter_getHLECall(HLEIDX funcIndex);
 

@@ -16,7 +16,7 @@ uint32 RPLLoader_GetDataAllocatorAddr();
 
 RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, std::string_view name);
 uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const char* funcName, bool functionMustExist);
-void RPLLoader_Link();
+bool RPLLoader_Link();
 
 MPTR RPLLoader_FindRPLExport(RPLModule* rplLoaderContext, const char* symbolName, bool isData);
 uint32 RPLLoader_GetModuleEntrypoint(RPLModule* rplLoaderContext);
@@ -49,6 +49,7 @@ std::span<RPLModule*> RPLLoader_GetModuleList();
 RPLModule* RPLLoader_GetModuleByName(std::string_view name);
 
 MEMPTR<void> RPLLoader_AllocateCodeCaveMem(uint32 alignment, uint32 size);
+MEMPTR<void> RPLLoader_AllocateCodeCaveMemNear(MPTR nearAddr, uint32 alignment, uint32 size);
 void RPLLoader_ReleaseCodeCaveMem(MEMPTR<void> addr);
 
 // exports

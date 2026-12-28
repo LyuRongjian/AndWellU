@@ -1145,6 +1145,12 @@ void handlerDumpingSignal(int sig, siginfo_t *info, void *context)
                 CrashLog_WriteLine(fmt::format("PCMOD: {} base={:p} off=0x{:x}", dl.dli_fname ? dl.dli_fname : "?", (void*)dl.dli_fbase, (uintptr_t)uc->uc_mcontext.pc - (uintptr_t)dl.dli_fbase));
         }
         {
+            Dl_info dl{};
+            uintptr_t lr = (uintptr_t)uc->uc_mcontext.regs[30];
+            if (dladdr((void*)lr, &dl) && dl.dli_fbase)
+                CrashLog_WriteLine(fmt::format("LRMOD: {} base={:p} off=0x{:x}", dl.dli_fname ? dl.dli_fname : "?", (void*)dl.dli_fbase, lr - (uintptr_t)dl.dli_fbase));
+        }
+        {
             uint32 jfn = 0, joff = 0;
             if (PPCRecompiler_debugFindFunctionByHostPC((void*)uc->uc_mcontext.pc, &jfn, &joff))
                 CrashLog_WriteLine(fmt::format("OE349g: JIT func ppc={:08x} hostOff={:#x}", jfn, joff));

@@ -351,6 +351,7 @@ struct PPCAssemblerReloc
 	bool m_isApplied{};
 	bool isApplied() { return m_isApplied; };
 	void setApplied() { m_isApplied = true; };
+	void resetApplied() { m_isApplied = false; };
 };
 
 struct PPCAssemblerInOut

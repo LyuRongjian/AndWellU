@@ -147,14 +147,21 @@ bool memory_isAddressRangeAccessible(MPTR virtualAddress, uint32 size);
 #define MEMORY_CODELOW0_ADDR				(0x00010000)
 #define MEMORY_CODELOW0_SIZE				(0x000F0000) // ~1MB
 
-#define MEMORY_CODE_TRAMPOLINE_AREA_ADDR	(0x03A00000) // OE349o22: moved out of MEM1 low-alias window; S26-bl-reachable from all module text
+// Dedicated code-arena layout. The three ranges are disjoint and live above the
+// MEM1 low-alias window, so neither trampolines nor code caves can overlap module text
+// or guest RAM. HLEREL24 veneers are allocated near their call site on demand.
+#define MEMORY_CODE_TRAMPOLINE_AREA_ADDR	(0x02000000) // global HLE stubs / callable export thunks
 #define MEMORY_CODE_TRAMPOLINE_AREA_SIZE	(0x00200000) // 2MB
 
-#define MEMORY_CODECAVEAREA_ADDR			(0x03C00000) // OE349o22: moved out of MEM1 low-alias window
+#define MEMORY_CODECAVEAREA_ADDR			(0x02200000)
 #define MEMORY_CODECAVEAREA_SIZE			(0x00400000) // 4MB
 
-#define MEMORY_CODEAREA_ADDR				(0x02000000)
-#define MEMORY_CODEAREA_SIZE				(0x0E000000) // 224MB
+#define MEMORY_CODEAREA_ADDR				(0x02600000) // RPX/RPL text starts after the reserved trampoline + code cave ranges
+#define MEMORY_CODEAREA_SIZE				(0x0BA00000) // 186MB, ends at 0x0E000000 (before CEMU/IOSU private areas)
+
+static_assert(MEMORY_CODE_TRAMPOLINE_AREA_ADDR + MEMORY_CODE_TRAMPOLINE_AREA_SIZE <= MEMORY_CODECAVEAREA_ADDR, "trampoline and code cave ranges overlap");
+static_assert(MEMORY_CODECAVEAREA_ADDR + MEMORY_CODECAVEAREA_SIZE <= MEMORY_CODEAREA_ADDR, "code cave and text ranges overlap");
+static_assert(MEMORY_CODEAREA_ADDR + MEMORY_CODEAREA_SIZE == 0x0E000000, "text arena must end at CEMU_AREA base");
 
 #define MEMORY_DATA_AREA_ADDR				(0x10000000)
 #define MEMORY_DATA_AREA_SIZE				(0x40000000)

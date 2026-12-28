@@ -147,8 +147,11 @@ struct RPLModule
 	MPTR regionMappingBase_data; // base destination address for data region
 	MPTR regionMappingBase_loaderInfo; // base destination address for loaderInfo region
 	MEMPTR<char> ppcName; // name of the module in PPC memory
-	uint8* tempRegionPtr;
-	uint32 tempRegionAllocSize;
+	uint8* tempRegionPtr{};
+	uint32 tempRegionAllocSize{};
+	uint32 textAllocatedSize{0}; // actual allocation size of regionMappingBase_text (>= trampolineAdjustment + used text)
+	uint32 dataBumpBeforeLoad{0}; // default data-bump allocator watermark before this module was mapped
+	bool dataUsedBumpAllocator{false};
 
 	uint32 exportDCount;
 	RPLFileExportTableEntry* exportDDataPtr;
@@ -171,7 +174,10 @@ struct RPLModule
 
 	// trampoline management
 	ChunkedFlatAllocator<16 * 1024> heapTrampolineArea;
-	std::unordered_map<MPTR, MPTR> trampolineMap;
+	// destAddr -> list of veneers. Multiple veneers per destination are required when
+	// call sites in different regions cannot all reach the first veneer.
+	std::unordered_map<MPTR, std::vector<MPTR>> trampolineMap;
+	std::vector<MPTR> veneerAllocations; // on-demand REL24 veneers allocated in the code arena near their call sites
 
 	// section data
 	std::vector<uint8> sectionData_fileInfo;
@@ -228,6 +234,7 @@ struct RPLDependency
 	std::string moduleName;
 	bool isMainExecutable{false};
 	bool loadAttempted{false};
+	bool loadFailed{false}; // RPL file existed but failed to parse/load (distinct from missing optional library -> HLE fallback)
 	bool hleEntrypointCalled{false};
 	bool isCafeOSModule{false}; // name is a known Cafe OS system RPL
 	RPLModule* rplLoaderContext{}; // context of loaded module, can be nullptr for HLE COS modules

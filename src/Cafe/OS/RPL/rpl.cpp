@@ -2,6 +2,8 @@
 #include <unordered_map>
 #include <string_view> // OE349o4
 #include <cstdio> // OE349o5
+#include <cstdlib>
+#include <mutex>
 
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/Filesystem/fsc.h"
@@ -30,12 +32,33 @@ public:
 
 	void free(void* addr) override
 	{
+		if (!addr)
+			return;
 		uint32 allocSize = getAllocationSizeFromAddr(addr);
+		if (allocSize == 0)
+		{
+			cemuLog_log(LogType::Force, "PPCCodeHeap::free: ignoring non-allocated address {:p}", addr);
+			return;
+		}
 		MPTR ppcAddr = memory_getVirtualOffsetFromPointer(addr);
 		PPCRecompiler_invalidateRange(ppcAddr, ppcAddr + allocSize);
 		VHeap::free(addr);
 	}
 };
+
+// Serializes code-arena allocations/frees and HLE trampoline block growth. Guest
+// OSDynLoad acquire/release is already serialized by coreinit_DynLoad, this mutex
+// also covers host-side callers (e.g. MakePPCCallable) and module unload.
+std::recursive_mutex g_rplArenaMutex;
+
+static bool rplDebugDumpEnabled()
+{
+	static const bool enabled = []() {
+		const char* v = getenv("ANDWELLU_RPL_DUMP");
+		return v != nullptr && *v != '\0' && strcmp(v, "0") != 0;
+	}();
+	return enabled;
+}
 
 VHeap rplLoaderHeap_workarea(nullptr, MEMORY_RPLLOADER_AREA_SIZE);
 PPCCodeHeap rplLoaderHeap_lowerAreaCodeMem2(nullptr, MEMORY_CODE_TRAMPOLINE_AREA_SIZE);
@@ -63,6 +86,8 @@ struct RPLMappingRegion
 	MPTR baseAddress;
 	uint32 endAddress;
 	uint32 calcEndAddress; // used to verify endAddress
+	uint32 mappedBaseAddress; // actual guest destination for baseAddress
+	uint32 mappedEndAddress;  // actual end of the allocated destination range
 };
 
 struct RPLRegionMappingTable
@@ -80,13 +105,22 @@ void RPLLoader_RemoveDependency(std::string_view name);
 
 uint8* RPLLoader_AllocateTrampolineCodeSpace(RPLModule* rplLoaderContext, sint32 size)
 {	
+	std::lock_guard<std::recursive_mutex> arenaLock(g_rplArenaMutex);
 	if (rplLoaderContext)
 	{
 		// allocation owned by rpl
-		return (uint8*)rplLoaderContext->heapTrampolineArea.alloc(size, 4);
+		uint8* result = (uint8*)rplLoaderContext->heapTrampolineArea.alloc(size, 4);
+		if (!result)
+			cemuLog_log(LogType::Force, "RPL-Loader: module {} trampoline heap exhausted (request={})", rplLoaderContext->moduleName, size);
+		return result;
 	}
 	// allocation owned by global context
 	auto result = (uint8*)g_heapTrampolineArea.alloc(size, 4);
+	if (!result)
+	{
+		cemuLog_log(LogType::Force, "RPL-Loader: global trampoline heap exhausted (request={})", size);
+		return nullptr;
+	}
 	rplLoader_maxCodeAddress = std::max(rplLoader_maxCodeAddress, memory_getVirtualOffsetFromPointer(g_heapTrampolineArea.getCurrentBlockPtr()) + g_heapTrampolineArea.getCurrentBlockOffset());
 	return result;
 }
@@ -99,7 +133,11 @@ uint8* RPLLoader_AllocateTrampolineCodeSpace(sint32 size)
 MPTR RPLLoader_AllocateCodeSpace(uint32 size, uint32 alignment)
 {
 	cemu_assert_debug((alignment & (alignment - 1)) == 0); // alignment must be a power of 2
-	MPTR codeAddr = memory_getVirtualOffsetFromPointer(rplLoaderHeap_codeArea2.alloc(size, alignment));
+	std::lock_guard<std::recursive_mutex> arenaLock(g_rplArenaMutex);
+	void* ptr = rplLoaderHeap_codeArea2.alloc(size, alignment);
+	if (!ptr)
+		return MPTR_NULL;
+	MPTR codeAddr = memory_getVirtualOffsetFromPointer(ptr);
 	rplLoader_maxCodeAddress = std::max(rplLoader_maxCodeAddress, codeAddr + size);
 	PPCRecompiler_allocateRange(codeAddr, size);
 	return codeAddr;
@@ -114,7 +152,10 @@ uint32 RPLLoader_AllocateDataSpace(RPLModule* rpl, uint32 size, uint32 alignment
 		PPCCoreCallback(rpl->funcAlloc.value(), size, alignment, memPtr.GetPointer());
 		return (uint32)*(memPtr.GetPointer());
 	}
-	rplLoader_currentDataAllocatorAddr = (rplLoader_currentDataAllocatorAddr + alignment - 1) & ~(alignment - 1);
+	uint64 alignedBump = ((uint64)rplLoader_currentDataAllocatorAddr + alignment - 1) & ~((uint64)alignment - 1);
+	if (alignedBump + size > 0xFFFFFFFFULL)
+		return 0; // fail closed instead of wrapping the 32-bit data allocator
+	rplLoader_currentDataAllocatorAddr = (uint32)alignedBump;
 	uint32 mem = rplLoader_currentDataAllocatorAddr;
 	rplLoader_currentDataAllocatorAddr += size;
 	return mem;
@@ -137,14 +178,64 @@ uint32 RPLLoader_GetMaxCodeOffset()
 
 #define PPCASM_OPC_R_TEMPL_SIMM(_rD, _rA, _IMM) (((_rD)<<21)|((_rA)<<16)|((_IMM)&0xFFFF))
 
-// generates 32-bit jump. Modifies R11 and CTR
-MPTR _generateTrampolineFarJump(RPLModule* rplLoaderContext, MPTR destAddr)
+static bool rpl_calcRel24Offset(MPTR fromAddr, MPTR toAddr, sint32& offsetOut)
 {
+	sint64 diff = (sint64)(uint32)toAddr - (sint64)(uint32)fromAddr;
+	if (diff < -0x02000000LL || diff > 0x01FFFFFCLL)
+		return false;
+	if ((diff & 3) != 0)
+		return false;
+	offsetOut = (sint32)diff;
+	return true;
+}
+
+// generates 32-bit jump. Modifies R11 and CTR
+// The veneer is allocated inside the code arena within +/-32MB of callSiteAddr so the
+// relocation at callSiteAddr can always use a relative b/bl (PPC S26) to reach it.
+// Absolute (AA=1) branches are intentionally not used here: their 26-bit signed target
+// cannot encode addresses >= 0x02000000, which made the old fixed-pool trampoline path invalid.
+MPTR _generateTrampolineFarJump(RPLModule* rplLoaderContext, MPTR destAddr, MPTR callSiteAddr)
+{
+	if (rplLoaderContext == nullptr)
+		return MPTR_NULL;
+	std::lock_guard<std::recursive_mutex> arenaLock(g_rplArenaMutex);
 	auto itr = rplLoaderContext->trampolineMap.find(destAddr);
 	if (itr != rplLoaderContext->trampolineMap.end())
-		return itr->second;
-
-	MPTR trampolineAddr = memory_getVirtualOffsetFromPointer(RPLLoader_AllocateTrampolineCodeSpace(rplLoaderContext, 4*4));
+	{
+		for (MPTR existingVeneer : itr->second)
+		{
+			sint32 cachedOffset;
+			if (rpl_calcRel24Offset(callSiteAddr, existingVeneer, cachedOffset))
+				return existingVeneer;
+		}
+	}
+	// The veneer must live in the code arena, but the call site itself may be slightly
+	// outside it (e.g. data/trampoline adjacent ranges). Clamp the search target to the
+	// arena and verify reachability after allocation.
+	uint32 targetOffset;
+	if (callSiteAddr <= MEMORY_CODEAREA_ADDR)
+		targetOffset = 0;
+	else if (callSiteAddr >= MEMORY_CODEAREA_ADDR + MEMORY_CODEAREA_SIZE)
+		targetOffset = MEMORY_CODEAREA_SIZE;
+	else
+		targetOffset = callSiteAddr - MEMORY_CODEAREA_ADDR;
+	void* veneerPtr = rplLoaderHeap_codeArea2.allocNear(targetOffset, 0x01FFF000, 16, 4);
+	if (!veneerPtr)
+	{
+		// Explicit fail-closed behavior: layouts where no reachable hole exists
+		// (e.g. a contiguous >64MiB text module with no gap within +/-32MiB of the
+		// call site) are rejected by the caller rather than branched to garbage.
+		cemuLog_log(LogType::Force, "RPL-Loader: Failed to allocate REL24 veneer near callsite (module={} callsite=0x{:08x} dest=0x{:08x})", rplLoaderContext->moduleName, callSiteAddr, destAddr);
+		return MPTR_NULL;
+	}
+	MPTR trampolineAddr = memory_getVirtualOffsetFromPointer(veneerPtr);
+	sint32 trampolineOffset;
+	if (!rpl_calcRel24Offset(callSiteAddr, trampolineAddr, trampolineOffset))
+	{
+		cemuLog_log(LogType::Force, "RPL-Loader: Allocated REL24 veneer is out of range (module={} callsite=0x{:08x} veneer=0x{:08x})", rplLoaderContext->moduleName, callSiteAddr, trampolineAddr);
+		rplLoaderHeap_codeArea2.free(veneerPtr);
+		return MPTR_NULL;
+	}
 	uint32 destAddrU32 = (uint32)destAddr;
 	uint32 ppcOpcode = 0;
 	// ADDI R11, R0, ...
@@ -161,7 +252,10 @@ MPTR _generateTrampolineFarJump(RPLModule* rplLoaderContext, MPTR destAddr)
 	memory_writeU32(trampolineAddr + 0xC, 0x4E800420);
 	// if the destination is a known symbol, create a proxy (duplicate) symbol at the jump
 	rplSymbolStorage_createJumpProxySymbol(trampolineAddr, destAddr);
-	rplLoaderContext->trampolineMap.emplace(destAddr, trampolineAddr);
+	rplLoaderContext->trampolineMap[destAddr].push_back(trampolineAddr);
+	rplLoaderContext->veneerAllocations.push_back(trampolineAddr);
+	rplLoader_maxCodeAddress = std::max(rplLoader_maxCodeAddress, trampolineAddr + 16);
+	PPCRecompiler_allocateRange(trampolineAddr, 16);
 	return trampolineAddr;
 }
 
@@ -177,7 +271,61 @@ void* RPLLoader_AllocWorkarea(uint32 size, uint32 alignment, uint32* allocSize)
 
 void RPLLoader_FreeWorkarea(void* allocAddr)
 {
+	if (!allocAddr)
+		return;
 	rplLoaderHeap_workarea.free(allocAddr);
+}
+
+// Release every allocation owned by a module that failed during loading (before it was
+// published in s_rplModuleList). Mirrors the resource part of RPLLoader_UnloadModule.
+static void RPLLoader_DestroyFailedModule(RPLModule* rpl)
+{
+	if (!rpl)
+		return;
+	{
+		std::lock_guard<std::recursive_mutex> arenaLock(g_rplArenaMutex);
+		for (MPTR veneerAddr : rpl->veneerAllocations)
+		{
+			rplSymbolStorage_removeRange(veneerAddr, 16);
+			if (veneerAddr >= MEMORY_CODEAREA_ADDR && (uint64)veneerAddr + 16 <= (uint64)MEMORY_CODEAREA_ADDR + MEMORY_CODEAREA_SIZE)
+				rplLoaderHeap_codeArea2.free(memory_getPointerFromVirtualOffset(veneerAddr));
+		}
+		rpl->veneerAllocations.clear();
+		rpl->trampolineMap.clear();
+		if (rpl->regionMappingBase_text)
+		{
+			rplLoaderHeap_codeArea2.free(rpl->regionMappingBase_text.GetPtr());
+			rpl->regionMappingBase_text = nullptr;
+		}
+		rpl->textAllocatedSize = 0;
+		rpl->heapTrampolineArea.releaseAll();
+	}
+	if (rpl->tempRegionPtr)
+	{
+		RPLLoader_FreeWorkarea(rpl->tempRegionPtr);
+		rpl->tempRegionPtr = nullptr;
+		rpl->tempRegionAllocSize = 0;
+	}
+	if (rplLoader_applicationHasMemoryControl && (uint32)rpl->funcFree != 0)
+	{
+		if (rpl->regionMappingBase_data)
+		{
+			RPLLoader_FreeData(rpl, MEMPTR<void>(rpl->regionMappingBase_data).GetPtr());
+			rpl->regionMappingBase_data = 0;
+		}
+		if (rpl->regionMappingBase_loaderInfo)
+		{
+			RPLLoader_FreeData(rpl, MEMPTR<void>(rpl->regionMappingBase_loaderInfo).GetPtr());
+			rpl->regionMappingBase_loaderInfo = 0;
+		}
+	}
+	else if (rpl->dataUsedBumpAllocator)
+	{
+		// No guest allocator callback: data/loaderInfo came from the module bump allocator.
+		// The RPL load lock is held, so rolling the watermark back to the pre-load value is safe.
+		rplLoader_currentDataAllocatorAddr = rpl->dataBumpBeforeLoad;
+	}
+	delete rpl;
 }
 
 bool RPLLoader_CheckBounds(RPLModule* rplLoaderContext, uint32 offset, uint32 size)
@@ -187,7 +335,7 @@ bool RPLLoader_CheckBounds(RPLModule* rplLoaderContext, uint32 offset, uint32 si
 		cemuLog_log(LogType::Force, "RPLLoader: Failed a bounds check. Offset = {:0x} Size = {:0x}", offset, size);
 		return false;
 	}
-	if ((offset + size) > rplLoaderContext->RPLRawData.size_bytes())
+	if ((uint64)offset + (uint64)size > (uint64)rplLoaderContext->RPLRawData.size_bytes())
 		return false;
 	return true;
 }
@@ -385,6 +533,14 @@ RPLUncompressedSection* RPLLoader_LoadUncompressedSection(RPLModule* rplLoaderCo
 	uint32 sectionFlags = section->flags;
 	if ((sectionFlags & SHF_RPL_COMPRESSED) != 0)
 	{
+		// compressed sections start with a 4-byte big-endian uncompressed size
+		if (section->sectionSize < sizeof(uint32be))
+		{
+			cemuLog_log(LogType::Force, "RPLLoader: Compressed section {} is too small ({} bytes)", sectionIndex, (uint32)section->sectionSize);
+			rplLoaderContext->hasError = true;
+			delete uSection;
+			return nullptr;
+		}
 		// decompress
 		if (!RPLLoader_CheckBounds(rplLoaderContext, section->fileOffset, sizeof(uint32be)) )
 		{
@@ -441,13 +597,7 @@ bool RPLLoader_LoadSingleSection(RPLModule* rplLoaderContext, sint32 sectionInde
 	if (section == nullptr)
 		return false;
 
-	uint32 mappingOffset = (uint32)section->virtualAddress - (uint32)regionMappingInfo->baseAddress;
-	if (mappingOffset >= 0x10000000)
-		cemuLog_logDebug(LogType::Force, "Suspicious section mapping offset: 0x{:08x}", mappingOffset);
-	uint32 sectionAddress = mappedAddress + mappingOffset;
-
-	rplLoaderContext->sectionAddressTable[sectionIndex].ptr = memory_getPointerFromVirtualOffset(sectionAddress);
-	// extract section
+	// extract section before touching guest memory so a malformed section cannot write out of bounds
 	RPLUncompressedSection* uncompressedSection = RPLLoader_LoadUncompressedSection(rplLoaderContext, sectionIndex);
 	if (uncompressedSection == nullptr)
 	{
@@ -455,9 +605,35 @@ bool RPLLoader_LoadSingleSection(RPLModule* rplLoaderContext, sint32 sectionInde
 		return false;
 	}
 
+	uint64 sectionStart = (uint64)section->virtualAddress;
+	uint64 sectionSize = uncompressedSection->sectionData.size();
+	uint64 sectionEnd = sectionStart + sectionSize;
+	uint64 regionStart = (uint64)regionMappingInfo->baseAddress;
+	uint64 regionEnd = (uint64)regionMappingInfo->endAddress;
+	if (sectionStart < regionStart || sectionEnd > regionEnd)
+	{
+		cemuLog_log(LogType::Force, "RPLLoader: Module {} section {} (0x{:08x} to 0x{:x}) is not fully contained in its bounding region (0x{:08x} to 0x{:08x})", rplLoaderContext->moduleName, sectionIndex, section->virtualAddress, sectionEnd, regionMappingInfo->baseAddress, regionMappingInfo->endAddress);
+		rplLoaderContext->hasError = true;
+		delete uncompressedSection;
+		return false;
+	}
+	uint64 mappingOffset64 = sectionStart - regionStart;
+	uint64 targetAddress64 = (uint64)mappedAddress + mappingOffset64;
+	uint64 targetEnd64 = targetAddress64 + sectionSize;
+	if (targetAddress64 < (uint64)regionMappingInfo->mappedBaseAddress || targetEnd64 > (uint64)regionMappingInfo->mappedEndAddress || targetEnd64 < targetAddress64)
+	{
+		cemuLog_log(LogType::Force, "RPLLoader: Module {} section {} destination 0x{:x} to 0x{:x} exceeds actual allocation (0x{:08x} to 0x{:08x})", rplLoaderContext->moduleName, sectionIndex, targetAddress64, targetEnd64, regionMappingInfo->mappedBaseAddress, regionMappingInfo->mappedEndAddress);
+		rplLoaderContext->hasError = true;
+		delete uncompressedSection;
+		return false;
+	}
+	if (mappingOffset64 >= 0x10000000)
+		cemuLog_logDebug(LogType::Force, "Suspicious section mapping offset: 0x{:x}", mappingOffset64);
+	uint32 mappingOffset = (uint32)mappingOffset64;
+	uint32 sectionAddress = mappedAddress + mappingOffset;
+	rplLoaderContext->sectionAddressTable[sectionIndex].ptr = memory_getPointerFromVirtualOffset(sectionAddress);
+
 	// copy to mapped address
-	if(section->virtualAddress < regionMappingInfo->baseAddress || (section->virtualAddress + uncompressedSection->sectionData.size()) > regionMappingInfo->endAddress)
-		cemuLog_log(LogType::Force, "RPLLoader: Section {} (0x{:08x} to 0x{:08x}) is not fully contained in it's bounding region (0x{:08x} to 0x{:08x})", sectionIndex, section->virtualAddress, section->virtualAddress + uncompressedSection->sectionData.size(), regionMappingInfo->baseAddress, regionMappingInfo->endAddress);
 	uint8* sectionAddressPtr = memory_getPointerFromVirtualOffset(sectionAddress);
 	std::copy(uncompressedSection->sectionData.begin(), uncompressedSection->sectionData.end(), sectionAddressPtr);
 
@@ -524,9 +700,30 @@ bool RPLLoader_LoadSections(sint32 aProcId, RPLModule* rplLoaderContext)
 		if (regionMappingTable.region[i].baseAddress == 0xFFFFFFFF)
 			regionMappingTable.region[i].baseAddress = 0;
 	}
-	regionMappingTable.region[RPL_MAPPING_REGION_TEXT].endAddress = (regionMappingTable.region[RPL_MAPPING_REGION_TEXT].baseAddress + rplLoaderContext->fileInfo.textRegionSize) - rplLoaderContext->fileInfo.trampolineAdjustment;
-	regionMappingTable.region[RPL_MAPPING_REGION_DATA].endAddress = regionMappingTable.region[RPL_MAPPING_REGION_DATA].baseAddress + rplLoaderContext->fileInfo.dataRegionSize;
-	regionMappingTable.region[RPL_MAPPING_REGION_LOADERINFO].endAddress = (regionMappingTable.region[RPL_MAPPING_REGION_LOADERINFO].baseAddress + rplLoaderContext->fileInfo.ukn14) - rplLoaderContext->fileInfo.ukn4C;
+	if (rplLoaderContext->fileInfo.trampolineAdjustment > rplLoaderContext->fileInfo.textRegionSize)
+	{
+		cemuLog_log(LogType::Force, "RPLLoader: Module {} has trampolineAdjustment 0x{:08x} larger than textRegionSize 0x{:08x}", rplLoaderContext->moduleName, rplLoaderContext->fileInfo.trampolineAdjustment, rplLoaderContext->fileInfo.textRegionSize);
+		rplLoaderContext->hasError = true;
+		return false;
+	}
+	uint64 textRegionEnd64 = (uint64)regionMappingTable.region[RPL_MAPPING_REGION_TEXT].baseAddress + (uint64)rplLoaderContext->fileInfo.textRegionSize - rplLoaderContext->fileInfo.trampolineAdjustment;
+	if (textRegionEnd64 > 0xFFFFFFFFULL)
+	{
+		cemuLog_log(LogType::Force, "RPLLoader: Module {} text region wraps 32-bit address space", rplLoaderContext->moduleName);
+		rplLoaderContext->hasError = true;
+		return false;
+	}
+	uint64 dataRegionEnd64 = (uint64)regionMappingTable.region[RPL_MAPPING_REGION_DATA].baseAddress + rplLoaderContext->fileInfo.dataRegionSize;
+	uint64 loaderInfoRegionEnd64 = (uint64)regionMappingTable.region[RPL_MAPPING_REGION_LOADERINFO].baseAddress + rplLoaderContext->fileInfo.ukn14 - rplLoaderContext->fileInfo.ukn4C;
+	if (dataRegionEnd64 > 0xFFFFFFFFULL || loaderInfoRegionEnd64 > 0xFFFFFFFFULL)
+	{
+		cemuLog_log(LogType::Force, "RPLLoader: Module {} data/loaderInfo region wraps 32-bit address space", rplLoaderContext->moduleName);
+		rplLoaderContext->hasError = true;
+		return false;
+	}
+	regionMappingTable.region[RPL_MAPPING_REGION_TEXT].endAddress = (uint32)textRegionEnd64;
+	regionMappingTable.region[RPL_MAPPING_REGION_DATA].endAddress = (uint32)dataRegionEnd64;
+	regionMappingTable.region[RPL_MAPPING_REGION_LOADERINFO].endAddress = (uint32)loaderInfoRegionEnd64;
 
 	// calculate region size
 	uint32 regionDataSize = regionMappingTable.region[RPL_MAPPING_REGION_DATA].endAddress - regionMappingTable.region[RPL_MAPPING_REGION_DATA].baseAddress;
@@ -534,14 +731,40 @@ bool RPLLoader_LoadSections(sint32 aProcId, RPLModule* rplLoaderContext)
 	uint32 regionTextSize = regionMappingTable.region[RPL_MAPPING_REGION_TEXT].endAddress - regionMappingTable.region[RPL_MAPPING_REGION_TEXT].baseAddress;
 
 	rplLoaderContext->regionMappingBase_data = RPLLoader_AllocateDataSpace(rplLoaderContext, regionDataSize, 0x1000);
+	if (regionDataSize != 0 && rplLoaderContext->regionMappingBase_data == 0)
+	{
+		cemuLog_log(LogType::Force, "RPLLoader: Failed to allocate 0x{:08x} bytes of data space for module {}", regionDataSize, rplLoaderContext->moduleName);
+		rplLoaderContext->hasError = true;
+		return false;
+	}
 	rplLoaderContext->regionMappingBase_loaderInfo = RPLLoader_AllocateDataSpace(rplLoaderContext, regionLoaderinfoSize, 0x1000);
+	if (regionLoaderinfoSize != 0 && rplLoaderContext->regionMappingBase_loaderInfo == 0)
+	{
+		cemuLog_log(LogType::Force, "RPLLoader: Failed to allocate 0x{:08x} bytes of loaderInfo space for module {}", regionLoaderinfoSize, rplLoaderContext->moduleName);
+		rplLoaderContext->hasError = true;
+		return false;
+	}
+	uint64 mappedDataEnd64 = (uint64)rplLoaderContext->regionMappingBase_data + regionDataSize;
+	uint64 mappedLoaderInfoEnd64 = (uint64)rplLoaderContext->regionMappingBase_loaderInfo + regionLoaderinfoSize;
+	if (mappedDataEnd64 > 0xFFFFFFFFULL || mappedLoaderInfoEnd64 > 0xFFFFFFFFULL)
+	{
+		cemuLog_log(LogType::Force, "RPLLoader: Module {} data/loaderInfo allocation wraps 32-bit address space", rplLoaderContext->moduleName);
+		rplLoaderContext->hasError = true;
+		return false;
+	}
+	regionMappingTable.region[RPL_MAPPING_REGION_DATA].mappedBaseAddress = rplLoaderContext->regionMappingBase_data;
+	regionMappingTable.region[RPL_MAPPING_REGION_DATA].mappedEndAddress = (uint32)mappedDataEnd64;
+	regionMappingTable.region[RPL_MAPPING_REGION_LOADERINFO].mappedBaseAddress = rplLoaderContext->regionMappingBase_loaderInfo;
+	regionMappingTable.region[RPL_MAPPING_REGION_LOADERINFO].mappedEndAddress = (uint32)mappedLoaderInfoEnd64;
 	// OE349o11: official Cafe OS loader maps the main module text by its ACTUAL section
 	// footprint, not the declared textRegionSize. MH3G (JPN) declares 0xFCAC80 but its
 	// compressed text section only decompresses to 0xFB41AC(-0x20); the remaining gap is
 	// where dependent system RPLs (swkbd/erreula, shipped in the game package) get mapped
 	// on hardware. Allocating the declared size pushes those modules past 0x02FCB080 and
 	// the game's direct bl's into the gap (e.g. bl 0x2fb5550) land in zero-filled memory.
-	uint32 actualTextEnd = (uint32)regionMappingTable.region[RPL_MAPPING_REGION_TEXT].baseAddress;
+	uint64 textRegionBase64 = (uint64)regionMappingTable.region[RPL_MAPPING_REGION_TEXT].baseAddress;
+	uint64 declaredTextEnd64 = (uint64)regionMappingTable.region[RPL_MAPPING_REGION_TEXT].endAddress;
+	uint64 actualTextEnd = textRegionBase64;
 	for (size_t i = 0; i < rplLoaderContext->sectionTable.size(); i++)
 	{
 		RPLFileSectionEntry& section = rplLoaderContext->sectionTable[i];
@@ -554,21 +777,77 @@ bool RPLLoader_LoadSections(sint32 aProcId, RPLModule* rplLoaderContext)
 		if (sectionType == SHT_RPL_EXPORTS || sectionType == SHT_RPL_IMPORTS) continue;
 		uint32 actualSize;
 		if ((sectionFlags & SHF_RPL_COMPRESSED) != 0)
+		{
+			// read the 4-byte uncompressed-size prefix only after validating file bounds
+			if (!RPLLoader_CheckBounds(rplLoaderContext, (uint32)section.fileOffset, sizeof(uint32be)))
+			{
+				cemuLog_log(LogType::Force, "RPLLoader: Module {} compressed text section {} has out-of-bounds size prefix (fileOffset=0x{:08x})", rplLoaderContext->moduleName, i, (uint32)section.fileOffset);
+				rplLoaderContext->hasError = true;
+				return false;
+			}
 			actualSize = *(uint32be*)(rplLoaderContext->RPLRawData.data() + (uint32)section.fileOffset);
+		}
 		else
 			actualSize = (uint32)section.sectionSize;
-		uint32 eachEnd = (uint32)section.virtualAddress + actualSize;
+		uint64 eachStart = (uint64)(uint32)section.virtualAddress;
+		uint64 eachEnd = eachStart + actualSize;
+		if (eachStart < textRegionBase64 || eachEnd > declaredTextEnd64)
+		{
+			cemuLog_log(LogType::Force, "RPLLoader: Module {} text section {} (0x{:08x}..0x{:x}) exceeds declared text region (0x{:08x}..0x{:08x})", rplLoaderContext->moduleName, i, (uint32)section.virtualAddress, eachEnd, (uint32)textRegionBase64, (uint32)declaredTextEnd64);
+			rplLoaderContext->hasError = true;
+			return false;
+		}
 		if (eachEnd > actualTextEnd)
 			actualTextEnd = eachEnd;
 	}
-	uint32 actualTextSize = actualTextEnd - (uint32)regionMappingTable.region[RPL_MAPPING_REGION_TEXT].baseAddress;
-	actualTextSize = (actualTextSize + 0xFFF) & ~0xFFF;
-	// fall back to declared size when calculation yields nothing usable
-	uint32 allocTextSize = (actualTextSize > 0x1000 && actualTextSize <= regionTextSize) ? actualTextSize : regionTextSize;
-	cemuLog_log(LogType::Force, "OE349o11: {} textRegionSize={:08x} actualTextSize={:08x}", rplLoaderContext->moduleName, regionTextSize, allocTextSize);
-	rplLoaderContext->regionMappingBase_text = rplLoaderHeap_codeArea2.alloc(allocTextSize, 0x1000); // OE349o12: no slack, next module must land right after (matches HW layout)
-	rplLoader_maxCodeAddress = std::max(rplLoader_maxCodeAddress, rplLoaderContext->regionMappingBase_text.GetMPTR() + allocTextSize);
-	PPCRecompiler_allocateRange(rplLoaderContext->regionMappingBase_text.GetMPTR(), allocTextSize);
+	uint64 actualTextSize64 = actualTextEnd - textRegionBase64;
+	uint64 actualTextAligned64 = (actualTextSize64 + 0xFFFULL) & ~0xFFFULL;
+	uint64 declaredFullTextSize64 = (uint64)rplLoaderContext->fileInfo.textRegionSize;
+	// The mapped text base is regionMappingBase_text + trampolineAdjustment, so the
+	// actual allocation must include trampolineAdjustment before the first section.
+	// Validate the unaligned content end against the declared region, then round
+	// the allocation up for page alignment (the last page may extend past textRegionSize).
+	uint32 allocTextSize = (uint32)std::min<uint64>(declaredFullTextSize64, 0xFFFFFFFFULL);
+	if (actualTextSize64 == 0)
+	{
+		allocTextSize = (uint32)declaredFullTextSize64;
+	}
+	else
+	{
+		if ((uint64)rplLoaderContext->fileInfo.trampolineAdjustment + actualTextSize64 > declaredFullTextSize64)
+		{
+			cemuLog_log(LogType::Force, "RPLLoader: Module {} text allocation (0x{:x} + trampolineAdjustment 0x{:x}) exceeds declared textRegionSize 0x{:08x}", rplLoaderContext->moduleName, actualTextSize64, rplLoaderContext->fileInfo.trampolineAdjustment, rplLoaderContext->fileInfo.textRegionSize);
+			rplLoaderContext->hasError = true;
+			return false;
+		}
+		uint64 fullTextSize64 = (uint64)rplLoaderContext->fileInfo.trampolineAdjustment + actualTextSize64;
+		fullTextSize64 = (fullTextSize64 + 0xFFFULL) & ~0xFFFULL;
+		if (fullTextSize64 > 0xFFFFFFFFULL)
+		{
+			rplLoaderContext->hasError = true;
+			return false;
+		}
+		allocTextSize = (uint32)fullTextSize64;
+	}
+	cemuLog_log(LogType::Force, "OE349o11: {} textRegionSize={:08x} actualTextSize={:08x} trampolineAdjustment={:08x} allocTextSize={:08x}", rplLoaderContext->moduleName, regionTextSize, (uint32)actualTextAligned64, rplLoaderContext->fileInfo.trampolineAdjustment, allocTextSize);
+	{
+		std::lock_guard<std::recursive_mutex> arenaLock(g_rplArenaMutex);
+		rplLoaderContext->regionMappingBase_text = rplLoaderHeap_codeArea2.alloc(allocTextSize, 0x1000); // OE349o12: no slack, next module must land right after (matches HW layout)
+		if (rplLoaderContext->regionMappingBase_text)
+		{
+			rplLoaderContext->textAllocatedSize = allocTextSize;
+			rplLoader_maxCodeAddress = std::max(rplLoader_maxCodeAddress, rplLoaderContext->regionMappingBase_text.GetMPTR() + allocTextSize);
+			PPCRecompiler_allocateRange(rplLoaderContext->regionMappingBase_text.GetMPTR(), allocTextSize);
+		}
+	}
+	if (rplLoaderContext->regionMappingBase_text == nullptr)
+	{
+		cemuLog_log(LogType::Force, "RPLLoader: Failed to allocate 0x{:08x} bytes of text space for module {}", allocTextSize, rplLoaderContext->moduleName);
+		rplLoaderContext->hasError = true;
+		return false;
+	}
+	regionMappingTable.region[RPL_MAPPING_REGION_TEXT].mappedBaseAddress = rplLoaderContext->regionMappingBase_text.GetMPTR() + rplLoaderContext->fileInfo.trampolineAdjustment;
+	regionMappingTable.region[RPL_MAPPING_REGION_TEXT].mappedEndAddress = rplLoaderContext->regionMappingBase_text.GetMPTR() + allocTextSize;
 
 	// workaround for DKC Tropical Freeze
 	if (rplLoaderContext->moduleName == "rs10_production")
@@ -600,7 +879,11 @@ bool RPLLoader_LoadSections(sint32 aProcId, RPLModule* rplLoaderContext)
 			continue;
 		if ((sectionFlags & 1) == 0)
 			continue;
-		RPLLoader_LoadSingleSection(rplLoaderContext, i, regionMappingTable.region + RPL_MAPPING_REGION_DATA, rplLoaderContext->regionMappingBase_data);
+		if (!RPLLoader_LoadSingleSection(rplLoaderContext, i, regionMappingTable.region + RPL_MAPPING_REGION_DATA, rplLoaderContext->regionMappingBase_data))
+		{
+			rplLoaderContext->hasError = true;
+			return false;
+		}
 	}
 	// load loaderinfo sections
 	for (size_t i = 0; i < rplLoaderContext->sectionTable.size(); i++)
@@ -616,7 +899,11 @@ bool RPLLoader_LoadSections(sint32 aProcId, RPLModule* rplLoaderContext)
 			continue;
 		if(sectionType != SHT_RPL_EXPORTS && sectionType != SHT_RPL_IMPORTS && (sectionFlags&5) != 0 )
 			continue;
-		RPLLoader_LoadSingleSection(rplLoaderContext, i, regionMappingTable.region + RPL_MAPPING_REGION_LOADERINFO, rplLoaderContext->regionMappingBase_loaderInfo);
+		if (!RPLLoader_LoadSingleSection(rplLoaderContext, i, regionMappingTable.region + RPL_MAPPING_REGION_LOADERINFO, rplLoaderContext->regionMappingBase_loaderInfo))
+		{
+			rplLoaderContext->hasError = true;
+			return false;
+		}
 		if (sectionType == SHT_RPL_EXPORTS)
 		{
 			uint8* sectionAddress = (uint8*)rplLoaderContext->sectionAddressTable[i].ptr;
@@ -654,7 +941,11 @@ bool RPLLoader_LoadSections(sint32 aProcId, RPLModule* rplLoaderContext)
 			cemuLog_log(LogType::Force, "RPLLoader: Unsupported text section type SHT_NOBITS");
 			cemu_assert_debug(false);
 		}
-		RPLLoader_LoadSingleSection(rplLoaderContext, i, regionMappingTable.region + RPL_MAPPING_REGION_TEXT, textSectionMappedBase);
+		if (!RPLLoader_LoadSingleSection(rplLoaderContext, i, regionMappingTable.region + RPL_MAPPING_REGION_TEXT, textSectionMappedBase))
+		{
+			rplLoaderContext->hasError = true;
+			return false;
+		}
 	}
 	// load temp region sections
 	uint32 tempRegionSize = regionMappingTable.region[RPL_MAPPING_REGION_TEMP].endAddress - regionMappingTable.region[RPL_MAPPING_REGION_TEMP].baseAddress;
@@ -765,12 +1056,24 @@ void _calculateMappedImportNameHash(const char* rplName, const char* funcName, u
 
 uint32 RPLLoader_MakePPCCallable(void(*ppcCallableExport)(PPCInterpreter_t* hCPU))
 {
+	std::lock_guard<std::recursive_mutex> arenaLock(g_rplArenaMutex);
 	auto it = g_map_callableExports.find(ppcCallableExport);
 	if (it != g_map_callableExports.end())
 		return it->second;
 	// get HLE function index
 	sint32 functionIndex = PPCInterpreter_registerHLECall(ppcCallableExport, fmt::format("PPCCallback{:x}", (uintptr_t)ppcCallableExport));
-	MPTR codeAddr = memory_getVirtualOffsetFromPointer(RPLLoader_AllocateTrampolineCodeSpace(4));
+	if (functionIndex < 0 || functionIndex >= (sint32)PPC_HLE_TABLE_CAPACITY)
+	{
+		cemuLog_log(LogType::Force, "RPLLoader_MakePPCCallable: HLE table full, cannot create callable export");
+		return 0;
+	}
+	uint8* codeSpace = RPLLoader_AllocateTrampolineCodeSpace(4);
+	if (!codeSpace)
+	{
+		cemuLog_log(LogType::Force, "RPLLoader_MakePPCCallable: failed to allocate trampoline code space");
+		return 0;
+	}
+	MPTR codeAddr = memory_getVirtualOffsetFromPointer(codeSpace);
 	uint32 opcode = (1 << 26) | functionIndex;
 	memory_write<uint32>(codeAddr, opcode);
 	g_map_callableExports[ppcCallableExport] = codeAddr;
@@ -779,6 +1082,7 @@ uint32 RPLLoader_MakePPCCallable(void(*ppcCallableExport)(PPCInterpreter_t* hCPU
 
 uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const char* funcName, bool functionMustExist)
 {
+	std::lock_guard<std::recursive_mutex> arenaLock(g_rplArenaMutex);
 	// calculate import name hash
 	uint64 mappedImportHash1;
 	uint64 mappedImportHash2;
@@ -806,15 +1110,28 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 	}
 	// find import in list of known exports
 	sint32 functionIndex = osLib_getFunctionIndex(libName, funcName);
+	if (functionIndex < 0 && osLib_hasHleTableOverflow())
+	{
+		// Distinguish a full HLE table from a genuinely unimplemented symbol: an
+		// overflowed table must fail the link instead of silently producing a stub.
+		cemuLog_log(LogType::Force, "RPL-Loader: HLE table overflowed, cannot resolve {}.{} as a callable import", libName, funcName);
+		return MPTR_NULL;
+	}
 	if (strstr(funcName, "Amiibo") != nullptr)
 		cemuLog_log(LogType::Force, "HLE lookup {}.{} -> index {}", libName, funcName, functionIndex);
 	if (strcmp(funcName, "OSLockMutex") == 0)
 		cemuLog_log(LogType::Force, "OE349o13: mapHLEImport {}.{} -> index {} ctx={:p} rpl={}", libName, funcName, functionIndex, (void*)rplLoaderContext, rplLoaderContext ? rplLoaderContext->moduleName : "(null)");
 	if (strstr(libName, "vpad") != nullptr || strstr(funcName, "VPAD") != nullptr)
 		cemuLog_log(LogType::Force, "OE349o24: mapHLEImport {}.{} -> index {} mustExist={}", libName, funcName, functionIndex, functionMustExist);
-	if (functionIndex >= 0)
+	if (functionIndex >= 0 && functionIndex < (sint32)PPC_HLE_TABLE_CAPACITY)
 	{
-		MPTR codeAddr = memory_getVirtualOffsetFromPointer(RPLLoader_AllocateTrampolineCodeSpace(4));
+		uint8* codeSpace = RPLLoader_AllocateTrampolineCodeSpace(4);
+		if (!codeSpace)
+		{
+			cemuLog_log(LogType::Force, "RPL-Loader: failed to allocate HLE import stub for {}.{}", libName, funcName);
+			return MPTR_NULL;
+		}
+		MPTR codeAddr = memory_getVirtualOffsetFromPointer(codeSpace);
 		uint32 opcode = (1 << 26) | functionIndex;
 		memory_write<uint32>(codeAddr, opcode);
 		// register mapped import
@@ -829,11 +1146,19 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 	}
 	else
 	{
+		if (functionIndex >= (sint32)PPC_HLE_TABLE_CAPACITY)
+			cemuLog_log(LogType::Force, "RPL-Loader: HLE index out of range for {}.{} -> {} (max 0x{:x}), using unsupported stub", libName, funcName, functionIndex, PPC_HLE_TABLE_CAPACITY - 1);
 		if (functionMustExist == false)
 			return MPTR_NULL;
 	}
 	// create code for unsupported import
-	uint32 codeStart = memory_getVirtualOffsetFromPointer(RPLLoader_AllocateTrampolineCodeSpace(256));
+	uint8* unsupportedCodeSpace = RPLLoader_AllocateTrampolineCodeSpace(256);
+	if (!unsupportedCodeSpace)
+	{
+		cemuLog_log(LogType::Force, "RPL-Loader: failed to allocate unsupported import stub for {}.{}", libName, funcName);
+		return MPTR_NULL;
+	}
+	uint32 codeStart = memory_getVirtualOffsetFromPointer(unsupportedCodeSpace);
 	uint32 currentAddress = codeStart;
 	uint32 opcode = (1 << 26) | (0xFFD0); // opcode for HLE: Unsupported import
 	memory_write<uint32>(codeStart + 0, opcode);
@@ -902,7 +1227,11 @@ MPTR _findHLEExport(RPLModule* rplLoaderContext, RPLSharedImportTracking* shared
 		// try to find HLE/placeholder export
 		MPTR mappedFunctionAddr = rpl_mapHLEImport(rplLoaderContext, libname, symbolName, true);
 		if (mappedFunctionAddr == MPTR_NULL)
+		{
+			cemuLog_log(LogType::Force, "RPL-Loader: HLE import {}.{} failed to resolve/allocate trampoline (module={})", libname, symbolName, rplLoaderContext->moduleName);
+			rplLoaderContext->hasError = true;
 			cemu_assert_debug(false);
+		}
 		return mappedFunctionAddr;
 	}
 }
@@ -1053,7 +1382,15 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 						resolved = osLib_getPointer(hleModuleName, symbolName);
 				}
 				if (resolved == MPTR_NULL)
+				{
 					resolved = rpl_mapHLEImport(rplLoaderContext, "?undef", symbolName, true); // unsupported-import stub
+					if (resolved == MPTR_NULL)
+					{
+						cemuLog_log(LogType::Force, "RPL-Loader: failed to allocate unsupported-import stub for UNDEF {} in module {}", symbolName, rplLoaderContext->moduleName);
+						rplLoaderContext->hasError = true;
+						return false;
+					}
+				}
 				cemuLog_log(LogType::Force, "OE349g: UNDEF[{}] {} -> {:08x}", i, symbolName, (uint32)resolved);
 				sym->symbolAddress = resolved;
 				// OE349o24: one-shot dump of the resolved symtab (after UNDEF rewrite)
@@ -1265,6 +1602,8 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 			cemuLog_log(LogType::Force, "OE349o13: impsec[10] u32[0..5]= {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}", oe13ImpU32[0], oe13ImpU32[1], oe13ImpU32[2], oe13ImpU32[3], oe13ImpU32[4], oe13ImpU32[5]);
 		}
 	}
+	if (rplLoaderContext->hasError)
+		return false;
 	return true;
 }
 
@@ -1311,25 +1650,39 @@ bool RPLLoader_ApplySingleReloc(RPLModule* rplLoaderContext, uint32 uknR3, uint8
 		// todo - effect of isSymbolBinding2?
 		uint32 opc = *(uint32be*)relocAddr;
 		uint32 relocDestAddr = symbolAddress + relocAddend;
-		uint32 jumpDistance = relocDestAddr - memory_getVirtualOffsetFromPointer(relocAddr);
-		if ((jumpDistance>>25) != 0 && (jumpDistance >> 25) != 0x7F)
+		uint32 relocInstructionAddr = memory_getVirtualOffsetFromPointer(relocAddr);
+		if ((opc >> 26) != 18)
 		{
-			// can't reach with 24bit jump, use trampoline + absolute branch
-			MPTR trampolineAddr = _generateTrampolineFarJump(rplLoaderContext, relocDestAddr);
-			// make absolute branch
-			cemu_assert_debug((opc >> 26) == 18); // should be B/BL instruction
-			opc &= ~0x03fffffc;
-			opc |= (trampolineAddr & 0x3FFFFFC);
-			opc |= (1 << 1); // absolute jump
+			cemuLog_log(LogType::Force, "RPL-Loader: REL24 relocation at 0x{:08x} targets a non-branch opcode 0x{:08x} (module={})", relocInstructionAddr, opc, rplLoaderContext->moduleName);
+			return false;
+		}
+		if ((relocDestAddr & 3) != 0 || (relocInstructionAddr & 3) != 0)
+		{
+			cemuLog_log(LogType::Force, "RPL-Loader: REL24 relocation has unaligned target/instruction (module={} callsite=0x{:08x} dest=0x{:08x})", rplLoaderContext->moduleName, relocInstructionAddr, relocDestAddr);
+			return false;
+		}
+		sint32 jumpDistance;
+		if (!rpl_calcRel24Offset(relocInstructionAddr, relocDestAddr, jumpDistance))
+		{
+			// can't reach with 24bit relative jump, allocate a veneer near this call site and branch to it
+			MPTR trampolineAddr = _generateTrampolineFarJump(rplLoaderContext, relocDestAddr, relocInstructionAddr);
+			if (trampolineAddr == MPTR_NULL)
+				return false;
+			sint32 trampolineDistance;
+			if (!rpl_calcRel24Offset(relocInstructionAddr, trampolineAddr, trampolineDistance))
+			{
+				cemuLog_log(LogType::Force, "RPL-Loader: REL24 veneer unreachable (module={} callsite=0x{:08x} veneer=0x{:08x})", rplLoaderContext->moduleName, relocInstructionAddr, trampolineAddr);
+				return false;
+			}
+			opc &= ~0x03FFFFFE; // clear LI and AA, preserve LK (b vs bl)
+			opc |= ((uint32)trampolineDistance & 0x03FFFFFC);
 			*(uint32be*)relocAddr = opc;
 		}
 		else
 		{
-			// within range, update jump opcode
-			if ((jumpDistance & 3) != 0)
-				cemuLog_log(LogType::Force, "RPL-Loader: Encountered unaligned RPL_RELOC_REL24");
-			opc &= ~0x03fffffc;
-			opc |= (jumpDistance &0x03fffffc);
+			// within range, update jump opcode. A REL24 must encode a relative branch, so AA is cleared explicitly.
+			opc &= ~0x03FFFFFE; // clear LI and AA, preserve LK (b vs bl)
+			opc |= ((uint32)jumpDistance & 0x03FFFFFC);
 			*(uint32be*)relocAddr = opc;
 		}
 	}
@@ -1456,30 +1809,72 @@ bool RPLLoader_ApplySingleReloc(RPLModule* rplLoaderContext, uint32 uknR3, uint8
 bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex, RPLFileSectionEntry* section, uint32 linkMode)
 {
 	uint32 relocTargetSectionIndex = section->relocTargetSectionIndex;
-	cemu_assert(relocTargetSectionIndex < rplLoaderContext->sectionTable.size());
+	if (relocTargetSectionIndex >= rplLoaderContext->sectionTable.size())
+	{
+		cemuLog_log(LogType::Force, "RPL-Loader: reloc target section index {} out of bounds (module={})", relocTargetSectionIndex, rplLoaderContext->moduleName);
+		rplLoaderContext->hasError = true;
+		return false;
+	}
 	uint32 symtabSectionIndex = section->symtabSectionIndex;
-	cemu_assert(symtabSectionIndex < rplLoaderContext->sectionTable.size());
+	if (symtabSectionIndex >= rplLoaderContext->sectionTable.size())
+	{
+		cemuLog_log(LogType::Force, "RPL-Loader: symtab section index {} out of bounds (module={})", symtabSectionIndex, rplLoaderContext->moduleName);
+		rplLoaderContext->hasError = true;
+		return false;
+	}
 	uint8* relocTargetSectionAddress = (uint8*)(rplLoaderContext->sectionAddressTable[relocTargetSectionIndex].ptr);
-	cemu_assert(relocTargetSectionAddress);
+	if (relocTargetSectionAddress == nullptr)
+	{
+		cemuLog_log(LogType::Force, "RPL-Loader: reloc target section {} has no loaded address (module={})", relocTargetSectionIndex, rplLoaderContext->moduleName);
+		rplLoaderContext->hasError = true;
+		return false;
+	}
 	// get symtab info
 	RPLFileSectionEntry& symtabSection = rplLoaderContext->sectionTable[symtabSectionIndex];
 	uint32 symtabSectionSize = symtabSection.sectionSize;
 	uint32 symbolEntrySize = symtabSection.symbolEntrySize;
 	if (symbolEntrySize == 0)
 		symbolEntrySize = 0x10;
-	cemu_assert(symbolEntrySize == 0x10);
-	cemu_assert((symtabSectionSize % symbolEntrySize) == 0);
+	if (symbolEntrySize != 0x10 || (symtabSectionSize % symbolEntrySize) != 0 || (symtabSectionSize / symbolEntrySize) < 2)
+	{
+		cemuLog_log(LogType::Force, "RPL-Loader: invalid symtab section {} (size=0x{:x}, entrySize=0x{:x}, module={})", symtabSectionIndex, symtabSectionSize, symbolEntrySize, rplLoaderContext->moduleName);
+		rplLoaderContext->hasError = true;
+		return false;
+	}
 	uint32 symbolCount = symtabSectionSize / symbolEntrySize;
-	cemu_assert(symbolCount >= 2);
 	uint8* symtabData = (uint8*)rplLoaderContext->sectionAddressTable[symtabSectionIndex].ptr;
+	if (symtabData == nullptr)
+	{
+		cemuLog_log(LogType::Force, "RPL-Loader: symtab section {} has no loaded address (module={})", symtabSectionIndex, rplLoaderContext->moduleName);
+		rplLoaderContext->hasError = true;
+		return false;
+	}
 	// decompress reloc section if needed
 	uint8* relocData;
 	uint32 relocSize;
 	if ((uint32)(section->flags) & SHF_RPL_COMPRESSED)
 	{
 		uint8* relocRawData = (uint8*)rplLoaderContext->sectionAddressTable[relaSectionIndex].ptr;
+		if (relocRawData == nullptr || section->sectionSize < 4)
+		{
+			cemuLog_log(LogType::Force, "RPL-Loader: compressed reloc section {} has invalid source (size=0x{:x}, module={})", relaSectionIndex, section->sectionSize, rplLoaderContext->moduleName);
+			rplLoaderContext->hasError = true;
+			return false;
+		}
 		uint32 relocUncompressedSize = *(uint32be*)relocRawData;
+		if (relocUncompressedSize == 0 || relocUncompressedSize > 0x10000000)
+		{
+			cemuLog_log(LogType::Force, "RPL-Loader: compressed reloc section {} has invalid uncompressed size 0x{:x} (module={})", relaSectionIndex, relocUncompressedSize, rplLoaderContext->moduleName);
+			rplLoaderContext->hasError = true;
+			return false;
+		}
 		relocData = (uint8*)malloc(relocUncompressedSize);
+		if (relocData == nullptr)
+		{
+			cemuLog_log(LogType::Force, "RPL-Loader: Failed to allocate 0x{:x} bytes for compressed reloc section {} (module={})", relocUncompressedSize, relaSectionIndex, rplLoaderContext->moduleName);
+			rplLoaderContext->hasError = true;
+			return false;
+		}
 		relocSize = relocUncompressedSize;
 		// decompress
 		int ret;
@@ -1488,16 +1883,27 @@ bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex,
 		strm.zfree = Z_NULL;
 		strm.opaque = Z_NULL;
 		ret = inflateInit(&strm);
-		if (ret == Z_OK)
+		if (ret != Z_OK)
 		{
-			strm.avail_in = (uint32)section->sectionSize - 4;
-			strm.next_in = relocRawData + 4;
-			strm.avail_out = relocUncompressedSize;
-			strm.next_out = relocData;
-			ret = inflate(&strm, Z_FULL_FLUSH);
-			cemu_assert_debug(ret == Z_OK || ret == Z_STREAM_END);
-			cemu_assert_debug(strm.avail_in == 0 && strm.avail_out == 0);
-			inflateEnd(&strm);
+			free(relocData);
+			rplLoaderContext->hasError = true;
+			return false;
+		}
+		strm.avail_in = (uint32)section->sectionSize - 4;
+		strm.next_in = relocRawData + 4;
+		strm.avail_out = relocUncompressedSize;
+		strm.next_out = relocData;
+		ret = inflate(&strm, Z_FULL_FLUSH);
+		uint32 remainingIn = strm.avail_in;
+		uint32 remainingOut = strm.avail_out;
+		bool inflateOk = (ret == Z_OK || ret == Z_STREAM_END) && remainingIn == 0 && remainingOut == 0;
+		inflateEnd(&strm);
+		if (!inflateOk)
+		{
+			cemuLog_log(LogType::Force, "RPL-Loader: Failed to decompress reloc section {} (ret={}, avail_in={}, avail_out={}, module={})", relaSectionIndex, ret, remainingIn, remainingOut, rplLoaderContext->moduleName);
+			free(relocData);
+			rplLoaderContext->hasError = true;
+			return false;
 		}
 	}
 	else
@@ -1594,8 +2000,38 @@ bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex,
 			tlsModuleIndex = rplLoaderContext->fileInfo.tlsModuleIndex;
 		}
 		cemu_assert(relocTargetSectionIndex < rplLoaderContext->sectionTable.size());
-		uint32 relocOffset = (uint32)reloc->relocOffset - (uint32)rplLoaderContext->sectionTable[relocTargetSectionIndex].virtualAddress;
-		RPLLoader_ApplySingleReloc(rplLoaderContext, 0, relocTargetSectionAddress, relocType, symbolBinding == 2, relocOffset, reloc->relocAddend, symbolAddress, tlsModuleIndex);
+		uint32 relocTargetVA = (uint32)rplLoaderContext->sectionTable[relocTargetSectionIndex].virtualAddress;
+		if ((uint32)reloc->relocOffset < relocTargetVA)
+		{
+			cemuLog_log(LogType::Force, "RPL-Loader: reloc offset 0x{:08x} is before target section VA 0x{:08x} (module={})", (uint32)reloc->relocOffset, relocTargetVA, rplLoaderContext->moduleName);
+			rplLoaderContext->hasError = true;
+			if ((uint32)(section->flags) & SHF_RPL_COMPRESSED)
+				free(relocData);
+			return false;
+		}
+		uint32 relocOffset = (uint32)reloc->relocOffset - relocTargetVA;
+		uint32 targetSectionSize = rplLoaderContext->sectionTable[relocTargetSectionIndex].sectionSize;
+		uint32 relocWidth = 4;
+		if (relocType == RPL_RELOC_HA16 || relocType == RPL_RELOC_LO16 || relocType == RPL_RELOC_HI16 ||
+			relocType == R_PPC_REL16_HA || relocType == R_PPC_REL16_HI || relocType == R_PPC_REL16_LO ||
+			relocType == 0xFB || relocType == 0xFD)
+			relocWidth = 2;
+		if ((uint64)relocOffset + relocWidth > (uint64)targetSectionSize)
+		{
+			cemuLog_log(LogType::Force, "RPL-Loader: reloc offset 0x{:08x} (width {}) exceeds target section size 0x{:08x} (module={})", relocOffset, relocWidth, targetSectionSize, rplLoaderContext->moduleName);
+			rplLoaderContext->hasError = true;
+			if ((uint32)(section->flags) & SHF_RPL_COMPRESSED)
+				free(relocData);
+			return false;
+		}
+		if (!RPLLoader_ApplySingleReloc(rplLoaderContext, 0, relocTargetSectionAddress, relocType, symbolBinding == 2, relocOffset, reloc->relocAddend, symbolAddress, tlsModuleIndex))
+		{
+			cemuLog_log(LogType::Force, "RPL-Loader: Failed to apply reloc type=0x{:02x} offset=0x{:08x} at instruction 0x{:08x} (module={})", relocType, relocOffset, relocTargetSectionAddress ? memory_getVirtualOffsetFromPointer(relocTargetSectionAddress) + relocOffset : 0, rplLoaderContext->moduleName);
+			rplLoaderContext->hasError = true;
+			if ((uint32)(section->flags) & SHF_RPL_COMPRESSED)
+				free(relocData);
+			return false;
+		}
 		oe13Applied++;
 
 		// next reloc
@@ -1630,7 +2066,12 @@ bool RPLLoader_HandleRelocs(RPLModule* rplLoaderContext, std::span<RPLSharedImpo
 		uint32 sectionType = section.type;
 		if( sectionType != SHT_SYMTAB )
 			continue;
-		RPLLoader_FixImportSymbols(rplLoaderContext, i, &section, sharedImportTracking, linkMode);
+		if (!RPLLoader_FixImportSymbols(rplLoaderContext, i, &section, sharedImportTracking, linkMode))
+		{
+			cemuLog_log(LogType::Force, "RPL-Loader: Module {} failed while fixing imports in section {}", rplLoaderContext->moduleName, i);
+			rplLoaderContext->hasError = true;
+			return false;
+		}
 	}
 
 	// apply relocs again after we have fixed the import section
@@ -1642,9 +2083,14 @@ bool RPLLoader_HandleRelocs(RPLModule* rplLoaderContext, std::span<RPLSharedImpo
 			continue;
 		// OE349o13: log each RELA application
 		cemuLog_log(LogType::Force, "OE349o13: ApplyRelocs sec={} target={} symtab={} lm={} size={:08x} flags={:08x}", i, (uint32)section.relocTargetSectionIndex, (uint32)section.symtabSectionIndex, linkMode, (uint32)section.sectionSize, (uint32)section.flags);
-		RPLLoader_ApplyRelocs(rplLoaderContext, i, &section, linkMode);
+		if (!RPLLoader_ApplyRelocs(rplLoaderContext, i, &section, linkMode))
+		{
+			cemuLog_log(LogType::Force, "RPL-Loader: Module {} failed while applying relocation section {} (linkMode={})", rplLoaderContext->moduleName, i, linkMode);
+			rplLoaderContext->hasError = true;
+			return false;
+		}
 	}
-	return true;
+	return !rplLoaderContext->hasError;
 }
 
 std::string _RPLLoader_ExtractModuleNameFromPath(std::string_view input)
@@ -1688,6 +2134,8 @@ void RPLLoader_InitState()
 	rplLoaderHeap_codeArea2.setHeapBase(memory_getPointerFromVirtualOffset(MEMORY_CODEAREA_ADDR));
 	rplLoaderHeap_workarea.setHeapBase(memory_getPointerFromVirtualOffset(MEMORY_RPLLOADER_AREA_ADDR));
 	g_heapTrampolineArea.setBaseAllocator(&rplLoaderHeap_lowerAreaCodeMem2);
+	PPCRecompiler_allocateRange(MEMORY_CODE_TRAMPOLINE_AREA_ADDR, MEMORY_CODE_TRAMPOLINE_AREA_SIZE);
+	PPCRecompiler_allocateRange(MEMORY_CODECAVEAREA_ADDR, MEMORY_CODECAVEAREA_SIZE);
     RPLLoader_UnloadAll();
 }
 
@@ -1834,20 +2282,21 @@ void RPLLoader_InitModuleAllocator(RPLModule* rpl)
 RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, std::string_view name)
 {
 	std::string moduleName = _RPLLoader_ExtractModuleNameFromPath(name);
-	// OE349f: dump raw decrypted rplData for offline ELF/import analysis
+	// OE349f: dump raw decrypted rplData for offline ELF/import analysis (opt-in only)
+	if (rplDebugDumpEnabled())
 	{
-	    static bool oe349f_dumped = false;
-	    if (!oe349f_dumped && size > 0x100000)
-	    {
-	        oe349f_dumped = true;
-	        FILE* oe349f_f = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_rpx.bin", "wb");
-	        if (oe349f_f)
-	        {
-	            fwrite(rplData, 1, size, oe349f_f);
-	            fclose(oe349f_f);
-	            cemuLog_log(LogType::Force, "OE349f: dumped raw rpx size={:08x} name={}", (uint32)size, name);
-	        }
-	    }
+		static bool oe349f_dumped = false;
+		if (!oe349f_dumped && size > 0x100000)
+		{
+			oe349f_dumped = true;
+			FILE* oe349f_f = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_rpx.bin", "wb");
+			if (oe349f_f)
+			{
+				fwrite(rplData, 1, size, oe349f_f);
+				fclose(oe349f_f);
+				cemuLog_log(LogType::Force, "OE349f: dumped raw rpx size={:08x} name={}", (uint32)size, name);
+			}
+		}
 	}
 
 	RPLModule* rpl = nullptr;
@@ -1858,36 +2307,40 @@ RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, std::string_vie
 	}
 	RPLLoader_InitModuleAllocator(rpl);
 	RPLLoader_BeginCemuhookCRC(rpl);
-	if (RPLLoader_LoadSections(0, rpl) == false)
+	rpl->dataUsedBumpAllocator = !rplLoader_applicationHasMemoryControl;
+	rpl->dataBumpBeforeLoad = rplLoader_currentDataAllocatorAddr;
+	if (RPLLoader_LoadSections(0, rpl) == false || rpl->hasError)
 	{
-		delete rpl;
+		cemuLog_log(LogType::Force, "RPLLoader: Failed to load sections for module {} (rolling back allocations)", rpl->moduleName);
+		RPLLoader_DestroyFailedModule(rpl);
 		return nullptr;
 	}
-	cemuLog_log(LogType::Force, "OE349o12: loaded {} textBase={:08x} textSize={:08x}", name, rpl->regionMappingBase_text.GetMPTR(), rpl->regionSize_text);
-	// OE349e: dump module text region for offline disasm (crash ip=03153128 MC / 0358d27c Bayo2)
+	cemuLog_log(LogType::Force, "OE349o12: loaded {} textBase={:08x} textSize={:08x} textAllocSize={:08x}", name, rpl->regionMappingBase_text.GetMPTR(), rpl->regionSize_text, rpl->textAllocatedSize);
+	// OE349e: dump module text region for offline disasm (opt-in only)
+	if (rplDebugDumpEnabled())
 	{
-	    static bool oe349e_dumped = false;
-	    if (!oe349e_dumped && rpl->regionSize_text > 0x100000)
-	    {
-	        oe349e_dumped = true;
-	        FILE* oe349e_f = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_text.bin", "wb");
-	        if (oe349e_f)
-	        {
-	            fwrite(memory_base + rpl->regionMappingBase_text.GetMPTR(), 1, rpl->regionSize_text, oe349e_f);
-            if (rpl->regionMappingBase_data && rpl->regionSize_data)
-            {
-                FILE* oe349e_f2 = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_data.bin", "wb");
-                if (oe349e_f2)
-                {
-                    fwrite(memory_base + (uint32)rpl->regionMappingBase_data, 1, rpl->regionSize_data, oe349e_f2);
-                    fclose(oe349e_f2);
-                    cemuLog_log(LogType::Force, "OE349e: dumped data base={:08x} size={:08x}", (uint32)rpl->regionMappingBase_data, rpl->regionSize_data);
-                }
-            }
-	            fclose(oe349e_f);
-	            cemuLog_log(LogType::Force, "OE349e: dumped text base={:08x} size={:08x} name={}", rpl->regionMappingBase_text.GetMPTR(), rpl->regionSize_text, name);
-	        }
-	    }
+		static bool oe349e_dumped = false;
+		if (!oe349e_dumped && rpl->textAllocatedSize > 0x100000)
+		{
+			oe349e_dumped = true;
+			FILE* oe349e_f = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_text.bin", "wb");
+			if (oe349e_f)
+			{
+				fwrite(memory_getPointerFromVirtualOffset(rpl->regionMappingBase_text.GetMPTR()), 1, rpl->textAllocatedSize, oe349e_f);
+				if (rpl->regionMappingBase_data && rpl->regionSize_data)
+				{
+					FILE* oe349e_f2 = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_data.bin", "wb");
+					if (oe349e_f2)
+					{
+						fwrite(memory_getPointerFromVirtualOffset(rpl->regionMappingBase_data), 1, rpl->regionSize_data, oe349e_f2);
+						fclose(oe349e_f2);
+						cemuLog_log(LogType::Force, "OE349e: dumped data base={:08x} size={:08x}", rpl->regionMappingBase_data, rpl->regionSize_data);
+					}
+				}
+				fclose(oe349e_f);
+				cemuLog_log(LogType::Force, "OE349e: dumped text base={:08x} size={:08x} name={}", rpl->regionMappingBase_text.GetMPTR(), rpl->textAllocatedSize, name);
+			}
+		}
 	}
 	// sdata (r2/r13)
 	uint32 sdataBaseAddress = rpl->fileInfo.sdataBase1; // base + 0x8000
@@ -1934,8 +2387,8 @@ RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, std::string_vie
 	// cancel if error
 	if (rpl->hasError)
 	{
-		cemuLog_log(LogType::Force, "RPLLoader: Unable to load RPL due to errors");
-		delete rpl;
+		cemuLog_log(LogType::Force, "RPLLoader: Unable to load RPL {} due to errors (rolling back allocations)", rpl->moduleName);
+		RPLLoader_DestroyFailedModule(rpl);
 		return nullptr;
 	}
 	// find TLS section
@@ -1987,7 +2440,11 @@ RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, std::string_vie
 void RPLLoader_FlushMemory(RPLModule* rpl)
 {
 	// invalidate recompiler cache
-	PPCRecompiler_invalidateRange(rpl->regionMappingBase_text.GetMPTR(), rpl->regionMappingBase_text.GetMPTR() + rpl->regionSize_text);
+	uint32 textAllocSize = rpl->textAllocatedSize ? rpl->textAllocatedSize : rpl->regionSize_text;
+	if (rpl->regionMappingBase_text)
+		PPCRecompiler_invalidateRange(rpl->regionMappingBase_text.GetMPTR(), rpl->regionMappingBase_text.GetMPTR() + textAllocSize);
+	for (MPTR veneerAddr : rpl->veneerAllocations)
+		PPCRecompiler_invalidateRange(veneerAddr, veneerAddr + 16);
 	rpl->heapTrampolineArea.forEachBlock([](void* mem, uint32 size)
 	{
 		MEMPTR<void> memVirtual = mem;
@@ -1996,7 +2453,7 @@ void RPLLoader_FlushMemory(RPLModule* rpl)
 }
 
 // resolve relocs and imports of all modules. Or resolve exports
-void RPLLoader_LinkSingleModule(RPLModule* rplLoaderContext, bool resolveOnlyExports)
+bool RPLLoader_LinkSingleModule(RPLModule* rplLoaderContext, bool resolveOnlyExports)
 {
 	// setup shared import tracking
 	std::vector<RPLSharedImportTracking> sharedImportTracking;
@@ -2032,20 +2489,31 @@ void RPLLoader_LinkSingleModule(RPLModule* rplLoaderContext, bool resolveOnlyExp
 		strcpy_s(sharedImportTracking[i].modulename, libName);
 	}
 
+	bool handleRelocsOk;
 	if (resolveOnlyExports)
-		RPLLoader_HandleRelocs(rplLoaderContext, sharedImportTracking, 2);
+		handleRelocsOk = RPLLoader_HandleRelocs(rplLoaderContext, sharedImportTracking, 2);
 	else
-		RPLLoader_HandleRelocs(rplLoaderContext, sharedImportTracking, 0);
+		handleRelocsOk = RPLLoader_HandleRelocs(rplLoaderContext, sharedImportTracking, 0);
+	if (!handleRelocsOk)
+	{
+		rplLoaderContext->hasError = true;
+		cemuLog_log(LogType::Force, "RPL-Loader: Module {} failed to link (resolveOnlyExports={})", rplLoaderContext->moduleName, resolveOnlyExports ? 1 : 0);
+		return false;
+	}
 
 	RPLLoader_FlushMemory(rplLoaderContext);
 	if (resolveOnlyExports)
 	{
-		uint32 dumpBase = rplLoaderContext->regionMappingBase_text.GetMPTR() + (uint32)rplLoaderContext->fileInfo.trampolineAdjustment;
-		uint32 dumpSize = std::min<uint32>(rplLoaderContext->regionSize_text, 0x1712B70);
-		cemuLog_log(LogType::Force, "OE349g: dump after-link base={:08x} size={:08x}", dumpBase, dumpSize);
-		FILE* f = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_after_link.bin", "wb");
-		if (f) { fwrite(memory_getPointerFromVirtualOffset(dumpBase), 1, dumpSize, f); fclose(f); }
+		if (rplDebugDumpEnabled())
+		{
+			uint32 dumpBase = rplLoaderContext->regionMappingBase_text.GetMPTR() + (uint32)rplLoaderContext->fileInfo.trampolineAdjustment;
+			uint32 dumpSize = std::min<uint32>(rplLoaderContext->textAllocatedSize, 0x1712B70);
+			cemuLog_log(LogType::Force, "OE349g: dump after-link base={:08x} size={:08x}", dumpBase, dumpSize);
+			FILE* f = fopen("/sdcard/Android/data/dev.andwellu.emulator.debug/files/dump_after_link.bin", "wb");
+			if (f) { fwrite(memory_getPointerFromVirtualOffset(dumpBase), 1, dumpSize, f); fclose(f); }
+		}
 	}
+	return true;
 }
 
 void RPLLoader_LoadSectionDebugSymbols(RPLModule* rplLoaderContext, RPLFileSectionEntry* section, int symtabSectionIndex)
@@ -2136,9 +2604,28 @@ void RPLLoader_UnloadModule(RPLDependency* rplDependency, bool skipPPCCalls)
 			PPCCoreCallback(rpl->entrypoint, rplDependency->coreinitHandle, 2); // 2 -> unload
 		}
 	}
-	// release memory
-	rplLoaderHeap_codeArea2.free(rpl->regionMappingBase_text.GetPtr());
-	rpl->regionMappingBase_text = nullptr;
+	// release on-demand REL24 veneers (allocated from the same code arena as module text)
+	{
+		std::lock_guard<std::recursive_mutex> arenaLock(g_rplArenaMutex);
+		for (MPTR veneerAddr : rpl->veneerAllocations)
+		{
+			// remove debugger jump-proxy symbols created for this veneer, otherwise
+			// repeated load/unload cycles grow rplSymbolStorage without bound
+			rplSymbolStorage_removeRange(veneerAddr, 16);
+			if (veneerAddr >= MEMORY_CODEAREA_ADDR && (uint64)veneerAddr + 16 <= (uint64)MEMORY_CODEAREA_ADDR + MEMORY_CODEAREA_SIZE)
+				rplLoaderHeap_codeArea2.free(memory_getPointerFromVirtualOffset(veneerAddr));
+		}
+		rpl->veneerAllocations.clear();
+		rpl->trampolineMap.clear();
+		// release memory
+		if (rpl->regionMappingBase_text)
+		{
+			rplLoaderHeap_codeArea2.free(rpl->regionMappingBase_text.GetPtr());
+			rpl->regionMappingBase_text = nullptr;
+		}
+		rpl->textAllocatedSize = 0;
+		rpl->heapTrampolineArea.releaseAll();
+	}
 
 	// for some reason freeing the data allocations causes a crash in MP10 on boot
 	if (!skipPPCCalls)
@@ -2148,15 +2635,13 @@ void RPLLoader_UnloadModule(RPLDependency* rplDependency, bool skipPPCCalls)
 		RPLLoader_FreeData(rpl, MEMPTR<void>(rpl->regionMappingBase_loaderInfo).GetPtr());
 		rpl->regionMappingBase_loaderInfo = 0;
 	}
-	rpl->heapTrampolineArea.releaseAll();
-
-	// todo - remove from rplSymbolStorage_store
 
 	// unload temp region
 	if (rpl->tempRegionPtr)
 	{
 		RPLLoader_FreeWorkarea(rpl->tempRegionPtr);
 		rpl->tempRegionPtr = nullptr;
+		rpl->tempRegionAllocSize = 0;
 	}
 
 	// remove from rpl module list
@@ -2180,11 +2665,27 @@ void RPLLoader_FixModuleTLSIndex(RPLModule* rplLoaderContext)
 	rplLoaderContext->fileInfo.tlsModuleIndex = tlsModuleIndex;
 }
 
-void RPLLoader_Link()
+bool RPLLoader_Link()
 {
+	bool allOk = true;
+	// A dependency whose RPL file exists but failed to parse/load is a hard link error.
+	// Missing files remain eligible for the existing HLE fallback (e.g. vpadbase.rpl).
+	for (auto& dep : s_rplDependencyList)
+	{
+		if (dep->loadFailed)
+		{
+			cemuLog_log(LogType::Force, "RPL-Loader: dependency {} failed to load (file present but unloadable), Link fail-closed", dep->moduleName);
+			allOk = false;
+		}
+	}
 	// calculate TLS index
 	for (auto& module : s_rplModuleList)
 	{
+		if (module->hasError)
+		{
+			allOk = false;
+			continue;
+		}
 		if (module->isLinked)
 			continue;
 		RPLLoader_FixModuleTLSIndex(module);
@@ -2192,16 +2693,25 @@ void RPLLoader_Link()
 	// resolve relocs
 	for (auto& module : s_rplModuleList)
 	{
-		if(module->isLinked)
+		if(module->isLinked || module->hasError)
 			continue;
-		RPLLoader_LinkSingleModule(module, false);
+		if (!RPLLoader_LinkSingleModule(module, false))
+		{
+			module->hasError = true;
+			allOk = false;
+		}
 	}
 	// resolve imports and load debug symbols
 	for (auto& module : s_rplModuleList)
 	{
-		if (module->isLinked)
+		if (module->isLinked || module->hasError)
 			continue;
-		RPLLoader_LinkSingleModule(module, true);
+		if (!RPLLoader_LinkSingleModule(module, true))
+		{
+			module->hasError = true;
+			allOk = false;
+			continue; // leave unlinked and errored; never expose a half-linked module
+		}
 		RPLLoader_LoadDebugSymbols(module);
 		module->isLinked = true; // mark as linked
 		GraphicPack2::NotifyModuleLoaded(module);
@@ -2244,6 +2754,16 @@ void RPLLoader_Link()
 			cemuLog_log(LogType::Force, "OE349o5: post-link baseline dump done");
 		}
 	}
+	// return whether every loaded module is fully linked
+	for (auto& module : s_rplModuleList)
+	{
+		if (module->hasError || !module->isLinked)
+		{
+			allOk = false;
+			break;
+		}
+	}
+	return allOk;
 }
 
 uint32 RPLLoader_GetModuleEntrypoint(RPLModule* rplLoaderContext)
@@ -2417,6 +2937,8 @@ uint32 RPLLoader_GetHandleByModuleName(const char* name)
 			cemu_assert_debug(dep->loadAttempted);
 			if (!dep->isCafeOSModule && !dep->rplLoaderContext)
 				return RPL_INVALID_HANDLE; // module not found
+			if (dep->rplLoaderContext && dep->rplLoaderContext->hasError)
+				return RPL_INVALID_HANDLE; // failed module must not be handed out as usable
 			return dep->coreinitHandle;
 		}
 	}
@@ -2468,7 +2990,9 @@ bool RPLLoader_LoadFromVirtualPath(RPLDependency* dependency, std::string_view f
 		cemuLog_logDebug(LogType::Force, "Loading: {}", filePath);
 		dependency->rplLoaderContext = RPLLoader_LoadFromMemory(rplData, rplSize, filePath);
 		free(rplData);
-		return true;
+		if (dependency->rplLoaderContext == nullptr)
+			dependency->loadFailed = true;
+		return dependency->rplLoaderContext != nullptr;
 	}
 	return false;
 }
@@ -2508,6 +3032,11 @@ void RPLLoader_LoadDependency(RPLDependency* dependency)
 		{
 			cemuLog_log(LogType::Force, "Loading RPL: /cafeLibs/{}", rplFilename);
 			dependency->rplLoaderContext = RPLLoader_LoadFromMemory(fileData->data(), fileData->size(), rplFilename);
+			if (dependency->rplLoaderContext == nullptr)
+			{
+				dependency->loadFailed = true;
+				cemuLog_log(LogType::Force, "RPL-Loader: existing cafeLibs file {} failed to parse/load (fail-closed)", rplFilename);
+			}
 			return;
 		}
 	}
@@ -2567,7 +3096,7 @@ void RPLLoader_UpdateDependencies()
 			idx++;
 		}
 	}
-	RPLLoader_Link();
+	(void)RPLLoader_Link();
 }
 
 void RPLLoader_LoadCoreinit()
@@ -2660,7 +3189,7 @@ void RPLLoader_CallEntrypoints()
 	for (size_t i = 0; i < s_rplModuleList.size(); i++)
 	{
 		RPLModule* module = s_rplModuleList[i];
-		if (module->entrypointCalled)
+		if (module->entrypointCalled || module->hasError || !module->isLinked)
 			continue;
 		uint32 moduleHandle = RPLLoader_GetHandleByModuleName(module->moduleName.c_str());
 		MPTR entryPoint = RPLLoader_GetModuleEntrypoint(module);
@@ -2755,7 +3284,11 @@ RPLModule* RPLLoader_GetModuleByName(std::string_view name)
 	for (auto& module : s_rplModuleList)
 	{
 		if (module->moduleName == normalizedName)
+		{
+			if (module->hasError)
+				return nullptr;
 			return module;
+		}
 	}
 	return nullptr;
 }
@@ -2827,13 +3360,52 @@ SimpleHeap<uint32, uint32> heapCodeCaveArea(MEMORY_CODECAVEAREA_ADDR, MEMORY_COD
 
 MEMPTR<void> RPLLoader_AllocateCodeCaveMem(uint32 alignment, uint32 size)
 {
-	uint32 addr = heapCodeCaveArea.alloc(size, 256);
+	uint32 addr = heapCodeCaveArea.alloc(size, std::min<uint32>(alignment, 256));
+	return MEMPTR<void>{addr};
+}
+
+// Allocate graphic-pack code cave memory in the code arena within reach of nearAddr.
+// A single fixed cave address cannot be reached by relative branches from large modules
+// (the text arena spans >64MiB), so place the cave next to the patched module instead.
+MEMPTR<void> RPLLoader_AllocateCodeCaveMemNear(MPTR nearAddr, uint32 alignment, uint32 size)
+{
+	if (size == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0)
+		return MEMPTR<void>{};
+	std::lock_guard<std::recursive_mutex> arenaLock(g_rplArenaMutex);
+	uint32 targetOffset;
+	if (nearAddr <= MEMORY_CODEAREA_ADDR)
+		targetOffset = 0;
+	else if (nearAddr >= MEMORY_CODEAREA_ADDR + MEMORY_CODEAREA_SIZE)
+		targetOffset = MEMORY_CODEAREA_SIZE;
+	else
+		targetOffset = nearAddr - MEMORY_CODEAREA_ADDR;
+	// Stay a little inside the architectural +/-32MiB S26 window so the cave itself
+	// (size bytes) can also be reached by a relative branch from the patch site.
+	uint32 maxDistance = 0x01FFF000;
+	if (size > maxDistance)
+		return MEMPTR<void>{};
+	uint32 window = maxDistance - size;
+	void* ptr = rplLoaderHeap_codeArea2.allocNear(targetOffset, window, size, alignment);
+	if (!ptr)
+		return MEMPTR<void>{};
+	MPTR addr = memory_getVirtualOffsetFromPointer(ptr);
+	rplLoader_maxCodeAddress = std::max(rplLoader_maxCodeAddress, addr + size);
+	PPCRecompiler_allocateRange(addr, size);
 	return MEMPTR<void>{addr};
 }
 
 void RPLLoader_ReleaseCodeCaveMem(MEMPTR<void> addr)
 {
-	heapCodeCaveArea.free(addr.GetMPTR());
+	if (!addr)
+		return;
+	MPTR mptr = addr.GetMPTR();
+	if (mptr >= MEMORY_CODEAREA_ADDR && mptr < MEMORY_CODEAREA_ADDR + MEMORY_CODEAREA_SIZE)
+	{
+		std::lock_guard<std::recursive_mutex> arenaLock(g_rplArenaMutex);
+		rplLoaderHeap_codeArea2.free(addr.GetPtr());
+		return;
+	}
+	heapCodeCaveArea.free(mptr);
 }
 
 void RPLLoader_UnloadAll()

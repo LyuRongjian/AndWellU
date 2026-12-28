@@ -202,6 +202,7 @@ public:
 
 	void applyPatch();
 	void undoPatch();
+	void resetResolvedState();
 
 private:
 	uint8* m_data{}; // original unrelocated data
@@ -267,6 +268,7 @@ private:
 	std::vector<uint32> list_moduleMatches;
 	std::vector<PatchEntry*> list_patches;
 	std::vector<std::pair<std::string, GPCallbackType>> list_callbacks;
+	std::vector<std::pair<MPTR, GPCallbackType>> appliedCallbacks;
 	uint32 codeCaveSize;
 	MEMPTR<void> codeCaveMem;
 	bool m_isApplied{};

@@ -19,19 +19,15 @@ void PPCInterpreter_handleUnsupportedHLECall(PPCInterpreter_t* hCPU)
 	PPCInterpreter_nextInstruction(hCPU);
 }
 
-static constexpr size_t HLE_TABLE_CAPACITY = 0x4000;
-HLECALL s_ppcHleTable[HLE_TABLE_CAPACITY]{};
+HLECALL s_ppcHleTable[PPC_HLE_TABLE_CAPACITY]{};
 sint32 s_ppcHleTableWriteIndex = 0;
 std::mutex s_ppcHleTableMutex;
 
 HLEIDX PPCInterpreter_registerHLECall(HLECALL hleCall, std::string hleName)
 {
+	if (hleCall == nullptr)
+		return PPC_HLE_INVALID_INDEX;
 	std::unique_lock _l(s_ppcHleTableMutex);
-	if (s_ppcHleTableWriteIndex >= HLE_TABLE_CAPACITY)
-	{
-		cemuLog_log(LogType::Force, "HLE table is full");
-		cemu_assert(false);
-	}
 	for (sint32 i = 0; i < s_ppcHleTableWriteIndex; i++)
 	{
 		if (s_ppcHleTable[i] == hleCall)
@@ -39,16 +35,22 @@ HLEIDX PPCInterpreter_registerHLECall(HLECALL hleCall, std::string hleName)
 			return i;
 		}
 	}
-	cemu_assert(s_ppcHleTableWriteIndex < HLE_TABLE_CAPACITY);
-	s_ppcHleTable[s_ppcHleTableWriteIndex] = hleCall;
-	HLEIDX funcIndex = s_ppcHleTableWriteIndex;
+	if (s_ppcHleTableWriteIndex >= (sint32)PPC_HLE_TABLE_CAPACITY)
+	{
+		// Fail closed: callers turn a negative index into an unsupported import stub.
+		// Never write past s_ppcHleTable, even in Release builds.
+		cemuLog_log(LogType::Force, "HLE table is full (capacity={}), cannot register {}", PPC_HLE_TABLE_CAPACITY, hleName);
+		return PPC_HLE_INVALID_INDEX;
+	}
+	sint32 writeIndex = s_ppcHleTableWriteIndex;
+	s_ppcHleTable[writeIndex] = hleCall;
 	s_ppcHleTableWriteIndex++;
-	return funcIndex;
+	return writeIndex;
 }
 
 HLECALL PPCInterpreter_getHLECall(HLEIDX funcIndex)
 {
-	if (funcIndex < 0 || funcIndex >= HLE_TABLE_CAPACITY)
+	if (funcIndex < 0 || funcIndex >= (HLEIDX)PPC_HLE_TABLE_CAPACITY)
 		return nullptr;
 	return s_ppcHleTable[funcIndex];
 }
@@ -103,6 +105,25 @@ void PPCInterpreter_virtualHLE(PPCInterpreter_t* hCPU, unsigned int opcode)
 	{
 		// os lib function
 		auto hleCall = PPCInterpreter_getHLECall(hleFuncId);
+		if (!hleCall)
+		{
+			std::string ipHex, lrHex;
+			if (uint8* p = (uint8*)memory_getPointerFromVirtualOffset(hCPU->instructionPointer))
+			{
+				for (int i = 0; i < 16; i++)
+					ipHex += fmt::format("{:02x}", p[i]);
+			}
+			uint32 lr = (uint32)hCPU->spr.LR;
+			if (uint8* p = (uint8*)memory_getPointerFromVirtualOffset(lr - 8))
+			{
+				for (int i = 0; i < 16; i++)
+					lrHex += fmt::format("{:02x}", p[i]);
+			}
+			cemuLog_log(LogType::Force, "HLE: unregistered call id={} opcode={:08x} name={} ip={:08x} ipBytes={} lr={:08x} lrBytes={} r3={:08x} r4={:08x} tableSize={} maskId={} maskName={} maskValid={}",
+				hleFuncId, opcode, osLib_getHleName(hleFuncId), hCPU->instructionPointer, ipHex, lr, lrHex,
+				(uint32)hCPU->gpr[3], (uint32)hCPU->gpr[4], s_ppcHleTableWriteIndex,
+				hleFuncId & 0x3FFF, osLib_getHleName(hleFuncId & 0x3FFF), PPCInterpreter_getHLECall(hleFuncId & 0x3FFF) != nullptr);
+		}
 		cemu_assert(hleCall);
 		static int s_hleTraceCount = 0;
 		if (s_hleTraceCount < 400)

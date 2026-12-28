@@ -451,12 +451,17 @@ namespace H264
 			if (m_sps.empty())
 				return false;
 			uint32 spsWidth = 0, spsHeight = 0;
+			uint32 spsVisibleWidth = 0, spsVisibleHeight = 0;
 			uint32 spsCropTop = 0, spsCropBottom = 0, spsCropLeft = 0, spsCropRight = 0;
 			if (!ParseSPSDimensions((uint8*)m_sps.data() + 1, (uint32)m_sps.size() - 1, spsWidth, spsHeight,
-				spsCropTop, spsCropBottom, spsCropLeft, spsCropRight))
+				spsVisibleWidth, spsVisibleHeight, spsCropTop, spsCropBottom, spsCropLeft, spsCropRight))
 			{
 				return false;
 			}
+			if (spsVisibleWidth == 0 || spsVisibleWidth > spsWidth)
+				spsVisibleWidth = spsWidth;
+			if (spsVisibleHeight == 0 || spsVisibleHeight > spsHeight)
+				spsVisibleHeight = spsHeight;
 			m_cropTop = spsCropTop;
 			m_cropBottom = spsCropBottom;
 			m_cropLeft = spsCropLeft;
@@ -464,6 +469,8 @@ namespace H264
 			// guest frame buffer geometry (NV12, 256-aligned stride)
 			m_guestFrameWidth = spsWidth;
 			m_guestFrameHeight = spsHeight;
+			m_visibleFrameWidth = spsVisibleWidth;
+			m_visibleFrameHeight = spsVisibleHeight;
 			m_guestFrameStride = (spsWidth + 0xFF) & ~0xFF;
 			m_guestFrameSize = (size_t)m_guestFrameStride * spsHeight * 3 / 2;
 			return true;
@@ -621,18 +628,40 @@ namespace H264
 			if (!fmt)
 				return false;
 			int32_t stride = 0, sliceHeight = 0, colorFormat = 0;
+			int32_t fmtWidth = 0, fmtHeight = 0;
+			int32_t displayWidth = 0, displayHeight = 0;
 			AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_STRIDE, &stride);
 			AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_SLICE_HEIGHT, &sliceHeight);
 			AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, &colorFormat);
+			AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, &fmtWidth);
+			AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, &fmtHeight);
+			AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_DISPLAY_WIDTH, &displayWidth);
+			AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_DISPLAY_HEIGHT, &displayHeight);
 			AMediaFormat_delete(fmt);
 			// vendor fallbacks: some decoders omit the keys; assume sane aligned defaults
 			if (stride <= 0)
 				stride = (m_guestFrameWidth + 0xF) & ~0xF;
 			if (sliceHeight <= 0)
 				sliceHeight = (m_guestFrameHeight + 0xF) & ~0xF;
-			if (stride < (int32_t)m_guestFrameWidth || sliceHeight < (int32_t)m_guestFrameHeight)
+			// The codec output buffer only needs to cover the visible (post-crop) picture.
+			// Vendors disagree on whether slice-height is the coded MB-aligned height
+			// (1088 for 1080p) or the cropped visible height (1080); both are valid as
+			// long as the copy path pads the cropped rows in the guest buffer.
+			uint32 requiredWidth = m_guestFrameWidth;
+			uint32 requiredHeight = m_guestFrameHeight;
+			if (m_visibleFrameWidth > 0 && m_visibleFrameWidth < requiredWidth)
+				requiredWidth = m_visibleFrameWidth;
+			if (m_visibleFrameHeight > 0 && m_visibleFrameHeight < requiredHeight)
+				requiredHeight = m_visibleFrameHeight;
+			if (stride < (int32_t)requiredWidth || sliceHeight < (int32_t)requiredHeight)
 			{
-				cemuLog_log(LogType::Force, "H264MC: bogus output geometry stride={} sliceHeight={}", stride, sliceHeight);
+				cemuLog_log(LogType::Force, "H264MC: bogus output geometry stride={} sliceHeight={} required={}x{} guest={}x{} visible={}x{} fmt={}x{} display={}x{}",
+					stride, sliceHeight, requiredWidth, requiredHeight, m_guestFrameWidth, m_guestFrameHeight,
+					m_visibleFrameWidth, m_visibleFrameHeight, fmtWidth, fmtHeight, displayWidth, displayHeight);
+				// Unlike a transient dequeue error, a bad output layout persists for the
+				// lifetime of the session. Without this, every output is discarded and the
+				// guest sees black frames until the movie ends.
+				m_fallbackRequested.store(true);
 				return false;
 			}
 			m_outStride = (uint32)stride;
@@ -641,23 +670,38 @@ namespace H264
 			// Most hardware decoders emit semi-planar; treat unknown formats as NV12
 			// but remember the choice so planar layouts get interleaved on copy.
 			m_outPlanar = (colorFormat == 19);
-			cemuLog_log(LogType::Force, "H264MC: output format stride={} sliceHeight={} colorFormat={} planar={}", stride, sliceHeight, colorFormat, m_outPlanar);
+			cemuLog_log(LogType::Force, "H264MC: output format stride={} sliceHeight={} colorFormat={} planar={} guest={}x{} visible={}x{} fmt={}x{} display={}x{}",
+				stride, sliceHeight, colorFormat, m_outPlanar, m_guestFrameWidth, m_guestFrameHeight,
+				m_visibleFrameWidth, m_visibleFrameHeight, fmtWidth, fmtHeight, displayWidth, displayHeight);
 			return true;
 		}
 
-		// copies one raw codec output buffer (I420 or NV12 with vendor stride) into an NV12 guest buffer
+		// copies one raw codec output buffer (I420 or NV12 with vendor stride) into an NV12 guest buffer.
+		// The codec buffer may only contain the visible (cropped) picture while the guest buffer is
+		// coded-size; rows/columns the codec did not provide are filled with video-range black.
 		bool CopyOutputToNV12(const uint8* src, size_t srcSize, uint8* dst, uint32 dstStride, uint32 width, uint32 height)
 		{
-			uint32 stride = m_outStride;
-			uint32 sliceHeight = m_outSliceHeight;
-			size_t needed = (size_t)stride * sliceHeight * 3 / 2;
-			if (srcSize < needed || width == 0 || height == 0)
+			const uint32 stride = m_outStride;
+			const uint32 sliceHeight = m_outSliceHeight;
+			if (!src || !dst || stride == 0 || sliceHeight == 0 || width == 0 || height == 0 || dstStride < width)
 				return false;
-			uint32 uvHeight = height / 2;
-			uint32 uvWidth = width / 2;
+			const uint64_t needed = (uint64_t)stride * sliceHeight * 3 / 2;
+			if ((uint64_t)srcSize < needed)
+				return false;
+			const uint32 copyW = std::min(width, stride);
+			const uint32 copyH = std::min(height, sliceHeight);
+			const uint32 uvWidth = width / 2;
+			const uint32 uvHeight = height / 2;
+			const uint32 srcUvHeight = sliceHeight / 2;
+			const uint32 copyUvH = std::min(uvHeight, srcUvHeight);
 			// Y plane
 			for (uint32 row = 0; row < height; row++)
-				memcpy(dst + (size_t)row * dstStride, src + (size_t)row * stride, width);
+			{
+				uint8* dstRow = dst + (size_t)row * dstStride;
+				memset(dstRow, 0x10, dstStride); // Y = 16 (video-range black)
+				if (row < copyH)
+					memcpy(dstRow, src + (size_t)row * stride, copyW);
+			}
 			// chroma planes -> interleaved NV12
 			uint8* dstUv = dst + (size_t)dstStride * height;
 			const uint8* chroma = src + (size_t)stride * sliceHeight;
@@ -668,20 +712,28 @@ namespace H264
 				// fourcc definition. Using stride/2 here shifts every chroma row and
 				// produces severe color distortion / chroma smearing.
 				for (uint32 row = 0; row < uvHeight; row++)
-					memcpy(dstUv + (size_t)row * dstStride, chroma + (size_t)row * stride, width);
+				{
+					uint8* dstRow = dstUv + (size_t)row * dstStride;
+					memset(dstRow, 0x80, dstStride); // neutral chroma U=V=128
+					if (row < copyUvH)
+						memcpy(dstRow, chroma + (size_t)row * stride, copyW);
+				}
 			}
 			else
 			{
 				// planar I420: separate U and V planes with half-stride rows
-				uint32 uvStride = stride / 2;
+				const uint32 uvStride = stride / 2;
 				const uint8* uSrc = chroma;
-				const uint8* vSrc = uSrc + (size_t)uvStride * (sliceHeight / 2);
+				const uint8* vSrc = uSrc + (size_t)uvStride * srcUvHeight;
 				for (uint32 row = 0; row < uvHeight; row++)
 				{
+					uint8* dstRow = dstUv + (size_t)row * dstStride;
+					memset(dstRow, 0x80, dstStride);
+					if (row >= copyUvH)
+						continue;
 					const uint8* uRow = uSrc + (size_t)row * uvStride;
 					const uint8* vRow = vSrc + (size_t)row * uvStride;
-					uint8* dstRow = dstUv + (size_t)row * dstStride;
-					for (uint32 x = 0; x < uvWidth; x++)
+					for (uint32 x = 0; x < std::min(uvWidth, uvStride); x++)
 					{
 						dstRow[x * 2] = uRow[x];
 						dstRow[x * 2 + 1] = vRow[x];
@@ -955,9 +1007,12 @@ namespace H264
 				if (outBuf && outSize > 0 && m_outStride > 0)
 				{
 					frame.resize((size_t)bytesPerRow * frameHeight * 3 / 2);
-					if (!CopyOutputToNV12(outBuf + info.offset, outSize, frame.data(), bytesPerRow, frameWidth, frameHeight))
+					const bool copied = info.offset < outSize &&
+							CopyOutputToNV12(outBuf + info.offset, outSize - info.offset, frame.data(), bytesPerRow, frameWidth, frameHeight);
+						if (!copied)
 					{
-						cemuLog_log(LogType::Force, "H264MC: output copy failed ({}x{}) streak={}", frameWidth, frameHeight, m_copyFailStreak.load() + 1);
+						cemuLog_log(LogType::Force, "H264MC: output copy failed ({}x{}, offset={}, outSize={}, slice={}x{}) streak={}",
+							frameWidth, frameHeight, (size_t)info.offset, outSize, m_outStride, m_outSliceHeight, m_copyFailStreak.load() + 1);
 						frame.clear();
 						// OE359: a codec whose buffers we cannot read is unusable; after a few
 						// consecutive failures hand the session to software
@@ -1426,6 +1481,8 @@ namespace H264
 		// guest frame buffer geometry for warm-up black frames
 		uint32 m_guestFrameWidth = 0;
 		uint32 m_guestFrameHeight = 0;
+		uint32 m_visibleFrameWidth = 0; // post-crop picture size (SPS), <= guest geometry
+		uint32 m_visibleFrameHeight = 0;
 		uint32 m_guestFrameStride = 0;
 		size_t m_guestFrameSize = 0;
 		std::vector<uint8> m_csd;

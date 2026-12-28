@@ -26,8 +26,9 @@ namespace H264
 	H264DecoderBackend* CreateSWDecoderBackend();
 	// replaces the backend object associated with a session handle (hardware -> software fallback)
 	void ReplaceDecoderSession(uint32 handle, H264DecoderBackend* backend);
-	// parses coded dimensions from an SPS NAL payload (without start code)
+	// parses coded and visible (post-crop) dimensions from an SPS NAL payload (without start code)
 	bool ParseSPSDimensions(uint8* data, uint32 length, uint32& widthOut, uint32& heightOut,
+		uint32& visibleWidthOut, uint32& visibleHeightOut,
 		uint32& cropTopOut, uint32& cropBottomOut, uint32& cropLeftOut, uint32& cropRightOut);
 
 	class H264DecoderBackend

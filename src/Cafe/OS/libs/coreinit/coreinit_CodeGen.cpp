@@ -32,7 +32,15 @@ namespace coreinit
 		// on first call, allocate range
 		if( coreinitCodeGen.rangeIsAllocated == false )
 		{
-			coreinitCodeGen.rangeStart = RPLLoader_AllocateCodeSpace(codegenSize, 0x1000);
+			MPTR allocated = RPLLoader_AllocateCodeSpace(codegenSize, 0x1000);
+			if (!allocated)
+			{
+				cemuLog_log(LogType::Force, "OSGetCodegenVirtAddrRange: Failed to allocate 0x{:x} bytes of codegen space", codegenSize);
+				*rangeStart = 0;
+				*rangeSize = 0;
+				return;
+			}
+			coreinitCodeGen.rangeStart = allocated;
 			coreinitCodeGen.rangeSize = codegenSize;
 			coreinitCodeGen.cacheStateCopy = new uint8[codegenSize];
 			memset(coreinitCodeGen.cacheStateCopy, 0, codegenSize);
