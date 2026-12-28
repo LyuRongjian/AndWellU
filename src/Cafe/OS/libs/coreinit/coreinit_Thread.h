@@ -131,6 +131,9 @@ namespace coreinit
 		// Pops the first waiter and marks it ready without deciding whether to reschedule.
 		// Used for direct mutex ownership handoff in OSUnlockMutexInternal.
 		OSThread_t* wakeupFirstThreadWaitQueueNoReschedule();
+		// Wakes the first runnable waiter (falling back to the queue head when all waiters are
+		// suspended/cancelled) so a chain of mutex handoffs cannot strand the remaining queue.
+		OSThread_t* wakeupNextRunnableThreadWaitQueueNoReschedule();
 
 	private:
 		OSThread_t* takeFirstFromQueue(size_t linkOffset)
@@ -595,6 +598,9 @@ namespace coreinit
 	bool OSTryLockMutex(OSMutex* mutex);
 	void OSUnlockMutex(OSMutex* mutex);
 	void OSUnlockMutexInternal(OSMutex* mutex);
+	// Scheduler-lock-held fallback: if a woken mutex waiter is suspended/cancelled before claiming
+	// an ownerless mutex, wake another runnable waiter so the queue cannot remain stranded.
+	void wyMutexOnThreadUnavailable(OSThread_t* thread);
 
 	// OSCond
 	void OSInitCond(OSCond* cond);

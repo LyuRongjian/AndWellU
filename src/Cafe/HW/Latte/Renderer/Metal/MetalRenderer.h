@@ -221,7 +221,7 @@ public:
 	void texture_setLatteTexture(LatteTextureView* textureView, uint32 textureUnit) override;
 	void texture_copyImageSubData(LatteTexture* src, sint32 srcMip, sint32 effectiveSrcX, sint32 effectiveSrcY, sint32 srcSlice, LatteTexture* dst, sint32 dstMip, sint32 effectiveDstX, sint32 effectiveDstY, sint32 dstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight, sint32 srcDepth) override;
 
-	LatteTextureReadbackInfo* texture_createReadback(LatteTextureView* textureView) override;
+	LatteTextureReadbackInfo* texture_createReadback(LatteTextureView* textureView, LatteTextureReadbackCreateResult& resultOut) override;
 
 	// surface copy
 	void surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* sourceTexture, sint32 srcMip, sint32 srcSlice, LatteTexture* destinationTexture, sint32 dstMip, sint32 dstSlice, sint32 width, sint32 height) override;

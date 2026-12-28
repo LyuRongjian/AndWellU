@@ -103,7 +103,7 @@ public:
 
 	void texture_notifyDelete(LatteTextureView* textureView);
 
-	LatteTextureReadbackInfo* texture_createReadback(LatteTextureView* textureView) override;
+	LatteTextureReadbackInfo* texture_createReadback(LatteTextureView* textureView, LatteTextureReadbackCreateResult& resultOut) override;
 
 	void surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* sourceTexture, sint32 srcMip, sint32 srcSlice, LatteTexture* destinationTexture, sint32 dstMip, sint32 dstSlice, sint32 width, sint32 height) override;
 

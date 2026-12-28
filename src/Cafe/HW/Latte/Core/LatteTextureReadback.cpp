@@ -41,21 +41,23 @@ static void wyRbTrackSource(MPTR phys, uint32 w, uint32 h, uint32 fmt, uint32 or
 	e.cnt = 1; e.done = 0; e.bytes = bytes;
 }
 
-void LatteTextureReadback_StartTransfer(LatteTextureView* textureView)
+LatteTextureReadbackCreateResult LatteTextureReadback_StartTransfer(LatteTextureView* textureView)
 {
 	cemuLog_log(LogType::TextureReadback, "[TextureReadback-Start] PhysAddr {:08x} Res {}x{} Fmt {} Slice {} Mip {}", textureView->baseTexture->physAddress, textureView->baseTexture->width, textureView->baseTexture->height, textureView->baseTexture->format, textureView->firstSlice, textureView->firstMip);
 	HRTick currentTick = HighResolutionTimer().now().getTick();
 	// create info entry and store in ordered linked list
-	LatteTextureReadbackInfo* readbackInfo = g_renderer->texture_createReadback(textureView);
+	LatteTextureReadbackCreateResult createResult = LatteTextureReadbackCreateResult::Unsupported;
+	LatteTextureReadbackInfo* readbackInfo = g_renderer->texture_createReadback(textureView, createResult);
 	if (!readbackInfo)
 	{
 		performanceMonitor.wyRbFail++; // OE360
-		return;
+		return createResult == LatteTextureReadbackCreateResult::Success ? LatteTextureReadbackCreateResult::Unsupported : createResult;
 	}
 	performanceMonitor.wyRbStart++; // OE360
 	sTextureActiveReadbackQueue.push(readbackInfo);
 	readbackInfo->StartTransfer();
 	readbackInfo->transferStartTime = currentTick;
+	return LatteTextureReadbackCreateResult::Success;
 }
 
 /*
@@ -76,11 +78,27 @@ bool LatteTextureReadback_Update(bool forceStart)
 			double elapsedSecondsSinceInitiate = HighResolutionTimer::getTimeDiff(entry.initiateTime, HighResolutionTimer().now().getTick());
 			cemuLog_log(LogType::TextureReadback, "[TextureReadback-Update] Starting transfer for {:08x} after {} elapsed drawcalls. Time since initiate: {:.4} Force-start: {}", entry.textureView->baseTexture->physAddress, numElapsedDrawcalls, elapsedSecondsSinceInitiate, forceStart?"yes":"no");
 #endif
-			LatteTextureReadback_StartTransfer(entry.textureView);
-			// remove element
-			vectorRemoveByIndex(sTextureScheduledReadbacks, i);
-			i--;
-			hasStartedTransfer = true;
+			const LatteTextureReadbackCreateResult createResult = LatteTextureReadback_StartTransfer(entry.textureView);
+			if (createResult == LatteTextureReadbackCreateResult::Success)
+			{
+				// remove element
+				vectorRemoveByIndex(sTextureScheduledReadbacks, i);
+				i--;
+				hasStartedTransfer = true;
+			}
+			else if (createResult == LatteTextureReadbackCreateResult::Busy)
+			{
+				// Ring temporarily full: keep the scheduled readback instead of silently dropping it.
+				// Back off a few drawcalls before retrying so this does not spin on the failure path.
+				entry.lastUpdateDrawcallIndex = LatteGPUState.drawCallCounter;
+				performanceMonitor.wyRbBusyRetry++;
+			}
+			else
+			{
+				// Permanent failure (unsupported/oversized format): drop as before.
+				vectorRemoveByIndex(sTextureScheduledReadbacks, i);
+				i--;
+			}
 		}
 	}
 	return hasStartedTransfer;
@@ -159,14 +177,17 @@ uint32 LatteTextureReadback_GetPendingCount()
 
 void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish)
 {
-	if (forceFinish)
-	{
-		// start any delayed transfers
-		LatteTextureReadback_Update(true);
-	}
 	performanceMonitor.gpuTime_waitForAsync.beginMeasuring();
-	while (!sTextureActiveReadbackQueue.empty())
+	for (;;)
 	{
+		if (forceFinish)
+		{
+			// start any delayed transfers
+			LatteTextureReadback_Update(true);
+		}
+		const bool hadActiveBeforeDrain = !sTextureActiveReadbackQueue.empty();
+		while (!sTextureActiveReadbackQueue.empty())
+		{
 		LatteTextureReadbackInfo* readbackInfo = sTextureActiveReadbackQueue.front();
 		if (forceFinish)
 		{
@@ -223,13 +244,25 @@ void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish)
 		cemu_assert_debug(!sTextureActiveReadbackQueue.empty());
 		cemu_assert_debug(readbackInfo == sTextureActiveReadbackQueue.front());
 		sTextureActiveReadbackQueue.pop();
+		}
+		// Draining the active queue frees ring slots. If scheduled readbacks were deferred because
+		// the ring was full, retry them now instead of returning with them still pending.
+		if (!forceFinish || sTextureScheduledReadbacks.empty() || !hadActiveBeforeDrain)
+			break;
 	}
 	performanceMonitor.gpuTime_waitForAsync.endMeasuring();
 }
 
 bool LatteTextureReadback_ReadbackToLinearBlocking(LatteTextureView* sourceView, uint8* dstPtr, uint32 dstWidth, uint32 dstHeight, uint32 dstPitch)
 {
-	LatteTextureReadbackInfo* info = g_renderer->texture_createReadback(sourceView);
+	LatteTextureReadbackCreateResult createResult = LatteTextureReadbackCreateResult::Unsupported;
+	LatteTextureReadbackInfo* info = g_renderer->texture_createReadback(sourceView, createResult);
+	if (!info && createResult == LatteTextureReadbackCreateResult::Busy)
+	{
+		// Drain completed readbacks to free ring slots, then retry once.
+		LatteTextureReadback_UpdateFinishedTransfers(true);
+		info = g_renderer->texture_createReadback(sourceView, createResult);
+	}
 	if (!info)
 		return false;
 
@@ -238,6 +271,12 @@ bool LatteTextureReadback_ReadbackToLinearBlocking(LatteTextureView* sourceView,
 	cemu_assert(info->IsFinished());
 
 	uint8* data = info->GetData(); // returned pixel format should match Latte format
+	if (!data)
+	{
+		info->ReleaseData();
+		delete info;
+		return false;
+	}
 	uint32 bpp = Latte::GetFormatBits(sourceView->baseTexture->format) / 8;
 	uint32 srcRowBytes = info->m_rowPitch;
 	if (Latte::IsCompressedFormat(sourceView->baseTexture->format))
@@ -251,21 +290,25 @@ bool LatteTextureReadback_ReadbackToLinearBlocking(LatteTextureView* sourceView,
 	{
 		// GPU image is rendered at the host resolution; resample back to the guest destination extent.
 		if (info->m_readbackWidth == 0 || info->m_readbackHeight == 0 || info->m_readbackBytesPerTexel == 0 ||
-			dstWidth == 0 || dstHeight == 0)
+			dstWidth == 0 || dstHeight == 0 || bpp == 0 || info->m_readbackBytesPerTexel != bpp)
 		{
 			info->ReleaseData();
 			delete info;
 			return false;
 		}
-		bpp = info->m_readbackBytesPerTexel;
+		// The source image is the full guest texture rendered at host resolution. If the caller reads
+		// only a sub-rectangle (dstWidth/dstHeight smaller than the guest mip), restrict sampling to
+		// the corresponding proportional host sub-rectangle instead of stretching the full image.
+		const uint32 guestWidth = std::max<uint32>(sourceView->baseTexture->GetMipWidth(info->m_firstMip), 1);
+		const uint32 guestHeight = std::max<uint32>(sourceView->baseTexture->GetMipHeight(info->m_firstMip), 1);
 		for (uint32 y = 0; y < dstHeight; y++)
 		{
-			const uint32 sy = std::min<uint32>(info->m_readbackHeight - 1, (uint32)(((uint64)y * info->m_readbackHeight) / dstHeight));
+			const uint32 sy = std::min<uint32>(info->m_readbackHeight - 1, (uint32)((((uint64)y * 2ull + 1ull) * (uint64)info->m_readbackHeight) / ((uint64)guestHeight * 2ull)));
 			const uint8* srcRow = data + (size_t)sy * srcRowBytes;
 			uint8* dstRow = dstPtr + (size_t)y * dstPitch * bpp;
 			for (uint32 x = 0; x < dstWidth; x++)
 			{
-				const uint32 sx = std::min<uint32>(info->m_readbackWidth - 1, (uint32)(((uint64)x * info->m_readbackWidth) / dstWidth));
+				const uint32 sx = std::min<uint32>(info->m_readbackWidth - 1, (uint32)((((uint64)x * 2ull + 1ull) * (uint64)info->m_readbackWidth) / ((uint64)guestWidth * 2ull)));
 				memcpy(dstRow + (size_t)x * bpp, srcRow + (size_t)sx * bpp, bpp);
 			}
 		}

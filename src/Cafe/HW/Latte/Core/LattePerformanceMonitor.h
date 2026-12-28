@@ -830,7 +830,8 @@ typedef struct
 	uint32 wyRbSkipRes{};	// Initiate: skipped because of resolution overwrite
 	uint32 wyRbOrig[4]{};	// Initiate by origin: 0=trackUpdates 1=surfaceCopy 2=other
 	uint32 wyRbStart{};		// StartTransfer: transfers started
-	uint32 wyRbFail{};		// StartTransfer: texture_createReadback returned null
+	uint32 wyRbFail{};		// StartTransfer: texture_createReadback returned null (permanent or busy)
+	uint32 wyRbBusyRetry{};	// Update: scheduled transfer kept for retry because readback ring was busy
 	uint32 wyRbDone{};		// UpdateFinishedTransfers: finished and written back to RAM
 	uint32 wyRbForce{};		// subset of wyRbDone that had to ForceFinish (blocking wait)
 	uint64 wyRbDoneBytes{};	// bytes written back to RAM

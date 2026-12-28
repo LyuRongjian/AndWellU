@@ -16,6 +16,9 @@
 #include <chrono>
 #include <cstring>
 #include <thread>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 // OE349o31: semaphore signal census (global scope)
 struct O31SemRec
@@ -356,6 +359,22 @@ namespace coreinit
 	static WyMutexFairEntry s_wyMutexFair[kWyMutexFairSlots];
 	static uint32 s_wyMutexFairActive = 0;
 
+	// A/B kill switch for the cross-core mutex starvation protection:
+	//   adb shell setprop debug.andwellu.mutexfair 0   (restart required)
+	static bool wyMutexFairEnabled()
+	{
+#if defined(__ANDROID__)
+		static const bool s_enabled = []() {
+			char l_val[PROP_VALUE_MAX] = { 0 };
+			int l_len = __system_property_get("debug.andwellu.mutexfair", l_val);
+			return l_len <= 0 || l_val[0] != '0';
+		}();
+		return s_enabled;
+#else
+		return true;
+#endif
+	}
+
 	static uint64 wyMutexFairNowNs()
 	{
 		return (uint64)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -364,7 +383,7 @@ namespace coreinit
 
 	static void wyMutexFairClearAll(OSMutex* mutex)
 	{
-		if (s_wyMutexFairActive == 0)
+		if (s_wyMutexFairActive == 0 || !wyMutexFairEnabled())
 			return;
 		for (uint32 i = 0; i < kWyMutexFairSlots; ++i)
 		{
@@ -378,7 +397,7 @@ namespace coreinit
 
 	static void wyMutexFairClearThread(OSMutex* mutex, OSThread_t* thread)
 	{
-		if (s_wyMutexFairActive == 0)
+		if (s_wyMutexFairActive == 0 || !wyMutexFairEnabled())
 			return;
 		for (uint32 i = 0; i < kWyMutexFairSlots; ++i)
 		{
@@ -392,6 +411,8 @@ namespace coreinit
 
 	static void wyMutexFairMarkStarving(OSMutex* mutex, OSThread_t* thread)
 	{
+		if (!wyMutexFairEnabled())
+			return;
 		sint32 freeIdx = -1;
 		for (uint32 i = 0; i < kWyMutexFairSlots; ++i)
 		{
@@ -426,7 +447,7 @@ namespace coreinit
 
 	static void wyMutexFairReserveOnWake(OSMutex* mutex, OSThread_t* wokenThread)
 	{
-		if (s_wyMutexFairActive == 0 || !wokenThread || wokenThread->suspendCounter != 0)
+		if (s_wyMutexFairActive == 0 || !wyMutexFairEnabled() || !wokenThread || wokenThread->suspendCounter != 0)
 			return;
 		for (uint32 i = 0; i < kWyMutexFairSlots; ++i)
 		{
@@ -440,7 +461,7 @@ namespace coreinit
 
 	static void wyMutexFairReserveAnyInQueue(OSMutex* mutex)
 	{
-		if (s_wyMutexFairActive == 0)
+		if (s_wyMutexFairActive == 0 || !wyMutexFairEnabled())
 			return;
 		uint64 nowNs = 0;
 		for (uint32 i = 0; i < kWyMutexFairSlots; ++i)
@@ -457,7 +478,7 @@ namespace coreinit
 
 	static bool wyMutexFairIsReservedForOther(OSMutex* mutex, OSThread_t* currentThread)
 	{
-		if (s_wyMutexFairActive == 0)
+		if (s_wyMutexFairActive == 0 || !wyMutexFairEnabled())
 			return false;
 		uint64 nowNs = 0;
 		for (uint32 i = 0; i < kWyMutexFairSlots; ++i)
@@ -469,7 +490,7 @@ namespace coreinit
 					return false;
 				if (nowNs == 0)
 					nowNs = wyMutexFairNowNs();
-				if (nowNs < e.reservedUntilNs && e.waiter && e.waiter->suspendCounter == 0 && e.waiter->state == OSThread_t::THREAD_STATE::STATE_READY)
+				if (nowNs < e.reservedUntilNs && e.waiter && e.waiter->suspendCounter == 0 && e.waiter->state == OSThread_t::THREAD_STATE::STATE_READY && e.waiter->requestFlags != OSThread_t::REQUEST_FLAG_CANCEL)
 					return true;
 				// Expired or waiter no longer ready: clear stale slot
 				e = {};
@@ -481,6 +502,9 @@ namespace coreinit
 
 	void OSInitMutexEx(OSMutex* mutex, void* userData)
 	{
+		const bool l_lockScheduler = !__OSHasSchedulerLock();
+		if (l_lockScheduler)
+			__OSLockScheduler();
 		wyMutexFairClearAll(mutex);
 		mutex->magic = 'mUtX';
 		mutex->userData = userData;
@@ -488,6 +512,8 @@ namespace coreinit
 		mutex->owner = nullptr;
 		mutex->lockCount = 0;
 		OSInitThreadQueueEx(&mutex->threadQueue, mutex);
+		if (l_lockScheduler)
+			__OSUnlockScheduler();
 	}
 
 	void OSInitMutex(OSMutex* mutex)
@@ -512,6 +538,21 @@ namespace coreinit
 			}
 		}
 
+	// Scheduler-lock-held fallback for the narrow window where the woken head and backup waiters
+	// are suspended/cancelled before they can claim an ownerless mutex.
+	void wyMutexOnThreadUnavailable(OSThread_t* thread)
+	{
+		cemu_assert_debug(__OSHasSchedulerLock());
+		if (!thread)
+			return;
+		OSMutex* mutex = thread->waitingForMutex.GetPtr();
+		if (!mutex || mutex->owner != nullptr || mutex->threadQueue.isEmpty())
+			return;
+		if (s_wyMutexFairActive != 0)
+			wyMutexFairReserveAnyInQueue(mutex);
+		mutex->threadQueue.wakeupNextRunnableThreadWaitQueueNoReschedule();
+	}
+
 	void OSLockMutexInternal(OSMutex* mutex)
 	{
 		OSThread_t* currentThread = OSGetCurrentThread();
@@ -522,8 +563,15 @@ namespace coreinit
 			{
 				if (s_wyMutexFairActive != 0 && wyMutexFairIsReservedForOther(mutex, currentThread))
 				{
-					// Release scheduler lock briefly so the starving cross-core waiter can wake and acquire
+					// Let a woken waiter on this same emulated core run instead of busy-sleeping the host
+					// thread while holding the scheduler lock (which starved same-core waiters for the
+					// whole 5ms fairness window). Yield the guest timeslice first, then briefly release
+					// the scheduler lock so a waiter on another host core can acquire the mutex.
+					PPCCore_switchToSchedulerWithLock();
 					__OSUnlockScheduler();
+					std::this_thread::yield();
+					// Bounded host wait when no same-core waiter is runnable (switch returned immediately),
+					// so this loop cannot become an unbounded busy-spin while still letting other host cores run.
 					std::this_thread::sleep_for(std::chrono::microseconds(50));
 					__OSLockScheduler();
 					continue;
@@ -536,6 +584,11 @@ namespace coreinit
 				currentThread->mutexQueue.addMutex(mutex);
 				if (s_wyMutexFairActive != 0)
 					wyMutexFairClearThread(mutex, currentThread);
+				// Chain-wake one more waiter when a free mutex is claimed while waiters remain queued.
+				// This guarantees the queue cannot be stranded when the originally woken head and
+				// backup are both suspended/cancelled before they claim ownership.
+				if (!mutex->threadQueue.isEmpty())
+					mutex->threadQueue.wakeupNextRunnableThreadWaitQueueNoReschedule();
 				break;
 			}
 			else if (mutex->owner == currentThread)
@@ -605,6 +658,8 @@ namespace coreinit
 			currentThread->mutexQueue.addMutex(mutex);
 			if (s_wyMutexFairActive != 0)
 				wyMutexFairClearThread(mutex, currentThread);
+			if (!mutex->threadQueue.isEmpty())
+				mutex->threadQueue.wakeupNextRunnableThreadWaitQueueNoReschedule();
 			// currentThread->cancelState = currentThread->cancelState | 0x10000;
 		}
 		else if (mutex->owner == currentThread)
@@ -648,31 +703,22 @@ namespace coreinit
 				OSThread_t* headWaiter = mutex->threadQueue.head.GetPtr();
 				const bool l_canHandoff = headWaiter && headWaiter->suspendCounter == 0 &&
 					headWaiter->requestFlags != OSThread_t::REQUEST_FLAG_CANCEL;
+				mutex->owner = nullptr;
+				if (s_wyMutexFairActive != 0)
+					wyMutexFairClearAll(mutex);
 				if (l_canHandoff)
 				{
-					// Wake the first waiter and keep the mutex reserved for it via the fairness window.
-					// Never transfer owner before the waiter actually claims the lock in OSLockMutexInternal:
-					// if the woken thread is suspended/cancelled in between, a pre-assigned owner with
-					// lockCount==0 would otherwise stay owned by a non-runnable thread forever.
-					OSThread_t* waiter = mutex->threadQueue.wakeupFirstThreadWaitQueueNoReschedule();
-					if (waiter)
-					{
-						if (s_wyMutexFairActive != 0)
-							wyMutexFairClearAll(mutex);
-						wyMutexFairMarkStarving(mutex, waiter);
-						wyMutexFairReserveOnWake(mutex, waiter);
-						mutex->owner = nullptr;
-					}
-					else
-					{
-						mutex->owner = nullptr;
-					}
+					// Wake the reserved head waiter and one backup instead of the whole queue.
+					// The backup keeps the mutex recoverable if the head is suspended/cancelled
+					// before claiming it, while avoiding a thundering herd on every unlock.
+					wyMutexFairMarkStarving(mutex, headWaiter);
+					wyMutexFairReserveOnWake(mutex, headWaiter);
+					mutex->threadQueue.wakeupFirstThreadWaitQueueNoReschedule();
+					if (!mutex->threadQueue.isEmpty())
+						mutex->threadQueue.wakeupNextRunnableThreadWaitQueueNoReschedule();
 				}
 				else
 				{
-					// Head waiter is suspended or pending cancellation: do not hand ownership to a thread
-					// that cannot claim it. Release the mutex and wake the queue so another waiter can run.
-					mutex->owner = nullptr;
 					if (s_wyMutexFairActive != 0)
 						wyMutexFairReserveAnyInQueue(mutex);
 					mutex->threadQueue.wakeupEntireWaitQueue(false);

@@ -1270,20 +1270,25 @@ namespace oe349o36 {
 		cemu_assert_debug(thread->state != OSThread_t::THREAD_STATE::STATE_NONE && thread->state != OSThread_t::THREAD_STATE::STATE_MORIBUND); // how to handle these?
 
 		sint32 previousSuspendCount = thread->suspendCounter;
+		thread->suspendCounter = thread->suspendCounter + 1;
 
 		if (OSGetCurrentThread() == thread)
 		{
-			thread->suspendCounter = thread->suspendCounter + 1;
+			if (thread->waitingForMutex)
+				wyMutexOnThreadUnavailable(thread);
 			PPCCore_switchToSchedulerWithLock();
 		}
 		else
 		{
-			thread->suspendCounter = thread->suspendCounter + 1;
 			if (previousSuspendCount == 0)
 			{
 				__OSRemoveThreadFromRunQueues(thread);
 				// todo - if thread is still running find a way to cancel it's timeslice immediately
 			}
+			// If this thread had already been woken for an ownerless mutex but is suspended before
+			// claiming it, hand the wakeup to the next runnable waiter.
+			if (thread->waitingForMutex)
+				wyMutexOnThreadUnavailable(thread);
 		}
 	}
 
@@ -1482,6 +1487,9 @@ namespace oe349o36 {
 		__OSLockScheduler();
 		cemu_assert_debug(thread->requestFlags == 0 || thread->requestFlags == OSThread_t::REQUEST_FLAG_CANCEL); // todo - how to handle cases where other flags are already set?
 		thread->requestFlags = OSThread_t::REQUEST_FLAG_CANCEL;
+		// A cancelled woken waiter may never claim an ownerless mutex; keep the queue moving.
+		if (thread->waitingForMutex)
+			wyMutexOnThreadUnavailable(thread);
 		__OSUnlockScheduler();
 		// if the canceled thread is self, then exit immediately
 		if (thread == OSGetCurrentThread())

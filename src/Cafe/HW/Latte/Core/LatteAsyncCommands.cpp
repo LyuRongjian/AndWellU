@@ -137,9 +137,16 @@ void LatteAsyncCommands_checkAndExecute()
 			{
 				LatteTexture_UpdateDataToLatest(textureView->baseTexture);
 				// start transfer
-				LatteTextureReadback_StartTransfer(textureView);
+				LatteTextureReadbackCreateResult createResult = LatteTextureReadback_StartTransfer(textureView);
+				if (createResult == LatteTextureReadbackCreateResult::Busy)
+				{
+					// Free ring slots held by completed transfers, then retry once.
+					LatteTextureReadback_UpdateFinishedTransfers(true);
+					createResult = LatteTextureReadback_StartTransfer(textureView);
+				}
 				// wait until finished
-				LatteTextureReadback_UpdateFinishedTransfers(true);
+				if (createResult == LatteTextureReadbackCreateResult::Success)
+					LatteTextureReadback_UpdateFinishedTransfers(true);
 			}
 			else
 			{
@@ -152,7 +159,15 @@ void LatteAsyncCommands_checkAndExecute()
 		}
 		else if (asyncCommand.type == ASYNC_CMD_TEXTURE_COPY)
 		{
-			LatteSurfaceCopy_copySurfaceNew(asyncCommand.textureCopy.src, asyncCommand.textureCopy.dst, asyncCommand.textureCopy.rect);
+			if (!LatteSurfaceCopy_copySurfaceNew(asyncCommand.textureCopy.src, asyncCommand.textureCopy.dst, asyncCommand.textureCopy.rect))
+			{
+				static std::atomic<uint32> s_wyAsyncCopyFailLog{ 0 };
+				const uint32 l_failIdx = s_wyAsyncCopyFailLog.fetch_add(1, std::memory_order_relaxed);
+				if (l_failIdx < 16 || (l_failIdx % 500) == 0)
+					cemuLog_log(LogType::Force, "Async texture copy failed: src={:08x} fmt={:04x} -> dst={:08x} fmt={:04x} (fail #{})",
+						asyncCommand.textureCopy.src.physDataAddr, (uint32)asyncCommand.textureCopy.src.surfaceFormat,
+						asyncCommand.textureCopy.dst.physDataAddr, (uint32)asyncCommand.textureCopy.dst.surfaceFormat, l_failIdx);
+			}
 		}
 		else
 		{

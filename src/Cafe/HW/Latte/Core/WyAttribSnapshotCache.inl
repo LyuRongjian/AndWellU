@@ -302,25 +302,20 @@ static WyRecShard s_wyRecShards[kWyRecShardCount]{};
 static std::atomic<uint64> s_wyRecNonEmptyMask{ 0 };
 static std::atomic<uint32> s_wyRecordedCount{ 0 };
 static std::atomic<uint64> s_wyRecordedBytes{ 0 };
-
-static void WyClearAllRecordedShards(std::vector<std::vector<WyRecFlatSlot>>& oldOut)
+// Bumped whenever recorded entries are deleted/cleared so the thread-local existence cache below
+// cannot keep reporting a removed command as already recorded.
+static std::atomic<uint32> s_wyRecContentGen{ 1 };
+struct WyRecKnownEntry
 {
-	oldOut.resize(kWyRecShardCount);
-	for (uint32 s = 0; s < kWyRecShardCount; ++s)
-	{
-		s_wyRecShards[s].lock.lock();
-		oldOut[s].swap(s_wyRecShards[s].slots);
-		s_wyRecShards[s].count = 0;
-		s_wyRecShards[s].tombstones = 0;
-		s_wyRecShards[s].sortedKeys.clear();
-		s_wyRecShards[s].minKey.store(UINTPTR_MAX, std::memory_order_relaxed);
-		s_wyRecShards[s].maxKey.store(0, std::memory_order_relaxed);
-		s_wyRecShards[s].lock.unlock();
-	}
-	s_wyRecNonEmptyMask.store(0, std::memory_order_release);
-	s_wyRecordedCount.store(0, std::memory_order_relaxed);
-	s_wyRecordedBytes.store(0, std::memory_order_relaxed);
+	uintptr_t key{ 0 };
+	uint32 gen{ 0 };
+};
+static constexpr uint32 kWyRecKnownSlots = 64;
+static inline uint32 WyRecKnownIndex(uintptr_t key)
+{
+	return (uint32)(((key >> 4) ^ (key >> 15) ^ (key >> 9)) & (kWyRecKnownSlots - 1u));
 }
+static thread_local WyRecKnownEntry tl_wyRecKnown[kWyRecKnownSlots];
 
 static inline void WySubAtomicCount(std::atomic<uint32>& a, uint32 delta)
 {
@@ -342,6 +337,42 @@ static inline void WySubAtomicBytes(std::atomic<uint64>& a, uint64 delta)
 		if (a.compare_exchange_weak(cur, next, std::memory_order_relaxed))
 			break;
 	}
+}
+
+static void WyClearAllRecordedShards(std::vector<std::vector<WyRecFlatSlot>>& oldOut)
+{
+	// Bump before clearing so thread-local caches stop trusting old entries while the shards are
+	// being drained; bump again after the last shard so a concurrent Record that observed the
+	// first bump and inserted before its shard was cleared cannot leave a matching stale cache.
+	s_wyRecContentGen.fetch_add(1, std::memory_order_release);
+	oldOut.resize(kWyRecShardCount);
+	for (uint32 s = 0; s < kWyRecShardCount; ++s)
+	{
+		WyRecShard& shard = s_wyRecShards[s];
+		shard.lock.lock();
+		oldOut[s].swap(shard.slots);
+		const uint32 removedCount = shard.count;
+		uint64 removedBytes = 0;
+		for (const auto& slot : oldOut[s])
+		{
+			if (slot.val.data)
+				removedBytes += slot.val.data->size;
+		}
+		shard.count = 0;
+		shard.tombstones = 0;
+		shard.sortedKeys.clear();
+		shard.minKey.store(UINTPTR_MAX, std::memory_order_relaxed);
+		shard.maxKey.store(0, std::memory_order_relaxed);
+		// Update the global mask/counters under the shard lock. The previous post-loop store(0)
+		// could wipe entries concurrently inserted after their shard had already been cleared.
+		s_wyRecNonEmptyMask.fetch_and(~(1ULL << s), std::memory_order_release);
+		if (removedCount)
+			WySubAtomicCount(s_wyRecordedCount, removedCount);
+		if (removedBytes)
+			WySubAtomicBytes(s_wyRecordedBytes, removedBytes);
+		shard.lock.unlock();
+	}
+	s_wyRecContentGen.fetch_add(1, std::memory_order_release);
 }
 
 void LatteBufferCache_WyInvalidateGpuSnapshotWrites(uint32 offset, uint32 size, MPTR exceptAddress)
@@ -784,14 +815,45 @@ void LatteBufferCache_WyRecordAttribSnapshot(MPTR address, const void* data, uin
 	{
 		if (WyAdaptIsRangeStaticAndClean(address, size))
 		{
-			static thread_local uint32 tl_probeCtr = 0;
-			if (((++tl_probeCtr) & 0xFFu) != 0)
+			bool l_hasExistingRecord = false;
+			const uintptr_t l_probeCmdKey = (uintptr_t)command;
+			const uint32 l_probeGen = s_wyRecContentGen.load(std::memory_order_acquire);
+			WyRecKnownEntry& l_known = tl_wyRecKnown[WyRecKnownIndex(l_probeCmdKey)];
+			if (l_known.gen == l_probeGen && l_known.key == l_probeCmdKey)
 			{
-				s_wyAdaptRecSkip.fetch_add(1, std::memory_order_relaxed);
-				return;
+				// Fast path: no shard lock/find when this thread already confirmed the command is recorded
+				// and the recorded table has not deleted/cleared entries since then.
+				l_hasExistingRecord = true;
 			}
-			l_isAdaptProbe = true;
-			s_wyAdaptRecProbe.fetch_add(1, std::memory_order_relaxed);
+			else
+			{
+				WyRecShard& l_shard = s_wyRecShards[WyRecShardIndex(l_probeCmdKey)];
+				l_shard.lock.lock();
+				l_hasExistingRecord = l_shard.find(l_probeCmdKey) != nullptr;
+				l_shard.lock.unlock();
+				if (l_hasExistingRecord)
+				{
+					l_known.key = l_probeCmdKey;
+					l_known.gen = l_probeGen;
+				}
+			}
+			if (l_hasExistingRecord)
+			{
+				static thread_local uint32 tl_probeCtr = 0;
+				if (((++tl_probeCtr) & 0xFFu) != 0)
+				{
+					s_wyAdaptRecSkip.fetch_add(1, std::memory_order_relaxed);
+					return;
+				}
+				l_isAdaptProbe = true;
+				s_wyAdaptRecProbe.fetch_add(1, std::memory_order_relaxed);
+			}
+			else
+			{
+				// Never skip the first capture for a command: a rebuilt display list may reuse
+				// or replace command pointers and must have its own recorded snapshot to bind.
+				s_wyAdaptRecRun.fetch_add(1, std::memory_order_relaxed);
+			}
 		}
 		else
 		{
@@ -846,9 +908,14 @@ void LatteBufferCache_WyRecordAttribSnapshot(MPTR address, const void* data, uin
 	WyPendingAttribSnapshot recorded{address, std::move(snapshot), index, stride, command, epoch};
 	recorded.watch = std::move(lazyWatch);
 	uint64 oldSize = 0;
+	uint32 l_genAfterInsert = 0;
 	shard.lock.lock();
 	const bool replacedExisting = shard.insertOrReplace(cmdKey, std::move(recorded), oldData, oldSize);
-	shard.lock.unlock();
+	// Read the generation while holding the shard lock, after insertion, so a concurrent
+	// erase/clear cannot leave the thread-local cache claiming a deleted entry still exists.
+	l_genAfterInsert = s_wyRecContentGen.load(std::memory_order_acquire);
+	// Keep the shard mask and global counters consistent with the shard contents while holding
+	// the shard lock so a concurrent clear/forget cannot lose this insert's accounting.
 	if (!replacedExisting)
 		s_wyRecNonEmptyMask.fetch_or(1ULL << shardIdx, std::memory_order_release);
 	if (replacedExisting)
@@ -862,6 +929,12 @@ void LatteBufferCache_WyRecordAttribSnapshot(MPTR address, const void* data, uin
 	{
 		s_wyRecordedCount.fetch_add(1, std::memory_order_relaxed);
 		s_wyRecordedBytes.fetch_add(size, std::memory_order_relaxed);
+	}
+	shard.lock.unlock();
+	{
+		WyRecKnownEntry& l_known = tl_wyRecKnown[WyRecKnownIndex(cmdKey)];
+		l_known.key = cmdKey;
+		l_known.gen = l_genAfterInsert;
 	}
 	if (cleared)
 		cemuLog_log(LogType::Force, "WySnap: recorded snapshot limit reached; falling back to RAM");
@@ -897,8 +970,6 @@ void LatteBufferCache_WyForgetRecordedSnapshots(const void* start, uint32 size)
 	if (candMask == 0)
 		return;
 	std::vector<WyAttribSnapshot::Ref> oldData;
-	uint32 totalErased = 0;
-	uint64 totalBytes = 0;
 	while (candMask)
 	{
 		const uint32 s = (uint32)__builtin_ctzll(candMask);
@@ -908,17 +979,21 @@ void LatteBufferCache_WyForgetRecordedSnapshots(const void* start, uint32 size)
 		if (end <= shard.minKey.load(std::memory_order_relaxed) || begin > shard.maxKey.load(std::memory_order_relaxed))
 			continue;
 		shard.lock.lock();
-		const uint32 er = shard.eraseRange(begin, end, oldData, totalBytes);
+		s_wyRecContentGen.fetch_add(1, std::memory_order_release);
+		uint64 shardBytes = 0;
+		const uint32 er = shard.eraseRange(begin, end, oldData, shardBytes);
 		const bool becameEmpty = (shard.count == 0);
-		shard.lock.unlock();
-		totalErased += er;
+		// Clear the mask bit while still holding the shard lock so a concurrent Record cannot
+		// insert into this shard and have its bit erased after the unlock.
 		if (becameEmpty)
-			s_wyRecNonEmptyMask.fetch_and(~(1ULL << s), std::memory_order_relaxed);
-	}
-	if (totalErased > 0)
-	{
-		WySubAtomicCount(s_wyRecordedCount, totalErased);
-		WySubAtomicBytes(s_wyRecordedBytes, totalBytes);
+			s_wyRecNonEmptyMask.fetch_and(~(1ULL << s), std::memory_order_release);
+		if (er > 0)
+		{
+			WySubAtomicCount(s_wyRecordedCount, er);
+			if (shardBytes)
+				WySubAtomicBytes(s_wyRecordedBytes, shardBytes);
+		}
+		shard.lock.unlock();
 	}
 }
 
@@ -980,9 +1055,6 @@ void LatteBufferCache_WyCopyRecordedSnapshots(const void* source, const void* de
 		WyClearAllRecordedShards(oldRecorded);
 		cleared = true;
 	}
-	uint32 addedCnt = 0;
-	uint64 addedBytes = 0;
-	uint64 subBytes = 0;
 	for (auto& copy : copies)
 	{
 		const uint32 shardIdx = WyRecShardIndex(copy.first);
@@ -992,23 +1064,20 @@ void LatteBufferCache_WyCopyRecordedSnapshots(const void* source, const void* de
 		uint64 replacedSz = 0;
 		shard.lock.lock();
 		const bool rep = shard.insertOrReplace(copy.first, std::move(copy.second), replacedRef, replacedSz);
-		shard.lock.unlock();
 		if (!rep)
+		{
 			s_wyRecNonEmptyMask.fetch_or(1ULL << shardIdx, std::memory_order_release);
+			s_wyRecordedCount.fetch_add(1, std::memory_order_relaxed);
+			s_wyRecordedBytes.fetch_add(sz, std::memory_order_relaxed);
+		}
+		else if (sz > replacedSz)
+			s_wyRecordedBytes.fetch_add(sz - replacedSz, std::memory_order_relaxed);
+		else if (replacedSz > sz)
+			WySubAtomicBytes(s_wyRecordedBytes, replacedSz - sz);
+		shard.lock.unlock();
 		if (replacedRef)
 			oldData.push_back(std::move(replacedRef));
-		if (rep)
-			subBytes += replacedSz;
-		else
-			++addedCnt;
-		addedBytes += sz;
 	}
-	if (addedCnt > 0)
-		s_wyRecordedCount.fetch_add(addedCnt, std::memory_order_relaxed);
-	if (addedBytes >= subBytes)
-		s_wyRecordedBytes.fetch_add(addedBytes - subBytes, std::memory_order_relaxed);
-	else
-		WySubAtomicBytes(s_wyRecordedBytes, subBytes - addedBytes);
 	if (cleared)
 		cemuLog_log(LogType::Force, "WySnap: recorded snapshot limit reached; falling back to RAM");
 }
@@ -1512,6 +1581,10 @@ bool LatteBufferCache_WyBindFromSnapshot(uint32 index, MPTR address, uint32 look
 	const auto& snapshot = s_wyBoundAttribSnapshots[index].data;
 	const uint32 size = (uint32)snapshot->size;
 	const uint32 l_reqSize = std::max(size, lookupRangeSize);
+	// Validate the 32-bit address range before reserve/upload so an overflowing address+size
+	// cannot wrap LatteBufferCache_reserveRange's aligned end calculation.
+	if (l_reqSize == 0 || (uint64)address + (uint64)l_reqSize + (uint64)CACHE_PAGE_SIZE_M1 > 0xFFFFFFFFull)
+		return false;
 	// G-2B Round 6: O(1) direct-mapped L1 hit avoids s_wyGpuAttribSnapshots hash lookup on reuse (~1400/f).
 	const uint32 l_gSlot = ((address >> 6) ^ (address >> 14)) & (kWyGpuSnapL1Size - 1u);
 	WyGpuSnapL1Entry& l_ge = s_wyGpuSnapL1[l_gSlot];
@@ -1597,6 +1670,9 @@ bool LatteBufferCache_WyBindFromSnapshot(uint32 index, MPTR address, uint32 look
 	performanceMonitor.wyCurSite = 5;
 	LatteBufferCache_WyInvalidateGpuSnapshotWrites(offset, size, address);
 	g_renderer->bufferCache_uploadParts(parts, offset);
+	// The range was validated to fit in 32-bit guest space before reserve/upload above.
+	const MPTR l_snapshotEnd = (MPTR)(address + size);
+	range->markSnapshotDirty(address, l_snapshotEnd);
 	if (gpu.valid)
 		s_wyGpuAttribIntervals.erase(gpu.interval);
 	gpu.interval = s_wyGpuAttribIntervals.emplace(offset, address);

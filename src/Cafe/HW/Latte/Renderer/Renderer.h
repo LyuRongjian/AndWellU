@@ -121,7 +121,7 @@ public:
 	virtual void texture_setLatteTexture(LatteTextureView* textureView, uint32 textureUnit) = 0;
 	virtual void texture_copyImageSubData(LatteTexture* src, sint32 srcMip, sint32 effectiveSrcX, sint32 effectiveSrcY, sint32 srcSlice, LatteTexture* dst, sint32 dstMip, sint32 effectiveDstX, sint32 effectiveDstY, sint32 dstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight, sint32 srcDepth) = 0;
 
-	virtual LatteTextureReadbackInfo* texture_createReadback(LatteTextureView* textureView) = 0;
+	virtual LatteTextureReadbackInfo* texture_createReadback(LatteTextureView* textureView, LatteTextureReadbackCreateResult& resultOut) = 0;
 
 
 	// surface copy

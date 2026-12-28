@@ -38,7 +38,7 @@ void LatteSurfaceCopy_CopyInRAM(const LatteSurfaceCopyParam& src, const LatteSur
 		copyWidth, copyHeight, dstBpp);
 }
 
-void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect)
+bool LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect)
 {
 	static std::atomic<uint32> s_surfaceCopyLog{0};
 	const uint32 surfaceCopyIndex = s_surfaceCopyLog.fetch_add(1);
@@ -72,14 +72,14 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
 	if (isRawMemoryCopy)
 	{
 		LatteSurfaceCopy_CopyInRAM(src, dst, rect);
-		return;
+		return true;
 	}
 
 	if (src.tilemode == Latte::E_GX2TILEMODE::TM_LINEAR_SPECIAL)
 	{
 		// todo - it's technically possible for a matching linear texture to be in the texture cache already
 		LatteSurfaceCopy_CopyInRAM(src, dst, rect);
-		return;
+		return true;
 	}
 
 	// look up source texture
@@ -93,7 +93,7 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
 		if (logSurfaceCopy)
 			cemuLog_log(LogType::Force, "SurfaceCopy#{} -> RAM fallback (source texture not cached)", surfaceCopyIndex);
 		LatteSurfaceCopy_CopyInRAM(src, dst, rect);
-		return;
+		return true;
 	}
 	LatteTexture_UpdateDataToLatest(sourceView->baseTexture);
 	sourceTexture = sourceView->baseTexture;
@@ -106,8 +106,17 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
 	if (dst.tilemode == Latte::E_GX2TILEMODE::TM_LINEAR_SPECIAL)
 	{
 		cemu_assert_debug(rect.x == 0 && rect.y == 0);
-		LatteTextureReadback_ReadbackToLinearBlocking(sourceView, MEMPTR<uint8>(dst.physDataAddr).GetPtr(), rect.width, rect.height, dst.pitch);
-		return;
+		if (!LatteTextureReadback_ReadbackToLinearBlocking(sourceView, MEMPTR<uint8>(dst.physDataAddr).GetPtr(), rect.width, rect.height, dst.pitch))
+		{
+			static std::atomic<uint32> s_wyLinearReadbackFailLog{ 0 };
+			const uint32 n = s_wyLinearReadbackFailLog.fetch_add(1, std::memory_order_relaxed);
+			if (logSurfaceCopy || n < 8 || (n % 500) == 0)
+				cemuLog_log(LogType::Force, "SurfaceCopy#{} -> linear readback unsupported/failed (src={:08x} fmt={:04x} {}x{} scaled={})",
+					surfaceCopyIndex, src.physDataAddr, (uint32)src.surfaceFormat, rect.width, rect.height,
+					(int)sourceTexture->overwriteInfo.hasResolutionOverwrite);
+			return false;
+		}
+		return true;
 	}
 	// look up destination texture
 	LatteTexture* destinationTexture = nullptr;
@@ -182,13 +191,17 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
 			LatteTC_FlagSliceAsGPUUpdated(destinationTexture, destinationView->firstSlice, destinationView->firstMip);
 		}
 		else
-		{
-			debug_printf("gx2CP_itHLECopySurface(): Copy texture with non-matching effective size\n");
-			// The copy was not issued; do not mark the destination as GPU-updated with valid content.
+			{
+				debug_printf("gx2CP_itHLECopySurface(): Copy texture with non-matching effective size\n");
+				// The copy was not issued; do not mark the destination as GPU-updated with valid content.
+				return false;
+			}
 		}
-	}
-	else
-		debug_printf("Source or destination texture does not exist\n");
+		else
+		{
+			debug_printf("Source or destination texture does not exist\n");
+			return false;
+		}
 	// if the texture is updated from a tiled to a linear format it's a strong indicator for CPU reads
 	// in which case we should sync the texture back to CPU RAM
 	// we have to be conservative here because readback is expensive
@@ -204,4 +217,5 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
 	{
 		LatteTextureReadback_Initate(destinationView, 1); // OE360: origin 1 = surfaceCopy
 	}
+	return true;
 }

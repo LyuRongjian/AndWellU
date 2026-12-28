@@ -891,7 +891,9 @@ static uint32 WySpvInjectRelaxedPrecisionSafe(std::vector<uint32>& spv, int mode
 		else if (op == 62 && wc >= 3)
 		{
 			const uint32 ptrId = spv[p + 1], objId = spv[p + 2];
-			if (ptrId < bound && (isBuiltIn[ptrId] || (ptrSC[ptrId] != 7u && ptrSC[ptrId] != 6u && ptrSC[ptrId] != 3u)))
+			// Protect values stored into Output variables as well: allowing the producer ALU
+			// result of an exported color to be RelaxedPrecision can truncate it to FP16.
+			if (ptrId < bound && (isBuiltIn[ptrId] || (ptrSC[ptrId] != 7u && ptrSC[ptrId] != 6u)))
 				markProt(objId);
 		}
 		else if (op == 61 && wc >= 4)
@@ -1152,7 +1154,7 @@ uint64 WySpvCacheFlagSalt()
 		salt ^= 0x3D6A4E19B2C85F07ULL;
 	const int fp16Mode = WySpvFp16Mode();
 	if (fp16Mode != 0)
-		salt ^= (0xD6E8FEB86659FD93ULL * (uint64)fp16Mode) ^ 0x8D4C6E2A1F7B9035ULL; // v5: restore div/transcendental/comparison back-taint, fix OpVariable initializer, CompositeInsert/Vector ops, constant bitcast range
+		salt ^= (0xD6E8FEB86659FD93ULL * (uint64)fp16Mode) ^ 0x8D4C6E2A1F7B9035ULL ^ 0x51F0C3A7D29E6B41ULL; // v6: protect Output OpStore producer values from RelaxedPrecision FP16 truncation
 	if (WySpvOptEnabled())
 		salt ^= 0x7A91C3E5B8D2F041ULL; // real Khronos SPIRV-Tools optimizer enabled
 	if (WySpvXEnabled())

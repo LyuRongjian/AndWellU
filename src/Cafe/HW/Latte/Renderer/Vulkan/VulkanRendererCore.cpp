@@ -3149,23 +3149,28 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 			WyPerf_CopyShadowOnBarrier(GetCurrentCommandBufferId());
 		const uint64 l_completedEpoch = m_state.currentFlushIndex;
 		vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStage, dstStage, dependencyFlags, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
-		if (memoryBarrier.srcAccessMask & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+		// BY_REGION barriers only order accesses for the same framebuffer region; they cannot
+		// advance the globally completed read-sync epoch (a later pass may read another region).
+		if ((dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT) == 0)
 		{
-			if (dstStage & VK_PIPELINE_STAGE_VERTEX_SHADER_BIT)
-				m_state.wyColorReadSyncEpoch[0] = l_completedEpoch;
-			if (dstStage & VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT)
-				m_state.wyColorReadSyncEpoch[1] = l_completedEpoch;
-			if (dstStage & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
-				m_state.wyColorReadSyncEpoch[2] = l_completedEpoch;
-		}
-		if (memoryBarrier.srcAccessMask & VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
-		{
-			if (dstStage & VK_PIPELINE_STAGE_VERTEX_SHADER_BIT)
-				m_state.wyDepthReadSyncEpoch[0] = l_completedEpoch;
-			if (dstStage & VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT)
-				m_state.wyDepthReadSyncEpoch[1] = l_completedEpoch;
-			if (dstStage & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
-				m_state.wyDepthReadSyncEpoch[2] = l_completedEpoch;
+			if (memoryBarrier.srcAccessMask & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+			{
+				if (dstStage & VK_PIPELINE_STAGE_VERTEX_SHADER_BIT)
+					m_state.wyColorReadSyncEpoch[0] = l_completedEpoch;
+				if (dstStage & VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT)
+					m_state.wyColorReadSyncEpoch[1] = l_completedEpoch;
+				if (dstStage & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+					m_state.wyColorReadSyncEpoch[2] = l_completedEpoch;
+			}
+			if (memoryBarrier.srcAccessMask & VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+			{
+				if (dstStage & VK_PIPELINE_STAGE_VERTEX_SHADER_BIT)
+					m_state.wyDepthReadSyncEpoch[0] = l_completedEpoch;
+				if (dstStage & VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT)
+					m_state.wyDepthReadSyncEpoch[1] = l_completedEpoch;
+				if (dstStage & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+					m_state.wyDepthReadSyncEpoch[2] = l_completedEpoch;
+			}
 		}
 		if (WyPerf_FboSwDiagEnabled())
 			WyPerf_FboSwTopoBarrierHit(false);
@@ -3335,7 +3340,7 @@ void VulkanRenderer::sync_RenderPassLoadTextures(CachedFBOVk* fboVk, bool depthR
 
 void VulkanRenderer::sync_RenderPassStoreTextures(CachedFBOVk* fboVk)
 {
-	uint32 flushIndex = m_state.currentFlushIndex;
+	uint64 flushIndex = m_state.currentFlushIndex;
 	for (auto& tex : fboVk->GetTextures())
 	{
 		LatteTextureVk* texVk = (LatteTextureVk*)tex;
@@ -3509,38 +3514,67 @@ uint32 WyVkFormatBpp(VkFormat f)
 	switch (f)
 	{
 	case VK_FORMAT_R8G8B8A8_UNORM:
+	case VK_FORMAT_R8G8B8A8_SNORM:
 	case VK_FORMAT_R8G8B8A8_SRGB:
+	case VK_FORMAT_R8G8B8A8_UINT:
+	case VK_FORMAT_R8G8B8A8_SINT:
 	case VK_FORMAT_B8G8R8A8_UNORM:
 	case VK_FORMAT_B8G8R8A8_SRGB:
 	case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+	case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+	case VK_FORMAT_A2B10G10R10_SINT_PACK32:
 	case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+	case VK_FORMAT_A2R10G10B10_UINT_PACK32:
+	case VK_FORMAT_A2R10G10B10_SINT_PACK32:
+	case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
 	case VK_FORMAT_R32_SFLOAT:
 	case VK_FORMAT_R32_UINT:
 	case VK_FORMAT_R32_SINT:
 	case VK_FORMAT_R16G16_SFLOAT:
 	case VK_FORMAT_R16G16_UNORM:
+	case VK_FORMAT_R16G16_SNORM:
+	case VK_FORMAT_R16G16_UINT:
+	case VK_FORMAT_R16G16_SINT:
 	case VK_FORMAT_D32_SFLOAT:
 	case VK_FORMAT_D24_UNORM_S8_UINT:
-	case VK_FORMAT_D32_SFLOAT_S8_UINT:
 	case VK_FORMAT_X8_D24_UNORM_PACK32:
 		return 4;
 	case VK_FORMAT_R5G6B5_UNORM_PACK16:
 	case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
 	case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
 	case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+	case VK_FORMAT_R8G8_UNORM:
+	case VK_FORMAT_R8G8_SNORM:
+	case VK_FORMAT_R8G8_UINT:
+	case VK_FORMAT_R8G8_SINT:
 	case VK_FORMAT_R16_SFLOAT:
 	case VK_FORMAT_R16_UNORM:
+	case VK_FORMAT_R16_SNORM:
+	case VK_FORMAT_R16_UINT:
+	case VK_FORMAT_R16_SINT:
 	case VK_FORMAT_D16_UNORM:
 	case VK_FORMAT_S8_UINT:
 		return 2;
+	case VK_FORMAT_R4G4_UNORM_PACK8:
 	case VK_FORMAT_R8_UNORM:
 	case VK_FORMAT_R8_SNORM:
 	case VK_FORMAT_R8_SRGB:
+	case VK_FORMAT_R8_UINT:
+	case VK_FORMAT_R8_SINT:
 		return 1;
 	case VK_FORMAT_R16G16B16A16_SFLOAT:
 	case VK_FORMAT_R16G16B16A16_UNORM:
+	case VK_FORMAT_R16G16B16A16_SNORM:
+	case VK_FORMAT_R16G16B16A16_UINT:
+	case VK_FORMAT_R16G16B16A16_SINT:
+	case VK_FORMAT_R32G32_SFLOAT:
+	case VK_FORMAT_R32G32_UINT:
+	case VK_FORMAT_R32G32_SINT:
+	case VK_FORMAT_D32_SFLOAT_S8_UINT:
 		return 8;
 	case VK_FORMAT_R32G32B32A32_SFLOAT:
+	case VK_FORMAT_R32G32B32A32_UINT:
+	case VK_FORMAT_R32G32B32A32_SINT:
 		return 16;
 	default:
 		return 4; // unknown -> assume 32-bit, accounting only
@@ -5296,19 +5330,12 @@ bool VulkanRenderer::wyProveIdentityUvFullscreenTri(PipelineInfo* pi, uint32 att
 			if (self->m_wyRing != VK_NULL_HANDLE && buf == self->m_wyRing)
 			{
 				if ((uint64)off + sz > kWyRingSize) return false;
-				if (self->wyRingShadowActive())
-				{
-					// When the CPU shadow is active, a pending GPU write invalidates the shadow range.
-					// Never fall back to mapped ring memory in that case: the GPU copy may still be
-					// in flight, so the coverage proof must fail instead of reading stale/in-flight bytes.
-					if (!self->wyRingShadowRangeValid(off, sz))
-						return false;
-					std::memcpy(out, self->m_wyRingShadow + off, sz);
-				}
-				else if (self->m_wyRingPtr != nullptr)
-					std::memcpy(out, self->m_wyRingPtr + off, sz);
-				else
+				// A pending GPU write can invalidate the shadow range; without an active shadow
+				// there is no proof that the mapped ring reflects completed GPU writes. Never
+				// read mapped ring memory as a coverage fallback: fail the proof instead.
+				if (!self->wyRingShadowActive() || !self->wyRingShadowRangeValid(off, sz))
 					return false;
+				std::memcpy(out, self->m_wyRingShadow + off, sz);
 				return true;
 			}
 			if (self->m_bufferCache != VK_NULL_HANDLE && buf == self->m_bufferCache)
@@ -6152,19 +6179,12 @@ bool VulkanRenderer::wyProveFirstDrawCoveredRect(CachedFBOVk* fboVk, VKRObjectRe
 			if (self->m_wyRing != VK_NULL_HANDLE && buf == self->m_wyRing)
 			{
 				if ((uint64)off + sz > kWyRingSize) return false;
-				if (self->wyRingShadowActive())
-				{
-					// When the CPU shadow is active, a pending GPU write invalidates the shadow range.
-					// Never fall back to mapped ring memory in that case: the GPU copy may still be
-					// in flight, so the coverage proof must fail instead of reading stale/in-flight bytes.
-					if (!self->wyRingShadowRangeValid(off, sz))
-						return false;
-					std::memcpy(out, self->m_wyRingShadow + off, sz);
-				}
-				else if (self->m_wyRingPtr != nullptr)
-					std::memcpy(out, self->m_wyRingPtr + off, sz);
-				else
+				// A pending GPU write can invalidate the shadow range; without an active shadow
+				// there is no proof that the mapped ring reflects completed GPU writes. Never
+				// read mapped ring memory as a coverage fallback: fail the proof instead.
+				if (!self->wyRingShadowActive() || !self->wyRingShadowRangeValid(off, sz))
 					return false;
+				std::memcpy(out, self->m_wyRingShadow + off, sz);
 				return true;
 			}
 			if (self->m_bufferCache != VK_NULL_HANDLE && buf == self->m_bufferCache)

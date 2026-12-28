@@ -1310,11 +1310,15 @@ void OpenGLRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 	catchOpenGLError();
 }
 
-LatteTextureReadbackInfo* OpenGLRenderer::texture_createReadback(LatteTextureView* textureView)
+LatteTextureReadbackInfo* OpenGLRenderer::texture_createReadback(LatteTextureView* textureView, LatteTextureReadbackCreateResult& resultOut)
 {
 	LatteTextureGL* textureGL = static_cast<LatteTextureGL*>(textureView->baseTexture);
 	if (Latte::GetHWFormat(textureView->format) == Latte::E_HWFMT::HWFMT_BC1 && (textureGL->isAlternativeFormat || !glGetCompressedTextureSubImage))
+	{
+		resultOut = LatteTextureReadbackCreateResult::Unsupported;
 		return nullptr;
+	}
+	resultOut = LatteTextureReadbackCreateResult::Success;
 	return new LatteTextureReadbackInfoGL(textureView);
 }
 

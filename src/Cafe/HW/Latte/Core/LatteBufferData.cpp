@@ -315,6 +315,15 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
 			uint32 lookupRangeSize = fixedBufferSize;
 			if ( lookupRangeSize == 0 )
 				lookupRangeSize = 1;
+			// Reject a guest range that would overflow 32-bit physical address space before it
+			// reaches either the snapshot or RAM cache path (and its page-aligned reserve).
+			if ((uint64)bufferAddress + (uint64)lookupRangeSize + 0x3FFull > 0xFFFFFFFFull)
+			{
+				bindBufferArray[bindBufferArraySize].bindOffset = 0;
+				bindBufferArray[bindBufferArraySize].bindSize = 0;
+				bindBufferArraySize++;
+				continue;
+			}
 
 			// VtxDirty: clean command packet -> prove snapshot/watch and the existing ring binding,
 			// then skip both the snapshot bind and buffer_bindVertexBuffers entirely.

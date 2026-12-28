@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mutex>
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 struct WyGpuPassMeta;
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
@@ -398,7 +399,8 @@ public:
 	void texture_setLatteTexture(LatteTextureView* textureView, uint32 textureUnit) override;
 
 	void texture_copyImageSubData(LatteTexture* src, sint32 srcMip, sint32 effectiveSrcX, sint32 effectiveSrcY, sint32 srcSlice, LatteTexture* dst, sint32 dstMip, sint32 effectiveDstX, sint32 effectiveDstY, sint32 dstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight, sint32 srcDepth) override;
-	LatteTextureReadbackInfo* texture_createReadback(LatteTextureView* textureView) override;
+	LatteTextureReadbackInfo* texture_createReadback(LatteTextureView* textureView, LatteTextureReadbackCreateResult& resultOut) override;
+	void texture_releaseReadbackBuffer(uint32 offset);
 
 	// surface copy
 	void surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* sourceTexture, sint32 srcMip, sint32 srcSlice, LatteTexture* destinationTexture, sint32 dstMip, sint32 dstSlice, sint32 width, sint32 height) override;
@@ -1241,6 +1243,13 @@ private:
 	VkDeviceMemory m_textureReadbackBufferMemory = VK_NULL_HANDLE;
 	uint8* m_textureReadbackBufferPtr = nullptr;
 	uint32 m_textureReadbackBufferWriteIndex = 0;
+	struct TextureReadbackAllocation
+	{
+		uint32 offset = 0;
+		uint32 size = 0;
+	};
+	std::vector<TextureReadbackAllocation> m_textureReadbackActive;
+	std::mutex m_textureReadbackMutex;
 
 	// OE377: opt-in narrow D16 depth -> R16 color transfer path (debug.andwellu.dctransfer=1)
 	struct WyDcTransferSlot

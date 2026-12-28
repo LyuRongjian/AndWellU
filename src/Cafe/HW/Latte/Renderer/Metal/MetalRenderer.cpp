@@ -963,12 +963,13 @@ void MetalRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, s
     }
 }
 
-LatteTextureReadbackInfo* MetalRenderer::texture_createReadback(LatteTextureView* textureView)
+LatteTextureReadbackInfo* MetalRenderer::texture_createReadback(LatteTextureView* textureView, LatteTextureReadbackCreateResult& resultOut)
 {
     auto* baseTexture = static_cast<LatteTextureMtl*>(textureView->baseTexture);
     if (baseTexture->m_isAlternateFormat)
     {
         cemuLog_logDebug(LogType::Force, "Metal does not support readback of texture format 0x{:x}", (uint32)baseTexture->format);
+        resultOut = LatteTextureReadbackCreateResult::Unsupported;
         return nullptr;
     }
     size_t uploadSize = baseTexture->GetTexture()->allocatedSize();
@@ -980,7 +981,7 @@ LatteTextureReadbackInfo* MetalRenderer::texture_createReadback(LatteTextureView
 
     auto* result = new LatteTextureReadbackInfoMtl(this, textureView, m_readbackBufferWriteOffset);
     m_readbackBufferWriteOffset += uploadSize;
-
+    resultOut = LatteTextureReadbackCreateResult::Success;
 	return result;
 }
 

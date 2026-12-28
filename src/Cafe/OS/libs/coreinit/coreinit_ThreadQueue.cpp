@@ -271,4 +271,28 @@ namespace coreinit
 		return thread;
 	}
 
+	OSThread_t* OSThreadQueueInternal::wakeupNextRunnableThreadWaitQueueNoReschedule()
+	{
+		cemu_assert_debug(__OSHasSchedulerLock());
+		OSThread_t* thread = head.GetPtr();
+		while (thread)
+		{
+			OSThreadLink* link = &thread->waitQueueLink;
+			OSThread_t* next = link->next.GetPtr();
+			if (thread->suspendCounter == 0 && thread->requestFlags != OSThread_t::REQUEST_FLAG_CANCEL)
+			{
+				removeThread(thread, link);
+				cemu_assert_debug(thread->state == OSThread_t::THREAD_STATE::STATE_WAITING);
+				thread->state = OSThread_t::THREAD_STATE::STATE_READY;
+				thread->currentWaitQueue = nullptr;
+				coreinit::__OSAddReadyThreadToRunQueue(thread);
+				return thread;
+			}
+			thread = next;
+		}
+		// All remaining waiters are suspended or being cancelled. Wake the head anyway so it
+		// can claim the mutex as soon as it is resumed/cancelled, instead of sleeping forever.
+		return wakeupFirstThreadWaitQueueNoReschedule();
+	}
+
 }

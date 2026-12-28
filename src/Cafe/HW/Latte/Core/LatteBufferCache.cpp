@@ -1050,6 +1050,7 @@ public:
 				}
 				// check if hash changed
 				uint64 pageHash = hashPage(pagePtr);
+				const bool l_snapshotDirty = pageInfo->snapshotDirty;
 				if (l_c2stats)
 				{
 					++l_c2Pages;
@@ -1057,13 +1058,14 @@ public:
 					if (pageInfo->hash == pageHash) { ++l_c2Same; ++l_c2StreamSame; }
 					else ++l_c2Chg;
 				}
-				if (pageInfo->hash != pageHash)
+				if (pageInfo->hash != pageHash || l_snapshotDirty)
 				{
 					pageInfo->hash = pageHash;
 					// for pages that contain streamout data we do uploads with a much smaller granularity
 					// and skip uploading any data that is marked with streamout filler bytes
 					if (!uploadPageWithStreamoutFiltered(basePageIndex + i))
 						pageInfo->hasStreamoutData = false; // all streamout data was replaced
+					clearSnapshotDirty(pageInfo);
 				}
 				pagePtr += CACHE_PAGE_SIZE;
 				pageInfo++;
@@ -1078,11 +1080,13 @@ public:
 				if (pageInfo->hash == pageHash) ++l_c2Same;
 				else ++l_c2Chg;
 			}
-			if (pageInfo->hash != pageHash)
+			const bool l_snapshotDirty = pageInfo->snapshotDirty;
+			if (pageInfo->hash != pageHash || l_snapshotDirty)
 			{
 				if (uploadPageBegin == -1)
 					uploadPageBegin = i + basePageIndex;
 				pageInfo->hash = pageHash;
+				// snapshotDirty is cleared by uploadPages() after the upload actually happens.
 			}
 			else
 			{
@@ -1123,7 +1127,7 @@ public:
 
 	void checkAndSyncModificationsIfChrononChanged(MPTR reservePhysAddress, uint32 reserveSize)
 	{
-		if (m_lastModifyCheckCronon != g_currentCacheChronon)
+		if (m_lastModifyCheckCronon != g_currentCacheChronon || m_snapshotDirtyPages != 0)
 		{
 			m_lastModifyCheckCronon = g_currentCacheChronon;
 			checkAndSyncModifications(m_rangeBegin, m_rangeEnd, true);
@@ -1215,12 +1219,55 @@ public:
 
 	bool HasStreamoutData() const { return m_hasStreamoutData; };
 
+	// Mark pages whose GPU cache bytes were overwritten by an attrib snapshot upload. The snapshot
+	// path bypasses normal page uploads and does not update CachePageInfo::hash, so a later fallback
+	// to RAM must force these pages to be re-uploaded even when the RAM hash still matches the
+	// historical cached hash.
+	void markSnapshotDirty(MPTR rangeBegin, MPTR rangeEnd)
+	{
+		rangeBegin = std::max(rangeBegin, m_rangeBegin);
+		rangeEnd = std::min(rangeEnd, m_rangeEnd);
+		if (rangeBegin >= rangeEnd)
+			return;
+		const uint32 firstPage = getPageIndexFromAddr(rangeBegin);
+		const uint32 lastPage = getPageIndexFromAddr(rangeEnd - 1);
+		for (uint32 i = firstPage; i <= lastPage; ++i)
+		{
+			CachePageInfo& pi = m_pageInfo[i];
+			if (!pi.snapshotDirty)
+			{
+				pi.snapshotDirty = true;
+				m_snapshotDirtyPages++;
+			}
+		}
+	}
+
 private:
 	struct CachePageInfo
 	{
 		uint64 hash{ 0 };
 		bool hasStreamoutData{ false };
+		bool snapshotDirty{ false };
 	};
+
+	void clearSnapshotDirty(CachePageInfo* pageInfo)
+	{
+		if (!pageInfo->snapshotDirty)
+			return;
+		pageInfo->snapshotDirty = false;
+		if (m_snapshotDirtyPages > 0)
+			m_snapshotDirtyPages--;
+	}
+
+	void recountSnapshotDirty()
+	{
+		m_snapshotDirtyPages = 0;
+		for (const auto& pi : m_pageInfo)
+		{
+			if (pi.snapshotDirty)
+				m_snapshotDirtyPages++;
+		}
+	}
 
 	MPTR m_rangeBegin;
 	MPTR m_rangeEnd; // (exclusive)
@@ -1235,6 +1282,7 @@ private:
 	uint32 m_lastModifyCheckCronon{ g_currentCacheChronon - 1 };
 	std::vector<CachePageInfo> m_pageInfo;
 	bool m_hasStreamoutData{ false };
+	uint32 m_snapshotDirtyPages{ 0 };
 	// invalidation
 	bool m_hasInvalidation{false};
 	MPTR m_invalidationRangeBegin;
@@ -1292,6 +1340,10 @@ private:
 performanceMonitor.wyUpSite[0]++; performanceMonitor.wyCurSite = 0; // OE349o65
 		LatteBufferCache_WyInvalidateGpuSnapshotWrites(getBufferOffset(rangeBegin), rangeEnd - rangeBegin, MPTR_NULL);
 		g_renderer->bufferCache_upload(memory_getPointerFromPhysicalOffset(rangeBegin), rangeEnd - rangeBegin, getBufferOffset(rangeBegin));
+		sint32 firstPage = getPageIndexFromAddrAligned(rangeBegin);
+		sint32 numPages = getPageCountFromRangeAligned(rangeBegin, rangeEnd);
+		for (sint32 i = 0; i < numPages; ++i)
+			clearSnapshotDirty(&m_pageInfo[firstPage + i]);
 	}
 
 	void syncFromNode(BufferCacheNode* srcNode)
@@ -1312,6 +1364,7 @@ performanceMonitor.wyUpSite[0]++; performanceMonitor.wyCurSite = 0; // OE349o65
 			if (pageInfoSrc[i].hasStreamoutData)
 				m_hasStreamoutData = true;
 		}
+		recountSnapshotDirty();
 	}
 
 	void uploadPages(uint32 firstPage, uint32 lastPagePlusOne)
@@ -1331,6 +1384,7 @@ performanceMonitor.wyUpSite[0]++; performanceMonitor.wyCurSite = 0; // OE349o65
 		for (uint32 i = 0; i < numPages; i++)
 		{
 			m_pageInfo[firstPage + i].hash = hashPage(s_pageUploadBuffer.data() + i * CACHE_PAGE_SIZE);
+			clearSnapshotDirty(&m_pageInfo[firstPage + i]);
 		}
 performanceMonitor.wyUpSite[1]++; performanceMonitor.wyCurSite = 1; // OE349o65
 		LatteBufferCache_WyInvalidateGpuSnapshotWrites(getBufferOffset(uploadRangeBegin), uploadRangeEnd - uploadRangeBegin, MPTR_NULL);
@@ -1352,6 +1406,7 @@ performanceMonitor.wyUpSite[1]++; performanceMonitor.wyCurSite = 1; // OE349o65
 		sint32 blockBegin = -1;
 		uint64* pagePtrU64 = (uint64*)pageCopy;
 		m_pageInfo[pageIndex].hash = hashPage(pageCopy);
+		clearSnapshotDirty(&m_pageInfo[pageIndex]);
 		bool hasStreamoutBlocks = false;
 		for (sint32 i = 0; i < CACHE_PAGE_SIZE / 16; i++)
 		{
@@ -1473,6 +1528,8 @@ performanceMonitor.wyUpSite[3]++; performanceMonitor.wyCurSite = 3; // OE349o65
 		// if the whole page is replaced we can use a cached hash
 		if (pageRangeBegin == rangeBegin && pageRangeEnd == rangeEnd)
 		{
+			// Every byte in the page is replaced by streamout data; no stale snapshot/RAM bytes remain.
+			clearSnapshotDirty(pageInfo);
 			uint64* pageMem = (uint64*)memory_getPointerFromPhysicalOffset(rangeBegin);
 			uint32 numBlocks = (rangeEnd - rangeBegin) / 16;
 			for (uint32 i = 0; i < numBlocks; i++)
@@ -2015,6 +2072,8 @@ uint32 LatteBufferCache_WyUploadSnapshot(MPTR physAddress, uint32 size, const vo
 {
 	if (WyPerf_AttribSnapOffEnabled())
 		return 0; // OE396 S1(c): snapshot path disabled
+	if (size == 0 || (uint64)physAddress + (uint64)size + CACHE_PAGE_SIZE_M1 > 0xFFFFFFFFull)
+		return 0;
 	auto range = LatteBufferCache_reserveRange(physAddress, size);
 	range->flagInUse();
 	// OE320 probe: which upload branch actually feeds the GPU for the Isaac vertex arena
@@ -2036,6 +2095,10 @@ uint32 LatteBufferCache_WyUploadSnapshot(MPTR physAddress, uint32 size, const vo
 performanceMonitor.wyUpSite[6]++; performanceMonitor.wyCurSite = 6; // OE349o65
 		LatteBufferCache_WyInvalidateGpuSnapshotWrites(range->getBufferOffset(physAddress), size, MPTR_NULL);
 		g_renderer->bufferCache_upload((uint8*)snapshotData, (sint32)size, range->getBufferOffset(physAddress));
+		// Match the bind path: snapshot upload bypasses page hashes, so remember which pages were
+		// overwritten and force RAM re-upload if the normal cache path later falls back.
+		const MPTR l_snapshotEnd = (size > (MPTR)(UINT32_MAX - physAddress)) ? (MPTR)UINT32_MAX : (MPTR)(physAddress + size);
+		range->markSnapshotDirty(physAddress, l_snapshotEnd);
 		static std::atomic<uint32> s_wySnapUpLog{0};
 		if (wyIsArenaProbe(physAddress) && s_wySnapUpLog.fetch_add(1) < 300000)
 			cemuLog_log(LogType::Force, "WySnapUp: addr={:08x} size={} mode=snapdata first={:02x} {:02x} {:02x} {:02x}", physAddress, size,

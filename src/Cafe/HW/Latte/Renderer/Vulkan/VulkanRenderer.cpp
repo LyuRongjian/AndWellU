@@ -8653,8 +8653,9 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 	}
 }
 
-LatteTextureReadbackInfo* VulkanRenderer::texture_createReadback(LatteTextureView* textureView)
+LatteTextureReadbackInfo* VulkanRenderer::texture_createReadback(LatteTextureView* textureView, LatteTextureReadbackCreateResult& resultOut)
 {
+	resultOut = LatteTextureReadbackCreateResult::Unsupported;
 	if (!s_wyG2BPendingCopies.empty())
 		wyFlushG2BPendingCopies("readback");
 	if (WyPerf_ClrBreakProfEnabled())
@@ -8663,23 +8664,82 @@ LatteTextureReadbackInfo* VulkanRenderer::texture_createReadback(LatteTextureVie
 		WyPerf_CopyShadowTouchExternalView(textureView, true, WyCopyShadowExtResource, GetCurrentCommandBufferId());
 	auto* result = new LatteTextureReadbackInfoVk(m_logicalDevice, textureView);
 	const uint32 linearImageSize = result->GetImageSize();
-	if (linearImageSize == 0)
+	const uint32 transferSize = result->GetTransferSize();
+	if (linearImageSize == 0 || transferSize == 0)
 	{
 		delete result;
 		return nullptr;
 	}
-
-	const uint32 uploadSize = linearImageSize;
-	const uint32 uploadAlignment = 256; // todo - use Vk optimalBufferCopyOffsetAlignment
-	m_textureReadbackBufferWriteIndex = (m_textureReadbackBufferWriteIndex + uploadAlignment - 1) & ~(uploadAlignment - 1);
-
-	if ((m_textureReadbackBufferWriteIndex + uploadSize + 256) > TEXTURE_READBACK_SIZE)
+	if ((uint64)transferSize + 256ull > (uint64)TEXTURE_READBACK_SIZE)
 	{
-		m_textureReadbackBufferWriteIndex = 0;
+		static std::atomic<uint32> s_wyReadbackOversizeLog{ 0 };
+		const uint32 n = s_wyReadbackOversizeLog.fetch_add(1, std::memory_order_relaxed);
+		if (n < 8 || (n % 500) == 0)
+			cemuLog_log(LogType::Force, "Vulkan readback buffer too small: requested {} bytes (guest {}), capacity {} (log #{})", transferSize, linearImageSize, (uint32)TEXTURE_READBACK_SIZE, n);
+		resultOut = LatteTextureReadbackCreateResult::Oversized;
+		delete result;
+		return nullptr;
 	}
 
-	const uint32 uploadBufferOffset = m_textureReadbackBufferWriteIndex;
-	m_textureReadbackBufferWriteIndex += uploadSize;
+	// Allocate a non-overlapping ring slot. Do not reuse bytes belonging to an in-flight or
+	// not-yet-consumed readback: the previous wrap logic only reset the write index and could
+	// overwrite an earlier large readback's buffer while it was still pending on the GPU/CPU.
+	const uint32 uploadAlignment = 256; // todo - use Vk optimalBufferCopyOffsetAlignment
+	uint32 uploadBufferOffset = UINT32_MAX;
+	{
+		std::lock_guard<std::mutex> l_readbackLock(m_textureReadbackMutex);
+		uint32 candidate = (m_textureReadbackBufferWriteIndex + uploadAlignment - 1) & ~(uploadAlignment - 1);
+		auto tryCandidate = [&](uint32 startOffset, uint32& chosen) -> bool
+		{
+			const uint64 aligned = ((uint64)startOffset + uploadAlignment - 1ull) & ~((uint64)uploadAlignment - 1ull);
+			if (aligned + (uint64)transferSize + 256ull > (uint64)TEXTURE_READBACK_SIZE)
+				return false;
+			const uint64 end = aligned + transferSize;
+			for (const auto& a : m_textureReadbackActive)
+			{
+				const uint64 aEnd = (uint64)a.offset + a.size;
+				if (aligned < aEnd && ((uint64)a.offset < end))
+					return false;
+			}
+			chosen = (uint32)aligned;
+			return true;
+		};
+		if (!tryCandidate(candidate, uploadBufferOffset))
+		{
+			uploadBufferOffset = UINT32_MAX;
+			std::vector<TextureReadbackAllocation> l_sorted = m_textureReadbackActive;
+			std::sort(l_sorted.begin(), l_sorted.end(), [](const TextureReadbackAllocation& a, const TextureReadbackAllocation& b) { return a.offset < b.offset; });
+			uint32 probe = 0;
+			for (const auto& a : l_sorted)
+			{
+				const uint32 aligned = (probe + uploadAlignment - 1) & ~(uploadAlignment - 1);
+				if ((uint64)aligned + (uint64)transferSize + 256ull <= (uint64)a.offset)
+				{
+					uploadBufferOffset = aligned;
+					break;
+				}
+				probe = std::max(probe, a.offset + a.size);
+			}
+			if (uploadBufferOffset == UINT32_MAX)
+			{
+				const uint32 aligned = (probe + uploadAlignment - 1) & ~(uploadAlignment - 1);
+				if ((uint64)aligned + (uint64)transferSize + 256ull <= (uint64)TEXTURE_READBACK_SIZE)
+					uploadBufferOffset = aligned;
+			}
+		}
+		if (uploadBufferOffset == UINT32_MAX)
+		{
+			resultOut = LatteTextureReadbackCreateResult::Busy;
+			static std::atomic<uint32> s_wyReadbackBusyLog{ 0 };
+			const uint32 n = s_wyReadbackBusyLog.fetch_add(1, std::memory_order_relaxed);
+			if (n < 8 || (n % 500) == 0)
+				cemuLog_log(LogType::Force, "Vulkan readback ring exhausted: requested {} bytes with {} active ranges (log #{})", transferSize, (uint32)m_textureReadbackActive.size(), n);
+			delete result;
+			return nullptr;
+		}
+		m_textureReadbackActive.push_back({ uploadBufferOffset, transferSize });
+		m_textureReadbackBufferWriteIndex = uploadBufferOffset + transferSize;
+	}
 
 	result->SetBuffer(m_textureReadbackBuffer, m_textureReadbackBufferPtr, uploadBufferOffset);
 	{
@@ -8690,7 +8750,22 @@ LatteTextureReadbackInfo* VulkanRenderer::texture_createReadback(LatteTextureVie
 			(uint32_t)l_tv->width, (uint32_t)l_tv->height, (uint32_t)l_tv->GetFormat(), uploadBufferOffset);
 	}
 
+	resultOut = LatteTextureReadbackCreateResult::Success;
 	return result;
+}
+
+void VulkanRenderer::texture_releaseReadbackBuffer(uint32 offset)
+{
+	std::lock_guard<std::mutex> l_readbackLock(m_textureReadbackMutex);
+	for (size_t i = 0; i < m_textureReadbackActive.size(); ++i)
+	{
+		if (m_textureReadbackActive[i].offset == offset)
+		{
+			m_textureReadbackActive[i] = m_textureReadbackActive.back();
+			m_textureReadbackActive.pop_back();
+			return;
+		}
+	}
 }
 
 uint32 s_vkCurrentUniqueId = 0;
@@ -13097,6 +13172,11 @@ VKRObjectTexture::~VKRObjectTexture()
 		WyPpMirrorBudgetRelease(m_wyPpMirrorBudgetBytes);
 		m_wyPpMirrorBudgetBytes = 0;
 	}
+	if (m_image)
+	{
+		vkDestroyImage(vkr->GetLogicalDevice(), m_image, nullptr);
+		m_image = VK_NULL_HANDLE;
+	}
 	if (m_allocation)
 	{
 		vkr->GetMemoryManager()->imageMemoryFree(m_allocation);
@@ -13107,8 +13187,6 @@ VKRObjectTexture::~VKRObjectTexture()
 		vkFreeMemory(vkr->GetLogicalDevice(), m_wyDedicatedMem, nullptr);
 		m_wyDedicatedMem = VK_NULL_HANDLE;
 	}
-	if (m_image)
-		vkDestroyImage(vkr->GetLogicalDevice(), m_image, nullptr);
 	performanceMonitor.vk.numImages.decrement();
 }
 

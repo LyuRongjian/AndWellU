@@ -1102,7 +1102,14 @@ LatteCMDPtr LatteCP_itHLECopySurfaceNew(LatteCMDPtr cmd, uint32 nWords)
 		}
 	}
 
-	LatteSurfaceCopy_copySurfaceNew(src, dst, copyRect);
+	if (!LatteSurfaceCopy_copySurfaceNew(src, dst, copyRect))
+	{
+		static std::atomic<uint32> s_wyCopyFailLog{ 0 };
+		const uint32 l_failIdx = s_wyCopyFailLog.fetch_add(1, std::memory_order_relaxed);
+		if (l_failIdx < 16 || (l_failIdx % 500) == 0)
+			cemuLog_log(LogType::Force, "GX2CopySurface failed (no valid copy issued): src={:08x} fmt={:04x} -> dst={:08x} fmt={:04x} rect={}x{} (fail #{})",
+				src.physDataAddr, (uint32)src.surfaceFormat, dst.physDataAddr, (uint32)dst.surfaceFormat, copyRect.width, copyRect.height, l_failIdx);
+	}
 	return cmd;
 }
 

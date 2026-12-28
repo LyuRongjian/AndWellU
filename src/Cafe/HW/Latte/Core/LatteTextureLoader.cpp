@@ -614,15 +614,16 @@ void LatteTextureLoader_loadTextureDataIntoSlice(LatteTexture* hostTexture, sint
 			// CPU upload into a render-scaled texture: nearest-neighbor resample into the host extent
 			// so textured content is preserved instead of being discarded.
 			const uint64 dstRowBytes = (uint64)dstW * (uint64)decodedBytesPerTexel;
-			std::vector<uint8> scaled((size_t)(dstRowBytes * (uint64)dstH));
+			thread_local std::vector<uint8> scaled;
+			scaled.resize((size_t)(dstRowBytes * (uint64)dstH));
 			for (sint32 y = 0; y < dstH; ++y)
 			{
-				const uint32 sy = std::min<uint32>((uint32)height - 1, (uint32)(((uint64)y * (uint64)height) / (uint64)dstH));
+				const uint32 sy = std::min<uint32>((uint32)height - 1, (uint32)((((uint64)y * 2ull + 1ull) * (uint64)height) / ((uint64)dstH * 2ull)));
 				const uint8* srcRow = (const uint8*)pixelData + (size_t)sy * (size_t)srcRowBytes;
 				uint8* dstRow = scaled.data() + (size_t)y * (size_t)dstRowBytes;
 				for (sint32 x = 0; x < dstW; ++x)
 				{
-					const uint32 sx = std::min<uint32>((uint32)width - 1, (uint32)(((uint64)x * (uint64)width) / (uint64)dstW));
+					const uint32 sx = std::min<uint32>((uint32)width - 1, (uint32)((((uint64)x * 2ull + 1ull) * (uint64)width) / ((uint64)dstW * 2ull)));
 					memcpy(dstRow + (size_t)x * (size_t)decodedBytesPerTexel, srcRow + (size_t)sx * (size_t)decodedBytesPerTexel, (size_t)decodedBytesPerTexel);
 				}
 			}
@@ -912,6 +913,34 @@ void LatteTextureLoader_writeReadbackTextureToMemory(LatteTextureDefinition* tex
 				uint8* outputData = LatteTextureLoader_GetInput(&textureLoader, x, y);
 				*(uint32*)(outputData + 0) = *(uint32*)pixelInput;
 				pixelInput += 4;
+			}
+		}
+	}
+	else if (hwFormat == Latte::E_HWFMT::HWFMT_8_24)
+	{
+		// D24_S8_UNORM: guest layout packs 24-bit depth in low bits and 8-bit stencil in the high byte
+		for (sint32 y = 0; y < textureLoader.height; y++)
+		{
+			uint8* pixelInput = linearPixelData + y * sourceRowPitch;
+			for (sint32 x = 0; x < textureLoader.width; x++)
+			{
+				uint8* outputData = LatteTextureLoader_GetInput(&textureLoader, x, y);
+				*(uint32*)(outputData + 0) = *(uint32*)pixelInput;
+				pixelInput += 4;
+			}
+		}
+	}
+	else if (hwFormat == Latte::E_HWFMT::HWFMT_X24_8_32_FLOAT)
+	{
+		// D32_S8_FLOAT: guest layout packs 32-bit float depth in low dword and 8-bit stencil at bit 32
+		for (sint32 y = 0; y < textureLoader.height; y++)
+		{
+			uint8* pixelInput = linearPixelData + y * sourceRowPitch;
+			for (sint32 x = 0; x < textureLoader.width; x++)
+			{
+				uint8* outputData = LatteTextureLoader_GetInput(&textureLoader, x, y);
+				*(uint64*)(outputData + 0) = *(uint64*)pixelInput;
+				pixelInput += 8;
 			}
 		}
 	}
