@@ -1,5 +1,8 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 class LatteQueryObjectVk : public LatteQueryObject
 {
@@ -34,9 +37,24 @@ private:
 	bool m_vkQueryEnded{};
 	bool m_hasActiveQuery{};
 	bool m_hasActiveFragment{};
+	bool m_activeInRenderPass{};
+	bool m_resumeAfterEndRenderPass{};
 	uint64 m_finishCommandBuffer;
 	uint64 m_acccumulatedSum;
 };
+
+bool VulkanRenderer::WyQueryInPassEnabled()
+{
+	static const bool s_on = []() {
+#ifdef __ANDROID__
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.qryinpass", p) > 0 && p[0] == '0')
+			return false;
+#endif
+		return true;
+	}();
+	return s_on;
+}
 
 bool LatteQueryObjectVk::getResult(uint64& numSamplesPassed)
 {
@@ -53,7 +71,34 @@ bool LatteQueryObjectVk::getResult(uint64& numSamplesPassed)
 
 void LatteQueryObjectVk::beginFragment()
 {
+	const bool l_inPassOpt = VulkanRenderer::WyQueryInPassEnabled();
+	handleFinishedFragments();
+	if (l_inPassOpt && m_rendererVk->m_state.activeRenderpassFBO != nullptr &&
+		m_rendererVk->m_occlusionQueries.wyPoolInitiallyReset &&
+		!m_rendererVk->m_occlusionQueries.list_availableQueryIndices.empty())
+	{
+		uint32 newQueryIndex = acquireQueryIndex();
+		queryFragment qf{};
+		qf.queryIndex = newQueryIndex;
+		qf.isFinished = false;
+		qf.m_finishCommandBuffer = 0;
+		list_queryFragments.emplace_back(qf);
+
+		vkCmdBeginQuery(m_rendererVk->m_state.currentCommandBuffer, m_rendererVk->m_occlusionQueries.queryPool, newQueryIndex, VK_QUERY_CONTROL_PRECISE_BIT);
+		if (G2B::Enabled())
+		{
+			char l_d[128];
+			std::snprintf(l_d, sizeof(l_d), "pool=%llu index=%u bits=PRECISE inPass=1", (unsigned long long)(uintptr_t)m_rendererVk->m_occlusionQueries.queryPool, newQueryIndex);
+			G2B::DirectCmd(m_rendererVk->GetCurrentCommandBufferId(), m_rendererVk->GetCurrentCommandBufferIndex(), "query_begin", l_d);
+		}
+		m_hasActiveFragment = true;
+		m_activeInRenderPass = true;
+		return;
+	}
+
 	m_rendererVk->draw_endRenderPass(WyFboBrkQuery); // OE381v
+	if (l_inPassOpt)
+		m_rendererVk->occlusionQuery_notifyAfterEndRenderPass();
 
 	handleFinishedFragments();
 	uint32 newQueryIndex = acquireQueryIndex();
@@ -63,7 +108,6 @@ void LatteQueryObjectVk::beginFragment()
 	qf.isFinished = false;
 	qf.m_finishCommandBuffer = 0;
 	list_queryFragments.emplace_back(qf);
-
 
 	vkCmdResetQueryPool(m_rendererVk->m_state.currentCommandBuffer, m_rendererVk->m_occlusionQueries.queryPool, newQueryIndex, 1);
 	vkCmdBeginQuery(m_rendererVk->m_state.currentCommandBuffer, m_rendererVk->m_occlusionQueries.queryPool, newQueryIndex, VK_QUERY_CONTROL_PRECISE_BIT);
@@ -76,6 +120,7 @@ void LatteQueryObjectVk::beginFragment()
 	// todo - we already synchronize with command buffers, should we also set wait bits?
 
 	m_hasActiveFragment = true;
+	m_activeInRenderPass = false;
 }
 
 void LatteQueryObjectVk::begin()
@@ -87,10 +132,27 @@ void LatteQueryObjectVk::begin()
 
 void LatteQueryObjectVk::endFragment()
 {
-	m_rendererVk->draw_endRenderPass(WyFboBrkQuery); // OE381v
-
 	cemu_assert_debug(m_hasActiveFragment);
 	uint32 queryIndex = list_queryFragments.back().queryIndex;
+	if (m_activeInRenderPass && m_rendererVk->m_state.activeRenderpassFBO != nullptr)
+	{
+		vkCmdEndQuery(m_rendererVk->m_state.currentCommandBuffer, m_rendererVk->m_occlusionQueries.queryPool, queryIndex);
+		m_rendererVk->m_occlusionQueries.list_pendingResultCopies.emplace_back((uint16)queryIndex);
+		if (G2B::Enabled())
+		{
+			char l_d[160];
+			std::snprintf(l_d, sizeof(l_d), "pool=%llu index=%u copyResult=0 deferred=1", (unsigned long long)(uintptr_t)m_rendererVk->m_occlusionQueries.queryPool, queryIndex);
+			G2B::DirectCmd(m_rendererVk->GetCurrentCommandBufferId(), m_rendererVk->GetCurrentCommandBufferIndex(), "query_end_inpass", l_d);
+		}
+		list_queryFragments.back().m_finishCommandBuffer = m_rendererVk->GetCurrentCommandBufferId();
+		list_queryFragments.back().isFinished = true;
+		m_hasActiveFragment = false;
+		m_activeInRenderPass = false;
+		return;
+	}
+
+	m_rendererVk->draw_endRenderPass(WyFboBrkQuery); // OE381v
+
 	vkCmdEndQuery(m_rendererVk->m_state.currentCommandBuffer, m_rendererVk->m_occlusionQueries.queryPool, queryIndex);
 
 	vkCmdCopyQueryPoolResults(m_rendererVk->m_state.currentCommandBuffer, m_rendererVk->m_occlusionQueries.queryPool, queryIndex, 1, m_rendererVk->m_occlusionQueries.bufferQueryResults, queryIndex * sizeof(uint64), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
@@ -103,6 +165,7 @@ void LatteQueryObjectVk::endFragment()
 	list_queryFragments.back().m_finishCommandBuffer = m_rendererVk->GetCurrentCommandBufferId();
 	list_queryFragments.back().isFinished = true;
 	m_hasActiveFragment = false;
+	m_activeInRenderPass = false;
 }
 
 void LatteQueryObjectVk::handleFinishedFragments()
@@ -135,7 +198,10 @@ uint32 LatteQueryObjectVk::acquireQueryIndex()
 
 void LatteQueryObjectVk::releaseQueryIndex(uint32 queryIndex)
 {
-	m_rendererVk->m_occlusionQueries.list_availableQueryIndices.emplace_back(queryIndex);
+	if (VulkanRenderer::WyQueryInPassEnabled())
+		m_rendererVk->m_occlusionQueries.list_pendingResetIndices.emplace_back((uint16)queryIndex);
+	else
+		m_rendererVk->m_occlusionQueries.list_availableQueryIndices.emplace_back((uint16)queryIndex);
 }
 
 void LatteQueryObjectVk::end()
@@ -145,9 +211,11 @@ void LatteQueryObjectVk::end()
 		endFragment();
 	m_vkQueryEnded = true;
 	m_hasActiveQuery = false;
+	m_resumeAfterEndRenderPass = false;
 	m_finishCommandBuffer = m_rendererVk->GetCurrentCommandBufferId();
 	m_rendererVk->m_occlusionQueries.m_lastCommandBuffer = m_finishCommandBuffer;
-	m_rendererVk->RequestSubmitSoon(); // make sure the current command buffer gets submitted soon
+	if (!VulkanRenderer::WyQueryInPassEnabled())
+		m_rendererVk->RequestSubmitSoon(); // make sure the current command buffer gets submitted soon
 	m_rendererVk->RequestSubmitOnIdle();
 }
 
@@ -168,6 +236,11 @@ LatteQueryObject* VulkanRenderer::occlusionQuery_create()
 			cemuLog_log(LogType::Force, "Vulkan-Error: Failed to create query pool with error {}", (sint32)r);
 			return nullptr;
 		}
+		if (WyQueryInPassEnabled() && m_state.activeRenderpassFBO == nullptr && m_state.currentCommandBuffer)
+		{
+			vkCmdResetQueryPool(m_state.currentCommandBuffer, m_occlusionQueries.queryPool, 0, OCCLUSION_QUERY_POOL_SIZE);
+			m_occlusionQueries.wyPoolInitiallyReset = true;
+		}
 	}
 	LatteQueryObjectVk* queryObjVk = nullptr;
 	if (m_occlusionQueries.list_cachedQueries.empty())
@@ -183,6 +256,8 @@ LatteQueryObject* VulkanRenderer::occlusionQuery_create()
 	queryObjVk->queryEventStart = 0;
 	queryObjVk->queryEventEnd = 0;
 	queryObjVk->m_vkQueryEnded = false;
+	queryObjVk->m_activeInRenderPass = false;
+	queryObjVk->m_resumeAfterEndRenderPass = false;
 	queryObjVk->m_acccumulatedSum = 0;
 	cemu_assert_debug(queryObjVk->list_queryFragments.empty()); // query fragment list should always be cleared in _destroy()
 	m_occlusionQueries.list_currentlyActiveQueries.emplace_back(queryObjVk);
@@ -196,6 +271,8 @@ void VulkanRenderer::occlusionQuery_destroy(LatteQueryObject* queryObj)
 	m_occlusionQueries.list_cachedQueries.emplace_back(queryObjVk);
 	for (auto& it : queryObjVk->list_queryFragments)
 		queryObjVk->releaseQueryIndex(it.queryIndex);
+	queryObjVk->m_activeInRenderPass = false;
+	queryObjVk->m_resumeAfterEndRenderPass = false;
 	queryObjVk->list_queryFragments.clear();
 }
 
@@ -210,11 +287,66 @@ void VulkanRenderer::occlusionQuery_updateState()
 	ProcessFinishedCommandBuffers();
 }
 
+void VulkanRenderer::occlusionQuery_notifyBeforeEndRenderPass()
+{
+	if (!WyQueryInPassEnabled() || m_occlusionQueries.list_currentlyActiveQueries.empty())
+		return;
+	for (auto& it : m_occlusionQueries.list_currentlyActiveQueries)
+	{
+		if (it->m_hasActiveFragment && it->m_activeInRenderPass)
+		{
+			it->endFragment();
+			if (it->m_hasActiveQuery)
+				it->m_resumeAfterEndRenderPass = true;
+		}
+	}
+}
+
+void VulkanRenderer::occlusionQuery_notifyAfterEndRenderPass()
+{
+	if (!WyQueryInPassEnabled() || m_occlusionQueries.queryPool == VK_NULL_HANDLE || !m_state.currentCommandBuffer)
+		return;
+	if (!m_occlusionQueries.wyPoolInitiallyReset)
+	{
+		vkCmdResetQueryPool(m_state.currentCommandBuffer, m_occlusionQueries.queryPool, 0, OCCLUSION_QUERY_POOL_SIZE);
+		m_occlusionQueries.wyPoolInitiallyReset = true;
+	}
+	if (!m_occlusionQueries.list_pendingResultCopies.empty())
+	{
+		for (uint16 idx : m_occlusionQueries.list_pendingResultCopies)
+		{
+			vkCmdCopyQueryPoolResults(m_state.currentCommandBuffer, m_occlusionQueries.queryPool, idx, 1,
+				m_occlusionQueries.bufferQueryResults, (VkDeviceSize)idx * sizeof(uint64), 8,
+				VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+		}
+		m_occlusionQueries.list_pendingResultCopies.clear();
+	}
+	if (!m_occlusionQueries.list_pendingResetIndices.empty())
+	{
+		for (uint16 idx : m_occlusionQueries.list_pendingResetIndices)
+		{
+			vkCmdResetQueryPool(m_state.currentCommandBuffer, m_occlusionQueries.queryPool, idx, 1);
+			m_occlusionQueries.list_availableQueryIndices.emplace_back(idx);
+		}
+		m_occlusionQueries.list_pendingResetIndices.clear();
+	}
+	for (auto& it : m_occlusionQueries.list_currentlyActiveQueries)
+	{
+		if (it->m_resumeAfterEndRenderPass)
+		{
+			it->m_resumeAfterEndRenderPass = false;
+			if (it->m_hasActiveQuery && !it->m_hasActiveFragment)
+				it->beginFragment();
+		}
+	}
+}
+
 void VulkanRenderer::occlusionQuery_notifyEndCommandBuffer()
 {
 	for (auto& it : m_occlusionQueries.list_currentlyActiveQueries)
-		if(it->m_hasActiveQuery)
+		if(it->m_hasActiveQuery && it->m_hasActiveFragment)
 			it->endFragment();
+	occlusionQuery_notifyAfterEndRenderPass();
 }
 
 void VulkanRenderer::occlusionQuery_notifyBeginCommandBuffer()

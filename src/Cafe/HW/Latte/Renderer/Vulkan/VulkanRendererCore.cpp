@@ -8591,6 +8591,7 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 		}
 		if (m_state.wySubpassPpActive && m_state.wySubpassPpStage == 0)
 			wySubpassPpFallbackCopy();
+		occlusionQuery_notifyBeforeEndRenderPass();
 		vkCmdEndRenderPass(m_state.currentCommandBuffer);
 	}
 	G2B::RpEnd(LatteGPUState.frameCounter, wyReason, GetCurrentCommandBufferId());
@@ -8786,6 +8787,8 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 	// Stage 3 S3-1A: drain deferred streamout copies right after the pass naturally ends.
 	if (!m_wyPendingStreamoutCopies.empty())
 		wyFlushPendingStreamoutCopies();
+	// Stage 3 S3-1B: flush deferred occlusion query copies & resets right after pass end.
+	occlusionQuery_notifyAfterEndRenderPass();
 	// G-2B Round 4: drain deferred non-active-FBO image copies right after the pass naturally ends.
 	if (wyG2BHasPendingCopies())
 		wyFlushG2BPendingCopies(nullptr);

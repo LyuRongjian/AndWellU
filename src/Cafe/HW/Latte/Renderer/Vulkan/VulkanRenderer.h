@@ -1355,6 +1355,10 @@ private:
 	void wyFlushPendingStreamoutCopies();
 	void wyFlushStreamoutIfDstOverlaps(uint32 offset, uint32 size);
 	void wyFlushStreamoutIfSrcOverlaps(uint32 offset, uint32 size);
+	// Stage 3 S3-1B: keep occlusion queries inside open render passes (pre-reset + deferred result copy)
+	static bool WyQueryInPassEnabled();
+	void occlusionQuery_notifyBeforeEndRenderPass();
+	void occlusionQuery_notifyAfterEndRenderPass();
 	bool m_wyPendingThresholdSubmit{ false };
 
 	// G-2B Round 3: L1 direct-mapped caches for pipeline & descriptor set lookups (invalidated on destroy)
@@ -1492,6 +1496,9 @@ private:
 		VkDeviceMemory memoryQueryResults;
 		uint64* ptrQueryResults;
 		std::vector<uint16> list_availableQueryIndices;
+		std::vector<uint16> list_pendingResetIndices;
+		std::vector<uint16> list_pendingResultCopies;
+		bool wyPoolInitiallyReset{ false };
 	}m_occlusionQueries;
 
 	// barrier
