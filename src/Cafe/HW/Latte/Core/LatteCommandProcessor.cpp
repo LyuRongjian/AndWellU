@@ -28,6 +28,7 @@ void LatteCP_DebugPrintCmdBuffer(uint32be* bufferPtr, uint32 size);
 #include <sys/system_properties.h>
 #endif
 
+// Semantics note (f4fcc54f): relaxes readback/query freshness to <=2 frames for non-invalidating readers; debug.andwellu.asyncdd=0 restores legacy full sync.
 static uint32 WyAsyncDrawDoneLagFrames()
 {
 	static const uint32 s_lag = []() -> uint32 {
