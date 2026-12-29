@@ -1317,14 +1317,25 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 	// OE349o49: same-phys alias convergence - present the most recently GPU-updated texture.
 	// MH3G TV scan buffers exist as two aliases (GX2CopySurface dst 1920x1088 vs scan-copy exact
 	// view 1920x1080). Presenting the exact alias shows a never-updated stale texture (black TV)
-	// while the GPU blit keeps writing the 1088-high alias. Pick the highest lastUpdateEventCounter.
+	// while the GPU blit keeps writing the 1088-high alias. Restrict to compatible 2D color aliases
+	// (same format, same width, height within 16px tile padding) so an unrelated same-phys intermediate
+	// buffer (e.g. R11G11B10_FLOAT HDR RT aliasing an R10G10B10A2_UNORM scanbuffer during loading)
+	// cannot hijack scanout.
 	{
 		std::vector<LatteTexture*> o49PhysTex;
 		LatteTC_LookupTexturesByPhysAddr(colorBufferPtr, o49PhysTex);
-		LatteTexture* o49Best = nullptr;
+		const Latte::E_GX2SURFFMT reqFmt = (Latte::E_GX2SURFFMT)colorBufferFormat;
+		const sint32 reqMaxH = (sint32)((colorBufferHeight + 15u) & ~15u);
+		LatteTexture* o49Best = texView->baseTexture;
 		for (auto* o49T : o49PhysTex)
 		{
-			if (o49T && o49T->baseView && (!o49Best || o49T->lastUpdateEventCounter > o49Best->lastUpdateEventCounter))
+			if (!o49T || !o49T->baseView)
+				continue;
+			if (o49T->isDepth || o49T->dim != Latte::E_DIM::DIM_2D || o49T->format != reqFmt)
+				continue;
+			if (o49T->width != (sint32)colorBufferWidth || o49T->height < (sint32)colorBufferHeight || o49T->height > reqMaxH)
+				continue;
+			if (o49T->lastUpdateEventCounter > o49Best->lastUpdateEventCounter)
 				o49Best = o49T;
 		}
 		if (o49Best && o49Best != texView->baseTexture)
@@ -1332,9 +1343,9 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 			static std::atomic<uint32> s_o49AliasLog{0};
 			uint32 o49AliasIdx = s_o49AliasLog.fetch_add(1);
 			if (o49AliasIdx < 20 || (o49AliasIdx % 600) == 0)
-				if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o49: AliasSwitch copyPhys={:08x} old={:08x}({}x{} lu={}) new={:08x}({}x{} lu={}) n={}",
-					colorBufferPtr, texView->baseTexture->physAddress, texView->baseTexture->width, texView->baseTexture->height, texView->baseTexture->lastUpdateEventCounter,
-					o49Best->physAddress, o49Best->width, o49Best->height, o49Best->lastUpdateEventCounter, o49AliasIdx);
+				if (cemuLog_spam()) cemuLog_log(LogType::Force, "OE349o49: AliasSwitch copyPhys={:08x} old={:08x}({}x{} fmt={:04x} lu={}) new={:08x}({}x{} fmt={:04x} lu={}) n={}",
+					colorBufferPtr, texView->baseTexture->physAddress, texView->baseTexture->width, texView->baseTexture->height, (uint32)texView->baseTexture->format, texView->baseTexture->lastUpdateEventCounter,
+					o49Best->physAddress, o49Best->width, o49Best->height, (uint32)o49Best->format, o49Best->lastUpdateEventCounter, o49AliasIdx);
 			texView = o49Best->baseView;
 		}
 	}
