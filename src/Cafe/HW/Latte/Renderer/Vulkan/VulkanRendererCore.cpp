@@ -8783,6 +8783,9 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 	m_state.wySubpassPpTarget = nullptr;
 	// OE371: 当前 pass 结束后，先补执行延迟的 clear，再允许调用方开始下一个 pass / copy
 	wyFlushDeferredClears();
+	// Stage 3 S3-1A: drain deferred streamout copies right after the pass naturally ends.
+	if (!m_wyPendingStreamoutCopies.empty())
+		wyFlushPendingStreamoutCopies();
 	// G-2B Round 4: drain deferred non-active-FBO image copies right after the pass naturally ends.
 	if (wyG2BHasPendingCopies())
 		wyFlushG2BPendingCopies(nullptr);

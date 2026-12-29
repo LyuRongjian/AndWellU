@@ -1339,6 +1339,22 @@ private:
 	static uint32 WyG2BSubmitThreshold();
 	static bool WyG2BCpuFastEnabled();
 	static bool WyG2BCopyDeferEnabled();
+	// Stage 3 S3-1A: defer bufferCache_copyStreamoutToMainBuffer() while a render pass is open
+	// and flush as a single batched barrier + vkCmdCopyBuffer when the pass ends or a consumer/ring overlaps.
+	static bool WyStreamoutDeferEnabled();
+	struct WyPendingStreamoutCopy
+	{
+		uint32 srcOffset;
+		uint32 dstOffset;
+		uint32 size;
+	};
+	std::vector<WyPendingStreamoutCopy> m_wyPendingStreamoutCopies;
+	uint64 m_wyPendingStrmDstMin{ UINT64_MAX };
+	uint64 m_wyPendingStrmDstMax{ 0 };
+	bool m_wyFlushingStreamoutCopies{ false };
+	void wyFlushPendingStreamoutCopies();
+	void wyFlushStreamoutIfDstOverlaps(uint32 offset, uint32 size);
+	void wyFlushStreamoutIfSrcOverlaps(uint32 offset, uint32 size);
 	bool m_wyPendingThresholdSubmit{ false };
 
 	// G-2B Round 3: L1 direct-mapped caches for pipeline & descriptor set lookups (invalidated on destroy)

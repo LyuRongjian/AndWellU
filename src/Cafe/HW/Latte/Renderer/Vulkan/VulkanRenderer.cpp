@@ -3122,6 +3122,7 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	wyEndSwapchainPassIfOpen();
 	wyRingFlushIfPossible(); // G-2B Round 8: ensure any batched non-pass ring uploads are mirrored before submit
 	m_wyPendingThresholdSubmit = false;
+	wyFlushPendingStreamoutCopies();
 	wyFlushG2BPendingCopies("submit");
 	// G-2C.3: explicit sync point - materialize queued clears before submitting this command buffer.
 	wyFlushG2BPendingClears(WyFboBrkSubmit);
@@ -4246,6 +4247,110 @@ bool VulkanRenderer::WyG2BCopyDeferEnabled()
 		return true;
 	}();
 	return s_on;
+}
+
+bool VulkanRenderer::WyStreamoutDeferEnabled()
+{
+	static const bool s_on = []() {
+#ifdef __ANDROID__
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.strmdefer", p) > 0 && p[0] == '0')
+			return false;
+#endif
+		return true;
+	}();
+	return s_on;
+}
+
+void VulkanRenderer::wyFlushStreamoutIfSrcOverlaps(uint32 offset, uint32 size)
+{
+	if (m_wyPendingStreamoutCopies.empty() || size == 0)
+		return;
+	const uint64 s0 = offset;
+	const uint64 s1 = (uint64)offset + size;
+	for (const auto& it : m_wyPendingStreamoutCopies)
+	{
+		const uint64 p0 = it.srcOffset;
+		const uint64 p1 = (uint64)it.srcOffset + it.size;
+		if (s0 < p1 && p0 < s1)
+		{
+			wyFlushPendingStreamoutCopies();
+			return;
+		}
+	}
+}
+
+void VulkanRenderer::wyFlushStreamoutIfDstOverlaps(uint32 offset, uint32 size)
+{
+	if (m_wyPendingStreamoutCopies.empty() || size == 0)
+		return;
+	const uint64 d0 = offset;
+	const uint64 d1 = (uint64)offset + size;
+	if (d1 <= m_wyPendingStrmDstMin || d0 >= m_wyPendingStrmDstMax)
+		return;
+	for (const auto& it : m_wyPendingStreamoutCopies)
+	{
+		const uint64 p0 = it.dstOffset;
+		const uint64 p1 = (uint64)it.dstOffset + it.size;
+		if (d0 < p1 && p0 < d1)
+		{
+			wyFlushPendingStreamoutCopies();
+			return;
+		}
+	}
+}
+
+void VulkanRenderer::wyFlushPendingStreamoutCopies()
+{
+	if (m_wyPendingStreamoutCopies.empty() || m_wyFlushingStreamoutCopies)
+		return;
+	m_wyFlushingStreamoutCopies = true;
+	if (m_state.activeRenderpassFBO)
+		draw_endRenderPass(WyFboBrkCopy);
+	std::vector<WyPendingStreamoutCopy> local;
+	local.swap(m_wyPendingStreamoutCopies);
+	m_wyPendingStrmDstMin = UINT64_MAX;
+	m_wyPendingStrmDstMax = 0;
+
+	if (m_wyRingActive && !m_wyRingPendingRecs.empty())
+		wyRingFlushPending();
+
+	VkBuffer dstBuffer = m_bufferCache;
+	uint64 srcMin = UINT64_MAX, srcMax = 0;
+	uint64 dstMin = UINT64_MAX, dstMax = 0;
+	std::vector<VkBufferCopy> regions;
+	regions.reserve(local.size());
+	for (const auto& it : local)
+	{
+		srcMin = std::min<uint64>(srcMin, it.srcOffset);
+		srcMax = std::max<uint64>(srcMax, (uint64)it.srcOffset + it.size);
+		dstMin = std::min<uint64>(dstMin, it.dstOffset);
+		dstMax = std::max<uint64>(dstMax, (uint64)it.dstOffset + it.size);
+		VkBufferCopy r{};
+		r.srcOffset = it.srcOffset;
+		r.dstOffset = it.dstOffset;
+		r.size = it.size;
+		regions.push_back(r);
+	}
+
+	barrier_bufferRange<BUFFER_SHADER_WRITE, TRANSFER_READ,
+		ANY_TRANSFER | BUFFER_SHADER_READ, TRANSFER_WRITE>(
+			m_xfbRingBuffer, srcMin, srcMax - srcMin,
+			dstBuffer, dstMin, dstMax - dstMin);
+
+	barrier_sequentializeTransfer();
+
+	vkCmdCopyBuffer(m_state.currentCommandBuffer, m_xfbRingBuffer, dstBuffer, (uint32)regions.size(), regions.data());
+
+	barrier_sequentializeTransfer();
+	for (const auto& it : local)
+	{
+		if (m_wyCpuShadow)
+			wyCpuShadowInvalidate(it.dstOffset, it.size);
+		wyRingMarkFresh(it.dstOffset, it.size);
+		wyRingMirrorSupersedesRange(it.dstOffset, it.size);
+	}
+	m_wyFlushingStreamoutCopies = false;
 }
 
 void VulkanRenderer::RecreateSwapchain(bool mainWindow, bool skipCreate)
@@ -8945,6 +9050,8 @@ uint64 VulkanRenderer::GenUniqueId()
 
 void VulkanRenderer::streamout_setupXfbBuffer(uint32 bufferIndex, sint32 ringBufferOffset, uint32 rangeAddr, uint32 rangeSize)
 {
+	if (!m_wyPendingStreamoutCopies.empty() && ringBufferOffset >= 0 && rangeSize > 0)
+		wyFlushStreamoutIfSrcOverlaps((uint32)ringBufferOffset, rangeSize);
 	VkDeviceSize tfBufferOffset = ringBufferOffset;
 	m_streamoutState.buffer[bufferIndex].enabled = true;
 	m_streamoutState.buffer[bufferIndex].ringBufferOffset = ringBufferOffset;
@@ -8982,6 +9089,16 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 	if (l_c1stats)
 		performanceMonitor.c1VbBindCalls.fetch_add(1, std::memory_order_relaxed);
 	cemu_assert_debug(!m_useHostMemoryForCache);
+	if (!m_wyPendingStreamoutCopies.empty())
+	{
+		for (const auto& b : bindings)
+		{
+			if (b.bindSize > 0)
+				wyFlushStreamoutIfDstOverlaps(b.bindOffset, b.bindSize);
+			if (m_wyPendingStreamoutCopies.empty())
+				break;
+		}
+	}
 	const bool l_prof = WyPerf_DrawProfEnabled();
 	const uint64 l_profT0 = l_prof ? PPCTimer_getRawTsc() : 0;
 	uint64 l_profResNs = 0, l_profAsmNs = 0, l_profSpillNs = 0, l_profShadowNs = 0, l_profVkNs = 0;
@@ -9471,6 +9588,8 @@ std::pair<VkBuffer, uint32> VulkanRenderer::buffer_genStrideWorkaroundVertexBuff
 void VulkanRenderer::buffer_bindUniformBuffer(LatteConst::ShaderType shaderType, uint32 bufferIndex, uint32 offset, uint32 size)
 {
 	cemu_assert_debug(!m_useHostMemoryForCache);
+	if (!m_wyPendingStreamoutCopies.empty() && size > 0)
+		wyFlushStreamoutIfDstOverlaps(offset, size);
 	// OE349o67b: the uniform descriptor bakes the ring buffer in when the ring is active, but the
 	// dynamic offset is resolved live at draw time (draw_prepareDynamicOffsetsForDescriptorSet) so
 	// a bind that persists across draws always serves the newest bytes, like the mirror did.
@@ -12951,6 +13070,8 @@ void VulkanRenderer::bufferCache_uploadParts(std::span<const BufferCacheUploadPa
 		cemuLog_log(LogType::Force, "Invalid buffer cache upload size {}", total);
 		return;
 	}
+	if (!m_wyPendingStreamoutCopies.empty())
+		wyFlushStreamoutIfDstOverlaps(bufferOffset, (uint32)total);
 	// Note: bufferOffset is a Vulkan buffer-cache offset, not a Wii U guest physical address;
 	// guest-address aliasing for bound vertex/index buffers is checked in wyFlushClearsIfSampled().
 	if (G2B::Enabled())
@@ -13157,6 +13278,11 @@ void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32
 		return;
 	}
 	cemu_assert_debug(!m_useHostMemoryForCache);
+	if (!m_wyPendingStreamoutCopies.empty() && size > 0)
+	{
+		wyFlushStreamoutIfDstOverlaps(srcOffset, size);
+		wyFlushStreamoutIfDstOverlaps(dstOffset, size);
+	}
 	if (m_wyCpuShadow && size > 0 &&
 		(uint64)srcOffset + size <= m_wyCpuShadowSize && (uint64)dstOffset + size <= m_wyCpuShadowSize)
 	{
@@ -13207,6 +13333,23 @@ void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32
 
 void VulkanRenderer::bufferCache_copyStreamoutToMainBuffer(uint32 srcOffset, uint32 dstOffset, uint32 size)
 {
+	if (WyStreamoutDeferEnabled() && !m_useHostMemoryForCache && m_state.activeRenderpassFBO != nullptr && size > 0 && !m_wyFlushingStreamoutCopies)
+	{
+		if (m_wyPendingStreamoutCopies.size() >= 64)
+			wyFlushPendingStreamoutCopies();
+		else
+		{
+			wyFlushStreamoutIfSrcOverlaps(srcOffset, size);
+			wyFlushStreamoutIfDstOverlaps(dstOffset, size);
+		}
+		if (m_state.activeRenderpassFBO != nullptr)
+		{
+			m_wyPendingStreamoutCopies.push_back({ srcOffset, dstOffset, size });
+			m_wyPendingStrmDstMin = std::min<uint64>(m_wyPendingStrmDstMin, dstOffset);
+			m_wyPendingStrmDstMax = std::max<uint64>(m_wyPendingStrmDstMax, (uint64)dstOffset + size);
+			return;
+		}
+	}
 	if (G2B::Enabled())
 	{
 		char l_g2bDetail[160];
