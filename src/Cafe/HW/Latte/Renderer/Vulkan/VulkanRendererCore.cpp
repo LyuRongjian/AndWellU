@@ -1945,6 +1945,7 @@ namespace AndWellUSelfFeedback
 		VkImage image{ VK_NULL_HANDLE };
 		VkDeviceMemory memory{ VK_NULL_HANDLE };
 		VkImageView view{ VK_NULL_HANDLE };
+		std::unordered_map<uint32, VkImageView> swizzleViews;
 		uint32 width{};
 		uint32 height{};
 		VkFormat format{ VK_FORMAT_UNDEFINED };
@@ -1960,6 +1961,30 @@ namespace AndWellUSelfFeedback
 		uint64 cleanCmdBufId{ 0 };
 		bool cleanValid{ false };
 	};
+
+	static VkImageView GetOrCreateSwizzleView(VkDevice device, SnapshotImage* snap, const LatteTextureViewVk* srcView, uint32 samplerSwizzle)
+	{
+		if (!snap || snap->image == VK_NULL_HANDLE)
+			return VK_NULL_HANDLE;
+		if (!srcView)
+			return snap->view;
+		const uint32 swzKey = samplerSwizzle & 0x0FFF0000u;
+		auto it = snap->swizzleViews.find(swzKey);
+		if (it != snap->swizzleViews.end())
+			return it->second;
+		VkImageViewCreateInfo viewInfo{};
+		viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+		viewInfo.image = snap->image;
+		viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		viewInfo.format = snap->format;
+		viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		viewInfo.components = srcView->wyGetSamplerComponentMapping(swzKey);
+		VkImageView v = VK_NULL_HANDLE;
+		if (vkCreateImageView(device, &viewInfo, nullptr, &v) != VK_SUCCESS)
+			return VK_NULL_HANDLE;
+		snap->swizzleViews[swzKey] = v;
+		return v;
+	}
 
 	static std::map<uint64, SnapshotImage*> s_snapshots;
 
@@ -2684,7 +2709,9 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 				sint32 tidx = findTargetIdx(tb.baseTexture);
 				if (tidx >= 0)
 				{
-					ii.imageView = snaps[tidx]->view;
+					VkImageView sv = GetOrCreateSwizzleView(m_logicalDevice, snaps[tidx], tb.view, tb.samplerSwizzle);
+					if (sv == VK_NULL_HANDLE) { wyReleaseDescriptorSetLater(shadow); return VK_NULL_HANDLE; }
+					ii.imageView = sv;
 					ii.imageLayout = targets[tidx]->GetSampledLayout();
 				}
 				else if (tb.baseTexture && tb.baseTexture->WyIsPpAltActive())
@@ -2849,14 +2876,22 @@ VkDescriptorSet VulkanRenderer::wy_resolveColorReadOnlyShadow(VkDescriptorSetInf
 			auto& cb = m_state.activeFBO->colorBuffer[i];
 			if (!cb.texture || static_cast<LatteTextureVk*>(cb.texture->baseTexture) != tb.baseTexture)
 				continue;
+			// P1-2: require valid view so exact sampler swizzle VkComponentMapping is preserved on snapshot views.
+			if (!tb.view)
+			{
+				l_allValid = false;
+				break;
+			}
 			bool exists = false;
 			for (uint32 k = 0; k < l_numCols; ++k)
 				if (l_cols[k] == tb.baseTexture) { exists = true; break; }
 			if (!exists)
 			{
+				// P1-1: reject MSAA color attachments because snapshot images are VK_SAMPLE_COUNT_1_BIT.
 				if (l_numCols >= 8 || tb.baseTexture->isDepth ||
 					tb.baseTexture->dim != Latte::E_DIM::DIM_2D ||
 					tb.baseTexture->mipLevels != 1 || tb.baseTexture->depth != 1 ||
+					tb.baseTexture->m_wyImageSamples != (uint32)VK_SAMPLE_COUNT_1_BIT ||
 					tb.baseTexture->WyIsPpAltActive())
 				{
 					l_allValid = false;
@@ -3107,7 +3142,15 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 				VkDescriptorImageInfo ii = tb.imageInfo;
 				if (tb.baseTexture == targetTex)
 				{
-					ii.imageView = snap->view;
+					VkImageView sv = (!targetTex->isDepth && tb.view)
+						? GetOrCreateSwizzleView(m_logicalDevice, snap, tb.view, tb.samplerSwizzle)
+						: snap->view;
+					if (sv == VK_NULL_HANDLE)
+					{
+						wyReleaseDescriptorSetLater(shadow);
+						return VK_NULL_HANDLE;
+					}
+					ii.imageView = sv;
 					ii.imageLayout = targetTex->GetSampledLayout();
 				}
 				else if (tb.baseTexture && tb.baseTexture->WyIsPpAltActive())
