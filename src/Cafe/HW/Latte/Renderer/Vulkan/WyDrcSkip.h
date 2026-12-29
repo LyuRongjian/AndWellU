@@ -102,10 +102,22 @@ inline bool WyDrcSkip_RangesOverlap(uint32_t aStart, uint32_t aSize, uint32_t bS
 	return (uint64_t)aStart < bEnd && (uint64_t)bStart < aEnd;
 }
 
+inline bool WyDrcSkip_PrefilterEnabled()
+{
+#if defined(__ANDROID__)
+	extern bool WyFastSetRpEnabled();
+	return WyFastSetRpEnabled();
+#else
+	return true;
+#endif
+}
+
 inline bool WyDrcSkip_MayOverlapAnyTracked(uint32_t phys, uint32_t size)
 {
 	if (phys == 0 || size == 0)
 		return false;
+	if (!WyDrcSkip_PrefilterEnabled())
+		return true; // rollback: force full mutex + isSameOnlyFboTarget + exact range scan
 	auto& st = WyDrcSkip_GetState();
 	if (st.activeTrackedCount.load(std::memory_order_relaxed) == 0)
 		return false;

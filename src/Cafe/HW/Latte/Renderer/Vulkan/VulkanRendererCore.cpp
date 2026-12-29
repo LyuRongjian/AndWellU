@@ -6886,7 +6886,7 @@ bool VulkanRenderer::wyProveFirstDrawCoveredRect(CachedFBOVk* fboVk, VKRObjectRe
 	return true;
 }
 
-static bool WyFastSetRpEnabled()
+bool WyFastSetRpEnabled()
 {
 	static const bool s_enabled = []() {
 #ifdef __ANDROID__
