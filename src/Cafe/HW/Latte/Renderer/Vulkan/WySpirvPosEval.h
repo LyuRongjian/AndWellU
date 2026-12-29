@@ -835,8 +835,30 @@ struct WySpirvPosProgram
 		// table: an instruction whose inputs aren't available is simply skipped, and we fail closed
 		// ONLY if a Position OpStore reads an unavailable value!
 		// Forward-only constant branch folding: decompiled Latte VS often wraps the body in
-		// constant-true predicates (e.g. activeMaskStackC). Follow taken constant branches while
-		// still failing closed on any data-dependent branch, loop, or OpPhi.
+		// constant-true predicates (e.g. activeMaskStackC). Pre-scan OpLabel linear positions
+		// in the entry function so we only fold strictly-forward branches whose untaken block
+		// precedes the taken block; otherwise fail closed with "branch_order".
+		std::unordered_map<uint32_t, size_t> labelPos;
+		{
+			bool scanInEntry = false;
+			size_t scanPos = 5;
+			while (scanPos < words.size())
+			{
+				const uint32_t swc = words[scanPos] >> 16;
+				const uint32_t sop = words[scanPos] & 0xFFFFu;
+				if (swc == 0 || scanPos + swc > words.size())
+					break;
+				if (sop == 54 /*OpFunction*/)
+					scanInEntry = (swc >= 5 && words[scanPos + 2] == vertEntryId);
+				else if (sop == 56 /*OpFunctionEnd*/)
+				{
+					if (scanInEntry) break;
+				}
+				else if (scanInEntry && sop == 248 /*OpLabel*/ && swc >= 2)
+					labelPos[words[scanPos + 1]] = scanPos;
+				scanPos += swc;
+			}
+		}
 		uint32_t skipUntilLabel = 0;
 		pos = 5;
 		while (pos < words.size())
@@ -877,8 +899,13 @@ struct WySpirvPosProgram
 				}
 				else if (op == 249 /*OpBranch*/)
 				{
-					if (wc >= 2)
-						skipUntilLabel = words[pos + 1];
+					if (wc < 2)
+						return fail("control_flow", op);
+					const uint32_t targetLbl = words[pos + 1];
+					auto tit = labelPos.find(targetLbl);
+					if (tit == labelPos.end() || tit->second <= pos)
+						return fail("branch_order", op);
+					skipUntilLabel = targetLbl;
 					pos = end;
 					continue;
 				}
@@ -906,7 +933,15 @@ struct WySpirvPosProgram
 					}
 					if (!condKnown)
 						return fail("control_flow", op);
-					skipUntilLabel = condVal ? words[pos + 2] : words[pos + 3];
+					const uint32_t takenLbl = condVal ? words[pos + 2] : words[pos + 3];
+					const uint32_t untakenLbl = condVal ? words[pos + 3] : words[pos + 2];
+					auto tit = labelPos.find(takenLbl);
+					auto uit = labelPos.find(untakenLbl);
+					if (tit == labelPos.end() || uit == labelPos.end() || tit->second <= pos)
+						return fail("branch_order", op);
+					if (takenLbl != untakenLbl && uit->second > tit->second)
+						return fail("branch_order", op);
+					skipUntilLabel = takenLbl;
 					pos = end;
 					continue;
 				}
