@@ -533,6 +533,21 @@ Latte::E_GX2SURFFMT LatteMRT::GetDepthBufferFormat(const LatteContextRegister& l
 	return Latte::E_GX2SURFFMT::D16_UNORM;
 }
 
+static bool WyFastFboUpdateEnabled()
+{
+	static const bool s_enabled = []() {
+#ifdef __ANDROID__
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.fastfbo", p) > 0 && p[0] == '0')
+			return false;
+		return true;
+#else
+		return true;
+#endif
+	}();
+	return s_enabled;
+}
+
 bool LatteMRT::UpdateCurrentFBO()
 {
 	catchOpenGLError();
@@ -541,6 +556,100 @@ bool LatteMRT::UpdateCurrentFBO()
 	LatteDecompilerShader* pixelShader = LatteSHRC_GetActivePixelShader();
 	uint8 colorBufferMask = GetActiveColorBufferMask(pixelShader, LatteGPUState.contextNew);
 	bool depthBufferMask = GetActiveDepthBufferMask(LatteGPUState.contextNew);
+
+	// L1 register-equality cache for UpdateCurrentFBO (debug.andwellu.fastfbo, default on, =0 rollback):
+	// invalidated whenever texture view lookup cache changes, frameCounter advances (preserving once-per-frame
+	// UpdateDataToLatest + MarkTextureStillInUse), or any active color/depth/scissor register changes.
+	struct WyFboUpdateL1
+	{
+		bool valid{ false };
+		uint64 lookupGen{ 0 };
+		uint64 frameCounter{ 0 };
+		uint8 colorMask{ 0 };
+		bool depthMask{ false };
+		bool allowSizeOpt{ false };
+		uint32 scissorTL{ 0 };
+		uint32 scissorBR{ 0 };
+		uint32 colorRegs[8][4]{};
+		uint32 depthRegs[4]{};
+		LatteTextureView* colorViews[8]{};
+		LatteTextureView* depthView{ nullptr };
+		bool depthHasStencil{ false };
+		LatteTextureView* rtUpdateList[9]{};
+		sint32 rtUpdateListCount{ 0 };
+		LatteMRTQuad realSize{};
+		LatteMRTQuad effSize{};
+		bool renderTargetIsResized{ false };
+		bool hasValidFb{ false };
+	};
+	static WyFboUpdateL1 s_fboL1{};
+	const bool l_fastFbo = WyFastFboUpdateEnabled();
+	const uint64 l_lookupGen = l_fastFbo ? LatteTextureViewLookupCache::GetLookupCacheGeneration() : 0;
+	const uint32 l_scissorTL = LatteGPUState.contextNew.PA_SC_GENERIC_SCISSOR_TL.getRawValue();
+	const uint32 l_scissorBR = LatteGPUState.contextNew.PA_SC_GENERIC_SCISSOR_BR.getRawValue();
+	if (l_fastFbo && s_fboL1.valid &&
+		s_fboL1.lookupGen == l_lookupGen &&
+		s_fboL1.frameCounter == LatteGPUState.frameCounter &&
+		s_fboL1.colorMask == colorBufferMask &&
+		s_fboL1.depthMask == depthBufferMask &&
+		s_fboL1.allowSizeOpt == LatteGPUState.allowFramebufferSizeOptimization &&
+		s_fboL1.scissorTL == l_scissorTL &&
+		s_fboL1.scissorBR == l_scissorBR)
+	{
+		bool match = true;
+		for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; ++i)
+		{
+			if ((colorBufferMask & (1u << i)) == 0)
+				continue;
+			const uint32* cbReg = LatteGPUState.contextRegister + (mmCB_COLOR0_BASE + i);
+			if (s_fboL1.colorRegs[i][0] != cbReg[0] ||
+				s_fboL1.colorRegs[i][1] != cbReg[mmCB_COLOR0_SIZE - mmCB_COLOR0_BASE] ||
+				s_fboL1.colorRegs[i][2] != cbReg[mmCB_COLOR0_INFO - mmCB_COLOR0_BASE] ||
+				s_fboL1.colorRegs[i][3] != cbReg[mmCB_COLOR0_VIEW - mmCB_COLOR0_BASE])
+			{
+				match = false;
+				break;
+			}
+			LatteTextureView* v = s_fboL1.colorViews[i];
+			if (!v || !v->baseTexture || v->baseTexture->reloadFromDynamicTextures || v->baseTexture->forceInvalidate)
+			{
+				match = false;
+				break;
+			}
+		}
+		if (match && depthBufferMask)
+		{
+			if (s_fboL1.depthRegs[0] != LatteGPUState.contextRegister[mmDB_HTILE_DATA_BASE] ||
+				s_fboL1.depthRegs[1] != LatteGPUState.contextRegister[mmDB_DEPTH_SIZE] ||
+				s_fboL1.depthRegs[2] != LatteGPUState.contextRegister[mmDB_DEPTH_INFO] ||
+				s_fboL1.depthRegs[3] != LatteGPUState.contextRegister[mmDB_DEPTH_VIEW])
+			{
+				match = false;
+			}
+			else if (s_fboL1.depthView && (!s_fboL1.depthView->baseTexture || s_fboL1.depthView->baseTexture->reloadFromDynamicTextures || s_fboL1.depthView->baseTexture->forceInvalidate))
+			{
+				match = false;
+			}
+		}
+		if (match)
+		{
+			for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; ++i)
+				SetColorAttachment(i, (colorBufferMask & (1u << i)) ? s_fboL1.colorViews[i] : nullptr);
+			SetDepthAndStencilAttachment(depthBufferMask ? s_fboL1.depthView : nullptr, depthBufferMask && s_fboL1.depthHasStencil);
+			sLatteRenderTargetState.rtUpdateListCount = s_fboL1.rtUpdateListCount;
+			for (sint32 i = 0; i < s_fboL1.rtUpdateListCount; ++i)
+			{
+				LatteTextureView* v = s_fboL1.rtUpdateList[i];
+				sLatteRenderTargetState.rtUpdateList[i] = v;
+				v->baseTexture->lastAccessTick = LatteGPUState.currentDrawCallTick;
+			}
+			sLatteRenderTargetState.currentRenderSize = s_fboL1.realSize;
+			sLatteRenderTargetState.currentEffectiveSize = s_fboL1.effSize;
+			sLatteRenderTargetState.renderTargetIsResized = s_fboL1.renderTargetIsResized;
+			hasValidFramebufferAttached = s_fboL1.hasValidFb;
+			return true;
+		}
+	}
 
 	bool hasResizedTexture = false; // set to true if any of the color buffers or the depth buffer reference a resized texture (via graphic pack texture rules)
 	sLatteRenderTargetState.renderTargetIsResized = false;
@@ -744,7 +853,60 @@ bool LatteMRT::UpdateCurrentFBO()
 	if (sLatteRenderTargetState.currentEffectiveSize.width == 0)
 	{
 		debug_printf("Render target effective size is 0. May indicate a bug in Cemu or invalid color/depth buffers\n");
+		s_fboL1.valid = false;
 		return false;
+	}
+	if (l_fastFbo && !LatteGPUState.repeatTextureInitialization)
+	{
+		s_fboL1.valid = true;
+		s_fboL1.lookupGen = LatteTextureViewLookupCache::GetLookupCacheGeneration();
+		s_fboL1.frameCounter = LatteGPUState.frameCounter;
+		s_fboL1.colorMask = colorBufferMask;
+		s_fboL1.depthMask = depthBufferMask;
+		s_fboL1.allowSizeOpt = LatteGPUState.allowFramebufferSizeOptimization;
+		s_fboL1.scissorTL = l_scissorTL;
+		s_fboL1.scissorBR = l_scissorBR;
+		for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; ++i)
+		{
+			if ((colorBufferMask & (1u << i)) != 0)
+			{
+				const uint32* cbReg = LatteGPUState.contextRegister + (mmCB_COLOR0_BASE + i);
+				s_fboL1.colorRegs[i][0] = cbReg[0];
+				s_fboL1.colorRegs[i][1] = cbReg[mmCB_COLOR0_SIZE - mmCB_COLOR0_BASE];
+				s_fboL1.colorRegs[i][2] = cbReg[mmCB_COLOR0_INFO - mmCB_COLOR0_BASE];
+				s_fboL1.colorRegs[i][3] = cbReg[mmCB_COLOR0_VIEW - mmCB_COLOR0_BASE];
+				s_fboL1.colorViews[i] = sLatteCurrentRendertargets.colorBuffer[i].view;
+			}
+			else
+			{
+				s_fboL1.colorViews[i] = nullptr;
+			}
+		}
+		if (depthBufferMask)
+		{
+			s_fboL1.depthRegs[0] = LatteGPUState.contextRegister[mmDB_HTILE_DATA_BASE];
+			s_fboL1.depthRegs[1] = LatteGPUState.contextRegister[mmDB_DEPTH_SIZE];
+			s_fboL1.depthRegs[2] = LatteGPUState.contextRegister[mmDB_DEPTH_INFO];
+			s_fboL1.depthRegs[3] = LatteGPUState.contextRegister[mmDB_DEPTH_VIEW];
+			s_fboL1.depthView = sLatteCurrentRendertargets.depthBuffer.view;
+			s_fboL1.depthHasStencil = sLatteCurrentRendertargets.depthBuffer.hasStencil;
+		}
+		else
+		{
+			s_fboL1.depthView = nullptr;
+			s_fboL1.depthHasStencil = false;
+		}
+		s_fboL1.rtUpdateListCount = sLatteRenderTargetState.rtUpdateListCount;
+		for (sint32 i = 0; i < s_fboL1.rtUpdateListCount; ++i)
+			s_fboL1.rtUpdateList[i] = sLatteRenderTargetState.rtUpdateList[i];
+		s_fboL1.realSize = sLatteRenderTargetState.currentRenderSize;
+		s_fboL1.effSize = sLatteRenderTargetState.currentEffectiveSize;
+		s_fboL1.renderTargetIsResized = sLatteRenderTargetState.renderTargetIsResized;
+		s_fboL1.hasValidFb = hasValidFramebufferAttached;
+	}
+	else
+	{
+		s_fboL1.valid = false;
 	}
 	return true;
 }
