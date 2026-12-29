@@ -379,6 +379,7 @@ namespace LatteDecompiler
 		auto* src = shaderContext->shaderSource;
 		LatteShaderPSInputTable* psInputTable = LatteSHRC_GetPSInputTable();
 		auto parameterMask = shaderContext->shader->outputParameterMask;
+		uint32 emittedPsInputMask = 0;
 		for (uint32 i = 0; i < 32; i++)
 		{
 			if ((parameterMask&(1 << i)) == 0)
@@ -399,6 +400,7 @@ namespace LatteDecompiler
 			if (psInputIndex == -1)
 				continue; // no ps input
 
+			emittedPsInputMask |= (1u << psInputIndex);
 			src->addFmt("layout(location = {}) ", psInputIndex);
 			if (psInputTable->import[psInputIndex].isFlat)
 				src->add("flat ");
@@ -406,6 +408,23 @@ namespace LatteDecompiler
 				src->add("noperspective ");
 			src->add("out");
 			src->addFmt(" vec4 passParameterSem{};" _CRLF, psInputTable->import[psInputIndex].semanticId);
+		}
+		// Vulkan VUID-RuntimeSpirv-Location-06272: every PS input location must be backed by a matching
+		// VS output location. On Wii U hardware, SPI supplies SPI_PS_INPUT_CNTL_i.DEFAULT_VAL for any
+		// PS input whose semanticId is not exported by the VS; emit matching default outputs here so
+		// strict Vulkan drivers (e.g. Adreno) do not reject the pipeline with VK_ERROR_UNKNOWN (-13).
+		for (sint32 f = 0; f < psInputTable->count; f++)
+		{
+			if (psInputTable->import[f].semanticId > LATTE_ANALYZER_IMPORT_INDEX_PARAM_MAX)
+				continue;
+			if ((emittedPsInputMask & (1u << f)) != 0)
+				continue;
+			src->addFmt("layout(location = {}) ", f);
+			if (psInputTable->import[f].isFlat)
+				src->add("flat ");
+			if (psInputTable->import[f].isNoPerspective)
+				src->add("noperspective ");
+			src->addFmt("out vec4 passParameterDefaultLoc{};" _CRLF, f);
 		}
 	}
 

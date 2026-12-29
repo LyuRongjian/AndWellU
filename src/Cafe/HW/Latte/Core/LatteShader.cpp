@@ -292,6 +292,7 @@ void LatteShader_CreatePSInputTable(LatteShaderPSInputTable* psInputTable, uint3
 			psInputTable->import[f].semanticId = LATTE_ANALYZER_IMPORT_INDEX_SPIPOSITION;
 			psInputTable->import[f].isFlat = false;
 			psInputTable->import[f].isNoPerspective = false;
+			psInputTable->import[f].defaultVal = 0;
 			key += (uint64)0x33;
 		}
 		else
@@ -307,6 +308,7 @@ void LatteShader_CreatePSInputTable(LatteShaderPSInputTable* psInputTable, uint3
 			psInputTable->import[f].semanticId = psSemanticId;
 			psInputTable->import[f].isFlat = (psInputControl&(1 << 10)) != 0;
 			psInputTable->import[f].isNoPerspective = (psInputControl&(1 << 12)) != 0;
+			psInputTable->import[f].defaultVal = defaultValue;
 		}
 	}
 	psInputTable->key = key;

@@ -30,6 +30,7 @@ struct LatteShaderPSInputTable
 		uint32 semanticId;
 		bool isFlat;
 		bool isNoPerspective;
+		uint8 defaultVal;
 	};
 	psImport_t import[GPU7_PS_MAX_INPUTS]{}; // GPR is index
 	sint32 count;

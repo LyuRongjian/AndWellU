@@ -4134,6 +4134,44 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 		if (shader->shaderType == LatteConst::ShaderType::Vertex && shaderContext->options->usesGeometryShader == false)
 			src->add("gl_PointSize = uf_pointSize;" _CRLF);
 	}
+	// Emit Wii U SPI DEFAULT_VAL writes for any PS input location not exported by this VS
+	// (matching the fallback outputs declared in _emitVSExports for Vulkan interface compliance).
+	if (shader->shaderType == LatteConst::ShaderType::Vertex && shaderContext->options->usesGeometryShader == false)
+	{
+		LatteShaderPSInputTable* psInputTable = LatteSHRC_GetPSInputTable();
+		const auto parameterMask = shaderContext->shader->outputParameterMask;
+		uint32 emittedPsInputMask = 0;
+		for (uint32 i = 0; i < 32; i++)
+		{
+			if ((parameterMask & (1u << i)) == 0)
+				continue;
+			uint32 vsSemanticId = (uint32)LatteShaderPSInputTable::getVertexShaderOutParamSemanticId(shaderContext->contextRegisters, (sint32)i);
+			if (vsSemanticId > LATTE_ANALYZER_IMPORT_INDEX_PARAM_MAX)
+				continue;
+			for (sint32 f = 0; f < psInputTable->count; f++)
+			{
+				if (psInputTable->import[f].semanticId == vsSemanticId)
+				{
+					emittedPsInputMask |= (1u << f);
+					break;
+				}
+			}
+		}
+		static const char* const kSpiDefaultVal[4] = {
+			"vec4(0.0, 0.0, 0.0, 0.0)",
+			"vec4(0.0, 0.0, 0.0, 1.0)",
+			"vec4(1.0, 1.0, 1.0, 0.0)",
+			"vec4(1.0, 1.0, 1.0, 1.0)",
+		};
+		for (sint32 f = 0; f < psInputTable->count; f++)
+		{
+			if (psInputTable->import[f].semanticId > LATTE_ANALYZER_IMPORT_INDEX_PARAM_MAX)
+				continue;
+			if ((emittedPsInputMask & (1u << f)) != 0)
+				continue;
+			src->addFmt("passParameterDefaultLoc{} = {};" _CRLF, f, kSpiDefaultVal[psInputTable->import[f].defaultVal & 3]);
+		}
+	}
 	// end of shader main
 	src->add("}" _CRLF);
 	src->shrink_to_fit();
