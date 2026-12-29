@@ -3419,9 +3419,11 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		{
 			if (!l_ds) continue;
 			auto noteRead = [&](const LatteTexture* t) {
-				if (!t || isSameOnlyFboTarget(t)) return;
+				if (!t) return;
 				uint32 l_taintStart = 0, l_taintSize = 0;
 				LatteTexture_GetPhysicalRange(t, l_taintStart, l_taintSize);
+				if (!WyDrcSkip_MayOverlapAnyTracked(l_taintStart, l_taintSize)) return;
+				if (isSameOnlyFboTarget(t)) return;
 				if (WyDrcSkip_NoteNonDrcRead(l_taintStart, l_taintSize, l_taintFc))
 				{
 					static std::atomic<uint32> s_tLog{ 0 };
@@ -6884,9 +6886,81 @@ bool VulkanRenderer::wyProveFirstDrawCoveredRect(CachedFBOVk* fboVk, VKRObjectRe
 	return true;
 }
 
+static bool WyFastSetRpEnabled()
+{
+	static const bool s_enabled = []() {
+#ifdef __ANDROID__
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.fastsetrp", p) > 0 && p[0] == '0')
+			return false;
+		return true;
+#else
+		return true;
+#endif
+	}();
+	return s_enabled;
+}
+
 void VulkanRenderer::draw_setRenderPass()
 {
 	CachedFBOVk* fboVk = m_state.activeFBO;
+	// Fast path for same-FBO continued draws when descriptor sets, self-dependencies,
+	// pending clears/syncs, and diagnostic shadow models are all inactive.
+	if (WyFastSetRpEnabled() &&
+		fboVk != nullptr &&
+		m_state.activeRenderpassFBO == fboVk &&
+		!m_state.descriptorSetsChanged &&
+		!m_wyForceRecomputeSelfDep &&
+		!m_state.wyPassHasPartialRenderArea &&
+		!m_state.m_curRenderpassSelfDependencyInfo.HasSelfDependency() &&
+		m_wyColorShadowTargetCount == 0 &&
+		m_wyDepthShadowTarget == nullptr &&
+		!LatteTexture_HasAnyDeferredRtSync() &&
+		!wyHasAnyPendingAttachClear() &&
+		m_state.wyVsTransferSyncSeq >= m_state.wyTransferWriteSeq &&
+		m_state.wyGsTransferSyncSeq >= m_state.wyTransferWriteSeq &&
+		!WyPerf_ClrBreakProfEnabled() &&
+		!WyPerf_CopyShadowEnabled() &&
+		!WyPerf_Depth720DiagEnabled() &&
+		!WyPerf_B1ShadowEnabled())
+	{
+		auto& l_dcFast = LatteGPUState.contextNew.DB_DEPTH_CONTROL;
+		const bool l_drawWritesDepthFast = l_dcFast.get_Z_WRITE_ENABLE() || l_dcFast.get_STENCIL_ENABLE() || l_dcFast.get_BACK_STENCIL_ENABLE();
+		if ((!l_drawWritesDepthFast || (!s_wyPassDepthSampled && !m_state.wyPassDepthReadOnly))
+#ifdef __ANDROID__
+			&& !wyFlushClearsIfSampled()
+#endif
+			&& !(UseAttachmentFeedbackLoop() && m_state.feedbackLoopImageAspect != 0))
+		{
+			if (l_drawWritesDepthFast)
+			{
+				if (WyPerf_Depth720TrackEnabled())
+				{
+					LatteTextureView* l_view = LatteMRT::GetDepthAttachment();
+					if (l_view)
+					{
+						auto* l_tex = (LatteTextureVk*)l_view->baseTexture;
+						if (l_tex && l_tex->isDepth && l_tex->width == 1280 && l_tex->height == 720)
+						{
+							if (!l_tex->wyD720Tracked)
+								l_tex->wyD720InitTracking();
+							l_tex->wyD720MarkWrite(l_view->firstMip, l_view->numMip, l_view->firstSlice, l_view->numSlice);
+							performanceMonitor.wyD720WrAttach++;
+						}
+					}
+				}
+				s_wyPassDepthTouched = true;
+			}
+			const uint32 l_wyTmask = LatteGPUState.contextNew.CB_TARGET_MASK.get_MASK() & LatteGPUState.contextRegister[mmCB_SHADER_MASK];
+			if (l_wyTmask != 0)
+			{
+				for (int i = 0; i < 8; ++i)
+					if (((l_wyTmask >> (i * 4)) & 0xFu) != 0 && fboVk->colorBuffer[i].texture)
+						static_cast<LatteTextureVk*>(fboVk->colorBuffer[i].texture->baseTexture)->m_wyColorWriteGen++;
+			}
+			return;
+		}
+	}
 	if (LatteTexture_HasAnyDeferredRtSync())
 	{
 		LatteTexture* cb0 = (fboVk && fboVk->colorBuffer[0].texture) ? fboVk->colorBuffer[0].texture->baseTexture : nullptr;

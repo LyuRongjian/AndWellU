@@ -32,6 +32,10 @@ struct WyDrcSkipState
 	WyDrcSkipEntry entries[kMaxEntries]{};
 	std::atomic<uint32_t> activeTrackedCount{ 0 };
 	std::atomic<uint64_t> drcPhysBloom{ 0 };
+	// Conservative lock-free bounding box [trackedMinPhys, trackedMaxEnd) covering all
+	// entries ever inserted; lets hot draw paths skip mutex/range scans for unrelated textures.
+	std::atomic<uint32_t> trackedMinPhys{ UINT32_MAX };
+	std::atomic<uint64_t> trackedMaxEnd{ 0 };
 	std::atomic<bool> drcVisible{ false };
 	std::atomic<bool> padProbePending{ false };
 	std::atomic<bool> screenshotPending{ false };
@@ -98,6 +102,31 @@ inline bool WyDrcSkip_RangesOverlap(uint32_t aStart, uint32_t aSize, uint32_t bS
 	return (uint64_t)aStart < bEnd && (uint64_t)bStart < aEnd;
 }
 
+inline bool WyDrcSkip_MayOverlapAnyTracked(uint32_t phys, uint32_t size)
+{
+	if (phys == 0 || size == 0)
+		return false;
+	auto& st = WyDrcSkip_GetState();
+	if (st.activeTrackedCount.load(std::memory_order_relaxed) == 0)
+		return false;
+	const uint64_t maxEnd = st.trackedMaxEnd.load(std::memory_order_acquire);
+	if ((uint64_t)phys >= maxEnd)
+		return false;
+	const uint32_t minPhys = st.trackedMinPhys.load(std::memory_order_acquire);
+	return WyDrcSkip_RangeEnd(phys, size) > (uint64_t)minPhys;
+}
+
+inline void WyDrcSkip_WidenTrackedBoundsLocked(WyDrcSkipState& st, uint32_t phys, uint32_t size)
+{
+	const uint64_t end = WyDrcSkip_RangeEnd(phys, size);
+	uint32_t curMin = st.trackedMinPhys.load(std::memory_order_relaxed);
+	if (phys < curMin)
+		st.trackedMinPhys.store(phys, std::memory_order_release);
+	uint64_t curMax = st.trackedMaxEnd.load(std::memory_order_relaxed);
+	if (end > curMax)
+		st.trackedMaxEnd.store(end, std::memory_order_release);
+}
+
 inline WyDrcSkipEntry* WyDrcSkip_FindOrAlloc(WyDrcSkipState& st, uint32_t phys, uint32_t size, uint32_t frame)
 {
 	if (phys == 0 || size == 0)
@@ -113,6 +142,7 @@ inline WyDrcSkipEntry* WyDrcSkip_FindOrAlloc(WyDrcSkipState& st, uint32_t phys, 
 			// widen conservatively rather than forgetting either range.
 			if (e.size == 0) e.size = size;
 			else if (size > e.size) e.size = size;
+			WyDrcSkip_WidenTrackedBoundsLocked(st, e.phys, e.size);
 			return &e;
 		}
 		if (e.phys == 0 && !freeSlot)
@@ -128,6 +158,7 @@ inline WyDrcSkipEntry* WyDrcSkip_FindOrAlloc(WyDrcSkipState& st, uint32_t phys, 
 	*slot = WyDrcSkipEntry{};
 	slot->phys = phys;
 	slot->size = size;
+	WyDrcSkip_WidenTrackedBoundsLocked(st, phys, size);
 	(void)frame;
 	return slot;
 }
@@ -193,11 +224,9 @@ inline void WyDrcSkip_NoteTvPresent(uint32_t phys, uint32_t size, uint32_t frame
 
 inline bool WyDrcSkip_NoteNonDrcRead(uint32_t phys, uint32_t size, uint32_t frame)
 {
-	if (phys == 0 || size == 0)
+	if (!WyDrcSkip_MayOverlapAnyTracked(phys, size))
 		return false;
 	auto& st = WyDrcSkip_GetState();
-	if (st.activeTrackedCount.load(std::memory_order_relaxed) == 0)
-		return false;
 	std::lock_guard<std::mutex> lk(st.mtx);
 	bool anyEligible = false;
 	for (uint32_t i = 0; i < WyDrcSkipState::kMaxEntries; ++i)
