@@ -277,6 +277,7 @@ void VulkanPipelineStableCache::LoadPipelineFromCache(std::span<uint8> fileData)
 	PipelineInfo* pipelineInfo = new PipelineInfo(0, 0, vertexShader->compatibleFetchShader, vertexShader, pixelShader, geometryShader);
 	m_pipelineIsCachedLock.unlock();
 	// compile
+	bool rebuildOK = false;
 	{
 		PipelineCompiler pipelineCompiler;
 		bool requiresRobustBufferAccess = PipelineCompiler::CalcRobustBufferAccessRequirement(vertexShader, pixelShader, geometryShader);
@@ -288,7 +289,22 @@ void VulkanPipelineStableCache::LoadPipelineFromCache(std::span<uint8> fileData)
 			s_spinlockSharedInternal.unlock();
 			return;
 		}
-		pipelineCompiler.Compile(true, true, false);
+		rebuildOK = pipelineCompiler.Compile(true, true, false) && pipelineCompiler.m_compileSucceeded;
+	}
+	if (!rebuildOK)
+	{
+		// OE340: do not flag as present in the in-memory cache when the rebuild failed
+		// (poison-record fix). The file record is kept for forensics, but claiming
+		// success would hide the failure and let draw-side trust an empty pipeline.
+		cemuLog_log(LogType::Force, "VkPipeCacheRebuildFail: vs={:016x} ps={:016x}",
+			vertexShader->baseHash, pixelShader->baseHash);
+		s_spinlockSharedInternal.lock();
+		delete pipelineInfo;
+		delete lcr;
+		delete cachedPipeline;
+		s_spinlockSharedInternal.unlock();
+		VulkanRenderer::GetInstance()->ReleaseDestructibleObject(renderPass);
+		return;
 	}
 	// on success, calculate pipeline hash and flag as present in cache
 	uint64 pipelineBaseHash = vertexShader->baseHash;

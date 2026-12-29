@@ -901,7 +901,10 @@ PipelineInfo* VulkanRenderer::draw_createGraphicsPipeline(uint32 indexCount)
 
 	bool requiresRobustBufferAccess = PipelineCompiler::CalcRobustBufferAccessRequirement(vertexShader, pixelShader, geometryShader);
 	pipelineCompiler->InitFromCurrentGPUState(pipelineInfo, LatteGPUState.contextNew, vkFBO->GetRenderPassObj(), requiresRobustBufferAccess);
-	pipelineCompiler->TrackAsCached(vsBaseHash, pipelineHash);
+	// OE340: TrackAsCached is no longer called unconditionally here. Writing the pipeline
+	// state to the stable cache before Compile() poisons the cache with states the driver
+	// rejects (VK_ERROR_UNKNOWN): every warm start replays the doomed precompile. Track
+	// only after a successful render-thread compilation instead.
 
 	// use heuristics based on parameter patterns to determine if the current drawcall is essential (non-skipable)
 	bool allowAsyncCompile = false;
@@ -914,10 +917,20 @@ PipelineInfo* VulkanRenderer::draw_createGraphicsPipeline(uint32 indexCount)
 		if (pipelineCompiler->Compile(false, true, true) == false)
 		{
 			// shaders or pipeline not cached -> asynchronous compilation
+			// (worker-thread compilations are not tracked into the stable cache because
+			// TrackAsCached depends on live render-thread GPU state which the worker lacks.
+			// Known trade-off (R5 review): once compiled via the async queue the pipeline
+			// is cached in m_vkrObjPipeline, so the render thread never re-enters this
+			// on-demand path for it and it stays absent from vkpipeline.bin - such
+			// pipelines recompile on every cold start. Recovery plan: snapshot the GPU
+			// state on the render thread, queue it with the compiler, and let the worker
+			// TrackAsCached from the snapshot after a successful Compile.)
 			PipelineCompiler::CompileThreadPool_QueueCompilation(pipelineCompiler);
 		}
 		else
 		{
+			if (pipelineCompiler->m_compileSucceeded)
+				pipelineCompiler->TrackAsCached(vsBaseHash, pipelineHash); // OE340: only cache successful pipelines
 			delete pipelineCompiler;
 		}
 	}
@@ -925,6 +938,8 @@ PipelineInfo* VulkanRenderer::draw_createGraphicsPipeline(uint32 indexCount)
 	{
 		// synchronous compilation
 		pipelineCompiler->Compile(true, true, true);
+		if (pipelineCompiler->m_compileSucceeded)
+			pipelineCompiler->TrackAsCached(vsBaseHash, pipelineHash); // OE340: only cache successful pipelines
 		delete pipelineCompiler;
 	}
 
