@@ -174,6 +174,7 @@ public:
 	std::vector<WyD720AliasWatch> wyD720Aliases;
 	bool wyD720CheckAliases(const LatteTextureSliceMipInfo* sliceEntry);
 	uint64 m_wyTransferWriteSeq{ 0 }; // last wyTransferWriteSeq when this image was written by transfer/clear
+	uint64 m_wyColorWriteGen{ 0 }; // monotonic draw-write generation when bound as color attachment with non-zero CB_TARGET_MASK
 private:
 	class VulkanRenderer* m_vkr{};
 

@@ -600,6 +600,15 @@ private:
 	// OE382 prototype: live 720p depth texture whose pixel descriptor sample is redirected to an
 	// independent shadow copy for the current draw. Cleared/updated before draw_setRenderPass.
 	LatteTextureVk* m_wyDepthShadowTarget{};
+	LatteTextureVk* m_wyColorShadowTargets[8]{}; // color attachments redirected to clean snapshot for current draw
+	uint32 m_wyColorShadowTargetCount{ 0 };
+	bool wyIsColorShadowTarget(const LatteTexture* tex) const
+	{
+		for (uint32 i = 0; i < m_wyColorShadowTargetCount; ++i)
+			if ((const LatteTexture*)m_wyColorShadowTargets[i] == tex)
+				return true;
+		return false;
+	}
 	struct WyFirstDrawInfo
 	{
 		bool valid = false;
@@ -619,6 +628,8 @@ private:
 	bool wyProveFirstDrawCoveredRect(CachedFBOVk* fboVk, VKRObjectRenderPass* rp, bool hasUnhandledSelfDep, bool allowPartialVp, sint32& outCovX0, sint32& outCovY0, sint32& outCovX1, sint32& outCovY1, uint32& outMask, const char** outReason, uint32& outDetail);
 	bool wyCanDontCareFullscreenColorPass(CachedFBOVk* fboVk, VKRObjectRenderPass* rp, bool hasUnhandledSelfDep, uint32& outMask, const char** outReason, uint32& outDetail);
 	bool m_wyPrevDrawUsedDepthShadow{}; // next continued draw must reapply/bind the shadow
+	bool m_wyPrevDrawUsedColorShadow{}; // next continued draw must reapply/bind the color feedback shadow
+	uint64 m_wyColorSyncEpoch{ 0 }; // bumped on guest SurfaceSync(CB_ALL_DEST_BASE_ENA)
 	bool m_wyPrevVertexShadowBound{}; // OE403 V3.2: previous continued/current draw bound an opt vertex shadow
 	bool m_wyPrevPixelShadowBound{}; // OE403 V3.2: previous draw bound any pixel self-feedback shadow
 	bool m_wyForceRecomputeSelfDep{};
@@ -771,7 +782,9 @@ private:
 	bool draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderStageIndex, uint32* dynamicOffsets, sint32& numDynOffsets, const PipelineInfo* pipeline_info, VkDescriptorSetInfo* dsInfo);
 	VkDescriptorSet wyEnsureMirrorDescriptorSet(VkDescriptorSetInfo* dsInfo); // OE375
 	VkDescriptorSetInfo* draw_getOrCreateDescriptorSet(PipelineInfo* pipeline_info, LatteDecompilerShader* shader);
-	VkDescriptorSet wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex);
+	VkDescriptorSet wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex, bool reuseIfClean = false);
+	VkDescriptorSet wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSetInfo* pixelDS, LatteTextureVk* const* targets, uint32 numTargets);
+	VkDescriptorSet wy_resolveColorReadOnlyShadow(VkDescriptorSetInfo* pixelDS);
 	VkDescriptorSet wy_tryFsOvwPingPong(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex, VkDescriptorSet& outMirrorDS);
 	VkDescriptorSet wyResolvePpAltDS(VkDescriptorSetInfo* ds, bool useMirror, bool allowMaterializeOnFail = true);
 	bool wyHasPendingG2BForTexture(LatteTexture* tex);

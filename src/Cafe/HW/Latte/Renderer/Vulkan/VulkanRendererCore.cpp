@@ -1949,9 +1949,48 @@ namespace AndWellUSelfFeedback
 		uint32 height{};
 		VkFormat format{ VK_FORMAT_UNDEFINED };
 		VkImageLayout layout{ VK_IMAGE_LAYOUT_UNDEFINED };
+		LatteTextureVk* cleanTex{ nullptr };
+		CachedFBOVk* cleanFbo{ nullptr };
+		uint64 cleanSyncEpoch{ 0 };
+		uint64 cleanWriteGen{ 0 };
+		uint64 cleanUpdateEvent{ 0 };
+		uint64 cleanFlushWrite{ 0 };
+		uint64 cleanTransferSeq{ 0 };
+		uint64 cleanOverlapSum{ 0 };
+		uint64 cleanCmdBufId{ 0 };
+		bool cleanValid{ false };
 	};
 
 	static std::map<uint64, SnapshotImage*> s_snapshots;
+
+	static void InvalidateTexture(LatteTextureVk* tex)
+	{
+		if (!tex)
+			return;
+		for (auto& kv : s_snapshots)
+		{
+			if (kv.second && kv.second->cleanTex == tex)
+			{
+				kv.second->cleanValid = false;
+				kv.second->cleanTex = nullptr;
+			}
+		}
+	}
+
+	static bool IsColorReadOnlyShadowEnabled()
+	{
+#ifdef __ANDROID__
+		static const bool s_enabled = []() {
+			char p[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.colorshadow", p) > 0 && p[0] == '0')
+				return false;
+			return true;
+		}();
+		return s_enabled;
+#else
+		return true;
+#endif
+	}
 
 	static bool IsEnabled()
 	{
@@ -2456,7 +2495,395 @@ VkDescriptorSet VulkanRenderer::wy_resolveDepth720Shadow(VkDescriptorSetInfo* pi
 	return ds;
 }
 
-VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex)
+VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSetInfo* pixelDS, LatteTextureVk* const* targets, uint32 numTargets)
+{
+	using namespace AndWellUSelfFeedback;
+	if (!pixelDS || !targets || numTargets == 0 || numTargets > 8 || !IsEnabled())
+		return VK_NULL_HANDLE;
+	if (numTargets == 1)
+		return wy_getSelfFeedbackSnapshotDS(pixelDS, targets[0], true);
+	if (pixelDS->wyBindings.empty() || pixelDS->wyTexBindings.empty())
+		return VK_NULL_HANDLE;
+
+	SnapshotImage* snaps[8]{};
+	uint64 snapKeys[8]{};
+	uint32 targetWs[8]{}, targetHs[8]{};
+	VkFormat targetFmts[8]{};
+	uint64 curOverlapSums[8]{};
+	bool isClean[8]{};
+	uint64 combinedSnapKey = 0x517cc1b727220a95ULL ^ ((uint64)numTargets << 56);
+	const uint64 l_curCbId = GetCurrentCommandBufferId();
+
+	for (uint32 k = 0; k < numTargets; ++k)
+	{
+		LatteTextureVk* t = targets[k];
+		if (!t || t->isDepth)
+			return VK_NULL_HANDLE;
+		sint32 ew = 0, eh = 0;
+		t->GetEffectiveSize(ew, eh, 0);
+		targetWs[k] = (uint32)std::max(1, ew);
+		targetHs[k] = (uint32)std::max(1, eh);
+		targetFmts[k] = t->GetFormat();
+		if (targetFmts[k] == VK_FORMAT_UNDEFINED)
+			return VK_NULL_HANDLE;
+		uint64 sk = ((uint64)VK_IMAGE_ASPECT_COLOR_BIT << 60) ^ ((uint64)targetFmts[k] << 48) ^
+			((uint64)targetWs[k] << 24) ^ (uint64)targetHs[k] ^ ((uint64)(uintptr_t)t * 0x9e3779b97f4a7c15ULL);
+		snapKeys[k] = sk;
+		combinedSnapKey ^= (sk + 0x9e3779b97f4a7c15ULL + (combinedSnapKey << 6) + (combinedSnapKey >> 2));
+
+		auto it = s_snapshots.find(sk);
+		SnapshotImage* snap = nullptr;
+		if (it != s_snapshots.end())
+		{
+			snap = it->second;
+		}
+		else
+		{
+			snap = new SnapshotImage();
+			VkImageCreateInfo imageInfo{};
+			imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+			imageInfo.imageType = VK_IMAGE_TYPE_2D;
+			imageInfo.format = targetFmts[k];
+			imageInfo.extent = { targetWs[k], targetHs[k], 1 };
+			imageInfo.mipLevels = 1;
+			imageInfo.arrayLayers = 1;
+			imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+			imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+			imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+			imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+			imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			if (vkCreateImage(m_logicalDevice, &imageInfo, nullptr, &snap->image) != VK_SUCCESS)
+			{
+				delete snap;
+				return VK_NULL_HANDLE;
+			}
+			VkMemoryRequirements memReq{};
+			vkGetImageMemoryRequirements(m_logicalDevice, snap->image, &memReq);
+			uint32 memIndex = 0;
+			if (!memoryManager->FindMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memIndex))
+			{
+				vkDestroyImage(m_logicalDevice, snap->image, nullptr);
+				delete snap;
+				return VK_NULL_HANDLE;
+			}
+			VkMemoryAllocateInfo allocInfo{};
+			allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+			allocInfo.allocationSize = memReq.size;
+			allocInfo.memoryTypeIndex = memIndex;
+			if (vkAllocateMemory(m_logicalDevice, &allocInfo, nullptr, &snap->memory) != VK_SUCCESS)
+			{
+				vkDestroyImage(m_logicalDevice, snap->image, nullptr);
+				delete snap;
+				return VK_NULL_HANDLE;
+			}
+			vkBindImageMemory(m_logicalDevice, snap->image, snap->memory, 0);
+			VkImageViewCreateInfo viewInfo{};
+			viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+			viewInfo.image = snap->image;
+			viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+			viewInfo.format = targetFmts[k];
+			viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			if (vkCreateImageView(m_logicalDevice, &viewInfo, nullptr, &snap->view) != VK_SUCCESS)
+			{
+				vkFreeMemory(m_logicalDevice, snap->memory, nullptr);
+				vkDestroyImage(m_logicalDevice, snap->image, nullptr);
+				delete snap;
+				return VK_NULL_HANDLE;
+			}
+			snap->width = targetWs[k];
+			snap->height = targetHs[k];
+			snap->format = targetFmts[k];
+			snap->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+			s_snapshots[sk] = snap;
+		}
+		snaps[k] = snap;
+
+		uint64 ovSum = 0;
+		if (const LatteTextureSliceMipInfo* sm = t->GetSliceMipArrayEntry(0, 0))
+		{
+			for (const auto& ov : sm->list_dataOverlap)
+				if (ov.destTexture)
+					ovSum += ov.destTexture->lastUpdateEventCounter;
+		}
+		curOverlapSums[k] = ovSum;
+		const bool l_sameOpenFboNoSync = (m_state.activeRenderpassFBO != nullptr &&
+			m_state.activeRenderpassFBO == m_state.activeFBO &&
+			!m_state.colorBufferSyncPending &&
+			snap->cleanFbo == m_state.activeFBO &&
+			snap->cleanSyncEpoch == m_wyColorSyncEpoch);
+		const bool l_unmodified = (snap->cleanWriteGen == t->m_wyColorWriteGen &&
+			snap->cleanUpdateEvent == t->lastUpdateEventCounter &&
+			snap->cleanFlushWrite == t->m_vkFlushIndex_write);
+		isClean[k] = (snap->cleanValid && snap->cleanTex == t &&
+			snap->cleanCmdBufId == l_curCbId &&
+			snap->cleanTransferSeq == t->m_wyTransferWriteSeq &&
+			snap->cleanOverlapSum == ovSum &&
+			(l_sameOpenFboNoSync || l_unmodified));
+	}
+
+	auto findTargetIdx = [&](LatteTextureVk* tex) -> sint32 {
+		for (uint32 k = 0; k < numTargets; ++k)
+			if (targets[k] == tex) return (sint32)k;
+		return -1;
+	};
+
+	std::vector<uint64> l_shadowPpSig;
+	for (const auto& tb : pixelDS->wyTexBindings)
+	{
+		if (!tb.baseTexture || findTargetIdx(tb.baseTexture) >= 0 || !tb.baseTexture->WyIsPpAltActive())
+			continue;
+		auto* ppv = tb.baseTexture->WyGetPpSamplerView(tb.samplerSwizzle);
+		l_shadowPpSig.push_back((uint64)tb.binding);
+		l_shadowPpSig.push_back((uint64)(uintptr_t)tb.baseTexture);
+		l_shadowPpSig.push_back(tb.baseTexture->WyGetPpFlipGen());
+		l_shadowPpSig.push_back((uint64)tb.samplerSwizzle);
+		l_shadowPpSig.push_back((uint64)(uintptr_t)(ppv ? ppv->m_textureImageView : VK_NULL_HANDLE));
+		l_shadowPpSig.push_back((uint64)tb.baseTexture->GetSampledLayout());
+	}
+	if (pixelDS->wyShadowDS == VK_NULL_HANDLE || pixelDS->wyShadowTarget != targets[0] ||
+		pixelDS->wyShadowSnapKey != combinedSnapKey || pixelDS->wyShadowPpSig != l_shadowPpSig ||
+		(pixelDS->wyMirrorDS != VK_NULL_HANDLE && pixelDS->wyShadowMirrorDS == VK_NULL_HANDLE))
+	{
+		pixelDS->wyShadowSnapKey = combinedSnapKey;
+		pixelDS->wyShadowPpSig = l_shadowPpSig;
+		if (pixelDS->wyShadowDS != VK_NULL_HANDLE) { wyReleaseDescriptorSetLater(pixelDS->wyShadowDS); pixelDS->wyShadowDS = VK_NULL_HANDLE; }
+		if (pixelDS->wyShadowMirrorDS != VK_NULL_HANDLE) { wyReleaseDescriptorSetLater(pixelDS->wyShadowMirrorDS); pixelDS->wyShadowMirrorDS = VK_NULL_HANDLE; }
+		pixelDS->wyShadowTarget = nullptr;
+		pixelDS->wyShadowMirrorTarget = nullptr;
+
+		VkDescriptorSetLayout dsl = pixelDS->pipeline_info->m_vkrObjPipeline->m_pixelDSL;
+		auto buildShadowFrom = [&](VkDescriptorSet srcSet) -> VkDescriptorSet {
+			VkDescriptorSetAllocateInfo allocInfo{};
+			allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+			allocInfo.descriptorPool = m_descriptorPool;
+			allocInfo.descriptorSetCount = 1;
+			allocInfo.pSetLayouts = &dsl;
+			VkDescriptorSet shadow = VK_NULL_HANDLE;
+			if (vkAllocateDescriptorSets(m_logicalDevice, &allocInfo, &shadow) != VK_SUCCESS)
+				return VK_NULL_HANDLE;
+			std::vector<VkCopyDescriptorSet> copies;
+			copies.reserve(pixelDS->wyBindings.size());
+			for (uint32 b : pixelDS->wyBindings)
+			{
+				VkCopyDescriptorSet c{};
+				c.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+				c.srcSet = srcSet;
+				c.srcBinding = b;
+				c.dstSet = shadow;
+				c.dstBinding = b;
+				c.descriptorCount = 1;
+				copies.push_back(c);
+			}
+			if (!copies.empty())
+				vkUpdateDescriptorSets(m_logicalDevice, 0, nullptr, (uint32)copies.size(), copies.data());
+			std::vector<VkDescriptorImageInfo> overriddenInfos;
+			std::vector<uint32> overriddenBindings;
+			for (const auto& tb : pixelDS->wyTexBindings)
+			{
+				VkDescriptorImageInfo ii = tb.imageInfo;
+				sint32 tidx = findTargetIdx(tb.baseTexture);
+				if (tidx >= 0)
+				{
+					ii.imageView = snaps[tidx]->view;
+					ii.imageLayout = targets[tidx]->GetSampledLayout();
+				}
+				else if (tb.baseTexture && tb.baseTexture->WyIsPpAltActive())
+				{
+					auto* ppv = tb.baseTexture->WyGetPpSamplerView(tb.samplerSwizzle);
+					if (!ppv) { wyReleaseDescriptorSetLater(shadow); return VK_NULL_HANDLE; }
+					ppv->flagForCurrentCommandBuffer();
+					if (auto* po = tb.baseTexture->WyGetPpTexObj()) po->flagForCurrentCommandBuffer();
+					ii.imageView = ppv->m_textureImageView;
+					ii.imageLayout = tb.baseTexture->GetSampledLayout();
+				}
+				else
+				{
+					continue;
+				}
+				overriddenInfos.push_back(ii);
+				overriddenBindings.push_back(tb.binding);
+			}
+			if (!overriddenBindings.empty())
+			{
+				std::vector<VkWriteDescriptorSet> writes(overriddenBindings.size());
+				for (size_t i = 0; i < overriddenBindings.size(); ++i)
+				{
+					writes[i] = {};
+					writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+					writes[i].dstSet = shadow;
+					writes[i].dstBinding = overriddenBindings[i];
+					writes[i].descriptorCount = 1;
+					writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+					writes[i].pImageInfo = &overriddenInfos[i];
+				}
+				vkUpdateDescriptorSets(m_logicalDevice, (uint32)writes.size(), writes.data(), 0, nullptr);
+			}
+			return shadow;
+		};
+		VkDescriptorSet shadow = buildShadowFrom(pixelDS->m_vkObjDescriptorSet->descriptorSet);
+		if (shadow == VK_NULL_HANDLE)
+			return VK_NULL_HANDLE;
+		pixelDS->wyShadowDS = shadow;
+		pixelDS->wyShadowTarget = targets[0];
+		VkDescriptorSet mirrorSrc = wyEnsureMirrorDescriptorSet(pixelDS);
+		if (mirrorSrc != VK_NULL_HANDLE)
+		{
+			VkDescriptorSet shadowMirror = buildShadowFrom(mirrorSrc);
+			if (shadowMirror != VK_NULL_HANDLE)
+			{
+				pixelDS->wyShadowMirrorDS = shadowMirror;
+				pixelDS->wyShadowMirrorTarget = targets[0];
+			}
+		}
+	}
+
+	bool anyDirty = false;
+	for (uint32 k = 0; k < numTargets; ++k)
+		if (!isClean[k]) { anyDirty = true; break; }
+	if (!anyDirty)
+		return pixelDS->wyShadowDS;
+
+	draw_endRenderPass(WyFboBrkSelfSnap);
+	VkCommandBuffer cmdBuf = m_state.currentCommandBuffer;
+	for (uint32 k = 0; k < numTargets; ++k)
+	{
+		if (isClean[k])
+			continue;
+		LatteTextureVk* t = targets[k];
+		SnapshotImage* snap = snaps[k];
+		WyPerf_AccountSelfSnap(targetWs[k], targetHs[k]);
+		VKRObjectTexture* srcImageObj = t->GetImageObj();
+		srcImageObj->flagForCurrentCommandBuffer();
+		VkImageSubresourceLayers layer{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+		VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		const VkImageLayout l_snapRest = t->GetSampledLayout();
+		const VkImageLayout l_tgtCur = t->GetImageLayout(range);
+		const VkImageLayout l_tgtDef = t->GetDefaultLayout();
+		VkImageMemoryBarrier pre[2]{};
+		pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		pre[0].image = srcImageObj->m_image;
+		pre[0].subresourceRange = range;
+		pre[0].oldLayout = l_tgtCur;
+		pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		pre[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		pre[1].image = snap->image;
+		pre[1].subresourceRange = range;
+		pre[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		pre[1].srcAccessMask = 0;
+		pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(cmdBuf,
+			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, pre);
+		t->SetImageLayout(range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+		VkImageCopy region{};
+		region.srcSubresource = layer;
+		region.dstSubresource = layer;
+		region.extent = { targetWs[k], targetHs[k], 1 };
+		vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+		VkImageMemoryBarrier post[2]{};
+		post[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		post[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		post[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		post[0].image = snap->image;
+		post[0].subresourceRange = range;
+		post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		post[0].newLayout = l_snapRest;
+		post[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		post[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+		post[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		post[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		post[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		post[1].image = srcImageObj->m_image;
+		post[1].subresourceRange = range;
+		post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		post[1].newLayout = l_tgtDef;
+		post[1].srcAccessMask = 0;
+		post[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			0, 0, nullptr, 0, nullptr, 2, post);
+		snap->layout = l_snapRest;
+		t->SetImageLayout(range, l_tgtDef);
+		snap->cleanTex = t;
+		snap->cleanFbo = m_state.activeFBO;
+		snap->cleanSyncEpoch = m_wyColorSyncEpoch;
+		snap->cleanWriteGen = t->m_wyColorWriteGen;
+		snap->cleanUpdateEvent = t->lastUpdateEventCounter;
+		snap->cleanFlushWrite = t->m_vkFlushIndex_write;
+		snap->cleanTransferSeq = t->m_wyTransferWriteSeq;
+		snap->cleanOverlapSum = curOverlapSums[k];
+		snap->cleanCmdBufId = l_curCbId;
+		snap->cleanValid = true;
+	}
+	return pixelDS->wyShadowDS;
+}
+
+VkDescriptorSet VulkanRenderer::wy_resolveColorReadOnlyShadow(VkDescriptorSetInfo* pixelDS)
+{
+	if (!pixelDS || !m_state.activeFBO || !AndWellUSelfFeedback::IsEnabled() ||
+		!AndWellUSelfFeedback::IsColorReadOnlyShadowEnabled() || UseAttachmentFeedbackLoop())
+		return VK_NULL_HANDLE;
+	const auto l_dep = m_state.activeFBO->CheckForSelfDependency(m_state.activeVertexDS, m_state.activeGeometryDS, pixelDS);
+	const VkImageAspectFlags l_aspects = l_dep.aspectMaskFlags;
+	if ((l_aspects & VK_IMAGE_ASPECT_COLOR_BIT) == 0)
+		return VK_NULL_HANDLE;
+
+	LatteTextureVk* l_cols[8]{};
+	uint32 l_numCols = 0;
+	bool l_allValid = true;
+	for (const auto& tb : pixelDS->wyTexBindings)
+	{
+		if (!tb.baseTexture)
+			continue;
+		for (uint32 i = 0; i < 8; ++i)
+		{
+			auto& cb = m_state.activeFBO->colorBuffer[i];
+			if (!cb.texture || static_cast<LatteTextureVk*>(cb.texture->baseTexture) != tb.baseTexture)
+				continue;
+			bool exists = false;
+			for (uint32 k = 0; k < l_numCols; ++k)
+				if (l_cols[k] == tb.baseTexture) { exists = true; break; }
+			if (!exists)
+			{
+				if (l_numCols >= 8 || tb.baseTexture->isDepth ||
+					tb.baseTexture->dim != Latte::E_DIM::DIM_2D ||
+					tb.baseTexture->mipLevels != 1 || tb.baseTexture->depth != 1 ||
+					tb.baseTexture->WyIsPpAltActive())
+				{
+					l_allValid = false;
+					break;
+				}
+				l_cols[l_numCols++] = tb.baseTexture;
+			}
+		}
+		if (!l_allValid)
+			break;
+	}
+	const bool l_onlyColorAspect = (l_aspects & ~VK_IMAGE_ASPECT_COLOR_BIT) == 0;
+	const bool l_eligible = !l_dep.HasVertexOrGeometrySelfDependency() &&
+		l_onlyColorAspect && l_allValid && l_numCols > 0;
+	if (!l_eligible)
+		return VK_NULL_HANDLE;
+
+	VkDescriptorSet ds = wy_getSelfFeedbackSnapshotDSMulti(pixelDS, l_cols, l_numCols);
+	if (ds == VK_NULL_HANDLE)
+		return VK_NULL_HANDLE;
+	for (uint32 k = 0; k < l_numCols; ++k)
+		m_wyColorShadowTargets[k] = l_cols[k];
+	m_wyColorShadowTargetCount = l_numCols;
+	return ds;
+}
+
+VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo* pixelDS, LatteTextureVk* targetTex, bool reuseIfClean)
 {
 	using namespace AndWellUSelfFeedback;
 	if (!pixelDS || !targetTex || !AndWellUSelfFeedback::IsEnabled())
@@ -2517,6 +2944,11 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 	// find snapshot image. Depth copies are keyed by source texture identity as well as format/size,
 	// swizzle and command-buffer slot so same-format textures can never alias one cached snapshot.
 	uint64 snapKey = ((uint64)targetAspect << 60) ^ ((uint64)targetFormat << 48) ^ ((uint64)targetW << 24) ^ (uint64)targetH;
+	if (reuseIfClean)
+	{
+		// Per-texture snapshot key so read-only color attachments never alias another color target.
+		snapKey ^= ((uint64)(uintptr_t)targetTex * 0x9e3779b97f4a7c15ULL);
+	}
 	if (targetTex->isDepth)
 	{
 		// One snapshot per source texture AND per in-flight command buffer slot, so recording a
@@ -2736,6 +3168,35 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		}
 	}
 
+	uint64 l_curOverlapSum = 0;
+	if (reuseIfClean)
+	{
+		const LatteTextureSliceMipInfo* l_sm = targetTex->GetSliceMipArrayEntry(0, 0);
+		if (l_sm)
+		{
+			for (const auto& ov : l_sm->list_dataOverlap)
+				if (ov.destTexture)
+					l_curOverlapSum += ov.destTexture->lastUpdateEventCounter;
+		}
+		const uint64 l_curCbId = GetCurrentCommandBufferId();
+		const bool l_sameOpenFboNoSync = (m_state.activeRenderpassFBO != nullptr &&
+			m_state.activeRenderpassFBO == m_state.activeFBO &&
+			!m_state.colorBufferSyncPending &&
+			snap->cleanFbo == m_state.activeFBO &&
+			snap->cleanSyncEpoch == m_wyColorSyncEpoch);
+		const bool l_unmodified = (snap->cleanWriteGen == targetTex->m_wyColorWriteGen &&
+			snap->cleanUpdateEvent == targetTex->lastUpdateEventCounter &&
+			snap->cleanFlushWrite == targetTex->m_vkFlushIndex_write);
+		if (snap->cleanValid && snap->cleanTex == targetTex &&
+			snap->cleanCmdBufId == l_curCbId &&
+			snap->cleanTransferSeq == targetTex->m_wyTransferWriteSeq &&
+			snap->cleanOverlapSum == l_curOverlapSum &&
+			(l_sameOpenFboNoSync || l_unmodified))
+		{
+			return pixelDS->wyShadowDS;
+		}
+	}
+
 	// (depth targets are handled by wy_getDepth720SnapshotDS above)
 	// GPU copy of the current attachment content into the snapshot image (must be outside a renderpass)
 	WyPerf_AccountSelfSnap(targetW, targetH); // OE365
@@ -2851,13 +3312,33 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			WyPerf_CopyShadowOnBarrier(0);
 		vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 	}
+	if (reuseIfClean)
+	{
+		snap->cleanTex = targetTex;
+		snap->cleanFbo = m_state.activeFBO;
+		snap->cleanSyncEpoch = m_wyColorSyncEpoch;
+		snap->cleanWriteGen = targetTex->m_wyColorWriteGen;
+		snap->cleanUpdateEvent = targetTex->lastUpdateEventCounter;
+		snap->cleanFlushWrite = targetTex->m_vkFlushIndex_write;
+		snap->cleanTransferSeq = targetTex->m_wyTransferWriteSeq;
+		snap->cleanOverlapSum = l_curOverlapSum;
+		snap->cleanCmdBufId = GetCurrentCommandBufferId();
+		snap->cleanValid = true;
+	}
+	else
+	{
+		snap->cleanValid = false;
+	}
 	return pixelDS->wyShadowDS;
 }
 
 void VulkanRenderer::SurfaceSync(Latte::E_COHER_CNTL coher, MPTR address, uint32 size)
 {
 	if (static_cast<uint32>(coher & Latte::E_COHER_CNTL::CB_ALL_DEST_BASE_ENA) != 0)
+	{
 		m_state.colorBufferSyncPending = true;
+		m_wyColorSyncEpoch++;
+	}
 }
 
 void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass)
@@ -3048,6 +3529,8 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		{
 			if (m_wyDepthShadowTarget && tex == (LatteTexture*)m_wyDepthShadowTarget)
 				continue; // OE382: sampled through independent shadow copy, not the live attachment
+			if (m_wyColorShadowTargetCount > 0 && wyIsColorShadowTarget(tex))
+				continue; // color attachment sampled through independent clean snapshot
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
 			if (wyTexReadNeedsSync(tex, 2))
 			{
@@ -4336,6 +4819,7 @@ void VulkanRenderer::wySubpassPpShutdown()
 
 void VulkanRenderer::wySubpassPpOnTextureDestroyed(LatteTextureVk* tex)
 {
+	AndWellUSelfFeedback::InvalidateTexture(tex);
 	if (!tex || m_logicalDevice == VK_NULL_HANDLE)
 		return;
 	if (m_wySubpassReorderTarget == tex && (m_wySubpassReorderDeferred || m_wySubpassReorderRecording) && !m_wySubpassReorderInFlush)
@@ -6420,9 +6904,27 @@ void VulkanRenderer::draw_setRenderPass()
 	// note - vertex/geometry self dependency needs renderpass split
 
 	auto& currentSelfDependencyInfo = m_state.m_curRenderpassSelfDependencyInfo;
-	if (m_state.descriptorSetsChanged || m_state.activeRenderpassFBO != fboVk)
+	if (m_state.descriptorSetsChanged || m_state.activeRenderpassFBO != fboVk || m_wyForceRecomputeSelfDep)
 	{
 		currentSelfDependencyInfo = fboVk->CheckForSelfDependency(m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS);
+	}
+	// Color attachment sample(s) redirected to independent clean snapshot image(s).
+	if (m_wyColorShadowTargetCount > 0 && fboVk)
+	{
+		bool l_hasColTarget = false;
+		for (int i = 0; i < 8; ++i)
+		{
+			if (fboVk->colorBuffer[i].texture && wyIsColorShadowTarget(fboVk->colorBuffer[i].texture->baseTexture))
+			{
+				l_hasColTarget = true;
+				break;
+			}
+		}
+		if (l_hasColTarget && !currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency() &&
+			(currentSelfDependencyInfo.GetAspectMask() & ~VK_IMAGE_ASPECT_COLOR_BIT) == 0)
+			currentSelfDependencyInfo.aspectMaskFlags = 0;
+		else
+			m_wyColorShadowTargetCount = 0;
 	}
 	// OE382 prototype: pixel sample of the 720p depth attachment is redirected to an independent
 	// shadow copy, so it no longer forms a live-attachment self-dependency. Keep other aspects intact.
@@ -6547,6 +7049,8 @@ void VulkanRenderer::draw_setRenderPass()
 			{
 				if (l_ds == m_state.activePixelDS && m_wyDepthShadowTarget && l_tex == (LatteTexture*)m_wyDepthShadowTarget)
 					continue; // OE382: redirected to independent shadow copy
+				if (l_ds == m_state.activePixelDS && m_wyColorShadowTargetCount > 0 && wyIsColorShadowTarget(l_tex))
+					continue; // color attachment redirected to independent snapshot copy
 				const uint64 l_syncedEpoch = l_tex->isDepth ? m_state.wyDepthReadSyncEpoch[l_stageIdx] : m_state.wyColorReadSyncEpoch[l_stageIdx];
 				if (l_syncedEpoch == ~0ull || l_tex->m_vkFlushIndex_write > l_syncedEpoch)
 				{
@@ -6742,6 +7246,12 @@ void VulkanRenderer::draw_setRenderPass()
 		}
 		if (wyG2BPassMergeEnabled())
 			wyG2BPassNoteSampled();
+		{
+			const uint32 l_wyTmask = LatteGPUState.contextNew.CB_TARGET_MASK.get_MASK() & LatteGPUState.contextRegister[mmCB_SHADER_MASK];
+			for (int i = 0; i < 8; ++i)
+				if (fboVk->colorBuffer[i].texture && (((l_wyTmask >> (i * 4)) & 0xFu) != 0))
+					static_cast<LatteTextureVk*>(fboVk->colorBuffer[i].texture->baseTexture)->m_wyColorWriteGen++;
+		}
 		return;
 	}
 	CachedFBOVk* o59Prev = m_state.activeRenderpassFBO; // OE349o59 (nullptr if an external op already ended it)
@@ -7728,6 +8238,12 @@ void VulkanRenderer::draw_setRenderPass()
 					performanceMonitor.wyExtFr[slot]++;
 			}
 		}
+	}
+	{
+		const uint32 l_wyTmask = LatteGPUState.contextNew.CB_TARGET_MASK.get_MASK() & LatteGPUState.contextRegister[mmCB_SHADER_MASK];
+		for (int i = 0; i < 8; ++i)
+			if (fboVk->colorBuffer[i].texture && (((l_wyTmask >> (i * 4)) & 0xFu) != 0))
+				static_cast<LatteTextureVk*>(fboVk->colorBuffer[i].texture->baseTexture)->m_wyColorWriteGen++;
 	}
 }
 
@@ -9215,16 +9731,20 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 				{
 					if (m_state.wySubpassPpActive)
 						draw_endRenderPass(WyFboBrkSelfSnap);
-					pixelSetOverride = wy_tryFsOvwPingPong(pixelDS, selfTex, pixelSetMirrorOverride);
-					if (pixelSetOverride != VK_NULL_HANDLE)
+					pixelSetOverride = wy_resolveColorReadOnlyShadow(pixelDS);
+					if (pixelSetOverride == VK_NULL_HANDLE)
 					{
-						l_pixelOverrideIsPp = true;
-					}
-					else
-					{
-						if (selfTex->WyIsPpAltActive())
-							wyPpMaterialize(selfTex);
-						pixelSetOverride = wy_getSelfFeedbackSnapshotDS(pixelDS, selfTex);
+						pixelSetOverride = wy_tryFsOvwPingPong(pixelDS, selfTex, pixelSetMirrorOverride);
+						if (pixelSetOverride != VK_NULL_HANDLE)
+						{
+							l_pixelOverrideIsPp = true;
+						}
+						else
+						{
+							if (selfTex->WyIsPpAltActive())
+								wyPpMaterialize(selfTex);
+							pixelSetOverride = wy_getSelfFeedbackSnapshotDS(pixelDS, selfTex);
+						}
 					}
 				}
 			}
@@ -9327,6 +9847,13 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		pixelSetOverride = VK_NULL_HANDLE;
 		s_wyPixelOverrideThisDraw = false;
 	}
+	if (m_wyColorShadowTargetCount > 0 && useMirrorPS &&
+		(!pixelDS || pixelDS->wyShadowMirrorDS == VK_NULL_HANDLE))
+	{
+		m_wyColorShadowTargetCount = 0;
+		pixelSetOverride = VK_NULL_HANDLE;
+		s_wyPixelOverrideThisDraw = false;
+	}
 	auto wyRequireShadowMirror = [&](VkDescriptorSetInfo* ds, VkDescriptorSet ov, bool useMirror)
 	{
 		if (ov == VK_NULL_HANDLE || !useMirror)
@@ -9349,6 +9876,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		UnrecoverableError("OE403: missing pp read mirror descriptor set");
 	}
 	m_wyPrevDrawUsedDepthShadow = (m_wyDepthShadowTarget != nullptr);
+	m_wyPrevDrawUsedColorShadow = (m_wyColorShadowTargetCount > 0);
 
 	// Resolve pp-alt descriptor overrides before draw_setRenderPass(): if an alt descriptor cannot
 	// be built, wyResolvePpAltDS materializes the texture which ends the current render pass. Doing
@@ -9793,7 +10321,12 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	VkDescriptorSet vertexShadowDS = VK_NULL_HANDLE;
 	VkDescriptorSet geometryShadowDS = VK_NULL_HANDLE;
 	if (l_wyContAfterShadow && pixelDS && pixelShadowDS == VK_NULL_HANDLE)
-		pixelShadowDS = wy_resolveDepth720Shadow(pixelDS);
+	{
+		if (m_wyPrevDrawUsedColorShadow)
+			pixelShadowDS = wy_resolveColorReadOnlyShadow(pixelDS);
+		if (pixelShadowDS == VK_NULL_HANDLE)
+			pixelShadowDS = wy_resolveDepth720Shadow(pixelDS);
+	}
 	s_wyPixelOverrideThisDraw = (pixelShadowDS != VK_NULL_HANDLE);
 	const bool l_wyForceVertexBind = l_wyContAfterShadow || l_wyPpGlobal || (vertexShadowDS != VK_NULL_HANDLE) || m_wyPrevVertexShadowBound;
 	const bool l_wyForcePixelBind = l_wyContAfterShadow || l_wyPpGlobal || (pixelShadowDS != VK_NULL_HANDLE) || m_wyPrevPixelShadowBound;
@@ -9867,9 +10400,10 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 			}
 			else
 			{
-				// Atomic mirror fallback: no mirror-uniform shadow variant -> cancel the depth shadow
+				// Atomic mirror fallback: no mirror-uniform shadow variant -> cancel the shadow
 				// override before draw_setRenderPass so the normal self-dependency split runs.
 				m_wyDepthShadowTarget = nullptr;
+				m_wyColorShadowTargetCount = 0;
 				pixelShadowDS = VK_NULL_HANDLE;
 				s_wyPixelOverrideThisDraw = false;
 			}
@@ -9884,7 +10418,10 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	}
 	m_wyPrevPixelShadowBound = (pixelShadowDS != VK_NULL_HANDLE);
 	if (l_wyContAfterShadow)
+	{
 		m_wyPrevDrawUsedDepthShadow = (m_wyDepthShadowTarget != nullptr);
+		m_wyPrevDrawUsedColorShadow = (m_wyColorShadowTargetCount > 0);
+	}
 	sint32 numDynOffsetsG = 0;
 	if (geometryDS)
 	{
@@ -10129,15 +10666,17 @@ void VulkanRenderer::draw_execute(uint32 baseVertex, uint32 baseInstance, uint32
 {
 	const bool l_wyDp = WyPerf_DrawProfEnabled();
 	const uint64 l_wyDpT0 = l_wyDp ? PPCTimer_getRawTsc() : 0;
-	const bool l_wyContAfterShadow = !drawcallContext.isFirst && m_wyPrevDrawUsedDepthShadow;
+	const bool l_wyContAfterShadow = !drawcallContext.isFirst && (m_wyPrevDrawUsedDepthShadow || m_wyPrevDrawUsedColorShadow);
 	if (drawcallContext.isFirst)
 	{
 		m_wyPrevDrawUsedDepthShadow = false; // continued draws keep/update it themselves so skipped draws don't drop it
+		m_wyPrevDrawUsedColorShadow = false;
 		m_wyPrevVertexShadowBound = false;
 		m_wyPrevPixelShadowBound = false;
 	}
 	m_wyForceRecomputeSelfDep = l_wyContAfterShadow;
 	m_wyDepthShadowTarget = nullptr;
+	m_wyColorShadowTargetCount = 0;
 	const uint64 l_wyDpC0 = l_wyDp ? WyPerf_GetThreadCpuNs() : 0;
 	const bool l_wyDpSkip = l_wyDp && m_state.drawSequenceSkip;
 	// OE345: measure CPU time of the drawcall processing path
