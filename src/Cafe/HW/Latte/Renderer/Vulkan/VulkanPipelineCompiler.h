@@ -54,6 +54,11 @@ public:
 	VkPipelineLayout m_pipelineLayout;
 	VKRObjectRenderPass* m_renderPassObj{};
 	bool m_requestRobustBufferAccess{false};
+	// OE340: set by Compile() when vkCreateGraphicsPipelines returned VK_SUCCESS (or a
+	// counterfactual diagnostic pipeline was installed). Callers use this to decide
+	// whether the pipeline may be tracked into the stable cache (poison-record fix:
+	// failed states must never be written to the cache).
+	bool m_compileSucceeded{false};
 
 	/* shader stages */
 	std::vector<VkPipelineShaderStageCreateInfo> shaderStages;

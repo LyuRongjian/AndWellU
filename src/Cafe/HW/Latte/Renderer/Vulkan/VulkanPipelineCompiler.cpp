@@ -10,6 +10,12 @@
 #include "util/helpers/Serializer.h"
 #include "Cafe/HW/Latte/Common/RegisterSerializer.h"
 #include "HW/Latte/Renderer/RendererCore.h"
+#include <algorithm>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <tuple>
+#include <vector>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
 #endif
@@ -199,6 +205,8 @@ VkFormat PipelineCompiler::GetVertexFormat(Latte::E_HWFMT format)
 		return VK_FORMAT_UNDEFINED;
 	}
 }
+
+static size_t GetPipelineCompileQueueSize(); // defined next to the compile thread pool below
 
 static VkBlendOp GetVkBlendOp(Latte::LATTE_CB_BLENDN_CONTROL::E_COMBINEFUNC combineFunc)
 {
@@ -1196,6 +1204,7 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 	}
 	else if (result == VK_SUCCESS)
 	{
+		m_compileSucceeded = true;
 		m_vkrObjPipeline->SetPipeline(pipeline);
 		// OE324: log the baked vertex input state per created pipeline (Adreno/Isaac investigation:
 		// the compose draw must get a stride-36 pipeline; a menu stride-64 pipeline here means reuse)
@@ -1224,9 +1233,179 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 	}
 	else
 	{
+		// OE324 R3: every failing pipeline instance logs its state face. The (vs,ps,rp) key is
+		// NOT a full state identity - the async pre-compile queue and the on-demand path can
+		// compile several distinct full-state instances of the same key (R2: 12 raw -13 retries
+		// of one key within one second), so dedup would hide later instances. instN counts
+		// instances per key. The instance compiled here is abandoned by the caller, but
+		// sibling instances of the same key are still attempted afterwards.
+		const uint64 vsH = m_vkVertexShader ? m_vkVertexShader->GetBaseHash() : 0;
+		const uint64 psH = m_vkPixelShader ? m_vkPixelShader->GetBaseHash() : 0;
+		const uint64 rpH = (uint64)m_renderPassObj->m_hashForPipeline;
+		uint32 instN = 0;
+		{
+			static std::mutex s_failKeyMutex;
+			static std::map<std::tuple<uint64, uint64, uint64>, uint32> s_failKeys;
+			std::lock_guard<std::mutex> lk(s_failKeyMutex);
+			instN = ++s_failKeys[std::make_tuple(vsH, psH, rpH)];
+		}
+		{
+			// OE324: pipefaildump - append the state face of the failing pipeline so a -13
+			// (VK_ERROR_UNKNOWN) can be attributed to a concrete state combination, e.g.
+			// logicOpEnable=TRUE on devices whose driver reports logicOp=unsupported.
+			// Pure observation, no file IO.
+			std::string dump;
+			char t[112];
+			snprintf(t, sizeof(t), " logicOp=%d/%d", (int)colorBlending.logicOpEnable, (int)colorBlending.logicOp);
+			dump += t;
+			snprintf(t, sizeof(t), " blendAtt=%u", (uint32)colorBlending.attachmentCount);
+			dump += t;
+			for (uint32 i = 0; i < colorBlending.attachmentCount && i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; ++i)
+			{
+				auto& att = colorBlending.pAttachments[i];
+				snprintf(t, sizeof(t), " [c%u]b=%d scf=%d dcf=%d cbop=%d abop=%d wm=%02x", i,
+					(int)att.blendEnable, (int)att.srcColorBlendFactor, (int)att.dstColorBlendFactor,
+					(int)att.colorBlendOp, (int)att.alphaBlendOp, att.colorWriteMask & 0xF);
+				dump += t;
+			}
+			snprintf(t, sizeof(t), " depthT=%d depthW=%d stenT=%d cmp=%d samples=%d",
+				(int)depthStencilState.depthTestEnable, (int)depthStencilState.depthWriteEnable,
+				(int)depthStencilState.stencilTestEnable, (int)depthStencilState.depthCompareOp,
+				(int)multisampling.rasterizationSamples);
+			dump += t;
+			if (m_renderPassObj)
+			{
+				dump += " rpFmt=";
+				for (size_t i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; ++i)
+				{
+					const VkFormat cf = m_renderPassObj->GetColorFormat(i);
+					if (cf == VK_FORMAT_UNDEFINED)
+						break;
+					snprintf(t, sizeof(t), "%d,", (int)cf);
+					dump += t;
+				}
+				snprintf(t, sizeof(t), "d%d", (int)m_renderPassObj->GetDepthFormat());
+				dump += t;
+			}
+			for (auto& a : vertexInputAttributeDescription)
+			{
+				snprintf(t, sizeof(t), " va%u=%d", a.location, (int)a.format);
+				dump += t;
+			}
+			// OE340 R5: psh = fingerprint of the full state face (blend/depth/msaa/rpFmt/
+			// vertex input as dumped above) - lets us tell "same key, different state instance"
+			// apart from "same key, same state, driver race" across runs. thr = compile thread
+			// identity, qd = pending async-compile queue depth.
+			const uint64 psh = (uint64)std::hash<std::string>{}(dump);
+			cemuLog_log(LogType::Force, "VkPipeFail: vs={:016x} ps={:016x} rp={:016x} result={} cache={} viBind={} viAttr={} inst={} psh={:016x} thr={:016x} qd={}{}",
+				vsH, psH, rpH, (sint32)result,
+				vkRenderer->m_pipeline_cache != VK_NULL_HANDLE ? 1 : 0,
+				(uint32)vertexInputBindingDescription.size(),
+				(uint32)vertexInputAttributeDescription.size(),
+				instN, psh, (uint64)std::hash<std::thread::id>{}(std::this_thread::get_id()),
+				GetPipelineCompileQueueSize(), dump);
+		}
 		cemuLog_log(LogType::Force, "Failed to create graphics pipeline. Error {}", (sint32)result);
-		cemu_assert_debug(false);
-		return true; // true indicates that caller should no longer attempt to compile this pipeline again
+
+		// OE324 R3: pipefailcf - counterfactual single retry with one variable changed.
+		// Enabled by a marker file "pipefailcf" in the user data dir (next to log.txt):
+		//   1 = add VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT (standard workaround for
+		//       driver-internal compiler failures)
+		//   2 = create with pipelineCache = VK_NULL_HANDLE (bypass the app pipeline cache)
+		//   3 = pNext chain removed (bypass robustness2 etc. extension structs)
+		// On success the counterfactual pipeline is installed and used (visual verdict:
+		// does the missing load-overlay/HUD layer come back?); result logged per instance.
+		// Diagnostic only, default off: no marker file -> zero behavior change.
+		static sint32 s_cfMode = -1; // -1: not probed yet
+		if (s_cfMode < 0)
+		{
+			s_cfMode = 0;
+			try
+			{
+				std::ifstream cfFile(ActiveSettings::GetUserDataPath("pipefailcf"));
+				int v = 0;
+				if (cfFile >> v && v >= 1 && v <= 4)
+					s_cfMode = v;
+			}
+			catch (const std::exception&)
+			{
+			}
+			cemuLog_log(LogType::Force, "VkPipeCFMode: {}", s_cfMode);
+		}
+		if (s_cfMode > 0)
+		{
+			VkGraphicsPipelineCreateInfo cfInfo = pipelineInfo;
+			VkPipelineCache cfCache = vkRenderer->m_pipeline_cache;
+			// block-scoped owner for cf=4 rewritten attributes; must outlive the
+			// vkCreateGraphicsPipelines call below since cfInfo points into it
+			std::vector<VkVertexInputAttributeDescription> cfAttribs;
+			if (s_cfMode == 1)
+				cfInfo.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+			else if (s_cfMode == 2)
+				cfCache = VK_NULL_HANDLE;
+			else if (s_cfMode == 3)
+				cfInfo.pNext = nullptr;
+			else if (s_cfMode == 4)
+			{
+				// OE340 pipefailcf=4: rewrite integer vertex attribute formats to matching
+				// unsigned-normalized / float ones. Tests the hypothesis that the driver
+				// rejects the pipeline because an INT attribute format does not match the
+				// vertex shader input type (two Adreno generations fail on the same keys).
+				cfAttribs.assign(vertexInputAttributeDescription.begin(), vertexInputAttributeDescription.end());
+				for (auto& a : cfAttribs)
+				{
+					switch (a.format)
+					{
+					case VK_FORMAT_R8G8B8A8_UINT:
+						a.format = VK_FORMAT_R8G8B8A8_UNORM;
+						break;
+					case VK_FORMAT_R16G16_UINT:
+						a.format = VK_FORMAT_R16G16_UNORM;
+						break;
+					case VK_FORMAT_R16G16B16A16_UINT:
+						a.format = VK_FORMAT_R16G16B16A16_UNORM;
+						break;
+					case VK_FORMAT_R32_UINT:
+						a.format = VK_FORMAT_R32_SFLOAT;
+						break;
+					default:
+						break;
+					}
+				}
+				vertexInputInfo.pVertexAttributeDescriptions = cfAttribs.data();
+				vertexInputInfo.vertexAttributeDescriptionCount = (uint32)cfAttribs.size();
+			}
+			VkPipeline cfPipeline = VK_NULL_HANDLE;
+			VkResult cfResult;
+			{
+				std::shared_lock lock(vkRenderer->m_pipeline_cache_save_mutex);
+				cfResult = vkCreateGraphicsPipelines(vkRenderer->m_logicalDevice, cfCache, 1, &cfInfo, nullptr, &cfPipeline);
+			}
+			cemuLog_log(LogType::Force, "VkPipeCF: vs={:016x} ps={:016x} rp={:016x} cf={} inst={} result={}",
+				vsH, psH, rpH, s_cfMode, instN, (sint32)cfResult);
+			if (cfResult == VK_SUCCESS && cfPipeline != VK_NULL_HANDLE)
+			{
+				// treat as created: install the counterfactual pipeline and continue as success
+				m_compileSucceeded = true;
+				m_vkrObjPipeline->SetPipeline(cfPipeline);
+				pipeline = cfPipeline;
+				creationFeedback.flags = 0; // original attempt failed; skip feedback stats
+				cemuLog_log(LogType::Force, "VkPipeCFInstalled: vs={:016x} ps={:016x} rp={:016x} cf={} inst={}",
+					vsH, psH, rpH, s_cfMode, instN);
+			}
+			else
+			{
+				if (cfPipeline != VK_NULL_HANDLE)
+					vkDestroyPipeline(vkRenderer->m_logicalDevice, cfPipeline, nullptr);
+				cemu_assert_debug(false);
+				return true; // true indicates that caller should no longer attempt to compile this pipeline instance again
+			}
+		}
+		else
+		{
+			cemu_assert_debug(false);
+			return true; // true indicates that caller should no longer attempt to compile this pipeline instance again
+		}
 	}
 	vkRenderer->m_pipeline_cache_semaphore.notify();
 
@@ -1290,6 +1469,11 @@ bool PipelineCompiler::CalcRobustBufferAccessRequirement(LatteDecompilerShader* 
 static std::vector<std::thread> s_compileThreads;
 static std::atomic_bool s_compileThreadsShutdownSignal{};
 static ConcurrentQueue<PipelineCompiler*> s_pipelineCompileRequests;
+
+static size_t GetPipelineCompileQueueSize()
+{
+	return s_pipelineCompileRequests.size();
+}
 
 static void compilePipeline_thread(sint32 threadIndex)
 {
