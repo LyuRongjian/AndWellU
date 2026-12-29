@@ -5660,6 +5660,11 @@ void VulkanRenderer::wySubpassReorderEndRecording()
 	m_state.wySubpassPpStage = 0;
 	m_state.wySubpassPpFbo = nullptr;
 	m_state.wySubpassPpTarget = nullptr;
+	if (m_wySubsetOrigFbo != nullptr)
+	{
+		m_state.activeFBO = m_wySubsetOrigFbo;
+		m_wySubsetOrigFbo = nullptr;
+	}
 	m_state.resetCommandBufferState();
 	m_state.currentViewport = {};
 	m_state.currentScissorRect = {};
@@ -6899,6 +6904,94 @@ bool WyFastSetRpEnabled()
 #endif
 	}();
 	return s_enabled;
+}
+
+bool VulkanRenderer::WyFboSubsetStayInPassEnabled()
+{
+	static const bool s_on = []() {
+#ifdef __ANDROID__
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.fbosubset", p) > 0 && p[0] == '0')
+			return false;
+#endif
+		return true;
+	}();
+	return s_on;
+}
+
+void VulkanRenderer::wyTrySubsetFboStayInPass()
+{
+	if (!WyFboSubsetStayInPassEnabled())
+		return;
+	CachedFBOVk* openFBO = m_state.activeRenderpassFBO;
+	CachedFBOVk* reqFBO = m_state.activeFBO;
+	if (!openFBO || !reqFBO || openFBO == reqFBO || m_state.wySubpassPpActive || m_state.wyPassHasPartialRenderArea)
+		return;
+	const VkExtent2D openExt = openFBO->GetExtend();
+	const VkExtent2D reqExt = reqFBO->GetExtend();
+	if (openExt.width != reqExt.width || openExt.height != reqExt.height)
+		return;
+	if (openFBO->depthBuffer.texture != reqFBO->depthBuffer.texture)
+		return;
+	auto* pixelShader = LatteSHRC_GetActivePixelShader();
+	const uint32 cbTargetMask = LatteGPUState.contextNew.CB_TARGET_MASK.get_MASK();
+	const uint8 psOutMask = pixelShader ? pixelShader->pixelColorOutputMask : 0;
+	LatteTexture* extraTex[8];
+	uint32 extraCount = 0;
+	for (uint32 i = 0; i < 8; ++i)
+	{
+		LatteTextureView* reqV = reqFBO->colorBuffer[i].texture;
+		LatteTextureView* openV = openFBO->colorBuffer[i].texture;
+		if (reqV != nullptr)
+		{
+			if (reqV != openV)
+				return;
+		}
+		else if (openV != nullptr)
+		{
+			if ((((cbTargetMask >> (i * 4)) & 0xFu) != 0) && ((psOutMask & (1u << i)) != 0))
+				return;
+			auto* extVk = static_cast<LatteTextureVk*>(openV->baseTexture);
+			if (!extVk || extVk->WyIsPpAltActive())
+				return;
+			extraTex[extraCount++] = extVk;
+		}
+	}
+	if (extraCount == 0)
+		return;
+	// Verify no active shader stage samples any extra attachment of openFBO (zero feedback hazard).
+	LatteDecompilerShader* shaders[3] = {
+		LatteSHRC_GetActiveVertexShader(),
+		pixelShader,
+		LatteSHRC_GetActiveGeometryShader()
+	};
+	const uint32 unitBases[3] = {
+		LATTE_CEMU_VS_TEX_UNIT_BASE,
+		LATTE_CEMU_PS_TEX_UNIT_BASE,
+		LATTE_CEMU_GS_TEX_UNIT_BASE
+	};
+	for (int s = 0; s < 3; ++s)
+	{
+		LatteDecompilerShader* sh = shaders[s];
+		if (!sh)
+			continue;
+		const sint32 texCount = sh->resourceMapping.getTextureCount();
+		LatteTextureViewVk** texViewBase = m_state.boundTexture + unitBases[s];
+		for (sint32 t = 0; t < texCount; ++t)
+		{
+			const auto relUnit = sh->resourceMapping.getRelativeTextureUnitFromRelativeBindingPoint(t);
+			LatteTextureViewVk* tv = texViewBase[relUnit];
+			if (!tv || !tv->baseTexture)
+				continue;
+			for (uint32 k = 0; k < extraCount; ++k)
+			{
+				if (tv->baseTexture == extraTex[k])
+					return;
+			}
+		}
+	}
+	m_wySubsetOrigFbo = reqFBO;
+	m_state.activeFBO = openFBO;
 }
 
 void VulkanRenderer::draw_setRenderPass()
@@ -8782,6 +8875,11 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 	m_state.wySubpassPpSrcParity = 0;
 	m_state.wySubpassPpFbo = nullptr;
 	m_state.wySubpassPpTarget = nullptr;
+	if (m_wySubsetOrigFbo != nullptr)
+	{
+		m_state.activeFBO = m_wySubsetOrigFbo;
+		m_wySubsetOrigFbo = nullptr;
+	}
 	// OE371: 当前 pass 结束后，先补执行延迟的 clear，再允许调用方开始下一个 pass / copy
 	wyFlushDeferredClears();
 	// Stage 3 S3-1A: drain deferred streamout copies right after the pass naturally ends.
@@ -9753,6 +9851,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	performanceMonitor.dcSubStageNs[2] += wyT3 - wyT2; // OE345 vertex/uniform buffer access
 	if (l_wyDp)
 		performanceMonitor.wyDpFirstStageNs[2] += wyT3 - wyT2;
+	wyTrySubsetFboStayInPass();
 	PipelineInfo* pipeline_info = draw_getOrCreateGraphicsPipeline(count);
 	m_state.activePipelineInfo = pipeline_info;
 	debug_recordDrawcall();

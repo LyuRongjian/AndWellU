@@ -1359,6 +1359,11 @@ private:
 	static bool WyQueryInPassEnabled();
 	void occlusionQuery_notifyBeforeEndRenderPass();
 	void occlusionQuery_notifyAfterEndRenderPass();
+	// Stage 3 S3-1C: keep superset FBO render pass open when a subset-FBO draw writes only a subset
+	// of color attachments (other slots masked off by CB_TARGET_MASK or pixelColorOutputMask and unsampled).
+	static bool WyFboSubsetStayInPassEnabled();
+	void wyTrySubsetFboStayInPass();
+	CachedFBOVk* m_wySubsetOrigFbo{ nullptr };
 	bool m_wyPendingThresholdSubmit{ false };
 
 	// G-2B Round 3: L1 direct-mapped caches for pipeline & descriptor set lookups (invalidated on destroy)

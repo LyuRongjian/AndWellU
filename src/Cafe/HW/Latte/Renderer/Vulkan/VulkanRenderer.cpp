@@ -5279,6 +5279,8 @@ void VulkanRenderer::rendertarget_deleteCachedFBO(LatteCachedFBO* cfbo)
 {
 	if (cfbo == m_state.activeFBO)
 		m_state.activeFBO = nullptr;
+	if (cfbo == m_wySubsetOrigFbo)
+		m_wySubsetOrigFbo = nullptr;
 	if (!cfbo)
 		return;
 	const uint64 fboId = static_cast<CachedFBOVk*>(cfbo)->WyGetInstanceId();
@@ -5305,6 +5307,7 @@ void VulkanRenderer::rendertarget_deleteCachedFBO(LatteCachedFBO* cfbo)
 
 void VulkanRenderer::rendertarget_bindFramebufferObject(LatteCachedFBO* cfbo)
 {
+	m_wySubsetOrigFbo = nullptr;
 	m_state.activeFBO = (CachedFBOVk*)cfbo;
 }
 

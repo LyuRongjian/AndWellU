@@ -714,6 +714,11 @@ void PipelineCompiler::InitBlendState(const LatteContextRegister& latteRegister,
 		const auto& blendControlReg = latteRegister.CB_BLENDN_CONTROL[i];
 
 		entry.colorWriteMask = (renderTargetMask >> (i * 4)) & 0xF;
+		if (pipelineInfo && pipelineInfo->pixelShader && ((pipelineInfo->pixelShader->pixelColorOutputMask & (1u << i)) == 0))
+		{
+			entry.colorWriteMask = 0;
+			entry.blendEnable = VK_FALSE;
+		}
 		entry.colorBlendOp = GetVkBlendOp(blendControlReg.get_COLOR_COMB_FCN());
 		entry.srcColorBlendFactor = GetVkBlendFactor(blendControlReg.get_COLOR_SRCBLEND());
 		entry.dstColorBlendFactor = GetVkBlendFactor(blendControlReg.get_COLOR_DSTBLEND());
