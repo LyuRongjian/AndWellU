@@ -13514,8 +13514,9 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 		depth_stencil_attachments_references.attachment = (uint32)attachments_descriptions.size();
 		const VkImageLayout l_depthLayout = l_wyDepthRestLayout;
 		const bool l_clearDepth = (wyClearMask & (1u << 8)) != 0;
+		const bool l_dontCareDepth = !l_clearDepth && ((wyClearMask & CachedFBOVk::kWyRpMaskDepthDontCare) != 0);
 		const bool l_clearStencil = attachmentInfo.depthAttachment.hasStencil && ((wyClearMask & (1u << 9)) != 0);
-		const bool l_depthRO = l_wyDepthReadOnly && !l_clearDepth && !l_clearStencil;
+		const bool l_depthRO = l_wyDepthReadOnly && !l_clearDepth && !l_clearStencil && !l_dontCareDepth;
 		depth_stencil_attachments_references.layout = l_depthRO
 			? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
 			: (l_wyOptRef ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : l_depthLayout);
@@ -13524,7 +13525,7 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 		VkAttachmentDescription entry{};
 		entry.format = attachmentInfo.depthAttachment.format;
 		entry.samples = VK_SAMPLE_COUNT_1_BIT;
-		entry.loadOp = l_clearDepth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD; // OE400: clear-on-load variant
+		entry.loadOp = l_clearDepth ? VK_ATTACHMENT_LOAD_OP_CLEAR : (l_dontCareDepth ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD); // OE400: clear-on-load / depth dont-care variant
 		const VkAttachmentStoreOp l_roStoreOp = vkRenderer->SupportsLoadStoreOpNone() ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
 		entry.storeOp = l_depthRO ? l_roStoreOp : VK_ATTACHMENT_STORE_OP_STORE;
 		if (attachmentInfo.depthAttachment.hasStencil)
@@ -13537,7 +13538,7 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 			entry.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 			entry.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
 		}
-		const bool l_clearAllDepthAspects = l_clearDepth && (!attachmentInfo.depthAttachment.hasStencil || l_clearStencil);
+		const bool l_clearAllDepthAspects = (l_clearDepth || l_dontCareDepth) && (!attachmentInfo.depthAttachment.hasStencil || l_clearStencil);
 		entry.initialLayout = l_clearAllDepthAspects ? VK_IMAGE_LAYOUT_UNDEFINED : l_depthLayout;
 		entry.finalLayout = l_depthLayout;
 		attachments_descriptions.emplace_back(entry);

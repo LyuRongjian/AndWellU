@@ -834,6 +834,10 @@ struct WySpirvPosProgram
 		// ONLY when they don't feed Position; to stay super simple we build a dependency-tolerant
 		// table: an instruction whose inputs aren't available is simply skipped, and we fail closed
 		// ONLY if a Position OpStore reads an unavailable value!
+		// Forward-only constant branch folding: decompiled Latte VS often wraps the body in
+		// constant-true predicates (e.g. activeMaskStackC). Follow taken constant branches while
+		// still failing closed on any data-dependent branch, loop, or OpPhi.
+		uint32_t skipUntilLabel = 0;
 		pos = 5;
 		while (pos < words.size())
 		{
@@ -852,9 +856,61 @@ struct WySpirvPosProgram
 			{
 				if (op == 248 /*OpLabel*/)
 				{
-					if (++blockCount > 1) return fail("multi_block", blockCount);
+					const uint32_t lbl = (wc >= 2) ? words[pos + 1] : 0u;
+					if (skipUntilLabel != 0)
+					{
+						if (lbl == skipUntilLabel)
+							skipUntilLabel = 0;
+						pos = end;
+						continue;
+					}
+					if (++blockCount > 32) return fail("multi_block", blockCount);
 				}
-				else if (op == 249 /*OpBranch*/ || op == 250 /*OpBranchConditional*/ || op == 251 /*OpSwitch*/ || op == 57 /*OpFunctionCall*/)
+				else if (skipUntilLabel != 0)
+				{
+					pos = end;
+					continue;
+				}
+				else if (op == 245 /*OpPhi*/)
+				{
+					return fail("control_flow", op);
+				}
+				else if (op == 249 /*OpBranch*/)
+				{
+					if (wc >= 2)
+						skipUntilLabel = words[pos + 1];
+					pos = end;
+					continue;
+				}
+				else if (op == 250 /*OpBranchConditional*/)
+				{
+					uint32_t condVal = 0;
+					bool condKnown = false;
+					if (wc >= 4)
+					{
+						auto cit = constVals.find(words[pos + 1]);
+						if (cit != constVals.end())
+						{
+							condVal = cit->second.u[0];
+							condKnown = true;
+						}
+						else
+						{
+							auto rit = idToReg.find(words[pos + 1]);
+							if (rit != idToReg.end() && rit->second < code.size() && code[rit->second].op == Op::Const)
+							{
+								condVal = consts[code[rit->second].imm].u[0];
+								condKnown = true;
+							}
+						}
+					}
+					if (!condKnown)
+						return fail("control_flow", op);
+					skipUntilLabel = condVal ? words[pos + 2] : words[pos + 3];
+					pos = end;
+					continue;
+				}
+				else if (op == 251 /*OpSwitch*/ || op == 57 /*OpFunctionCall*/)
 				{
 					return fail("control_flow", op);
 				}

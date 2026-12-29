@@ -39,6 +39,7 @@ public:
 	static constexpr uint32 kWyRpMaskDepthReadOnly = (1u << 10);
 	static constexpr uint32 kWyRpMaskPpAlt = (1u << 24);
 	static constexpr uint32 kWyRpMaskKeepInitLayout = (1u << 25);
+	static constexpr uint32 kWyRpMaskDepthDontCare = (1u << 26);
 	struct WyRenderPassVariant
 	{
 		VKRObjectRenderPass* renderPass{};

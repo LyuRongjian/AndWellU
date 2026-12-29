@@ -4127,6 +4127,22 @@ static bool wyFsOvwEnabled()
 #endif
 }
 
+// Step 2: independent load/store DONT_CARE reduction switch (default ON on Android; opt-out via debug.andwellu.lsopt=0).
+// Allows proven fullscreen color LOAD_OP_DONT_CARE on color+depth FBOs when depth/stencil test is disabled,
+// per-attachment DONT_CARE on MRT FBOs, and fullscreen depth LOAD_OP_DONT_CARE when Z_FUNC==ALWAYS.
+static bool wyLsOptEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return !(__system_property_get("debug.andwellu.lsopt", p) > 0 && p[0] == '0');
+	}();
+	return s_enabled;
+#else
+	return false;
+#endif
+}
+
 static bool wyPartDcEnabled()
 {
 #ifdef __ANDROID__
@@ -6503,7 +6519,14 @@ bool VulkanRenderer::wyProveFirstDrawCoveredRect(CachedFBOVk* fboVk, VKRObjectRe
 		return rej("inst_cnt", di.instanceCount);
 	if (di.baseInstance != 0u)
 		return rej("base_inst", di.baseInstance);
-	if (fboVk->depthBuffer.texture != nullptr)
+	const bool l_lsOpt = wyLsOptEnabled();
+	const auto& l_dcCheck = LatteGPUState.contextNew.DB_DEPTH_CONTROL;
+	const bool l_hasDepthAtt = (fboVk->depthBuffer.texture != nullptr);
+	const bool l_depthTestOff = !l_dcCheck.get_Z_ENABLE() && !l_dcCheck.get_STENCIL_ENABLE() && !l_dcCheck.get_BACK_STENCIL_ENABLE();
+	const bool l_depthAlwaysOvw = l_hasDepthAtt && l_dcCheck.get_Z_ENABLE() && l_dcCheck.get_Z_WRITE_ENABLE() &&
+		l_dcCheck.get_Z_FUNC() == Latte::LATTE_DB_DEPTH_CONTROL::E_ZFUNC::ALWAYS &&
+		!l_dcCheck.get_STENCIL_ENABLE() && !l_dcCheck.get_BACK_STENCIL_ENABLE();
+	if (l_hasDepthAtt && (!l_lsOpt || (!l_depthTestOff && !l_depthAlwaysOvw)))
 		return rej("has_depth");
 	if (hasUnhandledSelfDep)
 		return rej("self_dep");
@@ -6539,17 +6562,31 @@ bool VulkanRenderer::wyProveFirstDrawCoveredRect(CachedFBOVk* fboVk, VKRObjectRe
 		const VkFormat fmt = rp->GetColorFormat(i);
 		const uint32 fmtMask = WyVkFormatColorChannelMask(fmt);
 		if (fmtMask == 0u)
+		{
+			if (l_lsOpt) continue;
 			return rej("fmt", (uint32)fmt);
+		}
 		if ((blendMask & (1u << i)) != 0u)
+		{
+			if (l_lsOpt) continue;
 			return rej("blend", i);
+		}
 		const uint32 cwm = (targetMask >> (i * 4u)) & 0xFu;
 		if ((cwm & fmtMask) != fmtMask)
+		{
+			if (l_lsOpt) continue;
 			return rej("cwm", cwm);
+		}
 		const uint32 fwm = (psWriteMask >> (i * 4u)) & 0xFu;
 		if ((fwm & fmtMask) != fmtMask)
+		{
+			if (l_lsOpt) continue;
 			return rej("ps_ch_miss", fwm);
+		}
 		dcMask |= (1u << (16u + i));
 	}
+	if (l_lsOpt && l_depthAlwaysOvw)
+		dcMask |= CachedFBOVk::kWyRpMaskDepthDontCare;
 	if (dcMask == 0u)
 		return rej("no_color");
 
@@ -7826,7 +7863,7 @@ void VulkanRenderer::draw_setRenderPass()
 				l_wyClearMask &= ~1u; // ping-pong full overwrite supersedes any cleared state
 				l_wyClearMask |= (1u << 16u);
 			}
-			else if (wyFsOvwEnabled() && m_wyFirstDrawInfo.valid && !l_hasDepth && !l_wyUseDepthROVariant && !m_state.activeGeometryDS)
+			else if (wyFsOvwEnabled() && m_wyFirstDrawInfo.valid && (!l_hasDepth || wyLsOptEnabled()) && !l_wyUseDepthROVariant && !m_state.activeGeometryDS)
 			{
 				bool l_anyLoadColor = false;
 				for (uint32 i = 0; i < 8; ++i)
@@ -7837,7 +7874,8 @@ void VulkanRenderer::draw_setRenderPass()
 						break;
 					}
 				}
-				if (l_anyLoadColor)
+				const bool l_anyLoadDepth = wyLsOptEnabled() && l_hasDepth && (l_wyClearMask & (1u << 8)) == 0u;
+				if (l_anyLoadColor || l_anyLoadDepth)
 				{
 					const bool l_unhandledSelfDep = selfDependencyNeedsPassSplit && !m_wyFirstDrawInfo.hasPixelShadowOverride;
 					uint32 l_dcMask = 0;
@@ -7854,6 +7892,8 @@ void VulkanRenderer::draw_setRenderPass()
 							if ((l_dcMask & (1u << (16u + i))) != 0u && (l_wyClearMask & (1u << i)) == 0u)
 								l_wyClearMask |= (1u << (16u + i));
 						}
+						if (wyLsOptEnabled() && (l_dcMask & CachedFBOVk::kWyRpMaskDepthDontCare) != 0u && (l_wyClearMask & (1u << 8)) == 0u)
+							l_wyClearMask |= CachedFBOVk::kWyRpMaskDepthDontCare;
 						const uint32 n = s_dcAcc.fetch_add(1, std::memory_order_relaxed);
 						if (s_dcLogAcc.load(std::memory_order_relaxed) < 24 || (n % 2000u) == 0u)
 						{
@@ -8059,7 +8099,7 @@ void VulkanRenderer::draw_setRenderPass()
 					if (l_hasDepth)
 					{
 						const uint64 l_bytes = l_area * WyVkFormatBpp(vkObjRenderPass->GetDepthFormat());
-						if ((l_wyClearMask & (1u << 8)) == 0)
+						if ((l_wyClearMask & (1u << 8)) == 0 && (l_wyClearMask & CachedFBOVk::kWyRpMaskDepthDontCare) == 0)
 							performanceMonitor.wyAttLoadEstBytes += l_bytes;
 						if (!(m_state.wyPassDepthReadOnly && SupportsLoadStoreOpNone()))
 							performanceMonitor.wyAttStoreEstBytes += l_bytes;
