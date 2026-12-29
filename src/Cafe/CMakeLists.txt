@@ -538,6 +538,8 @@ if (ENABLE_VULKAN)
     HW/Latte/Renderer/Vulkan/VulkanRendererCore.cpp
     HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp
     HW/Latte/Renderer/Vulkan/VulkanRenderer.h
+    HW/Latte/Renderer/Vulkan/WyBc2Astc.cpp
+    HW/Latte/Renderer/Vulkan/WyBc2Astc.h
     HW/Latte/Renderer/Vulkan/VulkanSurfaceCopy.cpp
     HW/Latte/Renderer/Vulkan/VulkanTextureReadback.h
   )

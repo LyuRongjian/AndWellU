@@ -62,6 +62,10 @@ LatteTextureViewVk::LatteTextureViewVk(VkDevice device, LatteTextureVk* texture,
 		cemu_assert_debug(format == texture->format); // if format overwrite is used, the texture is no longer taking part in aliasing and the format of any view has to match
 		m_format = texture->GetFormat();
 	}
+	else if (texture->WyIsAstcSwapped() && format == texture->format)
+	{
+		m_format = texture->GetFormat();
+	}
 	else if (dim != texture->dim || format != texture->format)
 	{
 		VulkanRenderer::FormatInfoVK texFormatInfo;
@@ -108,6 +112,48 @@ LatteTextureViewVk::~LatteTextureViewVk()
 		delete m_fallbackCache;
 		m_fallbackCache = nullptr;
 	}
+}
+
+void LatteTextureViewVk::WyResetViewsForFormatChange(VkFormat newFormat)
+{
+	while (!list_descriptorSets.empty())
+		delete list_descriptorSets[0];
+
+	auto* vkr = VulkanRenderer::GetInstance();
+	if (m_smallCacheView0)
+	{
+		m_smallCacheView0->flagForCurrentCommandBuffer();
+		vkr->ReleaseDestructibleObject(m_smallCacheView0);
+		m_smallCacheView0 = nullptr;
+		m_smallCacheSwizzle0 = CACHE_EMPTY_ENTRY;
+	}
+	if (m_smallCacheView1)
+	{
+		m_smallCacheView1->flagForCurrentCommandBuffer();
+		vkr->ReleaseDestructibleObject(m_smallCacheView1);
+		m_smallCacheView1 = nullptr;
+		m_smallCacheSwizzle1 = CACHE_EMPTY_ENTRY;
+	}
+	if (m_identityView)
+	{
+		m_identityView->flagForCurrentCommandBuffer();
+		vkr->ReleaseDestructibleObject(m_identityView);
+		m_identityView = nullptr;
+	}
+	if (m_fallbackCache)
+	{
+		for (auto& itr : *m_fallbackCache)
+		{
+			if (itr.second)
+			{
+				itr.second->flagForCurrentCommandBuffer();
+				vkr->ReleaseDestructibleObject(itr.second);
+			}
+		}
+		delete m_fallbackCache;
+		m_fallbackCache = nullptr;
+	}
+	m_format = newFormat;
 }
 
 VKRObjectTextureView* LatteTextureViewVk::CreateView(VkComponentSwizzle r, VkComponentSwizzle g, VkComponentSwizzle b, VkComponentSwizzle a)

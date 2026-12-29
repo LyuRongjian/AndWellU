@@ -23,6 +23,7 @@ public:
 	
 	void AddDescriptorSetReference(struct VkDescriptorSetInfo* dsInfo) { if (std::find(list_descriptorSets.begin(), list_descriptorSets.end(), dsInfo) == list_descriptorSets.end()) list_descriptorSets.emplace_back(dsInfo); };
 	void RemoveDescriptorSetReference(struct VkDescriptorSetInfo* dsInfo) { list_descriptorSets.erase(std::remove(list_descriptorSets.begin(), list_descriptorSets.end(), dsInfo), list_descriptorSets.end()); };
+	void WyResetViewsForFormatChange(VkFormat newFormat);
 
 private:
 	VkImageViewType GetImageViewTypeFromGX2Dim(Latte::E_DIM dim);

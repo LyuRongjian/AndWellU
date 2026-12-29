@@ -40,6 +40,7 @@ struct VkSupportedFormatInfo_t
 	bool fmt_bc3{};
 	bool fmt_bc4{};
 	bool fmt_bc5{};
+	bool fmt_astc_4x4{};
 };
 
 struct VkDescriptorSetInfo

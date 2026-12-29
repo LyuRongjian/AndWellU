@@ -13,6 +13,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyRingScatterSpv.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyDrcSkip.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyBc2Astc.h"
 
 #include <atomic>
 #include <chrono>
@@ -2486,6 +2487,17 @@ void VulkanRenderer::QueryAvailableFormats()
 	m_supportedFormatInfo.fmt_bc3 = isFormatOptimal(VK_FORMAT_BC3_UNORM_BLOCK) && isFormatOptimal(VK_FORMAT_BC3_SRGB_BLOCK);
 	m_supportedFormatInfo.fmt_bc4 = isFormatOptimal(VK_FORMAT_BC4_UNORM_BLOCK) && isFormatOptimal(VK_FORMAT_BC4_SNORM_BLOCK);
 	m_supportedFormatInfo.fmt_bc5 = isFormatOptimal(VK_FORMAT_BC5_UNORM_BLOCK) && isFormatOptimal(VK_FORMAT_BC5_SNORM_BLOCK);
+	// ASTC 4x4 LDR (runtime capability check for Stage 2 BC1/BC3->ASTC opt-in transcoder)
+	auto isAstcSampledOptimal = [this](VkFormat format) -> bool {
+		VkFormatProperties fmtProp{};
+		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, format, &fmtProp);
+		constexpr VkFormatFeatureFlags kReq = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+			VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+			VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+		return (fmtProp.optimalTilingFeatures & kReq) == kReq;
+	};
+	m_supportedFormatInfo.fmt_astc_4x4 = isAstcSampledOptimal(VK_FORMAT_ASTC_4x4_UNORM_BLOCK) &&
+		isAstcSampledOptimal(VK_FORMAT_ASTC_4x4_SRGB_BLOCK);
 	// D24S8
 	m_supportedFormatInfo.fmt_d24_unorm_s8_uint = isFormatOptimal(VK_FORMAT_D24_UNORM_S8_UINT);
 	// R4G4
@@ -4582,6 +4594,12 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 	}
 
 	if(swapTV)
+		if (WyBc2Astc::Enabled())
+		{
+			draw_endRenderPass();
+			WyBc2Astc::ProcessReadyUploads(this, m_state.currentCommandBuffer);
+			WyBc2Astc::LogStatsPeriodic(LatteGPUState.frameCounter);
+		}
 		VulkanBenchmarkPrintResults();
 }
 
@@ -7789,6 +7807,13 @@ void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceI
 			return;
 	}
 	auto vkTexture = (LatteTextureVk*)hostTexture;
+	if (vkTexture->WyIsAstcSwapped())
+	{
+		// R2 re-upload invalidation: guest is re-uploading RGBA8 data into a previously
+		// ASTC-swapped texture; revert cleanly to RGBA8 before copying and re-transcode.
+		vkTexture->WyRevertFromAstcToRgba8();
+		WyBc2Astc::NotifyTextureInvalidated(vkTexture->wyD720TextureId);
+	}
 	WyClrProfShadowClearScope l_wyShScope;
 	l_wyShScope.token = WyClrProfShadowEnterForClear(hostTexture, sliceIndex, mipIndex);
 #ifdef __ANDROID__
@@ -8309,6 +8334,8 @@ void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 	}
 
 	barrier_image<ANY_TRANSFER, ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE>(vkTexture, barrierSubresourceRange, vkTexture->GetDefaultLayout());
+	if (WyBc2Astc::Enabled() && !hostTexture->isDepth && !is3DTexture)
+		WyBc2Astc::NotifySliceUploaded(this, vkTexture, (uint32)sliceIndex, (uint32)mipIndex, (uint32)width, (uint32)height, pixelData, compressedImageSize);
 }
 
 LatteTexture* VulkanRenderer::texture_createTextureEx(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels,

@@ -98,6 +98,20 @@ public:
 
 	bool HasAnyUndefinedLayout() const { return m_wyUndefinedSubresourceCount != 0; }
 
+	// Stage 2 Tier 1: async BC1/BC3 -> ASTC 4x4 LDR atomic image/view swap
+	struct WyAstcSubresourceUpload
+	{
+		uint32 mip{};
+		uint32 layer{};
+		uint32 width{};
+		uint32 height{};
+		uint32 offset{};
+		uint32 size{};
+	};
+	bool WyIsAstcSwapped() const { return m_wyAstcSwapped; }
+	bool WySwapToAstc(VkCommandBuffer cmdBuf, VkFormat astcFormat, const void* astcData, uint32 astcBytes, const std::vector<WyAstcSubresourceUpload>& regions);
+	bool WyRevertFromAstcToRgba8();
+
 	// Generic standard-Vulkan 1.0 double-buffered ping-pong for proven fsovw self-overwrite color passes.
 	bool WyIsPpAltActive() const { return m_wyPpAltActive; }
 	void WySetPpAltActive(bool active);
@@ -175,6 +189,7 @@ public:
 	bool wyD720CheckAliases(const LatteTextureSliceMipInfo* sliceEntry);
 	uint64 m_wyTransferWriteSeq{ 0 }; // last wyTransferWriteSeq when this image was written by transfer/clear
 	uint64 m_wyColorWriteGen{ 0 }; // monotonic draw-write generation when bound as color attachment with non-zero CB_TARGET_MASK
+	bool m_wyAstcSwapped{ false };
 private:
 	class VulkanRenderer* m_vkr{};
 

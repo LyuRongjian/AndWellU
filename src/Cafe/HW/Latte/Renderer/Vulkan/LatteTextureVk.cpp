@@ -3,6 +3,7 @@
 #include <atomic>
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureViewVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyBc2Astc.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WySubpassPp.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
@@ -157,6 +158,7 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 	m_wyUndefinedSubresourceCount = (uint32)m_layouts.size();
 	if (isDepth && effectiveBaseWidth == 1280 && effectiveBaseHeight == 720)
 		wyD720InitTracking();
+	WyBc2Astc::NotifyTextureCreated(this);
 }
 
 void LatteTextureVk::wyD720InitTracking()
@@ -408,6 +410,7 @@ VKRObjectTextureView* LatteTextureVk::WyGetPpSamplerView(uint32 samplerSwizzle)
 LatteTextureVk::~LatteTextureVk()
 {
 	cemu_assert_debug(views.empty());
+	WyBc2Astc::NotifyTextureDestroyed(wyD720TextureId);
 
 	if (m_wyPpAltActive)
 		WySetPpAltActive(false);
@@ -453,4 +456,184 @@ void LatteTextureVk::AllocateOnHost()
 {
 	auto allocationInfo = VulkanRenderer::GetInstance()->GetMemoryManager()->imageMemoryAllocate(GetImageObj()->m_image);
 	vkObjTex->m_allocation = allocationInfo;
+}
+
+bool LatteTextureVk::WySwapToAstc(VkCommandBuffer cmdBuf, VkFormat astcFormat, const void* astcData, uint32 astcBytes, const std::vector<WyAstcSubresourceUpload>& regions)
+{
+	if (!m_vkr || !vkObjTex || cmdBuf == VK_NULL_HANDLE || !astcData || astcBytes == 0 || regions.empty())
+		return false;
+	if (m_wyAstcSwapped || isDepth || isUpdatedOnGPU || enableReadback || m_wyPpAltActive)
+		return false;
+
+	const uint32 totalMips = (uint32)std::max<sint32>(mipLevels, 1);
+	const uint32 totalLayers = (uint32)std::max<sint32>(depth, 1);
+
+	VkImageCreateInfo imageInfo{};
+	imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	imageInfo.imageType = VK_IMAGE_TYPE_2D;
+	imageInfo.format = astcFormat;
+	imageInfo.extent.width = m_wyImageExtentW;
+	imageInfo.extent.height = m_wyImageExtentH;
+	imageInfo.extent.depth = 1;
+	imageInfo.mipLevels = totalMips;
+	imageInfo.arrayLayers = totalLayers;
+	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+	imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+	imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (dim == Latte::E_DIM::DIM_CUBEMAP && (totalLayers % 6) == 0 && m_wyImageExtentW == m_wyImageExtentH)
+		imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+
+	VKRObjectTexture* newTex = new VKRObjectTexture();
+	newTex->m_imageAspect = VK_IMAGE_ASPECT_COLOR_BIT;
+	newTex->m_flags = imageInfo.flags;
+	newTex->m_format = astcFormat;
+	if (vkCreateImage(m_vkr->GetLogicalDevice(), &imageInfo, nullptr, &newTex->m_image) != VK_SUCCESS)
+	{
+		delete newTex;
+		return false;
+	}
+	newTex->m_allocation = m_vkr->GetMemoryManager()->imageMemoryAllocate(newTex->m_image);
+	if (!newTex->m_allocation)
+	{
+		delete newTex;
+		return false;
+	}
+
+	// Stage ASTC blocks into the staging ring buffer (caller ensures render pass is closed)
+	VKRSynchronizedRingAllocator& stagAlloc = m_vkr->GetMemoryManager()->getStagingAllocator();
+	auto resv = stagAlloc.AllocateBufferMemory(astcBytes, 256);
+	if (!resv.memPtr)
+	{
+		delete newTex;
+		return false;
+	}
+	std::memcpy(resv.memPtr, astcData, astcBytes);
+	stagAlloc.FlushReservation(resv);
+
+	newTex->flagForCurrentCommandBuffer();
+
+	VkImageMemoryBarrier preBar{};
+	preBar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	preBar.srcAccessMask = 0;
+	preBar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	preBar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	preBar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	preBar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	preBar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	preBar.image = newTex->m_image;
+	preBar.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	preBar.subresourceRange.baseMipLevel = 0;
+	preBar.subresourceRange.levelCount = totalMips;
+	preBar.subresourceRange.baseArrayLayer = 0;
+	preBar.subresourceRange.layerCount = totalLayers;
+	vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &preBar);
+
+	std::vector<VkBufferImageCopy> copies;
+	copies.reserve(regions.size());
+	for (const auto& r : regions)
+	{
+		VkBufferImageCopy c{};
+		c.bufferOffset = resv.bufferOffset + r.offset;
+		c.bufferRowLength = 0;
+		c.bufferImageHeight = 0;
+		c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		c.imageSubresource.mipLevel = r.mip;
+		c.imageSubresource.baseArrayLayer = r.layer;
+		c.imageSubresource.layerCount = 1;
+		c.imageExtent.width = std::max(r.width, 1u);
+		c.imageExtent.height = std::max(r.height, 1u);
+		c.imageExtent.depth = 1;
+		copies.push_back(c);
+	}
+	vkCmdCopyBufferToImage(cmdBuf, resv.vkBuffer, newTex->m_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		(uint32)copies.size(), copies.data());
+
+	VkImageMemoryBarrier postBar = preBar;
+	postBar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	postBar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	postBar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	postBar.newLayout = m_defaultLayout;
+	vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &postBar);
+
+	// Atomic swap: flag old RGBA8 image & views for current CB before deferred destruction
+	VKRObjectTexture* oldTex = vkObjTex;
+	oldTex->flagForCurrentCommandBuffer();
+	vkObjTex = newTex;
+	m_wyAstcSwapped = true;
+	std::fill(m_layouts.begin(), m_layouts.end(), m_defaultLayout);
+	m_wyUndefinedSubresourceCount = 0;
+
+	for (LatteTextureView* v : views)
+	{
+		if (auto* vVk = static_cast<LatteTextureViewVk*>(v))
+			vVk->WyResetViewsForFormatChange(astcFormat);
+	}
+	m_vkr->ReleaseDestructibleObject(oldTex);
+	return true;
+}
+
+bool LatteTextureVk::WyRevertFromAstcToRgba8()
+{
+	if (!m_wyAstcSwapped || !m_vkr || !vkObjTex)
+		return false;
+
+	VulkanRenderer::FormatInfoVK fmtInfo;
+	m_vkr->GetTextureFormatInfoVK(format, isDepth, dim, m_wyImageExtentW, m_wyImageExtentH, &fmtInfo);
+	const uint32 totalMips = (uint32)std::max<sint32>(mipLevels, 1);
+	const uint32 totalLayers = (uint32)std::max<sint32>(depth, 1);
+
+	VkImageCreateInfo imageInfo{};
+	imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	imageInfo.imageType = VK_IMAGE_TYPE_2D;
+	imageInfo.format = fmtInfo.vkImageFormat;
+	imageInfo.extent.width = m_wyImageExtentW;
+	imageInfo.extent.height = m_wyImageExtentH;
+	imageInfo.extent.depth = 1;
+	imageInfo.mipLevels = totalMips;
+	imageInfo.arrayLayers = totalLayers;
+	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+	imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+	imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (!m_wyOptMutableDropped)
+		imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+	if (dim == Latte::E_DIM::DIM_CUBEMAP && (totalLayers % 6) == 0 && m_wyImageExtentW == m_wyImageExtentH)
+		imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+
+	VKRObjectTexture* newTex = new VKRObjectTexture();
+	newTex->m_imageAspect = fmtInfo.vkImageAspect;
+	newTex->m_flags = imageInfo.flags;
+	newTex->m_format = fmtInfo.vkImageFormat;
+	if (vkCreateImage(m_vkr->GetLogicalDevice(), &imageInfo, nullptr, &newTex->m_image) != VK_SUCCESS)
+	{
+		delete newTex;
+		return false;
+	}
+	newTex->m_allocation = m_vkr->GetMemoryManager()->imageMemoryAllocate(newTex->m_image);
+	if (!newTex->m_allocation)
+	{
+		delete newTex;
+		return false;
+	}
+
+	VKRObjectTexture* oldTex = vkObjTex;
+	oldTex->flagForCurrentCommandBuffer();
+	vkObjTex = newTex;
+	m_wyAstcSwapped = false;
+	std::fill(m_layouts.begin(), m_layouts.end(), VK_IMAGE_LAYOUT_UNDEFINED);
+	m_wyUndefinedSubresourceCount = (uint32)m_layouts.size();
+
+	for (LatteTextureView* v : views)
+	{
+		if (auto* vVk = static_cast<LatteTextureViewVk*>(v))
+			vVk->WyResetViewsForFormatChange(fmtInfo.vkImageFormat);
+	}
+	m_vkr->ReleaseDestructibleObject(oldTex);
+	return true;
 }
