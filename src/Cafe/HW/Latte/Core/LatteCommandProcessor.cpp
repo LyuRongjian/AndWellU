@@ -24,6 +24,33 @@
 
 void LatteCP_DebugPrintCmdBuffer(uint32be* bufferPtr, uint32 size);
 
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+
+static uint32 WyAsyncDrawDoneLagFrames()
+{
+	static const uint32 s_lag = []() -> uint32 {
+#ifdef __ANDROID__
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.asyncdd", p) > 0 && p[0] != '\0')
+		{
+			const sint32 v = std::atoi(p);
+			if (v <= 0)
+				return 0u;
+			return (uint32)std::min<sint32>(v, 4);
+		}
+		// Default 2 frames to match SwapBuffer()'s debug.andwellu.inflight=2 depth:
+		// a 1-frame lag still stalls immediately on the next frame's first GX2DrawDone
+		// (~1-3ms after SwapBuffers) before CPU recording can overlap GPU execution.
+		return 2u;
+#else
+		return 0u;
+#endif
+	}();
+	return s_lag;
+}
+
 // OE397: S1(b) CP-side timing of IT_HLE_SYNC_ASYNC_OPERATIONS (only when debug.andwellu.ddprof=1)
 static void WyDdProf_ForceAsyncOps()
 {
@@ -36,15 +63,38 @@ static void WyDdProf_ForceAsyncOps()
 		const uint32 qP = LatteQuery_GetPendingCount();
 		wySeq = WyPerf_DrawDoneProfCpSyncBegin(rdP, qP);
 	}
+	// Pipelined GX2DrawDone async sync (debug.andwellu.asyncdd, default 2 frames on Android, 0=legacy sync):
+	// Start current-frame readbacks and flush them to the GPU immediately, and force-finish
+	// all readbacks/queries older than `lag` frames so CPU recording overlaps GPU execution
+	// without dropping readbacks/queries. If GX2DrawDone is called >=3 times within the same
+	// frame (e.g. a polling loop without SwapBuffers), fall back to full same-frame sync so
+	// no caller can ever deadlock.
+	static uint64 s_wyDdLastFrame = UINT64_MAX;
+	static uint32 s_wyDdSameFrameCalls = 0;
+	const uint64 curFrame = LatteGPUState.frameCounter;
+	if (curFrame == s_wyDdLastFrame)
+		s_wyDdSameFrameCalls++;
+	else
+	{
+		s_wyDdLastFrame = curFrame;
+		s_wyDdSameFrameCalls = 1;
+	}
+	const uint32 lagFrames = WyAsyncDrawDoneLagFrames();
+	const bool usePipelined = lagFrames > 0 && curFrame >= lagFrames && s_wyDdSameFrameCalls <= 2;
+	const uint64 maxForceFrame = usePipelined ? (curFrame - lagFrames) : UINT64_MAX;
+
 	uint64 t0 = wyOn ? PPCTimer_getRawTsc() : 0;
-	LatteTextureReadback_UpdateFinishedTransfers(true);
+	LatteTextureReadback_UpdateFinishedTransfers(true, maxForceFrame);
 	if (wyOn)
 	{
 		const uint64 t1 = PPCTimer_getRawTsc();
 		wyRdTsc = t1 - t0;
 		t0 = t1;
 	}
-	LatteQuery_UpdateFinishedQueriesForceFinishAll();
+	if (usePipelined)
+		LatteQuery_UpdateFinishedQueriesPipelined(maxForceFrame);
+	else
+		LatteQuery_UpdateFinishedQueriesForceFinishAll();
 	if (wyOn)
 	{
 		const uint64 t2 = PPCTimer_getRawTsc();

@@ -54,6 +54,7 @@ LatteTextureReadbackCreateResult LatteTextureReadback_StartTransfer(LatteTexture
 		return createResult == LatteTextureReadbackCreateResult::Success ? LatteTextureReadbackCreateResult::Unsupported : createResult;
 	}
 	performanceMonitor.wyRbStart++; // OE360
+	readbackInfo->wyFrameCounter = LatteGPUState.frameCounter;
 	sTextureActiveReadbackQueue.push(readbackInfo);
 	readbackInfo->StartTransfer();
 	readbackInfo->transferStartTime = currentTick;
@@ -175,21 +176,28 @@ uint32 LatteTextureReadback_GetPendingCount()
 	return (uint32)(sTextureScheduledReadbacks.size() + sTextureActiveReadbackQueue.size());
 }
 
-void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish)
+void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish, uint64 maxForceFrame)
 {
 	performanceMonitor.gpuTime_waitForAsync.beginMeasuring();
+	const bool pipelined = forceFinish && (maxForceFrame < UINT64_MAX);
+	bool startedAny = false;
 	for (;;)
 	{
 		if (forceFinish)
 		{
 			// start any delayed transfers
-			LatteTextureReadback_Update(true);
+			if (LatteTextureReadback_Update(true))
+				startedAny = true;
 		}
 		const bool hadActiveBeforeDrain = !sTextureActiveReadbackQueue.empty();
+		// If scheduled readbacks could not start because the readback ring was full,
+		// force-drain at least the oldest active entry so we never starve the ring.
+		bool mustFreeRingSlot = forceFinish && !sTextureScheduledReadbacks.empty();
 		while (!sTextureActiveReadbackQueue.empty())
 		{
 		LatteTextureReadbackInfo* readbackInfo = sTextureActiveReadbackQueue.front();
-		if (forceFinish)
+		const bool shouldForce = forceFinish && (mustFreeRingSlot || readbackInfo->wyFrameCounter <= maxForceFrame);
+		if (shouldForce)
 		{
 			if (!readbackInfo->IsFinished())
 			{
@@ -250,6 +258,8 @@ void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish)
 		if (!forceFinish || sTextureScheduledReadbacks.empty() || !hadActiveBeforeDrain)
 			break;
 	}
+	if (pipelined && startedAny && g_renderer)
+		g_renderer->Flush(false);
 	performanceMonitor.gpuTime_waitForAsync.endMeasuring();
 }
 

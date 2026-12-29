@@ -26,6 +26,7 @@ public:
 	HRTick transferStartTime;
 	HRTick waitStartTime;
 	bool forceFinish{ false }; // set to true if not finished in time for dependent operation
+	uint64 wyFrameCounter{ 0 }; // LatteGPUState.frameCounter when transfer was started
 	// texture info
 	LatteTextureDefinition hostTextureCopy{};
 	sint32 m_firstSlice{};

@@ -3252,6 +3252,15 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	// check if any previously submitted command buffers have finished execution
 	ProcessFinishedCommandBuffers();
 
+	// Optional command-buffer-count throttle (debug.andwellu.maxinflightcb, default 0 = disabled).
+	// Frame-level in-flight depth is already enforced in SwapBuffer() (debug.andwellu.inflight, default 2 frames);
+	// capping raw command buffer count below a single frame's CB count stalls mid-frame and serializes CPU/GPU.
+	const uint32 l_maxInFlightCb = WyMaxInFlightCmdBuffers();
+	while (l_maxInFlightCb > 0 &&
+		(m_numSubmittedCmdBuffers - m_countCommandBufferFinished) >= l_maxInFlightCb &&
+		m_commandBufferSyncIndex != m_commandBufferIndex)
+		WaitForNextFinishedCommandBuffer();
+
 	// acquire next command buffer
 	auto nextCmdBufferIndex = (m_commandBufferIndex + 1) % m_commandBuffers.size();
 	if (nextCmdBufferIndex == m_commandBufferSyncIndex)
@@ -4167,6 +4176,23 @@ bool VulkanRenderer::WyG2BNarrowBarrierEnabled()
 		return true;
 	}();
 	return s_on;
+}
+
+uint32 VulkanRenderer::WyMaxInFlightCmdBuffers()
+{
+	static const uint32 s_cap = []() -> uint32 {
+#ifdef __ANDROID__
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.maxinflightcb", p) > 0 && p[0] != '\0')
+		{
+			const sint32 v = std::atoi(p);
+			if (v >= 1 && v < (sint32)kCommandBufferPoolSize)
+				return (uint32)v;
+		}
+#endif
+		return 0u;
+	}();
+	return s_cap;
 }
 
 uint32 VulkanRenderer::WyG2BSubmitThreshold()

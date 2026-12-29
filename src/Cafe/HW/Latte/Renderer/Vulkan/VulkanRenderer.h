@@ -1304,6 +1304,10 @@ private:
 
 	// command buffer, garbage collection, synchronization
 	static constexpr uint32 kCommandBufferPoolSize = 128;
+	// Optional cap on in-flight Vulkan command buffers (debug.andwellu.maxinflightcb, default 0 = disabled,
+	// relying on SwapBuffer()'s frame-level debug.andwellu.inflight limiter so multi-CB frames do not
+	// stall mid-frame and serialize CPU/GPU execution).
+	static uint32 WyMaxInFlightCmdBuffers();
 
 	size_t m_commandBufferIndex = 0; // current buffer being filled
 	size_t m_commandBufferSyncIndex = 0; // latest buffer that finished execution (updated on submit)

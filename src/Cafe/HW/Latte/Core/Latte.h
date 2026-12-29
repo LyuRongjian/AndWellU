@@ -156,7 +156,7 @@ void LatteTextureReadback_Initate(LatteTextureView* textureView, uint32 origin =
 LatteTextureReadbackCreateResult LatteTextureReadback_StartTransfer(LatteTextureView* textureView);
 bool LatteTextureReadback_Update(bool forceStart = false);
 void LatteTextureReadback_NotifyTextureDeletion(LatteTexture* texture);
-void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish);
+void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish, uint64 maxForceFrame = UINT64_MAX);
 uint32 LatteTextureReadback_GetPendingCount(); // OE397: S1(b) read-only GX2DrawDone attribution
 bool LatteTextureReadback_ReadbackToLinearBlocking(LatteTextureView* sourceView, uint8* dstPtr, uint32 dstWidth, uint32 dstHeight, uint32 dstPitch);
 
@@ -167,6 +167,7 @@ void LatteQuery_BeginOcclusionQuery(MPTR queryMPTR);
 void LatteQuery_EndOcclusionQuery(MPTR queryMPTR);
 void LatteQuery_UpdateFinishedQueries();
 void LatteQuery_UpdateFinishedQueriesForceFinishAll();
+void LatteQuery_UpdateFinishedQueriesPipelined(uint64 maxForceFrame);
 uint32 LatteQuery_GetPendingCount(); // OE397: S1(b) read-only GX2DrawDone attribution
 void LatteQuery_CancelActiveGPU7Queries();
 

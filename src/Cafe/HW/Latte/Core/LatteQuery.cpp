@@ -44,6 +44,7 @@ void LatteQuery_end(LatteQueryObject* queryObject, uint64 eventId)
 	cemu_assert_debug(!queryObject->queryEnded);
 	queryObject->queryEnded = true;
 	queryObject->queryEventEnd = eventId;
+	queryObject->wyFrameCounter = LatteGPUState.frameCounter;
 	queryObject->end();
 }
 
@@ -120,6 +121,27 @@ void LatteQuery_UpdateFinishedQueriesForceFinishAll()
 		if (list_queriesInFlight.empty())
 			break;
 	}
+}
+
+void LatteQuery_UpdateFinishedQueriesPipelined(uint64 maxForceFrame)
+{
+	cemu_assert_debug(_currentlyActiveRendererQuery == nullptr);
+	LatteQuery_UpdateFinishedQueries();
+	if (list_queriesInFlight.empty())
+		return;
+	bool hasOlderPending = false;
+	for (const auto* q : list_queriesInFlight)
+	{
+		if (q->wyFrameCounter <= maxForceFrame)
+		{
+			hasOlderPending = true;
+			break;
+		}
+	}
+	if (hasOlderPending)
+		LatteQuery_UpdateFinishedQueriesForceFinishAll();
+	else if (g_renderer)
+		g_renderer->Flush(false);
 }
 
 sint32 checkQueriesCounter = 0;
