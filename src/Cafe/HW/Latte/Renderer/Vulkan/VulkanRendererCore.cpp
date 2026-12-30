@@ -1718,9 +1718,14 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 			samplerInfo.mipLodBias = (float)iLodBias / 64.0f;
 
 			// Adreno can hang/device-lost when implicit-LOD sampling selects a mip level beyond the view's mip range.
-			// Clamp the sampler's maxLod to the number of mips actually present in the view.
+			// Clamp the sampler's maxLod to the number of mips actually present in the view, and keep minLod <= maxLod
+			// (VUID-VkSamplerCreateInfo-maxLod-01973).
 			if (textureView->numMip > 0)
+			{
 				samplerInfo.maxLod = std::min(samplerInfo.maxLod, (float)(textureView->numMip - 1));
+				if (samplerInfo.minLod > samplerInfo.maxLod)
+					samplerInfo.minLod = samplerInfo.maxLod;
+			}
 
 			// depth compare
 			uint8 depthCompareMode = shader->textureUsesDepthCompare[relative_textureUnit] ? 1 : 0;
