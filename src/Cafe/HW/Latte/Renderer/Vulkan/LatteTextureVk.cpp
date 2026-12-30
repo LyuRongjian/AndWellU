@@ -63,9 +63,21 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 	{
 		imageInfo.flags |= VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
 	}
-	// OE403 optmutable: drop MUTABLE_FORMAT on 2D / 2D_ARRAY color targets (including multi-mip
-	// and multi-layer arrays) so mobile TBDR GPUs (Mali AFBC / Adreno UBWC) can enable lossless compression.
-	const bool l_wySingle2DResource = (dim == Latte::E_DIM::DIM_2D || dim == Latte::E_DIM::DIM_2D_ARRAY);
+	// OE403 optmutable: drop MUTABLE_FORMAT only on single-layer, single-mip 2D standard color
+	// render target formats so mobile TBDR GPUs (Mali AFBC / Adreno UBWC) can enable lossless
+	// compression on high-bandwidth RTs without corrupting multi-layer arrays (e.g. terrain
+	// heightmap DIM_2D_ARRAY), multi-mip textures, single/two-channel height/data formats, or
+	// integer/raw-copy textures.
+	const bool l_wySingle2DRtResource =
+		(dim == Latte::E_DIM::DIM_2D) &&
+		(mipLevels == 1) &&
+		(effectiveBaseDepth == 1) &&
+		!m_isAlternateFormat &&
+		(imageInfo.format == VK_FORMAT_R8G8B8A8_UNORM ||
+		 imageInfo.format == VK_FORMAT_R8G8B8A8_SRGB ||
+		 imageInfo.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+		 imageInfo.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+		 imageInfo.format == VK_FORMAT_R16G16B16A16_SFLOAT);
 	// OE403 optmutable: GX2 texture views in this renderer keep the base GX2 format
 	// (LatteTexture_CanTextureBeRepresentedAsView rejects format-changing aliases) and
 	// GetTextureFormatInfoVK maps that GX2 format to one VkFormat independent of dimension,
@@ -73,7 +85,7 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 	// Keep MUTABLE_FORMAT on compressed images and non-attachment targets to stay conservative.
 	if (isDepth == false)
 	{
-		if (WyOptMutableEnabled() && l_colorAttachmentCapable && l_wySingle2DResource)
+		if (WyOptMutableEnabled() && l_colorAttachmentCapable && l_wySingle2DRtResource)
 		{
 			m_wyOptMutableDropped = true;
 			performanceMonitor.wyOptMutableDropped++;
