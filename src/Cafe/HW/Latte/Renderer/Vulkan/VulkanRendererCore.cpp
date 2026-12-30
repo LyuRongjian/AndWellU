@@ -1965,6 +1965,7 @@ namespace AndWellUSelfFeedback
 		uint64 cleanOverlapSum{ 0 };
 		uint64 cleanCmdBufId{ 0 };
 		bool cleanValid{ false };
+		std::vector<uint8> subClean; // per-(mip, slice) clean flags for DIM_2D_ARRAY incremental recapture
 	};
 
 	static VkImageView GetOrCreateSwizzleView(VkDevice device, SnapshotImage* snap, const LatteTextureViewVk* srcView, uint32 samplerSwizzle)
@@ -2003,6 +2004,39 @@ namespace AndWellUSelfFeedback
 			{
 				kv.second->cleanValid = false;
 				kv.second->cleanTex = nullptr;
+				std::fill(kv.second->subClean.begin(), kv.second->subClean.end(), (uint8)0);
+			}
+		}
+	}
+
+	static void RecordColorAttachmentWrite(LatteTextureView* view)
+	{
+		if (!view || !view->baseTexture)
+			return;
+		auto* tex = static_cast<LatteTextureVk*>(view->baseTexture);
+		tex->m_wyColorWriteGen++;
+		if (tex->depth <= 1)
+			return;
+		const uint32 firstMip = (uint32)std::max<sint32>(0, view->firstMip);
+		const uint32 numMip = (uint32)std::max<sint32>(1, view->numMip);
+		const uint32 firstSlice = (uint32)std::max<sint32>(0, view->firstSlice);
+		const uint32 numSlice = (uint32)std::max<sint32>(1, view->numSlice);
+		for (auto& kv : s_snapshots)
+		{
+			SnapshotImage* snap = kv.second;
+			if (!snap || !snap->isArray || snap->cleanTex != tex || snap->subClean.empty())
+				continue;
+			const uint32 mEnd = std::min<uint32>(snap->mipLevels, firstMip + numMip);
+			const uint32 sEnd = std::min<uint32>(snap->arrayLayers, firstSlice + numSlice);
+			for (uint32 m = firstMip; m < mEnd; ++m)
+			{
+				const size_t row = (size_t)m * (size_t)snap->arrayLayers;
+				for (uint32 sl = firstSlice; sl < sEnd; ++sl)
+				{
+					const size_t idx = row + (size_t)sl;
+					if (idx < snap->subClean.size())
+						snap->subClean[idx] = 0;
+				}
 			}
 		}
 	}
@@ -3267,6 +3301,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 	}
 
 	uint64 l_curOverlapSum = 0;
+	bool l_incrementalArrayCopy = false;
 	if (reuseIfClean)
 	{
 		const uint32 l_ovMips = isArrayTex ? targetMips : 1u;
@@ -3290,17 +3325,35 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			!m_state.colorBufferSyncPending &&
 			snap->cleanFbo == m_state.activeFBO &&
 			snap->cleanSyncEpoch == m_wyColorSyncEpoch);
-		const bool l_unmodified = (snap->cleanWriteGen == targetTex->m_wyColorWriteGen &&
-			snap->cleanUpdateEvent == targetTex->lastUpdateEventCounter &&
-			snap->cleanFlushWrite == targetTex->m_vkFlushIndex_write);
-		if (snap->cleanValid && snap->cleanTex == targetTex &&
+		const bool l_nonFboClean = (snap->cleanValid && snap->cleanTex == targetTex &&
 			snap->cleanCmdBufId == l_curCbId &&
 			snap->cleanTransferSeq == targetTex->m_wyTransferWriteSeq &&
 			snap->cleanOverlapSum == l_curOverlapSum &&
-			(l_sameOpenFboNoSync || l_unmodified))
+			snap->cleanUpdateEvent == targetTex->lastUpdateEventCounter &&
+			snap->cleanFlushWrite == targetTex->m_vkFlushIndex_write);
+		if (l_nonFboClean && (l_sameOpenFboNoSync || snap->cleanWriteGen == targetTex->m_wyColorWriteGen))
 		{
 			return pixelDS->wyShadowDS;
 		}
+		if (isArrayTex && l_nonFboClean && snap->layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+			snap->subClean.size() == (size_t)targetMips * (size_t)targetLayers)
+		{
+			bool anyDirty = false;
+			for (uint8 c : snap->subClean)
+			{
+				if (c == 0) { anyDirty = true; break; }
+			}
+			if (!anyDirty)
+			{
+				snap->cleanWriteGen = targetTex->m_wyColorWriteGen;
+				return pixelDS->wyShadowDS;
+			}
+			l_incrementalArrayCopy = true;
+		}
+	}
+	if (isArrayTex && !l_incrementalArrayCopy)
+	{
+		snap->subClean.assign((size_t)targetMips * (size_t)targetLayers, (uint8)0);
 	}
 
 	// (depth targets are handled by wy_getDepth720SnapshotDS above)
@@ -3310,22 +3363,13 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 	VKRObjectTexture* srcImageObj = targetTex->GetImageObj();
 	srcImageObj->flagForCurrentCommandBuffer();
 	VkCommandBuffer cmdBuf = m_state.currentCommandBuffer;
-	VkImageSubresourceLayers layer{};
-	layer.aspectMask = targetAspect;
-	layer.mipLevel = 0;
-	layer.baseArrayLayer = 0;
-	layer.layerCount = 1;
 	VkImageSubresourceRange snapRange{};
 	snapRange.aspectMask = targetAspect;
 	snapRange.baseMipLevel = 0;
-	snapRange.levelCount = 1;
+	snapRange.levelCount = targetMips;
 	snapRange.baseArrayLayer = 0;
-	snapRange.layerCount = 1;
-	// G-2B Round 13 (G8): batch pre-copy barriers into 1 vkCmdPipelineBarrier, transition snap->image
-	// from VK_IMAGE_LAYOUT_UNDEFINED (100% overwritten, avoids UBWC decompression on TBDR GPUs),
-	// batch post-copy barriers into 1 vkCmdPipelineBarrier, and drop the redundant trailing global memory barrier.
+	snapRange.layerCount = targetLayers;
 	const VkImageLayout l_snapRestLayout = targetTex->GetSampledLayout();
-	const VkImageLayout l_tgtCurLayout = targetTex->GetImageLayout(snapRange);
 	const VkImageLayout l_tgtDefLayout = targetTex->GetDefaultLayout();
 	const bool l_tgtIsDepth = (targetAspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
 	const VkPipelineStageFlags l_attStage = l_tgtIsDepth
@@ -3339,13 +3383,15 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		: VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
 	{
 		std::vector<VkImageMemoryBarrier> pre;
-		pre.reserve((size_t)targetMips * (size_t)targetLayers + 1);
+		pre.reserve((size_t)targetMips * (size_t)targetLayers * (l_incrementalArrayCopy ? 2u : 1u) + 1u);
 		if (isArrayTex)
 		{
 			for (uint32 m = 0; m < targetMips; ++m)
 			{
 				for (uint32 sl = 0; sl < targetLayers; ++sl)
 				{
+					if (l_incrementalArrayCopy && snap->subClean[(size_t)m * (size_t)targetLayers + sl] != 0)
+						continue;
 					VkImageSubresourceRange sub{ targetAspect, m, 1, sl, 1 };
 					VkImageMemoryBarrier b{};
 					b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -3359,6 +3405,20 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 					b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 					pre.push_back(b);
 					targetTex->SetImageLayout(sub, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+					if (l_incrementalArrayCopy)
+					{
+						VkImageMemoryBarrier db{};
+						db.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+						db.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+						db.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+						db.image = snap->image;
+						db.subresourceRange = sub;
+						db.oldLayout = snap->layout;
+						db.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+						db.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+						db.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+						pre.push_back(db);
+					}
 				}
 			}
 		}
@@ -3377,17 +3437,20 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			pre.push_back(b);
 			targetTex->SetImageLayout(snapRange, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 		}
-		VkImageMemoryBarrier dstB{};
-		dstB.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-		dstB.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		dstB.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		dstB.image = snap->image;
-		dstB.subresourceRange = snapRange;
-		dstB.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-		dstB.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-		dstB.srcAccessMask = 0;
-		dstB.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		pre.push_back(dstB);
+		if (!l_incrementalArrayCopy)
+		{
+			VkImageMemoryBarrier dstB{};
+			dstB.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			dstB.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			dstB.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			dstB.image = snap->image;
+			dstB.subresourceRange = snapRange;
+			dstB.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			dstB.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			dstB.srcAccessMask = 0;
+			dstB.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			pre.push_back(dstB);
+		}
 
 		if (WyPerf_CopyShadowEnabled())
 			WyPerf_CopyShadowOnBarrier(0);
@@ -3397,19 +3460,36 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			0, 0, nullptr, 0, nullptr, (uint32)pre.size(), pre.data());
 	}
 	std::vector<VkImageCopy> regions;
-	regions.reserve(targetMips);
+	regions.reserve(l_incrementalArrayCopy ? (size_t)targetMips * (size_t)targetLayers : (size_t)targetMips);
 	uint64 l_arrayCopyBytes = 0;
 	const uint32 l_bpp = std::max<uint32>(targetTex->GetBPP() / 8u, 1u);
 	for (uint32 m = 0; m < targetMips; ++m)
 	{
 		const uint32 mw = std::max<uint32>(1u, targetW >> m);
 		const uint32 mh = std::max<uint32>(1u, targetH >> m);
-		VkImageCopy r{};
-		r.srcSubresource = { targetAspect, m, 0, targetLayers };
-		r.dstSubresource = { targetAspect, m, 0, targetLayers };
-		r.extent = { mw, mh, 1 };
-		regions.push_back(r);
-		l_arrayCopyBytes += (uint64)mw * (uint64)mh * (uint64)targetLayers * (uint64)l_bpp;
+		if (l_incrementalArrayCopy)
+		{
+			for (uint32 sl = 0; sl < targetLayers; ++sl)
+			{
+				if (snap->subClean[(size_t)m * (size_t)targetLayers + sl] != 0)
+					continue;
+				VkImageCopy r{};
+				r.srcSubresource = { targetAspect, m, sl, 1 };
+				r.dstSubresource = { targetAspect, m, sl, 1 };
+				r.extent = { mw, mh, 1 };
+				regions.push_back(r);
+				l_arrayCopyBytes += (uint64)mw * (uint64)mh * (uint64)l_bpp;
+			}
+		}
+		else
+		{
+			VkImageCopy r{};
+			r.srcSubresource = { targetAspect, m, 0, targetLayers };
+			r.dstSubresource = { targetAspect, m, 0, targetLayers };
+			r.extent = { mw, mh, 1 };
+			regions.push_back(r);
+			l_arrayCopyBytes += (uint64)mw * (uint64)mh * (uint64)targetLayers * (uint64)l_bpp;
+		}
 	}
 	if (isArrayTex)
 	{
@@ -3418,8 +3498,9 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		const uint64 c = s_arrCopyCnt.fetch_add(1, std::memory_order_relaxed) + 1;
 		const uint64 tb = s_arrCopyBytes.fetch_add(l_arrayCopyBytes, std::memory_order_relaxed) + l_arrayCopyBytes;
 		if (c <= 10 || (c % 50) == 0)
-			cemuLog_log(LogType::Force, "AndWellU_ArraySelfCopy[{}]: fr={} addr={:08x} {}x{}x{} mips={} thisMB={:.2f} totalMB={:.2f}",
+			cemuLog_log(LogType::Force, "AndWellU_ArraySelfCopy[{}]: fr={} addr={:08x} {}x{}x{} mips={} inc={} reg={} thisMB={:.2f} totalMB={:.2f}",
 				c, LatteGPUState.frameCounter, targetTex->physAddress, targetW, targetH, targetLayers, targetMips,
+				l_incrementalArrayCopy ? 1 : 0, (uint32)regions.size(),
 				(double)l_arrayCopyBytes / (1024.0 * 1024.0), (double)tb / (1024.0 * 1024.0));
 	}
 	G2B::Copy((uint64_t)(uintptr_t)srcImageObj->m_image, (uint64_t)(uintptr_t)snap->image,
@@ -3429,35 +3510,87 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 	vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32)regions.size(), regions.data());
 	wyGpuProbeEnd(l_wySnapProbe);
 	{
-		VkImageMemoryBarrier post[2]{};
-		post[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-		post[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		post[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		post[0].image = snap->image;
-		post[0].subresourceRange = snapRange;
-		post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-		post[0].newLayout = l_snapRestLayout;
-		post[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		post[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+		if (l_incrementalArrayCopy)
+		{
+			std::vector<VkImageMemoryBarrier> post;
+			post.reserve(regions.size() * 2u);
+			for (uint32 m = 0; m < targetMips; ++m)
+			{
+				for (uint32 sl = 0; sl < targetLayers; ++sl)
+				{
+					const size_t idx = (size_t)m * (size_t)targetLayers + sl;
+					if (snap->subClean[idx] != 0)
+						continue;
+					snap->subClean[idx] = 1;
+					VkImageSubresourceRange sub{ targetAspect, m, 1, sl, 1 };
+					VkImageMemoryBarrier pb0{};
+					pb0.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+					pb0.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+					pb0.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+					pb0.image = snap->image;
+					pb0.subresourceRange = sub;
+					pb0.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+					pb0.newLayout = l_snapRestLayout;
+					pb0.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+					pb0.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+					post.push_back(pb0);
 
-		post[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-		post[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		post[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		post[1].image = srcImageObj->m_image;
-		post[1].subresourceRange = snapRange;
-		post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-		post[1].newLayout = l_tgtDefLayout;
-		post[1].srcAccessMask = 0; // src was only read by TRANSFER_READ
-		post[1].dstAccessMask = l_attRead | l_attWrite | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+					VkImageMemoryBarrier pb1{};
+					pb1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+					pb1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+					pb1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+					pb1.image = srcImageObj->m_image;
+					pb1.subresourceRange = sub;
+					pb1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+					pb1.newLayout = l_tgtDefLayout;
+					pb1.srcAccessMask = 0;
+					pb1.dstAccessMask = l_attRead | l_attWrite | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+					post.push_back(pb1);
+					targetTex->SetImageLayout(sub, l_tgtDefLayout);
+				}
+			}
+			if (WyPerf_CopyShadowEnabled())
+				WyPerf_CopyShadowOnBarrier(0);
+			vkCmdPipelineBarrier(cmdBuf,
+				VK_PIPELINE_STAGE_TRANSFER_BIT,
+				l_attStage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+				0, 0, nullptr, 0, nullptr, (uint32)post.size(), post.data());
+			snap->layout = l_snapRestLayout;
+		}
+		else
+		{
+			if (isArrayTex)
+				std::fill(snap->subClean.begin(), snap->subClean.end(), (uint8)1);
+			VkImageMemoryBarrier post[2]{};
+			post[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			post[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			post[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			post[0].image = snap->image;
+			post[0].subresourceRange = snapRange;
+			post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			post[0].newLayout = l_snapRestLayout;
+			post[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			post[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
 
-		if (WyPerf_CopyShadowEnabled())
-			WyPerf_CopyShadowOnBarrier(0);
-		vkCmdPipelineBarrier(cmdBuf,
-			VK_PIPELINE_STAGE_TRANSFER_BIT,
-			l_attStage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-			0, 0, nullptr, 0, nullptr, 2, post);
-		snap->layout = l_snapRestLayout;
-		targetTex->SetImageLayout(snapRange, l_tgtDefLayout);
+			post[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			post[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			post[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			post[1].image = srcImageObj->m_image;
+			post[1].subresourceRange = snapRange;
+			post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+			post[1].newLayout = l_tgtDefLayout;
+			post[1].srcAccessMask = 0; // src was only read by TRANSFER_READ
+			post[1].dstAccessMask = l_attRead | l_attWrite | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+
+			if (WyPerf_CopyShadowEnabled())
+				WyPerf_CopyShadowOnBarrier(0);
+			vkCmdPipelineBarrier(cmdBuf,
+				VK_PIPELINE_STAGE_TRANSFER_BIT,
+				l_attStage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+				0, 0, nullptr, 0, nullptr, 2, post);
+			snap->layout = l_snapRestLayout;
+			targetTex->SetImageLayout(snapRange, l_tgtDefLayout);
+		}
 	}
 	if (!WyG2BNarrowBarrierEnabled())
 	{
@@ -7163,7 +7296,7 @@ void VulkanRenderer::draw_setRenderPass()
 			{
 				for (int i = 0; i < 8; ++i)
 					if (((l_wyTmask >> (i * 4)) & 0xFu) != 0 && fboVk->colorBuffer[i].texture)
-						static_cast<LatteTextureVk*>(fboVk->colorBuffer[i].texture->baseTexture)->m_wyColorWriteGen++;
+						AndWellUSelfFeedback::RecordColorAttachmentWrite(fboVk->colorBuffer[i].texture);
 			}
 			return;
 		}
@@ -7611,7 +7744,7 @@ void VulkanRenderer::draw_setRenderPass()
 			const uint32 l_wyTmask = LatteGPUState.contextNew.CB_TARGET_MASK.get_MASK() & LatteGPUState.contextRegister[mmCB_SHADER_MASK];
 			for (int i = 0; i < 8; ++i)
 				if (fboVk->colorBuffer[i].texture && (((l_wyTmask >> (i * 4)) & 0xFu) != 0))
-					static_cast<LatteTextureVk*>(fboVk->colorBuffer[i].texture->baseTexture)->m_wyColorWriteGen++;
+					AndWellUSelfFeedback::RecordColorAttachmentWrite(fboVk->colorBuffer[i].texture);
 		}
 		return;
 	}
@@ -8607,7 +8740,7 @@ void VulkanRenderer::draw_setRenderPass()
 		const uint32 l_wyTmask = LatteGPUState.contextNew.CB_TARGET_MASK.get_MASK() & LatteGPUState.contextRegister[mmCB_SHADER_MASK];
 		for (int i = 0; i < 8; ++i)
 			if (fboVk->colorBuffer[i].texture && (((l_wyTmask >> (i * 4)) & 0xFu) != 0))
-				static_cast<LatteTextureVk*>(fboVk->colorBuffer[i].texture->baseTexture)->m_wyColorWriteGen++;
+				AndWellUSelfFeedback::RecordColorAttachmentWrite(fboVk->colorBuffer[i].texture);
 	}
 }
 
