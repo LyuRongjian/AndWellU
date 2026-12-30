@@ -1964,7 +1964,6 @@ namespace AndWellUSelfFeedback
 		uint64 cleanTransferSeq{ 0 };
 		uint64 cleanOverlapSum{ 0 };
 		uint64 cleanCmdBufId{ 0 };
-		uint32 cleanFrameCounter{ 0 };
 		bool cleanValid{ false };
 	};
 
@@ -3270,43 +3269,37 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 	uint64 l_curOverlapSum = 0;
 	if (reuseIfClean)
 	{
-		if (isArrayTex)
+		const uint32 l_ovMips = isArrayTex ? targetMips : 1u;
+		const uint32 l_ovLayers = isArrayTex ? targetLayers : 1u;
+		for (uint32 om = 0; om < l_ovMips; ++om)
 		{
-			// At most one snapshot copy per frame for DIM_2D_ARRAY self-feedback so subsequent self draws
-			// in the same frame reuse the pre-bake staging image without seeing intra-frame partial writes.
-			if (snap->cleanValid && snap->cleanTex == targetTex &&
-				snap->cleanFrameCounter == LatteGPUState.frameCounter &&
-				snap->cleanCmdBufId == GetCurrentCommandBufferId())
+			for (uint32 os = 0; os < l_ovLayers; ++os)
 			{
-				return pixelDS->wyShadowDS;
+				const LatteTextureSliceMipInfo* l_sm = targetTex->GetSliceMipArrayEntry((sint32)os, (sint32)om);
+				if (l_sm)
+				{
+					for (const auto& ov : l_sm->list_dataOverlap)
+						if (ov.destTexture)
+							l_curOverlapSum += ov.destTexture->lastUpdateEventCounter;
+				}
 			}
 		}
-		else
+		const uint64 l_curCbId = GetCurrentCommandBufferId();
+		const bool l_sameOpenFboNoSync = (m_state.activeRenderpassFBO != nullptr &&
+			m_state.activeRenderpassFBO == m_state.activeFBO &&
+			!m_state.colorBufferSyncPending &&
+			snap->cleanFbo == m_state.activeFBO &&
+			snap->cleanSyncEpoch == m_wyColorSyncEpoch);
+		const bool l_unmodified = (snap->cleanWriteGen == targetTex->m_wyColorWriteGen &&
+			snap->cleanUpdateEvent == targetTex->lastUpdateEventCounter &&
+			snap->cleanFlushWrite == targetTex->m_vkFlushIndex_write);
+		if (snap->cleanValid && snap->cleanTex == targetTex &&
+			snap->cleanCmdBufId == l_curCbId &&
+			snap->cleanTransferSeq == targetTex->m_wyTransferWriteSeq &&
+			snap->cleanOverlapSum == l_curOverlapSum &&
+			(l_sameOpenFboNoSync || l_unmodified))
 		{
-			const LatteTextureSliceMipInfo* l_sm = targetTex->GetSliceMipArrayEntry(0, 0);
-			if (l_sm)
-			{
-				for (const auto& ov : l_sm->list_dataOverlap)
-					if (ov.destTexture)
-						l_curOverlapSum += ov.destTexture->lastUpdateEventCounter;
-			}
-			const uint64 l_curCbId = GetCurrentCommandBufferId();
-			const bool l_sameOpenFboNoSync = (m_state.activeRenderpassFBO != nullptr &&
-				m_state.activeRenderpassFBO == m_state.activeFBO &&
-				!m_state.colorBufferSyncPending &&
-				snap->cleanFbo == m_state.activeFBO &&
-				snap->cleanSyncEpoch == m_wyColorSyncEpoch);
-			const bool l_unmodified = (snap->cleanWriteGen == targetTex->m_wyColorWriteGen &&
-				snap->cleanUpdateEvent == targetTex->lastUpdateEventCounter &&
-				snap->cleanFlushWrite == targetTex->m_vkFlushIndex_write);
-			if (snap->cleanValid && snap->cleanTex == targetTex &&
-				snap->cleanCmdBufId == l_curCbId &&
-				snap->cleanTransferSeq == targetTex->m_wyTransferWriteSeq &&
-				snap->cleanOverlapSum == l_curOverlapSum &&
-				(l_sameOpenFboNoSync || l_unmodified))
-			{
-				return pixelDS->wyShadowDS;
-			}
+			return pixelDS->wyShadowDS;
 		}
 	}
 
@@ -3476,8 +3469,6 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			WyPerf_CopyShadowOnBarrier(0);
 		vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 	}
-	if (reuseIfClean)
-		snap->cleanFrameCounter = LatteGPUState.frameCounter;
 	if (reuseIfClean)
 	{
 		snap->cleanTex = targetTex;
