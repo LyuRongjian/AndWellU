@@ -2056,20 +2056,20 @@ namespace AndWellUSelfFeedback
 #endif
 	}
 
-	// Opt-in snapshot break for DIM_2D_ARRAY color attachment self-feedback (debug.andwellu.arrayselfcopy=1, default OFF).
+	// Default-ON snapshot break for DIM_2D_ARRAY color attachment self-feedback (opt-out: debug.andwellu.arrayselfcopy=0).
 	// Eliminates Vulkan feedback-loop UB when a draw renders to one slice/mip of a 2D array while sampling the same array.
 	static bool IsArraySelfCopyEnabled()
 	{
 #ifdef __ANDROID__
 		static const bool s_enabled = []() {
 			char p[PROP_VALUE_MAX] = { 0 };
-			const bool en = (__system_property_get("debug.andwellu.arrayselfcopy", p) > 0 && p[0] == '1');
-			cemuLog_log(LogType::Force, "AndWellU: arrayselfcopy={} (opt-in debug.andwellu.arrayselfcopy=1)", en ? 1u : 0u);
+			const bool en = !(__system_property_get("debug.andwellu.arrayselfcopy", p) > 0 && p[0] == '0');
+			cemuLog_log(LogType::Force, "AndWellU: arrayselfcopy={} (default ON, opt-out debug.andwellu.arrayselfcopy=0)", en ? 1u : 0u);
 			return en;
 		}();
 		return s_enabled;
 #else
-		return false;
+		return true;
 #endif
 	}
 
