@@ -2711,7 +2711,8 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 			m_state.activeRenderpassFBO == m_state.activeFBO &&
 			!m_state.colorBufferSyncPending &&
 			snap->cleanFbo == m_state.activeFBO &&
-			snap->cleanSyncEpoch == m_wyColorSyncEpoch);
+			snap->cleanSyncEpoch == m_wyColorSyncEpoch &&
+			snap->cleanWriteGen == t->m_wyColorWriteGen);
 		const bool l_unmodified = (snap->cleanWriteGen == t->m_wyColorWriteGen &&
 			snap->cleanUpdateEvent == t->lastUpdateEventCounter &&
 			snap->cleanFlushWrite == t->m_vkFlushIndex_write);
@@ -3345,7 +3346,8 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			m_state.activeRenderpassFBO == m_state.activeFBO &&
 			!m_state.colorBufferSyncPending &&
 			snap->cleanFbo == m_state.activeFBO &&
-			snap->cleanSyncEpoch == m_wyColorSyncEpoch);
+			snap->cleanSyncEpoch == m_wyColorSyncEpoch &&
+			snap->cleanWriteGen == targetTex->m_wyColorWriteGen);
 		const bool l_nonFboClean = (snap->cleanValid && snap->cleanTex == targetTex &&
 			snap->cleanCmdBufId == l_curCbId &&
 			snap->cleanTransferSeq == targetTex->m_wyTransferWriteSeq &&
