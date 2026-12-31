@@ -73,6 +73,11 @@ struct VkDescriptorSetInfo
 		uint32 samplerSwizzle{}; // raw GX2 sampler swizzle word captured when the binding was built
 		VKRObjectTextureView* imageViewObj{}; // actual Vulkan image view object backing imageInfo.imageView
 		VKRObjectSampler* samplerObj{};       // actual Vulkan sampler object backing imageInfo.sampler
+		// S1c sampler flags captured when the binding was built (0 when probe unused)
+		uint8 wyFilterLinear{}; // any of min/mag/mip filter is not NEAREST
+		uint8 wyAniso{};        // anisotropy enabled with maxAnisotropy > 1
+		uint8 wyLodBiasNz{};    // mipLodBias != 0
+		uint8 wyViewMips{};     // view numMip clamped to 255 (0 = unknown)
 	};
 	std::vector<WyTexBinding> wyTexBindings;
 	std::vector<uint32> wyBindings;

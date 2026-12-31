@@ -9,6 +9,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/WySubpassPp.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyR17DiagProbes.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyS1bProbe.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyS1cProbe.h"
 #include "Cafe/HW/Latte/Core/WyCpuShadowBits.h"
 
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
@@ -463,6 +464,117 @@ static uint64 PadProbeNowMs()
 {
 	return (uint64)std::chrono::duration_cast<std::chrono::milliseconds>(
 		std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// S1c probe helpers (no-op unless debug.andwellu.s1cprobe=1)
+static void WyS1cNoteDraw(CachedFBOVk* fbo, const VkRect2D& sc)
+{
+	if (!WyS1cProbe::Enabled() || !fbo)
+		return;
+	const uint32 l_tm = LatteGPUState.contextNew.CB_TARGET_MASK.get_MASK() & LatteGPUState.contextRegister[mmCB_SHADER_MASK];
+	if (l_tm == 0)
+		return;
+	for (int i = 0; i < 8; ++i)
+	{
+		if (((l_tm >> (i * 4)) & 0xFu) == 0 || !fbo->colorBuffer[i].texture || !fbo->colorBuffer[i].texture->baseTexture)
+			continue;
+		auto* l_tex = static_cast<LatteTextureVk*>(fbo->colorBuffer[i].texture->baseTexture);
+		if (!l_tex || l_tex->isDepth)
+			continue;
+		const int32_t l_w = std::max<int32_t>(1, l_tex->width);
+		const int32_t l_h = std::max<int32_t>(1, l_tex->height);
+		const int32_t x0 = std::max<int32_t>(0, sc.offset.x);
+		const int32_t y0 = std::max<int32_t>(0, sc.offset.y);
+		const int32_t x1 = std::min<int32_t>(l_w, sc.offset.x + (int32_t)sc.extent.width);
+		const int32_t y1 = std::min<int32_t>(l_h, sc.offset.y + (int32_t)sc.extent.height);
+		if (x1 > x0 && y1 > y0)
+			WyS1cProbe::OnDrawWrite((const void*)l_tex, (uint32_t)l_w, (uint32_t)l_h, x0, y0, x1, y1);
+	}
+}
+
+static int WyS1cClassifySample(const VkDescriptorSetInfo* pixelDS, const PipelineInfo* pi, const LatteTextureVk* targetTex, std::string& reasonOut)
+{
+	// 0=ok(simple direct), 1=side_eff, 2=other uv, 3=empty spv, 4=no binding/pipeline
+	reasonOut = "no_bind";
+	if (!pixelDS)
+		return 4;
+	uint32 l_bind = 0xFFFFFFFFu;
+	for (const auto& tb : pixelDS->wyTexBindings)
+		if (tb.baseTexture == targetTex) { l_bind = tb.binding; break; }
+	if (l_bind == 0xFFFFFFFFu)
+		return 4;
+	if (!pi || !pi->pixelShaderVk)
+	{
+		reasonOut = "no_pipe";
+		return 4;
+	}
+	const uint64 l_psHash = pi->pixelShader ? pi->pixelShader->baseHash : 0ULL;
+	const uint64 l_key = l_psHash ^ ((uint64)l_bind * 0x9e3779b97f4a7c15ULL);
+	static std::unordered_map<uint64, std::pair<int, std::string>> s_cache;
+	auto it = s_cache.find(l_key);
+	if (it != s_cache.end())
+	{
+		reasonOut = it->second.second;
+		return it->second.first;
+	}
+	const auto& spv = pi->pixelShaderVk->GetWySubpassSpv();
+	int cls = 3;
+	std::string reason = "empty_spv";
+	if (spv.empty())
+	{
+		cls = 3; reason = "empty_spv";
+	}
+	else
+	{
+		uint32 l_uvLoc = 0;
+		const char* rr = nullptr;
+		if (WySubpassPp::AnalyzeFragSimpleSample(spv, l_bind, l_uvLoc, &rr))
+		{
+			cls = 0; reason = "ok";
+		}
+		else if (rr && strcmp(rr, "side_eff") == 0)
+		{
+			cls = 1; reason = "side_eff";
+		}
+		else
+		{
+			cls = 2; reason = rr ? rr : "other";
+		}
+	}
+	s_cache[l_key] = { cls, reason };
+	reasonOut = reason;
+	return cls;
+}
+
+static void WyS1cNoteSnapshot(const VkDescriptorSetInfo* pixelDS, const LatteTextureVk* targetTex, uint32 site, uint64 bytes)
+{
+	if (!WyS1cProbe::Enabled() || !targetTex)
+		return;
+	uint32 l_bindCount = 0, l_anyLin = 0, l_anyAniso = 0, l_anyLod = 0, l_anyMip = 0, l_otherPp = 0;
+	for (const auto& tb : pixelDS->wyTexBindings)
+	{
+		if (!tb.baseTexture)
+			continue;
+		if (tb.baseTexture == targetTex)
+		{
+			l_bindCount++;
+			l_anyLin |= tb.wyFilterLinear;
+			l_anyAniso |= tb.wyAniso;
+			l_anyLod |= tb.wyLodBiasNz;
+			if (tb.wyViewMips > 1)
+				l_anyMip = 1;
+		}
+		else if (tb.baseTexture->WyIsPpAltActive())
+			l_otherPp++;
+	}
+	std::string l_reason;
+	const int l_cls = WyS1cClassifySample(pixelDS, pixelDS ? pixelDS->pipeline_info : nullptr, targetTex, l_reason);
+	const uint32 l_w = (uint32)std::max<int32_t>(1, targetTex->width);
+	const uint32 l_h = (uint32)std::max<int32_t>(1, targetTex->height);
+	const uint32 l_mips = (uint32)std::max<int32_t>(1, targetTex->mipLevels);
+	const uint32 l_layers = (uint32)std::max<int32_t>(1, targetTex->depth);
+	WyS1cProbe::OnSnapshot(site, (const void*)targetTex, l_w, l_h, l_mips, l_layers, bytes,
+		targetTex->WyIsPpAltActive() ? 1u : 0u, l_otherPp, l_bindCount, l_anyLin, l_anyAniso, l_anyLod, l_anyMip, l_cls, l_reason.c_str());
 }
 
 // OE371: 记录一次成功提交的 draw 到当前 pass 统计
@@ -1549,6 +1661,8 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 	std::vector<uint32> wyTexSwizzles(textureCount, 0);
 	std::vector<VKRObjectTextureView*> wyTexViewObjs(textureCount, nullptr);
 	std::vector<VKRObjectSampler*> wyTexSamplerObjs(textureCount, nullptr);
+	std::vector<uint8> wyTexFlags(textureCount, 0); // S1c: bit0 linear, bit1 aniso, bit2 lodBias!=0
+	std::vector<uint8> wyTexMips(textureCount, 0);  // S1c: view numMip clamped to 255
 	for (int i = 0; i < textureCount; ++i)
 	{
 		VkDescriptorImageInfo info{};
@@ -1833,6 +1947,17 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 		wyTexSamplerObjs[i] = samplerObj;
 		info.sampler = samplerObj->GetSampler();
 		textureArray.emplace_back(info);
+		{
+			uint8 l_flags = 0;
+			if (samplerInfo.minFilter != VK_FILTER_NEAREST || samplerInfo.magFilter != VK_FILTER_NEAREST || samplerInfo.mipmapMode != VK_SAMPLER_MIPMAP_MODE_NEAREST)
+				l_flags |= 1u;
+			if (samplerInfo.anisotropyEnable == VK_TRUE && samplerInfo.maxAnisotropy > 1.0f)
+				l_flags |= 2u;
+			if (samplerInfo.mipLodBias != 0.0f)
+				l_flags |= 4u;
+			wyTexFlags[i] = l_flags;
+			wyTexMips[i] = (uint8)std::min<uint32>(255u, textureView->numMip > 0 ? (uint32)textureView->numMip : 0u);
+		}
 	}
 
 	if (textureCount > 0)
@@ -1851,7 +1976,11 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 			performanceMonitor.vk.numDescriptorSamplerTextures.increment();
 			dsInfo->statsNumSamplerTextures++;
 			if (wyTexBases[i])
-				dsInfo->wyTexBindings.push_back({ write_descriptor.dstBinding, textureArray[i], wyTexBases[i], wyTexViews[i], wyTexSwizzles[i], wyTexViewObjs[i], wyTexSamplerObjs[i] });
+			{
+				const uint8 l_fl = wyTexFlags[i];
+				dsInfo->wyTexBindings.push_back({ write_descriptor.dstBinding, textureArray[i], wyTexBases[i], wyTexViews[i], wyTexSwizzles[i], wyTexViewObjs[i], wyTexSamplerObjs[i],
+					(uint8)(l_fl & 1u), (uint8)((l_fl >> 1) & 1u), (uint8)((l_fl >> 2) & 1u), wyTexMips[i] });
+			}
 		}
 	}
 
@@ -3698,6 +3827,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 		const sint32 l_r17CpyTs1 = WyR17Probes::TsEnabled() ? wyGpuProbeBegin(0xFE000020u) : -1;
 		vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 		if (l_r17CpyTs1 >= 0) wyGpuProbeEnd(l_r17CpyTs1);
+		WyS1cNoteSnapshot(pixelDS, t, 0, (uint64)targetWs[k] * (uint64)targetHs[k] * 4ull);
 		WyS1bProbe::OnSnapshot(0, (uintptr_t)t->physAddress, targetWs[k], targetHs[k], (uint32_t)t->format, (uintptr_t)snap->image, LatteGPUState.frameCounter);
 
 		VkImageMemoryBarrier post[2]{};
@@ -4393,6 +4523,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		const sint32 l_r17CpyTs2 = WyR17Probes::TsEnabled() ? wyGpuProbeBegin(0xFE000020u) : -1;
 		vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32)regions.size(), regions.data());
 		if (l_r17CpyTs2 >= 0) wyGpuProbeEnd(l_r17CpyTs2);
+		WyS1cNoteSnapshot(pixelDS, targetTex, 1, l_arrayCopyBytes);
 		WyS1bProbe::OnSnapshot(1, (uintptr_t)targetTex->physAddress, targetW, targetH, (uint32_t)targetTex->format, (uintptr_t)snap->image, LatteGPUState.frameCounter);
 	wyGpuProbeEnd(l_wySnapProbe);
 	{
@@ -9554,6 +9685,7 @@ void VulkanRenderer::draw_setRenderPass()
 					wyGpuProbeEnd(AndWellUSelfFeedback::s_r17BreakTsSlot);
 				AndWellUSelfFeedback::s_r17BreakTsSlot = -1;
 			}
+			WyS1cProbe::OnRenderPassBegin();
 			vkCmdBeginRenderPass(m_state.currentCommandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 			{
 				// G-2C.3 op-model estimated attachment bytes for the legacy variant (actual ops).
@@ -11688,6 +11820,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		pipeline_info->vertexShader ? pipeline_info->vertexShader->baseHash : 0,
 		pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0,
 		pipeline_info->stateHash, m_state.currentScissorRect);
+	WyS1cNoteDraw((CachedFBOVk*)(m_state.activeRenderpassFBO ? m_state.activeRenderpassFBO : m_state.activeFBO), m_state.currentScissorRect);
 	if (l_wyFirstT)
 		performanceMonitor.dcSubStageNs[4] += PPCTimer_getRawTsc() - wyT4; // OE345 descriptor+encode+draw
 	if (l_wyCpP)
@@ -12271,6 +12404,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 		pipeline_info->vertexShader ? pipeline_info->vertexShader->baseHash : 0,
 		pipeline_info->pixelShader ? pipeline_info->pixelShader->baseHash : 0,
 		pipeline_info->stateHash, m_state.currentScissorRect);
+	WyS1cNoteDraw((CachedFBOVk*)(m_state.activeRenderpassFBO ? m_state.activeRenderpassFBO : m_state.activeFBO), m_state.currentScissorRect);
 	if (l_wyDp)
 		performanceMonitor.wyDpContStageNs[9] += PPCTimer_getRawTsc() - l_wyDpT9;
 }

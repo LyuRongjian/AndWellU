@@ -78,3 +78,32 @@
 - Stage 2′ 已三方重新排序：① 自快照同帧去重【已实测证伪，撤销：`[S1BSNAPWHY]` wrGen=495994/496000、`R17WgProf` trueWr=2606207/2606207 无假写 → 每次拷贝前确有真实颜色写】→ ② ROAA / `shader_tile_image` 取代自反馈快照（先按像素局部/空间邻域/跨 pass 三类分桶，检查自采样 UV 是否同像素）→ ③ `load_store_op_none` load 降级 → ④ 共用读写分析层、dead-store。
 - 台账：S1b 探针（s1bprobe=1）成本 renderCpu +0.7~0.8ms（GPU 饱和下不影响吞吐），默认关闭。
 - 工作区另有未提交改动：`GamePackageImporter.kt`（sdcafiine 布局兼容，已实测，待三方确认后一并提交）。
+
+## 5. D 方案（PanVK-kbase 自定义驱动）实测结论：封存
+
+- 设备临时安装 Mali-PanVK r11（`customDrivers/panvk-r11`，仅改 `settings.xml` 的 `<custom_driver_path>`），kpad 成功加载 `PanVK-G925-Immortalis MC12`（API 1.4），AFL 路径端到端点亮：全程 `copyCnt/f=0.0`、`breakCnt/f=0.0`，中文标题画面正确，30.07fps / 33.27ms/f。
+- 点击「继续游戏」载入 23:07 自动存档约 1 分钟后在 `vkCmdDrawIndexed`（`VulkanRendererCore.cpp`，当时行 12250）SIGSEGV，崩在 `custom_vulkan.so+0xd2ed94`，未进入实机场景 → 按 Qoder 判据「跑通 BOTW 场景」未通过，**D 封存**（不并入 APK、不改默认驱动）。
+- 数据有效性交叉校验：同机 `fps_trace` `[S]` 稳态，系统驱动 pass≈9400-10000/s、attL≈101000-107000、fps≈18；PanVK 标题 pass=1984/s（≈1/5）、attL=1060（≈1/100）、fps=30.1，证明 AFL 真正生效而非上游 bail-out。代码侧 `wy_getSelfFeedbackSnapshotDS*` 的拷贝路径均由 `!UseAttachmentFeedbackLoop()` 守卫（`VulkanRendererCore.cpp` 3292/3746/11305 附近），AFL 生效时不发快照 copy，`copyCnt/breakCnt=0` 属预期。
+- 设备已恢复系统驱动（`<custom_driver_path>` 清空）与默认属性；PanVK 崩溃日志保留在设备 `files/log_panvk_crash.txt`，后续异步提 PanVK issue。
+
+## 6. S1c 探针与实测数据（三维度确认，探针默认关闭）
+
+- 实现：新增 `Renderer/Vulkan/WyS1cProbe.h`（`debug.andwellu.s1cprobe=1` 开启；默认关闭零行为变化）；`VulkanRenderer.h` 的 `WyTexBinding` 增加 4 个采样器标志字段（linear/aniso/lodBias/viewMips，建 descriptor 时一次写入）；`VulkanRendererCore.cpp` 增加：每个写颜色附件的 draw 记录 scissor 脏格（64×36 位图）+面积、每次自反馈快照拷贝（site0=多目标/影子，site1=单目标自快照）结算 dirty/overlap 并重置、`vkCmdBeginRenderPass` 结束一次 break episode（copies-per-break）、按 (target,frame) 统计快照数与当帧不同目标数、目标/其它绑定 `WyIsPpAltActive` 计数、UV/采样分类沿用 `WySubpassPp::AnalyzeFragSimpleSample`（需 `debug.andwellu.r17spvdump=1` 使 `m_wySubpassSpv` 保留）。每 300 帧输出一行 `[S1C]`。
+- 口径修正（承接 S1 归因）：
+  - `R17TS` 的 `break`（0xFE000021，`draw_endRenderPass(WyFboBrkSelfSnap)` → 下一次 `vkCmdBeginRenderPass`）把自快照 copy（0xFE000020）嵌套在内，`drawMs=total-copy-break` 会重复扣 copy；互斥口径下自快照 episode ≈ copy + 净断 pass。
+  - `0xFE000022`（img vs memcpy 分列）n/a：自反馈快照路径全部是 `vkCmdCopyImage`，无 buffer memcpy。
+- 实测环境：小米 kpad（25079RPDCC / 天玑9400+ / Mali-G925 MC12），系统驱动，720p，BOTW 日版 v208+DLC，读 23:07 初始台地自动存档到实机场景，稳态 bucket13-14（300 帧/bucket）：
+  - `R17TS`：`copyCnt/f=510.0`、`copyMs/f=14.7-14.8`、`breakCnt/f=318.0`、`breakMs/f=24.2-25.6`、`drawMs/f=12.8-13.2`、`totalGpuMs/f=51.8-53.4`；overlay 21.2fps / GPU 99.5%；`R17M5` `renderCpuMs/f=22.7-23.3`（探针开启时；首轮无 r17spvdump 时 26.8-27.3，差值来自场景/时序而非探针方向，量级 <1ms）。
+  - `[S1C]`：`snaps/f=510.0`（`s0=323/f` 多目标/影子 + `s1=187/f` 单目标自快照），`distinct=5.00 targets/f`，复制量 `1464 MB/f`（≈1.4 GiB/f，21fps 约 30 GB/s）。
+  - `dirtyBp`：p50=10000、p90=10000、avg=9999（满值 10000）→ 两次快照间目标 100% 像素被重写；`overlapBp`：p50=1000、p90=1000 → 每像素恰好覆盖 1 次（无 overdraw、无局部脏区）。
+  - `cpb`（copies per break episode）：n=95400/300f，p50=1、p90=3、max=3。
+  - `spf`（每 target 每帧快照数）：p50=131、p90=186、max=186。
+  - `ppAlt`：t=0、o=0（0%，parity 影子机制在此场景完全未启用）。
+  - 采样器：`linSnap=18600/153000`（12.2% 快照含至少一个 linear/mip 过滤的自采样绑定），但 `aniso=0`、`lodB=0`、`viewMips>1=0`。
+  - UV/采样分类：`direct=0`、`side_eff=1500`（0.98%）、`other/uv_not_input=151500`（99.02%）、`empty=0`。
+- 判读（经 Qoder、AG、主控三方确认）：
+  - 方案 A（脏区增量/coalescing 快照）：dirty=100% 且 overlap=1×，预期收益 ≈0，**放弃**。
+  - 方案 B（同像素 `subpassLoad`/现有 subpass-pp 窄门）：现有分析器 99.02% `uv_not_input` 拒绝，**不能按 UV 路径推进**；但 `uv_not_input` 只否定了 `subpasspp` 的窄 gate，未测 `gl_LastFragCoord` 同像素读（`VK_EXT_shader_tile_image` 不吃 UV）→ 进入 (2) 前先补一行 `tileImage` 可用率计数。
+  - 方案 F（快照降分辨率自动门控：全部自采样 linear 且 (viewMips>1 或 lodBias≠0)）：通过率 0%（aniso/lodB/mip 全 0），只保留隐藏开关，不默认启用。
+  - `ppAlt` 覆盖率为 0，不作为当前主轴。
+- 下一步（三方一致）：① 补 `tileImage` 可用率一行计数后再关闭 S1c；② 直接做 Stage (2) ROAA + 跨 subpass 单 spike 双变体（(i) 普通 sampler 读前一 subpass attachment 不开 ROAA；(ii) ROAA/attachment layout hint），对比 `(copyCnt/f, breakCnt/f, totalGpuMs/f, 截图)`；AG 硬性要求：spike 必须带 validation 或严格逐像素/邻域画面核对，验证无 AFL 下跨 subpass `SHADER_READ_ONLY` 任意 UV 采样是规范合法还是驱动碰巧不崩；若不合法，立刻把重心切到 `load_store_op_none` 扩面 + 削减其余约 27.5ms/f 渲染，并持续跟进 PanVK AFL。
