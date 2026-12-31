@@ -66,10 +66,18 @@ namespace WyR17Probes
 		return s_en;
 	}
 
-	// S1l: multi-target self-feedback snapshot pre/post barrier batching (debug.andwellu.s1l=1, default off)
+	// S1l: multi-target self-feedback snapshot pre/post barrier batching (default ON; debug.andwellu.s1l=0 opt-out)
 	inline bool S1lEnabled()
 	{
-		static const bool s_en = ReadPropEq1("debug.andwellu.s1l");
+		static const bool s_en = []() -> bool {
+#if defined(__ANDROID__)
+			char p[PROP_VALUE_MAX] = { 0 };
+			const int len = __system_property_get("debug.andwellu.s1l", p);
+			return !(len > 0 && p[0] == '0');
+#else
+			return true;
+#endif
+		}();
 		return s_en;
 	}
 

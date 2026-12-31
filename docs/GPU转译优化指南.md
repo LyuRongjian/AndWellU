@@ -248,6 +248,11 @@
   - 表述口径（Qoder 提交前会诊要求）：GPU 满载下合批减少的是 barrier 提交/等待侧开销，postBar/preBar 子项等待显著下降；totalGpu 差异落在已知 3–4ms 热/频漂移噪声内，**不得宣称帧时间收益**。`[S1L]` 组内搬运量约 1.12–1.13GB/f（与 S1k 拷贝估算量级一致）。
   - 画面：s1l=1/0 截图均正常，无崩溃、无上下镜像/花屏；默认为 0，仅 opt-in 验证。
 - 提交前会诊：Qoder 同意提交并 push（默认 0），要求按上条口径表述；AG 同意提交并 push（默认 0）。S1l 语义等价、低风险、barrier 调用数减半（509→317 次/f），postBar 等待子项降约 2.6–3.0ms/f；默认关闭合入。
+- S1m 负结果后默认 ON 变更（三方交叉评审确认）：Qoder 提“先提 S1l 默认 ON 独立提交，再开 UBO 抓值”；AG 同意“立刻独立提交，留 `=0` 逃生”。`S1lEnabled()` 改为 Android 读取 `debug.andwellu.s1l`，仅当值首字符为 `'0'` 时关闭，未设置/其他值默认开启（非 Android 恒 true）；S1l 渲染路径未改。
+- 默认 ON / opt-out 实测（kpad 25079RPDCC，720p，`featx=0 r17ts=1 s1h=1`，初始台地营地稳态，交替未设置→`s1l=0`）：
+  - 默认未设 `s1l`（bucket10/11/12）：`totalGpuMs/f=53.28/53.64/55.76`、`copyMs/f=18.54/18.54/18.83`、`copyCnt/f=508.2/508.1/508.0`、`breakCnt/f=317.1/317.0/317.0`、`passMs/f=25.54/26.09/26.76`、`brkExclMs/f=9.20/9.01/10.17`；`[S1H] preBarMs/f=0.16(317.0–317.1/f)`、`postBarMs/f=4.70/4.44/5.19(317.0–317.1/f)`；`[S1L] groups/f=130.0–130.1、copies/f=321.0–321.1、avgCopies/group=2.47、bytesMB/f=1128.6–1128.9`；截图 `s1l_default_on.png` 画面正常（HUD 17.46FPS/56.74ms，GPU 99.1%，营地篝火正常）。
+  - 设 `s1l=0`（bucket10/11/12）：`totalGpuMs/f=57.64/57.85/55.97`、`copyMs/f=16.07/16.23/16.17`、`copyCnt/f=510.0`、`breakCnt/f=318.0`、`passMs/f=27.63/27.55/26.82`、`brkExclMs/f=13.95/14.07/12.97`；`[S1H] preBarMs/f=0.25(510.0/f)`、`postBarMs/f=8.60/8.71/7.96(510.0/f)`；`[S1L]` 无输出；截图 `s1l_default_off.png` 画面正常（HUD 17.73FPS/56.42ms，GPU 100%）。
+  - 结论：开关语义正确；默认 ON 时 barrier 调用 317/f（opt-out 510/f）、postBar 4.44–5.19ms/f（opt-out 7.96–8.71ms/f），与 S1l opt-in A/B 一致；**total 增益未证实，收益仅在 barrier 等待侧**（不宣称帧时间收益；total 差异落在 3–4ms 热/频漂移噪声内）。
 - 下一阶段独立提案（待交叉评审与三方确认，尚未改码）：AG 首选针对 copyMs 15–19ms/f + postBar ~4ms/f，做 opt-in“全屏 Fragment Blit Pass 替代 `vkCmdCopyImage`”A/B（先从单目标 RG8 185/f 切入）；Qoder 首选先测读方是否半/四分之一分辨率采样或仅子矩形，若是则用降分辨率/子区域快照直接砍字节（现有 linSnap 12%、mip/aniso=0 提示多为精确采样，须先测）。目标 1080p45/2K28 仍远，继续攻 pass/copy 大头。
 
 ## 15. S1m 单目标 RG8 自快照 `vkCmdBlitImage(NEAREST)` 零新 pass 前哨（负结果，代码已回退，仅保留记录）
