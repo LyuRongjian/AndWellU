@@ -78,6 +78,155 @@ static inline uint32 WyS1ePop8(uint32 v)
 	return c;
 }
 
+// S1f diagnostic: per-PS-hash self-snapshot census + same-target snapshot draw gap (observation only).
+struct WyS1fHashAgg
+{
+	uint64 psHash{ 0 };
+	uint64 count{ 0 };
+	uint64 lin{ 0 };
+	uint64 mip{ 0 };
+	uint64 aniso{ 0 };
+	uint64 lod{ 0 };
+	uint64 directOk{ 0 };
+	uint64 identNearest{ 0 };
+	uint64 hasSpv{ 0 };
+	uint64 spvSample{ 0 };
+	uint32 lastSite{ 0 };
+	uint32 lastFmt{ 0 };
+};
+static WyS1fHashAgg g_wys1fTop[16];
+static uint64 g_wys1fLastLogFrame = ~0ull;
+static uint64 g_wys1fSnaps = 0;
+static uint64 g_wys1fPsEmpty = 0;
+static std::unordered_map<const void*, uint32> g_wys1fLastSnapDraw;
+static uint64 g_wys1fGapN = 0;
+static uint64 g_wys1fGapSum = 0;
+static uint32 g_wys1fGapMin = 0xFFFFFFFFu;
+static uint32 g_wys1fGapMax = 0;
+static uint64 g_wys1fGapHist[5] = {};
+
+static bool WyS1fSpirvHasSample(const std::vector<uint32>& spv)
+{
+	size_t i = 5;
+	while (i < spv.size())
+	{
+		const uint32 wc = spv[i] >> 16;
+		const uint32 op = spv[i] & 0xFFFFu;
+		if (wc == 0)
+			break;
+		if (op >= 87 && op <= 96)
+			return true;
+		i += wc;
+	}
+	return false;
+}
+
+static void WyS1fNoteSnapshot(const VkDescriptorSetInfo* pixelDS, const LatteTextureVk* targetTex, uint32 site, uint32 anyLin, uint32 anyMip, uint32 anyAniso, uint32 anyLod, int sampleCls, uint32 vkFmt)
+{
+	if (!WyS1cProbe::Enabled() || !pixelDS || !targetTex)
+		return;
+	const PipelineInfo* pi = pixelDS->pipeline_info;
+	const uint64 psHash = (pi && pi->pixelShader) ? (uint64)pi->pixelShader->baseHash : 0ULL;
+	g_wys1fSnaps++;
+	if (psHash == 0)
+		g_wys1fPsEmpty++;
+	bool spvEmpty = true;
+	bool spvSample = false;
+	if (pi && pi->pixelShaderVk)
+	{
+		const auto& spv = pi->pixelShaderVk->GetWySubpassSpv();
+		spvEmpty = spv.empty();
+		spvSample = WyS1fSpirvHasSample(spv);
+	}
+	WyS1fHashAgg* slot = nullptr;
+	for (auto& e : g_wys1fTop)
+	{
+		if (e.psHash == psHash) { slot = &e; break; }
+		if (e.psHash == 0) { slot = &e; break; }
+	}
+	if (!slot)
+	{
+		slot = &g_wys1fTop[0];
+		for (auto& e : g_wys1fTop)
+			if (e.count < slot->count)
+				slot = &e;
+		*slot = WyS1fHashAgg{};
+	}
+	if (slot->psHash == 0)
+		slot->psHash = psHash ? psHash : 0x1ULL;
+	slot->count++;
+	slot->lin += anyLin ? 1 : 0;
+	slot->mip += anyMip ? 1 : 0;
+	slot->aniso += anyAniso ? 1 : 0;
+	slot->lod += anyLod ? 1 : 0;
+	slot->directOk += (sampleCls == 0) ? 1 : 0;
+	slot->identNearest += (sampleCls == 0 && !anyLin && !anyMip && !anyAniso && !anyLod) ? 1 : 0;
+	slot->hasSpv += spvEmpty ? 0 : 1;
+	slot->spvSample += spvSample ? 1 : 0;
+	slot->lastSite = site;
+	slot->lastFmt = vkFmt;
+
+	const uint32 curDraw = (uint32)LatteGPUState.drawCallCounter;
+	auto it = g_wys1fLastSnapDraw.find(targetTex);
+	if (it != g_wys1fLastSnapDraw.end())
+	{
+		const uint32 gap = curDraw - it->second;
+		g_wys1fGapN++;
+		g_wys1fGapSum += gap;
+		if (gap < g_wys1fGapMin) g_wys1fGapMin = gap;
+		if (gap > g_wys1fGapMax) g_wys1fGapMax = gap;
+		if (gap <= 1) g_wys1fGapHist[0]++;
+		else if (gap <= 4) g_wys1fGapHist[1]++;
+		else if (gap <= 16) g_wys1fGapHist[2]++;
+		else if (gap <= 64) g_wys1fGapHist[3]++;
+		else g_wys1fGapHist[4]++;
+		it->second = curDraw;
+	}
+	else
+	{
+		if (g_wys1fLastSnapDraw.size() > 256)
+			g_wys1fLastSnapDraw.clear();
+		g_wys1fLastSnapDraw[targetTex] = curDraw;
+	}
+
+	const uint64 fr = LatteGPUState.frameCounter;
+	if (fr != g_wys1fLastLogFrame && (fr % 300) == 0)
+	{
+		g_wys1fLastLogFrame = fr;
+		uint32 order[16];
+		for (uint32 i = 0; i < 16; ++i) order[i] = i;
+		for (uint32 i = 0; i < 5 && i < 16; ++i)
+		{
+			uint32 best = i;
+			for (uint32 j = i + 1; j < 16; ++j)
+				if (g_wys1fTop[order[j]].count > g_wys1fTop[order[best]].count)
+					best = j;
+			const uint32 tmp = order[i]; order[i] = order[best]; order[best] = tmp;
+		}
+		char topBuf[640];
+		size_t off = 0;
+		topBuf[0] = 0;
+		for (uint32 i = 0; i < 5 && i < 16; ++i)
+		{
+			const WyS1fHashAgg& e = g_wys1fTop[order[i]];
+			if (e.count == 0)
+				break;
+			const int n = snprintf(topBuf + off, sizeof(topBuf) - off, "%s%llx:c%llu/s%u/f%u/l%llu/m%llu/a%llu/b%llu/d%llu/id%llu/spv%llu/smp%llu",
+				i ? " " : "", (unsigned long long)e.psHash, (unsigned long long)e.count, e.lastSite, e.lastFmt,
+				(unsigned long long)e.lin, (unsigned long long)e.mip, (unsigned long long)e.aniso, (unsigned long long)e.lod,
+				(unsigned long long)e.directOk, (unsigned long long)e.identNearest, (unsigned long long)e.hasSpv, (unsigned long long)e.spvSample);
+			if (n <= 0 || (size_t)n >= sizeof(topBuf) - off)
+				break;
+			off += (size_t)n;
+		}
+		cemuLog_log(LogType::Force, "[S1F] fr={} snaps={} psEmpty={} gapN={} gapAvg={:.2f} gapMin={} gapMax={} gapH(le1,2_4,5_16,17_64,gt64)={}/{}/{}/{}/{} top5={}",
+			fr, g_wys1fSnaps, g_wys1fPsEmpty, g_wys1fGapN,
+			g_wys1fGapN ? (double)g_wys1fGapSum / (double)g_wys1fGapN : 0.0,
+			g_wys1fGapMin == 0xFFFFFFFFu ? 0 : g_wys1fGapMin, g_wys1fGapMax,
+			g_wys1fGapHist[0], g_wys1fGapHist[1], g_wys1fGapHist[2], g_wys1fGapHist[3], g_wys1fGapHist[4], topBuf);
+	}
+}
+
 static void WyS1eLogSnapImg(const VkImageCreateInfo& ii, const char* tag)
 {
 	const uint32 n = g_wys1eSnapImgLogs.fetch_add(1, std::memory_order_relaxed);
@@ -812,6 +961,7 @@ static void WyS1cNoteSnapshot(const VkDescriptorSetInfo* pixelDS, const LatteTex
 	WyS1cProbe::OnSnapshot(site, (const void*)targetTex, l_w, l_h, l_mips, l_layers, bytes,
 		targetTex->WyIsPpAltActive() ? 1u : 0u, l_otherPp, l_bindCount, l_anyLin, l_anyAniso, l_anyLod, l_anyMip, l_cls, l_reason.c_str(),
 		l_fmt, mrtCount, l_isDepth, l_isArray, l_inBreak, l_fcUvOk);
+	WyS1fNoteSnapshot(pixelDS, targetTex, site, l_anyLin, l_anyMip, l_anyAniso, l_anyLod, l_cls, l_fmt);
 }
 
 // OE371: 记录一次成功提交的 draw 到当前 pass 统计

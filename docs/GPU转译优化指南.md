@@ -143,3 +143,16 @@
 - 下一步 S1f 独立建议（待三方再闭环）：
   - Qoder：① 最高优先“死快照普查”（零新 API）：采样路径记 `lastSampledFrame`，统计“自上次写入以来从未被采样”的快照比例，≥20% 可直接删即得纯收益；② 补 layout transition 次数/f（快照 SR↔CA 翻转）；③ 再议“快照目标即 attachment”的 pp-alt 扩展 spike。
   - AG：① 先抓 `s0/s1` top-3 自采样 `psHash` 做真 SPIR-V 离线拆解，决定是否投 ROAA/tile_image 单点 spike；② 并行低风险 A/B：`snap->image` 改 4 槽环缓冲（消 `spf=130~186` 同图像 WAW 气泡）+ `vkCmdCopyImage` vs 全屏 blit pass 在 Mali-G925 实测耗时对比。
+
+## 9. S1f 顶层 PS 哈希与同 target 快照覆盖间隔实测（三方确认可提交，纯诊断）
+
+- 实现（`VulkanRendererCore.cpp`，默认关，`s1cprobe=1` 开启）：`WyS1cNoteSnapshot` 追加 `[S1F]` 探针：按 `psHash` 聚合 top-5（count/最近 site/最近 fmt/lin/mip/aniso/lod/directOk/identNearest/hasSpv/spvSample），按 target 记录相邻两次快照的 `LatteGPUState.drawCallCounter` 差值（gap 直方图 le1/2-4/5-16/17-64/>64 + min/max/avg），每 300 帧输出一行；SPIR-V 采样指令扫描按 word-count 遍历 Opcode 87~96。`snapring` 未实现。
+- 实测（kpad 25079RPDCC，720p，featx=0，s1cprobe+r17spvdump=1，fr3600→3900 稳态）：`R17TS b11/b12`：`copyMs/f=18.88/18.83`、`copyCnt/f=508.2/508.0`、`totalGpuMs/f=51.57/52.10`、`brkExclMs/f=6.38/6.93`。
+  - `[S1F]`：`snaps` 增量 152412/300f=508.0/f；`psEmpty=0`；`gapMin=1`；增量直方图 `le1=150012, 2-4=0, 5-16=300, 17-64=600, >64=1500` → **97.9% 的相邻同 target 快照间隔 ≤1 draw**（同一 `snap->image` 几乎总在下一个 draw 被再次覆盖）。
+  - top-5 psHash（累计 count / 窗口增量）：#1 `e57a8ad2ff5cb0bc` site1(single self) fmt16(RG8) lin/mip/aniso/lod=0/0/0/0 356349 / 55500=185/f（对应 S1C2 s1≈187/f）；#2 `fb2d0efc923bf516` site0 fmt100(R32F) lin=86292/258876(33.3%) 增量 43200=144/f；#3 `583ea8604da62310` site0 fmt100(R32F) lin=24517/73551(33.3%) 增量 11700=39/f；#4 `e2eba64000c5f10b` site0 fmt37(RGBA8) 增量 14400=48/f；#5 `8f62e5774820d175` site0 fmt37(RGBA8) 增量 13800=46/f。5 个 shader 占 508/f 的 91%。
+  - SPV：top5 的 `hasSpv==spvSample==count`（每个 PS 都含 OpImageSample*）；静态“无采样指令”死快照≈0；但按 binding/条件分支的精确分类未实现，`GetWySubpassSpv` 仅保留最后编译 shader，无法按 top psHash 离线 dump → **死快照未被证否**，不得据此宣称死快照=0。
+- 三方裁决（Qoder + AG + 主控）：
+  - 两方同意提交 S1f 纯诊断（指南补 §9）；`[S1F]` 数据把问题收敛到 5 个 shader（占快照 91%），#1 是最大单一来源（185/f，99% 的 s1）。
+  - **下一步优先：opt-in `debug.andwellu.snapring=2/4`**（默认 0=现状）验证 WAW 距离=1 draw 下的 copy 气泡收益；Qoder 必加：补测 `snap→read` draw 距离分布（环深安全条件）并声明环内存代价（按槽数与最大快照尺寸估算），防少数长距离读 stale。
+  - **并行评估 #1**：按精确 `psHash` dump `e57a8ad2ff5cb0bc`（及 #2）SPIR-V，解析 UV 仿射 + 采样器；仅当 `scale==1/extent`、`bias==0.5texel`、`min/mag=NEAREST`、`levelCount==1` 同时成立才允许走别名/直接附着/pp-alt 消拷贝，否则是邻域读，别名会改画面；同时核对 fmt16 实际尺寸真值（1280×720 还是 640×360，决定 326MB/f 是否成立）。
+  - ARM/Mali 视角（用户提示）：上游 Cemu 面向 x86/桌面 GPU（带宽充裕、立即模式、大缓存）的“整面快照 copy + 断 pass”对 Mali TBDR 是双重惩罚（先 STORE 回写 DRAM，再整面读回）；后续优化优先 tile-local/别名/环槽解耦方向，而非照搬桌面做法。
