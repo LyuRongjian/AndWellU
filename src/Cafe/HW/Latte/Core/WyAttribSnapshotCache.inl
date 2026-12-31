@@ -646,7 +646,7 @@ static inline void WyAdaptMaybeLogStats()
 #if defined(__ANDROID__)
 	static std::atomic<uint64> s_tick{ 0 };
 	const uint64 t = s_tick.fetch_add(1, std::memory_order_relaxed);
-	if ((t & 0xFFFFu) == 0xFFFFu)
+	if ((t & 0xFFFFu) == 0xFFFFu && cemuLog_spam())
 	{
 		const uint64 recSkip = s_wyAdaptRecSkip.load(std::memory_order_relaxed);
 		const uint64 recRun = s_wyAdaptRecRun.load(std::memory_order_relaxed);

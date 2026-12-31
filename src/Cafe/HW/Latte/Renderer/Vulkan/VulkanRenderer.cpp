@@ -14,6 +14,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyRingScatterSpv.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyDrcSkip.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyBc2Astc.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyR17DiagProbes.h"
 
 #include <atomic>
 #include <chrono>
@@ -144,8 +145,8 @@ bool WyOptMutableEnabled()
 	static const bool s_enabled = []() {
 #if defined(__ANDROID__)
 		char p[PROP_VALUE_MAX] = { 0 };
-		const bool en = !(__system_property_get("debug.andwellu.optmutable", p) > 0 && p[0] == '0');
-		cemuLog_log(LogType::Force, "OE403: optmutable={}", en ? 1u : 0u);
+		const bool en = __system_property_get("debug.andwellu.optmutable", p) > 0 && p[0] == '1';
+		cemuLog_log(LogType::Force, "OE403: optmutable={} (opt-in debug.andwellu.optmutable=1)", en ? 1u : 0u);
 		return en;
 #else
 		return false;
@@ -1739,6 +1740,18 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 	if (result != VK_SUCCESS)
 		throw std::runtime_error(fmt::format("Cannot retrieve properties for a physical device: {}", result));
 
+	if (WyR17Probes::ExtEnabled())
+	{
+		static bool s_r17ExtLogged = false;
+		if (!s_r17ExtLogged)
+		{
+			s_r17ExtLogged = true;
+			cemuLog_log(LogType::Force, "R17EXT count={}", extensionCount);
+			for (const auto& extension : availableDeviceExtensions)
+				cemuLog_log(LogType::Force, "R17EXT name={} spec={}", extension.extensionName, extension.specVersion);
+		}
+	}
+
 	std::set<std::string> requiredExtensions(kRequiredDeviceExtensions.begin(), kRequiredDeviceExtensions.end());
 	for (const auto& extension : availableDeviceExtensions)
 	{
@@ -2743,7 +2756,7 @@ void VulkanRenderer::InitFirstCommandBuffer()
 	// OE361: 本命令缓冲的 pass 时间戳槽位清零
 	if (m_gpuPassTsPool)
 	{
-		const bool l_act = m_wyGpuProbeAlways || (!m_wyGpuProbeOneShotDone && LatteGPUState.frameCounter >= 6400 && LatteGPUState.frameCounter < 6412);
+		const bool l_act = WyR17Probes::TsEnabled() || m_wyGpuProbeAlways || (!m_wyGpuProbeOneShotDone && LatteGPUState.frameCounter >= 6400 && LatteGPUState.frameCounter < 6412);
 		m_gpuPassTsActive[m_commandBufferIndex] = l_act;
 		m_gpuPassTsNum[m_commandBufferIndex] = 0;
 		m_gpuPassTsOpen[m_commandBufferIndex] = -1;
@@ -2760,9 +2773,14 @@ void VulkanRenderer::InitFirstCommandBuffer()
 	m_state.resetCommandBufferState();
 }
 
+static std::atomic<uint64> g_r17TsDropCopy{ 0 };
+static std::atomic<uint64> g_r17TsDropBreak{ 0 };
+static std::atomic<uint64> g_r17TsDropOther{ 0 };
+
 void VulkanRenderer::ProcessFinishedCommandBuffers()
 {
 	bool finishedCmdBuffers = false;
+	static uint64 s_r17TsAllCbNs = 0; // R140: monotonic total GPU ns when r17ts=1 (never cleared by perfmon)
 	while (m_commandBufferSyncIndex != m_commandBufferIndex)
 	{
 		VkResult fenceStatus = vkGetFenceStatus(m_logicalDevice, m_cmdBufferFences[m_commandBufferSyncIndex]);
@@ -2778,8 +2796,11 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 					if (ts[1] > ts[0])
 					{
 						// OE381g: keep fractional timestampPeriod instead of rounding it to an integer ns/tick.
-						performanceMonitor.gpuExecuteNsAccum += (uint64)((double)(ts[1] - ts[0]) * m_gpuTsPeriodNs + 0.5);
+						const uint64 l_cbGpuNs = (uint64)((double)(ts[1] - ts[0]) * m_gpuTsPeriodNs + 0.5);
+						performanceMonitor.gpuExecuteNsAccum += l_cbGpuNs;
 						performanceMonitor.gpuExecuteSamples++;
+						if (WyR17Probes::TsEnabled())
+							s_r17TsAllCbNs += l_cbGpuNs;
 					}
 					// OE398: S1(a) correlate this command buffer's GPU tick interval with its frame
 					if (WyPerf_FrameCorrEnabled())
@@ -2790,8 +2811,8 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 			if (m_gpuPassTsPool && m_gpuPassTsNum[m_commandBufferSyncIndex] > 0)
 			{
 				const uint32 l_n = m_gpuPassTsNum[m_commandBufferSyncIndex];
-				uint64 ts[2 * kWyGpuPassTsMax];
-				uint64 l_b1Ns[kWyGpuPassTsMax];
+				static uint64 ts[2 * kWyGpuPassTsMax];
+				static uint64 l_b1Ns[kWyGpuPassTsMax];
 				const bool l_b1ShadowOn = WyPerf_B1ShadowEnabled();
 				if (l_b1ShadowOn)
 				{
@@ -2930,7 +2951,42 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 					static uint32 s_osFirstF = 0;
 					static uint32 s_osLastF = 0;
 					static uint64 s_osCbSpanNs = 0;
-					if (!m_wyGpuProbeAlways && !m_wyGpuProbeOneShotDone && l_n > 0)
+					if (WyR17Probes::TsEnabled() && l_n > 0)
+					{
+						static uint64 s_r17CopyNs = 0, s_r17BreakNs = 0, s_r17PrevGpuNs = 0;
+						static uint64 s_r17CopyCnt = 0, s_r17BreakCnt = 0;
+						static uint32 s_r17TsBucket = 0, s_r17TsLastFr = 0;
+						for (uint32 i = 0; i < l_n; ++i)
+						{
+							if (ts[i * 2 + 1] <= ts[i * 2])
+								continue;
+							const uint64 l_ns = (uint64)((double)(ts[i * 2 + 1] - ts[i * 2]) * l_period + 0.5);
+							if (l_key[i] == 0xFE000020u) { s_r17CopyNs += l_ns; s_r17CopyCnt++; }
+							else if (l_key[i] == 0xFE000021u) { s_r17BreakNs += l_ns; s_r17BreakCnt++; }
+						}
+						const uint32 curFr = LatteGPUState.frameCounter;
+						if (s_r17TsLastFr == 0) { s_r17TsLastFr = curFr; s_r17PrevGpuNs = s_r17TsAllCbNs; }
+						else if (curFr >= s_r17TsLastFr + 300)
+						{
+							const uint32 dFr = std::max<uint32>(1, curFr - s_r17TsLastFr);
+							const uint64 curGpuNs = s_r17TsAllCbNs;
+							const uint64 totNs = (curGpuNs >= s_r17PrevGpuNs) ? (curGpuNs - s_r17PrevGpuNs) : 0;
+							s_r17PrevGpuNs = curGpuNs;
+							s_r17TsLastFr = curFr;
+							const double copyMs = (double)s_r17CopyNs / (1e6 * dFr);
+							const double breakMs = (double)s_r17BreakNs / (1e6 * dFr);
+							const double totMs = (double)totNs / (1e6 * dFr);
+							const double drawMs = std::max(0.0, totMs - copyMs - breakMs);
+							const uint64 dC = g_r17TsDropCopy.exchange(0, std::memory_order_relaxed);
+							const uint64 dB = g_r17TsDropBreak.exchange(0, std::memory_order_relaxed);
+							const uint64 dO = g_r17TsDropOther.exchange(0, std::memory_order_relaxed);
+							const uint64 dAll = dC + dB + dO;
+							cemuLog_log(LogType::Force, "R17TS bucket={} fr={} frames={} copyMs/f={:.2f} copyCnt/f={:.1f} breakMs/f={:.2f} breakCnt/f={:.1f} drawMs/f={:.2f} totalGpuMs/f={:.2f} dropCnt/f={:.1f}(c={} b={} o={})",
+								s_r17TsBucket++, curFr, dFr, copyMs, (double)s_r17CopyCnt / dFr, breakMs, (double)s_r17BreakCnt / dFr, drawMs, totMs, (double)dAll / dFr, dC, dB, dO);
+							s_r17CopyNs = 0; s_r17BreakNs = 0; s_r17CopyCnt = 0; s_r17BreakCnt = 0;
+						}
+					}
+					if (!WyR17Probes::TsEnabled() && !m_wyGpuProbeAlways && !m_wyGpuProbeOneShotDone && l_n > 0)
 					{
 						if (m_gpuTsQueryPool)
 						{
@@ -2955,6 +3011,8 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 									cemuLog_log(LogType::Force, "WYPASSMS cb={} ts={}: Cpy ms={:.3f}", s_osCmdBufs, i, ms);
 								else if (key == 0xFE000003u)
 									cemuLog_log(LogType::Force, "WYPASSMS cb={} ts={}: SSnap ms={:.3f}", s_osCmdBufs, i, ms);
+								else if (key == 0xFE000020u || key == 0xFE000021u)
+									; // summarized in R17TS every 300 frames
 								else if (key == 0xFE000011u)
 									cemuLog_log(LogType::Force, "WYPASSMS cb={} ts={}: RingCpy ms={:.3f}", s_osCmdBufs, i, ms);
 								else
@@ -3062,6 +3120,7 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 			m_uniformVarBufferReadIndex = m_cmdBufferUniformRingbufIndices[m_commandBufferSyncIndex];
 			m_commandBufferSyncIndex = (m_commandBufferSyncIndex + 1) % m_commandBuffers.size();
 			memoryManager->cleanupBuffers(m_countCommandBufferFinished);
+			memoryManager->wyLogMemoryStatsOnce();
 			m_countCommandBufferFinished++;
 			finishedCmdBuffers = true;
 			continue;
@@ -3084,8 +3143,15 @@ void VulkanRenderer::WaitForNextFinishedCommandBuffer()
 	cemu_assert_debug(m_commandBufferSyncIndex != m_commandBufferIndex);
 	// wait on least recently submitted command buffer
 	const bool l_c1st = WyCmdStatsEnabled();
+	const bool l_m5on = WyR17Probes::M5Enabled();
 	const uint64 l_fT0 = l_c1st ? WyPerf_GetThreadCpuNs() : 0;
-	VkResult result = vkWaitForFences(m_logicalDevice, 1, &m_cmdBufferFences[m_commandBufferSyncIndex], true, UINT64_MAX);
+	const auto l_m5W0 = l_m5on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+	VkResult result = vkWaitForFences(m_logicalDevice, 1, &m_cmdBufferFences[m_commandBufferSyncIndex], true, m_wyStagingBudgetFlush ? 500'000'000ULL : UINT64_MAX);
+	if (l_m5on)
+	{
+		const uint64 l_m5Ns = (uint64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - l_m5W0).count();
+		WyR17Probes::M5Tracker::Inst().OnFenceWaitNs(l_m5Ns);
+	}
 	if (l_c1st)
 	{
 		const uint64 l_fT1 = WyPerf_GetThreadCpuNs();
@@ -3094,6 +3160,17 @@ void VulkanRenderer::WaitForNextFinishedCommandBuffer()
 	}
 	if (result == VK_TIMEOUT)
 	{
+		if (m_wyStagingBudgetFlush)
+		{
+			// Fence failed to signal within the staging-rotation budget: bail out instead of
+			// deadlocking the CPU thread; the caller fails the upload and the allocator will
+			// refuse to reuse still-pending ring slots, so no GPU resource is recycled early.
+			static std::atomic<uint32> s_timeoutLog{ 0 };
+			const uint32 l_n = s_timeoutLog.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (l_n <= 16 || (l_n % 256) == 0)
+				cemuLog_log(LogType::Force, "AndWellUStagingFenceTimeout: syncIndex={} pending={} count={}", m_commandBufferSyncIndex, m_wyPendingAcquireCount, l_n);
+			return;
+		}
 		cemuLog_log(LogType::Force, "vkWaitForFences: Returned VK_TIMEOUT on infinite fence");
 	}
 	else if (result != VK_SUCCESS)
@@ -3102,6 +3179,94 @@ void VulkanRenderer::WaitForNextFinishedCommandBuffer()
 	}
 	// process
 	ProcessFinishedCommandBuffers();
+}
+
+bool VulkanRenderer::WyReclaimStagingBudget()
+{
+	const uint32 l_before = m_countCommandBufferFinished;
+	ProcessFinishedCommandBuffers();
+	bool l_progress = (m_countCommandBufferFinished != l_before);
+	if (m_commandBufferSyncIndex == m_commandBufferIndex)
+		return l_progress; // only the actively recording command buffer remains
+	WaitForNextFinishedCommandBuffer();
+	l_progress = l_progress || (m_countCommandBufferFinished != l_before);
+	return l_progress;
+}
+
+bool VulkanRenderer::GetTextureMemoryStats(uint64& dedicatedBytes, uint64& heapAllocBytes, uint64& heapTotalBytes) const
+{
+	if (!memoryManager)
+		return false;
+	memoryManager->wyGetTextureMemoryStats(dedicatedBytes, heapAllocBytes, heapTotalBytes);
+	return true;
+}
+
+bool VulkanRenderer::WyEnsureStagingCapacity(uint32 size, uint32 alignment)
+{
+	if (!memoryManager)
+		return false;
+	auto& l_alloc = memoryManager->getStagingAllocator();
+	if (l_alloc.CanAllocateWithinBudget(size, alignment))
+		return true;
+	if (l_alloc.kStagingBudgetBytes < size)
+	{
+		static std::atomic<uint32> s_oversizeLog{ 0 };
+		const uint32 l_n = s_oversizeLog.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (l_n <= 16 || (l_n % 256) == 0)
+			cemuLog_log(LogType::Force, "AndWellUStagingReject: request={}MB exceeds hard budget {}MB count={}", (size + 1024 * 1024 - 1) / (1024 * 1024), l_alloc.kStagingBudgetBytes / (1024 * 1024), l_n);
+		return false;
+	}
+	if (m_wyStagingBudgetFlush)
+	{
+		static std::atomic<uint32> s_reentryLog{ 0 };
+		const uint32 l_n = s_reentryLog.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (l_n <= 16 || (l_n % 256) == 0)
+			cemuLog_log(LogType::Force, "AndWellUStagingReentry: request={}KB count={}", (size + 1023) / 1024, l_n);
+		return false;
+	}
+	m_wyStagingBudgetFlush = true;
+	bool l_ok = false;
+	uint32 l_submits = 0;
+	for (uint32 l_attempt = 0; l_attempt < 6 && !l_ok; ++l_attempt)
+	{
+		if (WyReclaimStagingBudget() && l_alloc.CanAllocateWithinBudget(size, alignment))
+		{
+			l_ok = true;
+			break;
+		}
+		if (l_alloc.CanAllocateWithinBudget(size, alignment))
+		{
+			l_ok = true;
+			break;
+		}
+		// Retreat the current command buffer only from this safe upload boundary. The
+		// allocator itself never submits. Once it is retired, the next loop iteration
+		// waits for its fence and makes its ring space reusable.
+		if (l_submits < 3)
+		{
+			l_submits++;
+			cemu_assert_debug(m_state.activeRenderpassFBO == nullptr);
+			SubmitCommandBuffer();
+			WyReclaimStagingBudget();
+			if (l_alloc.CanAllocateWithinBudget(size, alignment))
+			{
+				l_ok = true;
+				break;
+			}
+		}
+		else
+			break;
+	}
+	m_wyStagingBudgetFlush = false;
+	if (!l_ok)
+	{
+		static std::atomic<uint32> s_rotateFailLog{ 0 };
+		const uint32 l_n = s_rotateFailLog.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (l_n <= 16 || (l_n % 128) == 0)
+			cemuLog_log(LogType::Force, "AndWellUStagingReject: request={}KB cannot fit in {}MB budget (reserved={}MB submits={}) count={}",
+				(size + 1023) / 1024, l_alloc.kStagingBudgetBytes / (1024 * 1024), l_alloc.GetReservedBytes() / (1024 * 1024), l_submits, l_n);
+	}
+	return l_ok;
 }
 
 extern void WyCpProfAddSubmitNs(uint64 ns);
@@ -3323,7 +3488,7 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	// OE361: 本命令缓冲的 pass 时间戳槽位清零
 	if (m_gpuPassTsPool)
 	{
-		const bool l_act = m_wyGpuProbeAlways || (!m_wyGpuProbeOneShotDone && LatteGPUState.frameCounter >= 6400 && LatteGPUState.frameCounter < 6412);
+		const bool l_act = WyR17Probes::TsEnabled() || m_wyGpuProbeAlways || (!m_wyGpuProbeOneShotDone && LatteGPUState.frameCounter >= 6400 && LatteGPUState.frameCounter < 6412);
 		m_gpuPassTsActive[m_commandBufferIndex] = l_act;
 		m_gpuPassTsNum[m_commandBufferIndex] = 0;
 		m_gpuPassTsOpen[m_commandBufferIndex] = -1;
@@ -3832,6 +3997,7 @@ void VulkanRenderer::GetTextureFormatInfoVK(Latte::E_GX2SURFFMT format, bool isD
 			{
 				formatInfoOut->vkImageFormat = VK_FORMAT_R8G8B8A8_SRGB;
 				formatInfoOut->decoder = TextureDecoder_BC1_To_R8G8B8A8::getInstance();
+				formatInfoOut->isAlternateFormat = true;
 			}
 			break;
 		case Latte::E_GX2SURFFMT::BC1_UNORM:
@@ -3844,6 +4010,7 @@ void VulkanRenderer::GetTextureFormatInfoVK(Latte::E_GX2SURFFMT format, bool isD
 			{
 				formatInfoOut->vkImageFormat = VK_FORMAT_R8G8B8A8_UNORM;
 				formatInfoOut->decoder = TextureDecoder_BC1_To_R8G8B8A8::getInstance();
+				formatInfoOut->isAlternateFormat = true;
 			}
 			break;
 		case Latte::E_GX2SURFFMT::BC2_UNORM:
@@ -3856,6 +4023,7 @@ void VulkanRenderer::GetTextureFormatInfoVK(Latte::E_GX2SURFFMT format, bool isD
 			{
 				formatInfoOut->vkImageFormat = VK_FORMAT_R8G8B8A8_UNORM;
 				formatInfoOut->decoder = TextureDecoder_BC2_To_R8G8B8A8::getInstance();
+				formatInfoOut->isAlternateFormat = true;
 			}
 			break;
 		case Latte::E_GX2SURFFMT::BC2_SRGB:
@@ -3868,6 +4036,7 @@ void VulkanRenderer::GetTextureFormatInfoVK(Latte::E_GX2SURFFMT format, bool isD
 			{
 				formatInfoOut->vkImageFormat = VK_FORMAT_R8G8B8A8_SRGB;
 				formatInfoOut->decoder = TextureDecoder_BC2_To_R8G8B8A8::getInstance();
+				formatInfoOut->isAlternateFormat = true;
 			}
 			break;
 		case Latte::E_GX2SURFFMT::BC3_UNORM:
@@ -3880,6 +4049,7 @@ void VulkanRenderer::GetTextureFormatInfoVK(Latte::E_GX2SURFFMT format, bool isD
 			{
 				formatInfoOut->vkImageFormat = VK_FORMAT_R8G8B8A8_UNORM;
 				formatInfoOut->decoder = TextureDecoder_BC3_To_R8G8B8A8::getInstance();
+				formatInfoOut->isAlternateFormat = true;
 			}
 			break;
 		case Latte::E_GX2SURFFMT::BC3_SRGB:
@@ -3892,6 +4062,7 @@ void VulkanRenderer::GetTextureFormatInfoVK(Latte::E_GX2SURFFMT format, bool isD
 			{
 				formatInfoOut->vkImageFormat = VK_FORMAT_R8G8B8A8_SRGB;
 				formatInfoOut->decoder = TextureDecoder_BC3_To_R8G8B8A8::getInstance();
+				formatInfoOut->isAlternateFormat = true;
 			}
 			break;
 		case Latte::E_GX2SURFFMT::BC4_UNORM:
@@ -3904,6 +4075,7 @@ void VulkanRenderer::GetTextureFormatInfoVK(Latte::E_GX2SURFFMT format, bool isD
 			{
 				formatInfoOut->vkImageFormat = VK_FORMAT_R8_UNORM;
 				formatInfoOut->decoder = TextureDecoder_BC4_To_R8::getInstance();
+				formatInfoOut->isAlternateFormat = true;
 			}
 			break;
 		case Latte::E_GX2SURFFMT::BC4_SNORM:
@@ -3915,7 +4087,8 @@ void VulkanRenderer::GetTextureFormatInfoVK(Latte::E_GX2SURFFMT format, bool isD
 			else
 			{
 				formatInfoOut->vkImageFormat = VK_FORMAT_R8_SNORM;
-				formatInfoOut->decoder = TextureDecoder_BC4_To_R8::getInstance();
+				formatInfoOut->decoder = TextureDecoder_BC4_SNORM_To_R8::getInstance();
+				formatInfoOut->isAlternateFormat = true;
 			}
 			break;
 		case Latte::E_GX2SURFFMT::BC5_UNORM:
@@ -3928,6 +4101,7 @@ void VulkanRenderer::GetTextureFormatInfoVK(Latte::E_GX2SURFFMT format, bool isD
 			{
 				formatInfoOut->vkImageFormat = VK_FORMAT_R8G8_UNORM;
 				formatInfoOut->decoder = TextureDecoder_BC5_To_R8G8<decodeBC5Block_UNORM>::getInstance();
+				formatInfoOut->isAlternateFormat = true;
 			}
 			break;
 		case Latte::E_GX2SURFFMT::BC5_SNORM:
@@ -3939,7 +4113,8 @@ void VulkanRenderer::GetTextureFormatInfoVK(Latte::E_GX2SURFFMT format, bool isD
 			else
 			{
 				formatInfoOut->vkImageFormat = VK_FORMAT_R8G8_SNORM;
-				formatInfoOut->decoder = TextureDecoder_BC5_To_R8G8<decodeBC5Block_SNORM>::getInstance();
+				formatInfoOut->decoder = TextureDecoder_BC5_To_R8G8<decodeBC5Block_SNORM, true>::getInstance();
+				formatInfoOut->isAlternateFormat = true;
 			}
 			break;
 		case Latte::E_GX2SURFFMT::R24_X8_UNORM:
@@ -4608,6 +4783,8 @@ void VulkanBenchmarkPrintResults();
 
 void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 {
+	if (swapTV)
+		WyR17Probes::M5Tracker::Inst().OnFrameEnd();
 #if BOOST_PLAT_ANDROID
 	// 抽屉隐藏时仍须处理销毁请求，否则 UI 线程会一直等待。
 	if (m_destroyPadSwapchainNextAcquire.test())
@@ -4698,7 +4875,8 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 			performanceMonitor.wySwapSubmitTsc += PPCTimer_getRawTsc() - l_wySubmit0;
 	}
 
-	if(swapTV)
+	if (swapTV)
+	{
 		if (WyBc2Astc::Enabled())
 		{
 			draw_endRenderPass();
@@ -4706,6 +4884,7 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 			WyBc2Astc::LogStatsPeriodic(LatteGPUState.frameCounter);
 		}
 		VulkanBenchmarkPrintResults();
+	}
 }
 
 void VulkanRenderer::ClearColorbuffer(bool padView)
@@ -4729,7 +4908,15 @@ sint32 VulkanRenderer::wyGpuProbeBegin(uint32 id)
 	const uint32 l_buf = m_commandBufferIndex;
 	const uint32 l_n = m_gpuPassTsNum[l_buf];
 	if (l_n >= kWyGpuPassTsMax)
+	{
+		if (WyR17Probes::TsEnabled())
+		{
+			if (id == 0xFE000020u) g_r17TsDropCopy.fetch_add(1, std::memory_order_relaxed);
+			else if (id == 0xFE000021u) g_r17TsDropBreak.fetch_add(1, std::memory_order_relaxed);
+			else g_r17TsDropOther.fetch_add(1, std::memory_order_relaxed);
+		}
 		return -1;
+	}
 	m_gpuPassTsKey[l_buf * kWyGpuPassTsMax + l_n] = id;
 	m_gpuPassTsAux[l_buf * kWyGpuPassTsMax + l_n] = (uint64)id;
 	if (m_gpuPassTsMeta)
@@ -5277,12 +5464,24 @@ LatteCachedFBO* VulkanRenderer::rendertarget_createCachedFBO(uint64 key)
 
 void VulkanRenderer::rendertarget_deleteCachedFBO(LatteCachedFBO* cfbo)
 {
+	if (!cfbo)
+		return;
 	if (cfbo == m_state.activeFBO)
 		m_state.activeFBO = nullptr;
 	if (cfbo == m_wySubsetOrigFbo)
 		m_wySubsetOrigFbo = nullptr;
-	if (!cfbo)
-		return;
+	if (cfbo == m_state.activeRenderpassFBO)
+	{
+		// Close the Vulkan render pass before its framebuffer is destroyed.
+		draw_endRenderPass(WyFboBrkSetSwitch);
+		m_state.activeRenderpassFBO = nullptr;
+	}
+	if (cfbo == m_state.wySubpassPpFbo)
+	{
+		m_state.wySubpassPpFbo = nullptr;
+		m_state.wySubpassPpTarget = nullptr;
+		m_state.wySubpassPpActive = false;
+	}
 	const uint64 fboId = static_cast<CachedFBOVk*>(cfbo)->WyGetInstanceId();
 	if (!m_wySubpassPpPlans.empty())
 	{
@@ -5921,6 +6120,7 @@ bool VulkanRenderer::wyTryInPassColorClear(LatteTextureVk* vkTexture, sint32 sli
 	G2B::Clear((uint64_t)(uintptr_t)l_imgObj->m_image, 0, (uint32_t)VK_IMAGE_ASPECT_COLOR_BIT,
 		0, 0, (int32_t)l_extent.width, (int32_t)l_extent.height, 0, 1, 0, 1, "InPassColorClear", 1);
 	vkCmdClearAttachments(m_state.currentCommandBuffer, 1, &l_clear, 1, &l_rect);
+	vkTexture->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq; // R134 T2-1: in-pass color clear invalidates snapshots
 	performanceMonitor.wyClrCRe++;
 	static std::atomic<uint32> s_okLog{ 0 };
 	const uint32 l_idx = s_okLog.fetch_add(1);
@@ -5978,6 +6178,7 @@ bool VulkanRenderer::wyTryInPassDepthClear(LatteTextureVk* vkTexture, sint32 sli
 	G2B::Clear((uint64_t)(uintptr_t)l_imgObj->m_image, 0, (uint32_t)l_aspect,
 		0, 0, (int32_t)l_extent.width, (int32_t)l_extent.height, (uint32_t)mipIndex, 1, (uint32_t)sliceIndex, 1, "InPassDepthClear", 1);
 	vkCmdClearAttachments(m_state.currentCommandBuffer, 1, &l_clear, 1, &l_rect);
+	vkTexture->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq; // R134 T2-1: in-pass color clear invalidates snapshots
 	performanceMonitor.wyClrCRe++;
 	return true;
 }
@@ -6296,6 +6497,7 @@ void VulkanRenderer::wyFlushG2BPendingClears(uint8 reason)
 					cemuLog_log(LogType::Force, "WYCLRDBG ts={}: {}x{} phys={:08x} fmt={} batch=1",
 						l_wyProbe, b.tex->width, b.tex->height, b.tex->physAddress, (uint32)b.tex->format);
 				vkCmdClearColorImage(m_state.currentCommandBuffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &b.color, 1, &pre[i].subresourceRange);
+				b.tex->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq; // R134 T2-2: batch color clear invalidates snapshots
 				wyGpuProbeEnd(l_wyProbe);
 			}
 			vkCmdPipelineBarrier(m_state.currentCommandBuffer,
@@ -6574,6 +6776,8 @@ bool VulkanRenderer::wyTryDeferG2BCopyImage(LatteTextureVk* srcVk, sint32 srcMip
 	item.dstRangeStart = dStart;
 	item.dstRangeEnd = dEnd;
 	s_wyG2BPendingCopies.push_back(item);
+	// fix15h: accepted deferred copy writes foreign (non-own-RAM) content into dst.
+	LatteTexture_WyMarkContentNotFromOwnRam(dstVk, WY_FOREIGN_SRC_COPY);
 	s_wyG2BCopyDefCnt.fetch_add(1, std::memory_order_relaxed);
 	return true;
 }
@@ -7915,13 +8119,6 @@ void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceI
 			return;
 	}
 	auto vkTexture = (LatteTextureVk*)hostTexture;
-	if (vkTexture->WyIsAstcSwapped())
-	{
-		// R2 re-upload invalidation: guest is re-uploading RGBA8 data into a previously
-		// ASTC-swapped texture; revert cleanly to RGBA8 before copying and re-transcode.
-		vkTexture->WyRevertFromAstcToRgba8();
-		WyBc2Astc::NotifyTextureInvalidated(vkTexture->wyD720TextureId);
-	}
 	WyClrProfShadowClearScope l_wyShScope;
 	l_wyShScope.token = WyClrProfShadowEnterForClear(hostTexture, sliceIndex, mipIndex);
 #ifdef __ANDROID__
@@ -8319,7 +8516,7 @@ void VulkanRenderer::debug_noteDepthClearFrame(uint32 physAddress)
 	AndWellUDepthClearTrace::s_depthClearFrameMap[physAddress] = LatteGPUState.frameCounter;
 }
 
-void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize)
+bool VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize)
 {
 	if (!s_wyG2BPendingCopies.empty())
 		wyG2BPendingCopiesOverlapTexture(hostTexture, true, true, "texture-upload");
@@ -8330,6 +8527,13 @@ void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 	if (WyPerf_CopyShadowEnabled())
 		WyPerf_CopyShadowTouchExternalTexture(hostTexture, sliceIndex, mipIndex, false, WyCopyShadowExtResource, GetCurrentCommandBufferId());
 	auto vkTexture = (LatteTextureVk*)hostTexture;
+	if (vkTexture->WyIsAstcSwapped())
+	{
+		// R2 re-upload invalidation: guest is re-uploading RGBA8 data into a previously
+		// ASTC-swapped texture; revert cleanly to RGBA8 before copying and re-transcode.
+		vkTexture->WyRevertFromAstcToRgba8();
+		WyBc2Astc::NotifyTextureInvalidated(vkTexture->wyD720TextureId);
+	}
 	if (vkTexture->WyIsPpAltActive())
 	{
 		// CPU upload writes the base image; materialize the current pp mirror first so
@@ -8337,7 +8541,6 @@ void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 		wyPpMaterialize(vkTexture);
 	}
 	auto vkImageObj = vkTexture->GetImageObj();
-	vkImageObj->flagForCurrentCommandBuffer();
 
 	draw_endRenderPass();
 
@@ -8348,8 +8551,14 @@ void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 	uint32 uploadAlignment = memRequirements.alignment;
 
 	VKRSynchronizedRingAllocator& vkMemAllocator = memoryManager->getStagingAllocator();
-
+	// Safe boundary: rotation may submit the current command buffer, so every object
+	// reference for the copy below must be registered on the new command buffer afterwards.
+	if (!WyEnsureStagingCapacity(uploadSize, uploadAlignment))
+		return false;
 	auto uploadResv = vkMemAllocator.AllocateBufferMemory(uploadSize, uploadAlignment);
+	if (!VKRSynchronizedRingAllocator::IsValidReservation(uploadResv))
+		return false;
+	vkImageObj->flagForCurrentCommandBuffer();
 	memcpy(uploadResv.memPtr, pixelData, compressedImageSize);
 	vkMemAllocator.FlushReservation(uploadResv);
 
@@ -8432,6 +8641,7 @@ void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 		cemu_assert_debug(false);
 
 	vkCmdCopyBufferToImage(m_state.currentCommandBuffer, uploadResv.vkBuffer, vkImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, imageRegionCount, imageRegion);
+	vkTexture->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq; // R134 T2-4: CPU upload invalidates snapshots
 
 	if (WyPerf_Depth720TrackEnabled() && hostTexture->isDepth && hostTexture->width == 1280 && hostTexture->height == 720)
 	{
@@ -8444,6 +8654,7 @@ void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 	barrier_image<ANY_TRANSFER, ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE>(vkTexture, barrierSubresourceRange, vkTexture->GetDefaultLayout());
 	if (WyBc2Astc::Enabled() && !hostTexture->isDepth && !is3DTexture)
 		WyBc2Astc::NotifySliceUploaded(this, vkTexture, (uint32)sliceIndex, (uint32)mipIndex, (uint32)width, (uint32)height, pixelData, compressedImageSize);
+	return true;
 }
 
 LatteTexture* VulkanRenderer::texture_createTextureEx(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels,
@@ -8463,6 +8674,11 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 {
 	if (!src || !dst || effectiveCopyWidth <= 0 || effectiveCopyHeight <= 0 || srcDepth <= 0)
 		return;
+	// Both sides are live for this copy; keep the texture GC from evicting them mid-use
+	LatteTC_MarkTextureStillInUse(src);
+	LatteTC_MarkTextureStillInUse(dst);
+	LatteTexture_WyDiagOnDrawTexture(src, true);
+	LatteTexture_WyDiagOnDrawTexture(dst, true);
 	if (LatteTexture_HasAnyDeferredRtSync())
 		LatteTexture_FlushAllDeferredRtSyncs(nullptr);
 	if (WyDrcSkip_GetState().activeTrackedCount.load(std::memory_order_relaxed) > 0)
@@ -8517,6 +8733,8 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 		static_cast<LatteTextureVk*>(dst), dstMip, effectiveDstX, effectiveDstY, dstSlice,
 		effectiveCopyWidth, effectiveCopyHeight, srcDepth))
 		return;
+	// fix15h: this copy is about to be recorded into the command buffer; dst no longer mirrors own RAM.
+	LatteTexture_WyMarkContentNotFromOwnRam(dst, WY_FOREIGN_SRC_COPY);
 	if (!s_wyG2BFlushingCopies && !s_wyG2BPendingCopies.empty())
 		wyFlushG2BPendingCopies("nested-copy");
 	wyFlushAttachClears(4, src);
@@ -8914,13 +9132,13 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 			0, 0, nullptr, 0, nullptr, 2, post);
 		srcVk->SetImageLayout(srcRange, srcVk->GetDefaultLayout());
 		dstVk->SetImageLayout(dstRange, dstVk->GetDefaultLayout());
-		dstVk->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq;
 	}
 	else
 	{
 		barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(srcVk, region.srcSubresource, srcVk->GetDefaultLayout());
 		barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(dstVk, region.dstSubresource, dstVk->GetDefaultLayout());
 	}
+	dstVk->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq; // R134 T2-3: bump for both narrow and legacy barrier paths
 	{
 		const uint64 l_cpProfCpyT1 = WyPerf_GetThreadCpuNs();
 		if (l_cpProfCpyT0 != kWyCpuNsInvalid && l_cpProfCpyT1 != kWyCpuNsInvalid && l_cpProfCpyT1 >= l_cpProfCpyT0)
@@ -13222,7 +13440,17 @@ void VulkanRenderer::bufferCache_uploadParts(std::span<const BufferCacheUploadPa
 
 	VKRSynchronizedRingAllocator& vkMemAllocator = memoryManager->getStagingAllocator();
 
+	if (!WyEnsureStagingCapacity((uint32)size, 256))
+	{
+		static std::atomic<uint32> s_uploadDropLog{ 0 };
+		const uint32 l_n = s_uploadDropLog.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (l_n <= 16 || (l_n % 256) == 0)
+			cemuLog_log(LogType::Force, "AndWellUUrdUploadDrop: size={}KB flush={} count={}", (size + 1023) / 1024, m_wyStagingBudgetFlush ? 1 : 0, l_n);
+		return;
+	}
 	auto uploadResv = vkMemAllocator.AllocateBufferMemory(size, 256);
+	if (!VKRSynchronizedRingAllocator::IsValidReservation(uploadResv))
+		return;
 	uint64 wyU2 = l_wyStageTiming ? PPCTimer_getRawTsc() : 0;
 	copyParts(uploadResv.memPtr, 0, (uint32)size);
 	uint64 wyU3 = l_wyStageTiming ? PPCTimer_getRawTsc() : 0;
@@ -13497,8 +13725,8 @@ VKRObjectTexture::~VKRObjectTexture()
 	}
 	if (m_wyDedicatedMem != VK_NULL_HANDLE)
 	{
-		vkFreeMemory(vkr->GetLogicalDevice(), m_wyDedicatedMem, nullptr);
-		m_wyDedicatedMem = VK_NULL_HANDLE;
+		vkr->GetMemoryManager()->imageMemoryFreeDedicatedRaw(m_wyDedicatedMem, m_wyDedicatedAllocSize);
+		m_wyDedicatedAllocSize = 0;
 	}
 	performanceMonitor.vk.numImages.decrement();
 }

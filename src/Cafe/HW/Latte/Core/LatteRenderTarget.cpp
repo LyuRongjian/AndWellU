@@ -106,6 +106,10 @@ LatteCachedFBO::LatteCachedFBO(uint64 key) : key(key)
 	calculateEffectiveRenderAreaSize();
 }
 
+static LatteCachedFBO* s_lastAppliedFbo = nullptr;
+static uint64 s_lastAppliedFboKey = 0;
+static LatteTextureView* s_lastAppliedFboLookupView = nullptr;
+
 void LatteMRT::NotifyTextureDeletion(LatteTexture* texture)
 {
 	for (sint32 i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; i++)
@@ -115,16 +119,38 @@ void LatteMRT::NotifyTextureDeletion(LatteTexture* texture)
 			sLatteCurrentRendertargets.colorBuffer[i].view = nullptr;
 		}
 	}
+	if (sLatteCurrentRendertargets.depthBuffer.view && sLatteCurrentRendertargets.depthBuffer.view->baseTexture == texture)
+	{
+		sLatteCurrentRendertargets.depthBuffer.view = nullptr;
+		sLatteCurrentRendertargets.depthBuffer.hasStencil = false;
+	}
+	// Drop the fast-path FBO cache if it references the texture being destroyed;
+	// otherwise a later BindColorBufferOnly fast path could reuse a freed FBO/view.
+	if (s_lastAppliedFbo)
+	{
+		bool l_usesTexture = false;
+		for (sint32 i = 0; i < 8 && !l_usesTexture; i++)
+		{
+			LatteTextureView* v = s_lastAppliedFbo->colorBuffer[i].texture;
+			if (v && v->baseTexture == texture)
+				l_usesTexture = true;
+		}
+		LatteTextureView* dv = s_lastAppliedFbo->depthBuffer.texture;
+		if (dv && dv->baseTexture == texture)
+			l_usesTexture = true;
+		if (l_usesTexture)
+		{
+			s_lastAppliedFbo = nullptr;
+			s_lastAppliedFboKey = 0;
+			s_lastAppliedFboLookupView = nullptr;
+		}
+	}
 }
 
 LatteCachedFBO* LatteMRT::CreateCachedFBO(uint64 key)
 {
 	return g_renderer->rendertarget_createCachedFBO(key);
 }
-
-static LatteCachedFBO* s_lastAppliedFbo = nullptr;
-static uint64 s_lastAppliedFboKey = 0;
-static LatteTextureView* s_lastAppliedFboLookupView = nullptr;
 
 void LatteMRT::DeleteCachedFBO(LatteCachedFBO* cfbo)
 {
@@ -316,7 +342,7 @@ LatteTextureView* LatteMRT::GetColorAttachmentTexture(uint32 index, bool createN
 		uint32 scissorBoxHeight = LatteGPUState.contextNew.PA_SC_GENERIC_SCISSOR_BR.get_BR_Y();
 		if (((scissorBoxWidth + 7) & ~7) == colorBufferWidth)
 			colorBufferWidth = scissorBoxWidth;
-		if (((colorBufferHeight + 31) & ~31) == colorBufferHeight)
+		if (((scissorBoxHeight + 31) & ~31) == colorBufferHeight)
 			colorBufferHeight = scissorBoxHeight;
 #ifdef __ANDROID__
 		static const int s_wyRtPadFix = []() {
@@ -1358,6 +1384,36 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 		clearBackground = true;
 
 	bool renderUpsideDown = ActiveSettings::RenderUpsideDownEnabled();
+#ifdef __ANDROID__
+	{
+		static std::atomic<uint32> s_wyBbLogN{0};
+		char wyBbProp[PROP_VALUE_MAX] = { 0 };
+		const bool wyBbDump = __system_property_get("debug.andwellu.bbdump", wyBbProp) > 0 && wyBbProp[0] == '1';
+		const bool wyBbLog = wyBbDump || (__system_property_get("debug.andwellu.bblog", wyBbProp) > 0 && wyBbProp[0] == '1');
+		if (wyBbLog)
+		{
+			const uint32 wyBbN = s_wyBbLogN.fetch_add(1, std::memory_order_relaxed);
+			if (wyBbN < 30 || wyBbDump)
+				cemuLog_log(LogType::Force, "WYBBLOG #{} pad={} phys={:08x} fmt={:04x} eff={}x{} vis={}x{} src={}x{} area={},{},{},{} full={}x{} tile={} overwrite={}",
+					wyBbN, isPadView, textureView->baseTexture->physAddress, (uint32)textureView->baseTexture->format,
+					effectiveWidth, effectiveHeight, visibleW, visibleH, presentSourceWidth, presentSourceHeight,
+					imageX, imageY, imageWidth, imageHeight, fullscreenWidth, fullscreenHeight,
+					(uint32)textureView->baseTexture->tileMode, textureView->baseTexture->overwriteInfo.hasResolutionOverwrite ? 1 : 0);
+			static std::atomic<bool> s_wyBbDumped{false};
+			if (wyBbDump && !s_wyBbDumped.exchange(true))
+			{
+				FILE* dumpFile = fopen("/storage/emulated/0/Android/data/dev.andwellu.emulator.debug/files/bbdump.rgba", "wb");
+				if (dumpFile)
+				{
+					void* srcPtr = memory_getPointerFromVirtualOffset(textureView->baseTexture->physAddress);
+					if (srcPtr)
+						fwrite(srcPtr, 1, (size_t)effectiveWidth * (size_t)effectiveHeight * 4, dumpFile);
+					fclose(dumpFile);
+				}
+			}
+		}
+	}
+#endif
 	// Android uses a positive-height viewport for the final blit (Adreno cannot handle negative height here).
 	// The scanout source is already stored in the normal PC orientation, so no extra
 	// UV flip is needed here. Flipping only the shader produced a 180-degree image.

@@ -981,8 +981,8 @@ namespace oe349o36 {
 				}
 			}
 		}
-		else if (ticks >= 4000 && ticks < 200000 && lr != 0)
-			FPSTrace_VideoEvent(9, (uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR());
+		else if (ticks >= 4000 && ticks < 200000 && lr != 0 && WyPerf_FPSTraceSleepEnabled())
+			FPSTrace_SleepEvent((uint32)ticks, lr, MEMPTR<void>(OSGetCurrentThread()).GetMPTR());
 #if defined(__ANDROID__)
 		// OE349o86: A/B kill switch - setprop debug.andwellu.o36 0 (restart required)
 		// disables sleep collapsing entirely, restoring vanilla sleep pacing.
@@ -1656,7 +1656,7 @@ namespace oe349o36 {
 					cemuLog_log(LogType::Force, "OE349p16: atomic hold name={} core={} pri={} holdUs={} idx={}",
 						tname ? tname : "(null)", coreIdxStore, (int)thread->basePriority, holdUs, hc);
 				}
-				if ((hc % 2000) == 0)
+				if (cemuLog_spam() && (hc % 2000) == 0)
 					cemuLog_log(LogType::Force, "OE349p16: atomic grant stats grants={} lastHoldUs={}", hc + 1, holdUs);
 			}
 		}

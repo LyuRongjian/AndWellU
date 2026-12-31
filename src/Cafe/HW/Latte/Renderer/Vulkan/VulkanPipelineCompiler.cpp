@@ -8,6 +8,7 @@
 #include "config/ActiveSettings.h"
 #include "util/helpers/helpers.h"
 #include "util/helpers/Serializer.h"
+#include <spirv-tools/optimizer.hpp>
 #include "Cafe/HW/Latte/Common/RegisterSerializer.h"
 #include "HW/Latte/Renderer/RendererCore.h"
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <map>
 #include <mutex>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
@@ -1301,16 +1303,120 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 			// vertex input as dumped above) - lets us tell "same key, different state instance"
 			// apart from "same key, same state, driver race" across runs. thr = compile thread
 			// identity, qd = pending async-compile queue depth.
+			// OE340 R7 (Qoder): divN = divisor bindings attached via vertexInputInfo.pNext
+			// (NOT cleared by cf=3, top-level-only). gs = geometry stage: 0 none,
+			// 1 rect-emulation GS, 2 explicit GS - the rect-emulation GS is a live
+			// variable not covered by any cf variant so far.
 			const uint64 psh = (uint64)std::hash<std::string>{}(dump);
-			cemuLog_log(LogType::Force, "VkPipeFail: vs={:016x} ps={:016x} rp={:016x} result={} cache={} viBind={} viAttr={} inst={} psh={:016x} thr={:016x} qd={}{}",
+			const uint32 gsN = m_vkGeometryShader ? 2 : (m_rectEmulationGS ? 1 : 0);
+			cemuLog_log(LogType::Force, "VkPipeFail: vs={:016x} ps={:016x} rp={:016x} result={} cache={} viBind={} viAttr={} inst={} psh={:016x} thr={:016x} qd={} divN={} gs={} descSets={}{}",
 				vsH, psH, rpH, (sint32)result,
 				vkRenderer->m_pipeline_cache != VK_NULL_HANDLE ? 1 : 0,
 				(uint32)vertexInputBindingDescription.size(),
 				(uint32)vertexInputAttributeDescription.size(),
 				instN, psh, (uint64)std::hash<std::thread::id>{}(std::this_thread::get_id()),
-				GetPipelineCompileQueueSize(), dump);
+				GetPipelineCompileQueueSize(),
+				(uint32)m_vertexInputBindingDivisors.size(), gsN, (uint32)descriptorSetLayoutCount, dump);
 		}
 		cemuLog_log(LogType::Force, "Failed to create graphics pipeline. Error {}", (sint32)result);
+
+		// OE340 R7 X2 dump (AG+Qoder design): with marker "pipefaildumpfile" (=1) each
+		// failing key dumps its shader SPIR-V words once as <vs>_<ps>_<rp>_{vs,ps,gs}.spv;
+		// the two representative keys (one per renderpass family) additionally write a
+		// full create-info summary as _info.txt for offline replay. Requires the SPIR-V
+		// retention enabled in RendererShaderVk (same marker). Diagnostic only.
+		if (RendererShaderVk::IsSpirvDumpEnabled())
+		{
+			static std::mutex s_pfDumpMutex;
+			static std::unordered_set<std::string> s_pfDumpedKeys;
+			char keyBuf[128];
+			snprintf(keyBuf, sizeof(keyBuf), "%016llx_%016llx_%016llx", (unsigned long long)vsH, (unsigned long long)psH, (unsigned long long)rpH);
+			bool doDump = false;
+			{
+				std::lock_guard lock(s_pfDumpMutex);
+				doDump = s_pfDumpedKeys.insert(keyBuf).second;
+			}
+			if (doDump)
+			{
+				try
+				{
+					auto dumpDir = ActiveSettings::GetUserDataPath("pipefaildump");
+					fs::create_directories(dumpDir);
+					auto writeWords = [&](const char* suffix, const std::vector<uint32>& words)
+					{
+						if (words.empty()) return;
+						std::ofstream f(dumpDir / (std::string(keyBuf) + suffix), std::ios::binary);
+						f.write((const char*)words.data(), (std::streamsize)words.size() * sizeof(uint32));
+					};
+					if (m_vkVertexShader) writeWords("_vs.spv", m_vkVertexShader->GetSpirvDump());
+					if (m_vkPixelShader) writeWords("_ps.spv", m_vkPixelShader->GetSpirvDump());
+					const RendererShaderVk* gsForDump = m_vkGeometryShader ? m_vkGeometryShader : m_rectEmulationGS;
+					if (gsForDump) writeWords("_gs.spv", gsForDump->GetSpirvDump());
+					// representative keys: one per renderpass family (R6c Qoder Q3)
+					const bool repr = (vsH == 0xd2c479c98c47f7eaULL && psH == 0x4aa21a52b9d560cfULL && rpH == 0x00000084b0857f00ULL)
+						|| (vsH == 0x346de9a2b98dbc2aULL && psH == 0x80d79cfed14622aeULL && rpH == 0x000000010960bf00ULL);
+					if (repr)
+					{
+						std::ofstream f(dumpDir / (std::string(keyBuf) + "_info.txt"));
+						f << "result=" << (sint32)result << " instN=" << instN << "\n";
+						f << "stages=" << shaderStages.size() << " descSets=" << descriptorSetLayoutCount
+							<< " divN=" << m_vertexInputBindingDivisors.size()
+							<< " gs=" << (m_vkGeometryShader ? 2 : (m_rectEmulationGS ? 1 : 0))
+							<< " robustReq=" << (m_requestRobustBufferAccess ? 1 : 0) << "\n";
+						for (const auto& st : shaderStages)
+							f << "stage sType=" << st.sType << " module=" << (void*)st.module << " name=" << (st.pName ? st.pName : "(null)") << "\n";
+						f << "viBind=" << vertexInputBindingDescription.size() << " viAttr=" << vertexInputAttributeDescription.size() << "\n";
+						for (const auto& b : vertexInputBindingDescription)
+							f << "binding " << b.binding << " stride=" << b.stride << " rate=" << (uint32)b.inputRate << "\n";
+						for (const auto& a : vertexInputAttributeDescription)
+							f << "attr loc=" << a.location << " bind=" << a.binding << " fmt=" << (uint32)a.format << " off=" << a.offset << "\n";
+						for (const auto& d : m_vertexInputBindingDivisors)
+							f << "divisor bind=" << d.binding << " divisor=" << d.divisor << "\n";
+						f << "ia topology=" << (uint32)inputAssembly.topology << " restart=" << inputAssembly.primitiveRestartEnable << "\n";
+						f << "rast polygon=" << (uint32)rasterizer.polygonMode << " cull=" << (uint32)rasterizer.cullMode
+							<< " front=" << (uint32)rasterizer.frontFace << " lineWidth=" << rasterizer.lineWidth << "\n";
+						f << "msaa samples=" << (uint32)multisampling.rasterizationSamples << " shading=" << multisampling.sampleShadingEnable
+							<< " a2c=" << multisampling.alphaToCoverageEnable << "\n";
+						f << "ds test=" << depthStencilState.depthTestEnable << " write=" << depthStencilState.depthWriteEnable
+							<< " cmp=" << (uint32)depthStencilState.depthCompareOp << "\n";
+						f << "blend logicOp=" << (uint32)colorBlending.logicOp << " logicOpEn=" << colorBlending.logicOpEnable << "\n";
+						for (uint32 i = 0; i < colorBlending.attachmentCount; ++i)
+						{
+							const auto& cba = colorBlendAttachments[i];
+							f << "att" << i << " en=" << cba.blendEnable << " sc=" << (uint32)cba.srcColorBlendFactor
+								<< " dc=" << (uint32)cba.dstColorBlendFactor << " sa=" << (uint32)cba.srcAlphaBlendFactor
+								<< " da=" << (uint32)cba.dstAlphaBlendFactor << " opC=" << (uint32)cba.colorBlendOp
+								<< " opA=" << (uint32)cba.alphaBlendOp << " mask=" << (uint32)cba.colorWriteMask << "\n";
+						}
+						f << "dyn=";
+						for (const auto s : dynamicStates) f << (uint32)s << ",";
+						f << "\n";
+						if (m_renderPassObj)
+						{
+							f << "rp color:";
+							for (size_t i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; ++i)
+								f << " " << (uint32)m_renderPassObj->GetColorFormat(i);
+							f << " depth=" << (uint32)m_renderPassObj->GetDepthFormat() << "\n";
+						}
+						// top-level pNext chain (first node's sType; chain walk)
+						{
+							const VkBaseInStructure* n = (const VkBaseInStructure*)pipelineInfo.pNext;
+							f << "pNextChain:";
+							while (n) { f << " " << n->sType; n = n->pNext; }
+							f << "\n";
+							const VkBaseInStructure* vn = (const VkBaseInStructure*)vertexInputInfo.pNext;
+							f << "viNextChain:";
+							while (vn) { f << " " << vn->sType; vn = vn->pNext; }
+							f << "\n";
+						}
+					}
+					cemuLog_log(LogType::Force, "VkPipeDump: key={} written", keyBuf);
+				}
+				catch (const std::exception&)
+				{
+				}
+			}
+		}
 
 		// OE324 R3: pipefailcf - counterfactual single retry with one variable changed.
 		// Enabled by a marker file "pipefailcf" in the user data dir (next to log.txt):
@@ -1318,6 +1424,12 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 		//       driver-internal compiler failures)
 		//   2 = create with pipelineCache = VK_NULL_HANDLE (bypass the app pipeline cache)
 		//   3 = pNext chain removed (bypass robustness2 etc. extension structs)
+		//   5 = vertexInputInfo.pNext removed (OE340 R7: clears the divisor state struct,
+		//       which cf=3 cannot touch; div>0 + cf=5 success => divisor binding implicated)
+		//   7 = trivial fragment stage (stage isolation, OE340 R7 X2)
+		//   8 = trivial vertex+fragment stages (stage isolation)
+		//   9 = PS rebuilt from semantics-preserving SPIRV-Tools transform (byte-shape probe,
+		//       doubles as the skeleton for a generic -13 fallback recompile)
 		// On success the counterfactual pipeline is installed and used (visual verdict:
 		// does the missing load-overlay/HUD layer come back?); result logged per instance.
 		// Diagnostic only, default off: no marker file -> zero behavior change.
@@ -1329,7 +1441,7 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 			{
 				std::ifstream cfFile(ActiveSettings::GetUserDataPath("pipefailcf"));
 				int v = 0;
-				if (cfFile >> v && v >= 1 && v <= 4)
+				if (cfFile >> v && v >= 1 && v <= 9)
 					s_cfMode = v;
 			}
 			catch (const std::exception&)
@@ -1341,6 +1453,7 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 		{
 			VkGraphicsPipelineCreateInfo cfInfo = pipelineInfo;
 			VkPipelineCache cfCache = vkRenderer->m_pipeline_cache;
+			VkShaderModule cfTempPsMod = VK_NULL_HANDLE;
 			// block-scoped owner for cf=4 rewritten attributes; must outlive the
 			// vkCreateGraphicsPipelines call below since cfInfo points into it
 			std::vector<VkVertexInputAttributeDescription> cfAttribs;
@@ -1350,6 +1463,120 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 				cfCache = VK_NULL_HANDLE;
 			else if (s_cfMode == 3)
 				cfInfo.pNext = nullptr;
+			else if (s_cfMode == 5)
+			{
+				// OE340 R7 pipefailcf=5: drop vertexInputInfo.pNext (divisor state).
+				// cf=3 only clears the top-level chain; the divisor struct hangs off the
+				// vertex-input state and was a remaining live variable. Also verified via
+				// divN= in the VkPipeFail row (divN=0 => divisor is not attached at all).
+				vertexInputInfo.pNext = nullptr;
+			}
+			else if (s_cfMode == 9)
+			{
+				// OE340 R7 X2 byte-shape transform: rebuild the PS module from the same
+				// semantics through a conservative SPIRV-Tools pass pipeline (strip debug,
+				// CCP, DCE family, simplification, compact ids -- all semantics-preserving).
+				// cf=7 proved the trigger is the PS bytes themselves; if cf=9 succeeds, the
+				// Adreno rejection depends on the exact byte layout glslang emits (a legal
+				// but driver-internal-rejected pattern), not on shader semantics. This is
+				// also the implementation skeleton for a generic -13 fallback recompile.
+				cemuLog_log(LogType::Force, "VkPipeCFCF9: enter ps={} dump={}", (uint32)(m_vkPixelShader != nullptr), m_vkPixelShader ? m_vkPixelShader->GetSpirvDump().size() : 0);
+				if (m_vkPixelShader)
+				{
+					std::vector<uint32> words = m_vkPixelShader->GetSpirvDump();
+					if (words.size() >= 5)
+					{
+						spvtools::Optimizer opt(SPV_ENV_VULKAN_1_1);
+						opt.SetMessageConsumer([](spv_message_level_t lvl, const char* src, const spv_position_t& pos, const char* msg)
+						{
+							cemuLog_log(LogType::Force, "VkPipeCFOptMsg: L{} src={} line={} col={} msg={}", (int)lvl, src ? src : "-", pos.line, pos.column, msg ? msg : "-");
+						});
+						opt.RegisterPass(spvtools::CreateStripDebugInfoPass());
+						opt.RegisterPass(spvtools::CreateCCPPass());
+						opt.RegisterPass(spvtools::CreateAggressiveDCEPass());
+						opt.RegisterPass(spvtools::CreateVectorDCEPass());
+						opt.RegisterPass(spvtools::CreateDeadInsertElimPass());
+						opt.RegisterPass(spvtools::CreateDeadBranchElimPass());
+						opt.RegisterPass(spvtools::CreateSimplificationPass());
+						opt.RegisterPass(spvtools::CreateCFGCleanupPass());
+						opt.RegisterPass(spvtools::CreateCompactIdsPass());
+						spvtools::OptimizerOptions oo;
+						oo.set_run_validator(false);
+						std::vector<uint32> outWords;
+						if (opt.Run(words.data(), words.size(), &outWords, oo) && outWords.size() >= 5)
+						{
+							VkShaderModuleCreateInfo mi{};
+							mi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+							mi.codeSize = outWords.size() * sizeof(uint32);
+							mi.pCode = outWords.data();
+							if (vkCreateShaderModule(vkRenderer->GetLogicalDevice(), &mi, nullptr, &cfTempPsMod) == VK_SUCCESS)
+							{
+								for (auto& st : shaderStages)
+									if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+										st.module = cfTempPsMod;
+								cemuLog_log(LogType::Force, "VkPipeCFTransform: ps words {} -> {}", words.size(), outWords.size());
+							}
+							else
+								cemuLog_log(LogType::Force, "VkPipeCFTransform: module create failed");
+						}
+						else
+							cemuLog_log(LogType::Force, "VkPipeCFTransform: opt run failed magic={:08x} ver={:08x} gen={:08x} bound={} words={}",
+								words[0], words[1], words[2], words[3], words.size());
+					}
+					else
+						cemuLog_log(LogType::Force, "VkPipeCFTransform: no dumped PS words");
+				}
+			}
+			else if (s_cfMode == 7 || s_cfMode == 8)
+			{
+				// OE340 R7 X2 stage isolation: replace shader stages with trivial ones
+				// compiled at runtime through the app's own glslang runtime (same env as
+				// game shaders: Vulkan 1.1 / SPIR-V 1.3).
+				//   7 = trivial FS only (original VS kept)
+				//   8 = trivial VS+FS pair (all stages replaced)
+				// cf=7 success => original PS bytes are the trigger; cf=7 fail + cf=8
+				// success => original VS bytes are the trigger; both fail => the trigger
+				// is not the SPIR-V bytes themselves.
+				static VkShaderModule s_trivVsMod = VK_NULL_HANDLE, s_trivPsMod = VK_NULL_HANDLE;
+				static std::once_flag s_trivOnce;
+				std::call_once(s_trivOnce, [&]()
+				{
+					static const char* kTrivVs = "#version 450\nvoid main(){gl_Position=vec4(0.0,0.0,0.0,1.0);}\n";
+					static const char* kTrivPs = "#version 450\nlayout(location=0) out vec4 oC;\nvoid main(){oC=vec4(1.0,0.0,1.0,1.0);}\n";
+					std::vector<uint32> vsWords, psWords;
+					if (WyCompileGlslToSpirv(false, kTrivVs, vsWords) && WyCompileGlslToSpirv(true, kTrivPs, psWords))
+					{
+						VkShaderModuleCreateInfo mi{};
+						mi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+						VkDevice dev = vkRenderer->GetLogicalDevice();
+						mi.codeSize = vsWords.size() * sizeof(uint32);
+						mi.pCode = vsWords.data();
+						if (vkCreateShaderModule(dev, &mi, nullptr, &s_trivVsMod) != VK_SUCCESS)
+							s_trivVsMod = VK_NULL_HANDLE;
+						mi.codeSize = psWords.size() * sizeof(uint32);
+						mi.pCode = psWords.data();
+						if (vkCreateShaderModule(dev, &mi, nullptr, &s_trivPsMod) != VK_SUCCESS)
+							s_trivPsMod = VK_NULL_HANDLE;
+					}
+					cemuLog_log(LogType::Force, "VkPipeCFTrivial: vs={} ps={}", (uint32)(s_trivVsMod != VK_NULL_HANDLE), (uint32)(s_trivPsMod != VK_NULL_HANDLE));
+				});
+				if (s_trivVsMod != VK_NULL_HANDLE && s_trivPsMod != VK_NULL_HANDLE)
+				{
+					for (auto& st : shaderStages)
+					{
+						if (s_cfMode == 7 && st.stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+							st.module = s_trivPsMod;
+						else if (s_cfMode == 8)
+						{
+							if (st.stage == VK_SHADER_STAGE_VERTEX_BIT)
+								st.module = s_trivVsMod;
+							else if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+								st.module = s_trivPsMod;
+						}
+					}
+					cemuLog_log(LogType::Force, "VkPipeCFStages: mode={}", s_cfMode);
+				}
+			}
 			else if (s_cfMode == 4)
 			{
 				// OE340 pipefailcf=4: rewrite integer vertex attribute formats to matching
@@ -1385,6 +1612,11 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 			{
 				std::shared_lock lock(vkRenderer->m_pipeline_cache_save_mutex);
 				cfResult = vkCreateGraphicsPipelines(vkRenderer->m_logicalDevice, cfCache, 1, &cfInfo, nullptr, &cfPipeline);
+			}
+			if (cfTempPsMod != VK_NULL_HANDLE)
+			{
+				vkDestroyShaderModule(vkRenderer->GetLogicalDevice(), cfTempPsMod, nullptr);
+				cfTempPsMod = VK_NULL_HANDLE;
 			}
 			cemuLog_log(LogType::Force, "VkPipeCF: vs={:016x} ps={:016x} rp={:016x} cf={} inst={} result={}",
 				vsH, psH, rpH, s_cfMode, instN, (sint32)cfResult);

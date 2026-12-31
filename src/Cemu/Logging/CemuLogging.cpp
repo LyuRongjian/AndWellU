@@ -1,4 +1,5 @@
 #include "CemuLogging.h"
+#include "WyLogTxn.h"
 #include "Common/precompiled.h"
 #include "util/helpers/helpers.h"
 #include "config/CemuConfig.h"
@@ -9,6 +10,12 @@
 #include <condition_variable>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
+#include <system_error>
+#include <algorithm>
+#include <string>
+#include <fstream>
+#include <exception>
 #if BOOST_PLAT_ANDROID
 #include <sys/system_properties.h>
 #endif
@@ -83,6 +90,10 @@ struct _LogContext
 	std::vector<std::string> text_cache;
 	std::thread log_writer;
 	std::atomic<bool> threadRunning = false;
+	// Guarded by log_mutex. Once writerStarted is true, only the writer thread touches file_stream / rotation state.
+	bool writerStarted = false;
+	bool degraded = false;
+	uint64 bytesWritten = 0;
 
 	~_LogContext()
 	{
@@ -95,6 +106,79 @@ struct _LogContext
 		}
 	}
 }LogContext;
+
+static constexpr uint64 kWyMaxLogFileBytes = 8ull * 1024ull * 1024ull;
+static constexpr uint64 kWyMaxLogLineBytes = kWyMaxLogFileBytes - 256ull; // reserve room for rotation marker
+
+static void cemuLog_reportStderr(const std::string& text)
+{
+	// Rate limited so a persistent filesystem error cannot flood stderr.
+	static auto s_last = std::chrono::steady_clock::time_point{};
+	static uint32 s_suppressed = 0;
+	const auto now = std::chrono::steady_clock::now();
+	if (s_last.time_since_epoch().count() == 0 || (now - s_last) >= std::chrono::seconds(60))
+	{
+		if (s_suppressed != 0)
+			std::fprintf(stderr, "[CemuLog] (%u similar errors suppressed)\n", s_suppressed);
+		std::fprintf(stderr, "[CemuLog] %s\n", text.c_str());
+		s_last = now;
+		s_suppressed = 0;
+	}
+	else
+	{
+		s_suppressed++;
+	}
+}
+
+static bool cemuLog_preserveOversizeTail(const fs::path& path, const fs::path& backupPath, uint64 fileSize)
+{
+	wy_log_txn::RealFileOps ops;
+	return wy_log_txn::PreserveOversizeTail(ops, path, backupPath, fileSize, kWyMaxLogFileBytes,
+		[](const std::string& text) { cemuLog_reportStderr(text); });
+}
+
+// Must only be called by the single writer thread, or by cemuLog_createLogFile before the writer starts.
+// On failure the writer is marked degraded; any failure notification is logged by the caller.
+static bool cemuLog_rotateLogFile(uint64 prevBytes)
+{
+	wy_log_txn::RealFileOps ops;
+	ops.stream = &LogContext.file_stream;
+	std::string error;
+	const bool ok = wy_log_txn::RotateLogFile(ops, cemuLog_GetLogFilePath(), prevBytes, LogContext.bytesWritten, error,
+		[](const std::string& text) { cemuLog_reportStderr(text); });
+	if (!ok)
+	{
+		LogContext.degraded = true;
+		cemuLog_reportStderr(error);
+	}
+	return ok;
+}
+
+static void cemuLog_writeCompleteLine(const std::string& rawLine)
+{
+	if (LogContext.degraded)
+		return;
+	std::string line = rawLine;
+	if (line.size() > kWyMaxLogLineBytes)
+	{
+		const std::string suffix = "...[TRUNCATED]\n";
+		line.resize((size_t)(kWyMaxLogLineBytes - suffix.size()));
+		line += suffix;
+	}
+	if (LogContext.bytesWritten + line.size() > kWyMaxLogFileBytes)
+	{
+		if (!cemuLog_rotateLogFile(LogContext.bytesWritten))
+			return;
+	}
+	LogContext.file_stream.write(line.data(), (std::streamsize)line.size());
+	if (LogContext.file_stream.fail())
+	{
+		LogContext.degraded = true;
+		cemuLog_reportStderr("log write failed");
+		return;
+	}
+	LogContext.bytesWritten += (uint64)line.size();
+}
 
 std::atomic<uint32> cemuLog_spamEnabled{ 0 }; // OE350c: default off, see CemuLogging.h
 
@@ -137,6 +221,25 @@ bool cemuLog_advancedPPCLoggingEnabled()
 void cemuLog_thread()
 {
 	SetThreadName("cemuLog_thread");
+	std::string pendingLine;
+	bool pendingDropped = false;
+	auto flushPendingLine = [&]() {
+		if (!pendingLine.empty())
+		{
+			if (pendingDropped)
+			{
+				cemuLog_writeCompleteLine("[LOG] dropped oversize record\n");
+				pendingDropped = false;
+			}
+			else
+			{
+				if (pendingLine.back() != '\n')
+					pendingLine.push_back('\n');
+				cemuLog_writeCompleteLine(pendingLine);
+			}
+			pendingLine.clear();
+		}
+	};
 	while (true)
 	{
 		std::unique_lock lock(LogContext.log_mutex);
@@ -144,17 +247,87 @@ void cemuLog_thread()
 		{
 			LogContext.log_condition.wait(lock);
 			if (!LogContext.threadRunning.load(std::memory_order::relaxed))
+			{
+				lock.unlock();
+				flushPendingLine();
 				return;
+			}
 		}
 
 		std::vector<std::string> cache_copy;
 		cache_copy.swap(LogContext.text_cache); // fast copy & clear
 		lock.unlock();
 
-		for (const auto& entry : cache_copy)
-			LogContext.file_stream.write(entry.data(), entry.size());
+		if (LogContext.degraded)
+		{
+			// Disk output is stopped for this run; drain the queue without formatting, writing or flushing.
+			cemuLog_reportStderr("log writer degraded: dropping queued log records");
+			continue;
+		}
 
-		LogContext.file_stream.flush();
+		for (const auto& entry : cache_copy)
+		{
+			if (LogContext.degraded)
+				break;
+			size_t offset = 0;
+			while (offset < entry.size())
+			{
+				const size_t nl = entry.find('\n', offset);
+				if (nl == std::string::npos)
+				{
+					if (!pendingDropped)
+					{
+						const size_t remaining = (size_t)(kWyMaxLogLineBytes - std::min<uint64>(pendingLine.size(), kWyMaxLogLineBytes));
+						const size_t chunk = entry.size() - offset;
+						if (chunk > remaining)
+						{
+							pendingLine.clear();
+							pendingDropped = true;
+						}
+						else
+						{
+							pendingLine.append(entry, offset, chunk);
+						}
+					}
+					break;
+				}
+				if (!pendingDropped)
+				{
+					const size_t chunk = nl - offset + 1;
+					if (pendingLine.size() + chunk > kWyMaxLogLineBytes)
+					{
+						pendingLine.clear();
+						pendingDropped = true;
+					}
+					else
+					{
+						pendingLine.append(entry, offset, chunk);
+					}
+				}
+				if (pendingDropped)
+				{
+					pendingLine.clear();
+					cemuLog_writeCompleteLine("[LOG] dropped oversize record\n");
+					pendingDropped = false;
+				}
+				else
+				{
+					cemuLog_writeCompleteLine(pendingLine);
+					pendingLine.clear();
+				}
+				offset = nl + 1;
+			}
+		}
+
+		if (!LogContext.degraded)
+		{
+			LogContext.file_stream.flush();
+			if (LogContext.file_stream.fail())
+			{
+				LogContext.degraded = true;
+				cemuLog_reportStderr("log flush failed");
+			}
+		}
 	}
 }
 
@@ -166,8 +339,8 @@ fs::path cemuLog_GetLogFilePath()
 void cemuLog_createLogFile(bool triggeredByCrash)
 {
 	std::unique_lock lock(LogContext.log_mutex);
-	if (LogContext.file_stream.is_open())
-		return;
+	if (LogContext.writerStarted)
+		return; // single owner: once writer is published, never touch file_stream/thread from callers
 
 #if BOOST_PLAT_ANDROID
 	// OE350c: debug.andwellu.logspam=1 re-enables the high-frequency OE349 debug logs
@@ -179,15 +352,99 @@ void cemuLog_createLogFile(bool triggeredByCrash)
 #endif
 
 	const auto path = cemuLog_GetLogFilePath();
-	LogContext.file_stream.open(path, std::ios::out | std::ios::app);
-	if (LogContext.file_stream.fail())
+	fs::path backupPath = path;
+	backupPath += ".1";
+	bool startupRotated = false;
+	bool startupTailFailed = false;
+	uint64 previousSize = 0;
+	uint64 backupTailSize = 0;
+	bool truncateCurrent = false;
 	{
-		cemu_assert_debug(false);
-		return;
+		std::error_code ec;
+		const auto existingSize = fs::file_size(path, ec);
+		if (!ec && existingSize >= kWyMaxLogFileBytes)
+		{
+			previousSize = (uint64)existingSize;
+			startupRotated = true;
+			if (cemuLog_preserveOversizeTail(path, backupPath, previousSize))
+			{
+				std::error_code ecBackup;
+				const auto bsz = fs::file_size(backupPath, ecBackup);
+				if (!ecBackup)
+					backupTailSize = (uint64)bsz;
+				truncateCurrent = true;
+			}
+			else
+			{
+				// Never move the oversize original into .1 or append to it. Leave it untouched and stop disk output.
+				startupTailFailed = true;
+			}
+		}
 	}
 
+	bool openOk = false;
+	if (!startupTailFailed)
+	{
+		LogContext.file_stream.clear();
+		LogContext.file_stream.open(path, std::ios::out | std::ios::binary |
+			(truncateCurrent ? std::ios::trunc : std::ios::app));
+		if (!LogContext.file_stream.is_open() || LogContext.file_stream.fail())
+		{
+			cemuLog_reportStderr("startup: cannot open log file " + path.string() + "; logging disabled for this run");
+			LogContext.degraded = true;
+			LogContext.file_stream.close();
+		}
+		else
+		{
+			openOk = true;
+			LogContext.bytesWritten = 0;
+			std::error_code ec;
+			const auto existingSize = fs::file_size(path, ec);
+			if (!ec)
+				LogContext.bytesWritten = (uint64)existingSize;
+		}
+	}
+	else
+	{
+		LogContext.degraded = true;
+		cemuLog_reportStderr("startup: oversize log preserved untouched at " + path.string() + " (tail preservation failed); logging disabled for this run");
+	}
+
+	if (openOk && startupRotated && truncateCurrent)
+	{
+		const std::string marker = "[LOG] startup rotated previous_size=" + std::to_string(previousSize) +
+			" backup_size=" + std::to_string(backupTailSize) + "\n";
+		LogContext.file_stream.write(marker.data(), (std::streamsize)marker.size());
+		if (LogContext.file_stream.fail())
+		{
+			cemuLog_reportStderr("startup rotation marker write failed; logging disabled for this run");
+			LogContext.degraded = true;
+		}
+		else
+		{
+			LogContext.bytesWritten += (uint64)marker.size();
+			LogContext.file_stream.flush();
+			if (LogContext.file_stream.fail())
+			{
+				cemuLog_reportStderr("startup rotation marker flush failed; logging disabled for this run");
+				LogContext.degraded = true;
+			}
+		}
+	}
+
+	// Always start the single writer so the queue is drained even when disk output is degraded.
 	LogContext.threadRunning.store(true);
-	LogContext.log_writer = std::thread(cemuLog_thread);
+	try
+	{
+		LogContext.log_writer = std::thread(cemuLog_thread);
+		LogContext.writerStarted = true;
+	}
+	catch (const std::exception& e)
+	{
+		cemuLog_reportStderr(std::string("failed to start log writer: ") + e.what());
+		LogContext.threadRunning.store(false);
+		LogContext.file_stream.close();
+	}
 	lock.unlock();
 }
 

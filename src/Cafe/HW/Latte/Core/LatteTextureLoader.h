@@ -1,7 +1,35 @@
 #pragma once
+#include <algorithm>
+#include <cstdint>
+#include <cstddef>
 #include "util/helpers/ClassWrapper.h"
 #include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
 #include "util/ImageWriter/tga.h"
+
+struct WyDiagUploadOut
+{
+	// fix15k-diag: observation-only per-slice upload/read evidence. Never used for behavior decisions.
+	bool wantMipLog{ false };
+	bool trackReadsRequested{ false };
+	bool hashPayloadEligible{ false };
+	bool readAttempted{ false };
+	bool readTracked{ false };
+	uint8 readPathMask{ 0 }; // bit0 generic, bit1 bcfast, bit2 untracked
+	uint8 uploadResult{ 0 }; // 0 unknown, 1 Uploaded, 2 Cleared, 3 Skipped, 4 Error
+	uint32 srcSkipMask{ 0 }; // 1 single>4MB, 2 cumulative>4MB, 4 unbacked/skipped
+	uint32 payloadSkipMask{ 0 }; // 1 single>4MB, 2 cumulative>4MB, 4 not-uploaded/cleared/overwrite/error
+	uint64 payloadHash{ 14695981039346656037ULL };
+	uint32 payloadBytes{ 0 };
+	uint32 readOps{ 0 };
+	uint32 readMin{ 0xFFFFFFFFu };
+	uint32 readMaxExclusive{ 0 };
+	uint32 readSpan{ 0 };
+	uint32 readOverrunOps{ 0 };
+	uint32 readMaxOverrun{ 0 };
+	uint32 firstOverrunStart{ 0xFFFFFFFFu };
+	uint32 firstOverrunEnd{ 0 };
+	const char* decoderName{ "unknown" };
+};
 
 struct LatteTextureLoaderCtx
 {
@@ -34,7 +62,73 @@ struct LatteTextureLoaderCtx
 	// debug dump texture
 	bool dump;
 	uint8* dumpRGBA;
+	// AndWellU fix15k-diag: observation-only source read-range tracking for a single mip/slice decode
+	bool wyDiagTrackReads{ false };
+	bool wyDiagReadUntracked{ false };
+	bool wyDiagReadHasAny{ false };
+	uint32 wyDiagSourceSize{ 0 };
+	uint32 wyDiagGenericReadBytes{ 0 };
+	uint8 wyDiagReadPathMask{ 0 };
+	uint64 wyDiagReadOps{ 0 };
+	uint32 wyDiagReadMin{ 0xFFFFFFFFu };
+	uint32 wyDiagReadMaxExclusive{ 0 };
+	uint64 wyDiagReadOverrunOps{ 0 };
+	uint32 wyDiagFirstOverrunStart{ 0xFFFFFFFFu };
+	uint32 wyDiagFirstOverrunEnd{ 0 };
 };
+
+inline void LatteTextureLoader_WyDiagTrackRead(LatteTextureLoaderCtx* ctx, const uint8* ptr, uint32 bytes, uint8 pathBit)
+{
+	if (!ctx || !ctx->wyDiagTrackReads)
+		return;
+	ctx->wyDiagReadPathMask |= pathBit;
+	ctx->wyDiagReadHasAny = true;
+	ctx->wyDiagReadOps++;
+	if (!ptr || !ctx->inputData || bytes == 0)
+	{
+		ctx->wyDiagReadUntracked = true;
+		ctx->wyDiagReadPathMask |= 4;
+		return;
+	}
+	const std::int64_t diff = (std::int64_t)(std::intptr_t)ptr - (std::int64_t)(std::intptr_t)ctx->inputData;
+	if (diff < 0 || diff > 0xFFFFFFFFll || (uint64)diff + (uint64)bytes > 0xFFFFFFFFull)
+	{
+		ctx->wyDiagReadUntracked = true;
+		ctx->wyDiagReadPathMask |= 4;
+		return;
+	}
+	const uint32 start = (uint32)diff;
+	const uint64 end64 = (uint64)start + (uint64)bytes;
+	const uint32 end = (uint32)std::min<uint64>(end64, 0xFFFFFFFFull);
+	if (start < ctx->wyDiagReadMin)
+		ctx->wyDiagReadMin = start;
+	if (end > ctx->wyDiagReadMaxExclusive)
+		ctx->wyDiagReadMaxExclusive = end;
+	if (end64 > (uint64)ctx->wyDiagSourceSize)
+	{
+		ctx->wyDiagReadOverrunOps++;
+		if (ctx->wyDiagFirstOverrunStart == 0xFFFFFFFFu)
+		{
+			ctx->wyDiagFirstOverrunStart = start;
+			ctx->wyDiagFirstOverrunEnd = end;
+		}
+	}
+}
+
+inline const char* LatteTextureLoader_WyDiagPathName(uint8 mask)
+{
+	if (mask == 0)
+		return "none";
+	if (mask & 4)
+		return "untracked";
+	if ((mask & 1) && (mask & 2))
+		return "generic+bcfast";
+	if (mask & 1)
+		return "generic";
+	if (mask & 2)
+		return "bcfast";
+	return "none";
+}
 
 uint8* LatteTextureLoader_GetInput(LatteTextureLoaderCtx* textureLoader, sint32 x, sint32 y);
 
@@ -44,6 +138,7 @@ void decodeBC1Block(uint8* inputData, float* output4x4RGBA);
 void decodeBC2Block_UNORM(uint8* inputData, float* imageRGBA);
 void decodeBC3Block_UNORM(uint8* inputData, float* imageRGBA);
 void decodeBC4Block_UNORM(uint8* blockStorage, float* rOutput);
+void decodeBC4Block_SNORM(uint8* blockStorage, float* rOutput);
 void decodeBC5Block_UNORM(uint8* blockStorage, float* rgOutput);
 void decodeBC5Block_SNORM(uint8* blockStorage, float* rgOutput);
 using decodingFn = void (uint8 *, float *);
@@ -118,6 +213,18 @@ public:
 	virtual sint32 calculateImageSize(LatteTextureLoaderCtx* textureLoader)
 	{
 		return getTexelCountX(textureLoader) * getTexelCountY(textureLoader) * getBytesPerTexel(textureLoader);
+	}
+
+	// AndWellU fix15k-diag: number of source bytes read from one GetInput pointer (defaults to output bytes per texel)
+	virtual sint32 getSourceReadBytes(LatteTextureLoaderCtx* textureLoader)
+	{
+		return getBytesPerTexel(textureLoader);
+	}
+
+	// AndWellU fix15k-diag: stable diagnostic decoder name
+	virtual const char* getDiagnosticName() const
+	{
+		return "TextureDecoder";
 	}
 
 	// decode loop
@@ -1570,6 +1677,8 @@ public:
 class TextureDecoder_BC1_UNORM_uncompress_generic : public TextureDecoder
 {
 public:
+	sint32 getSourceReadBytes(LatteTextureLoaderCtx* textureLoader) override { return 8; }
+	const char* getDiagnosticName() const override { return "BC1_uncompress"; }
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
 		return 4 * 4;
@@ -1626,6 +1735,7 @@ class TextureDecoder_BC1_SRGB_uncompress : public TextureDecoder_BC1_UNORM_uncom
 class TextureDecoder_BC1 : public TextureDecoder, public SingletonClass<TextureDecoder_BC1>
 {
 public:
+	const char* getDiagnosticName() const override { return "BC1"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -1656,6 +1766,8 @@ public:
 class TextureDecoder_BC1_To_R8G8B8A8 : public TextureDecoder, public SingletonClass<TextureDecoder_BC1_To_R8G8B8A8>
 {
 public:
+	sint32 getSourceReadBytes(LatteTextureLoaderCtx* textureLoader) override { return 8; }
+	const char* getDiagnosticName() const override { return "BC1_To_RGBA8"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -1702,6 +1814,8 @@ public:
 class TextureDecoder_BC2_To_R8G8B8A8 : public TextureDecoder, public SingletonClass<TextureDecoder_BC2_To_R8G8B8A8>
 {
 public:
+	sint32 getSourceReadBytes(LatteTextureLoaderCtx* textureLoader) override { return 16; }
+	const char* getDiagnosticName() const override { return "BC2_To_RGBA8"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -1749,6 +1863,7 @@ public:
 class TextureDecoder_BC2 : public TextureDecoder, public SingletonClass<TextureDecoder_BC2>
 {
 public:
+	const char* getDiagnosticName() const override { return "BC2"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -1788,6 +1903,7 @@ public:
 class TextureDecoder_BC2_UNORM_uncompress : public TextureDecoder, public SingletonClass<TextureDecoder_BC2_UNORM_uncompress>
 {
 public:
+	const char* getDiagnosticName() const override { return "BC2_uncompress"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -1844,6 +1960,7 @@ public:
 class TextureDecoder_BC2_SRGB_uncompress : public TextureDecoder, public SingletonClass<TextureDecoder_BC2_SRGB_uncompress>
 {
 public:
+	const char* getDiagnosticName() const override { return "BC2_sRGB_uncompress"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -1902,6 +2019,7 @@ public:
 class TextureDecoder_BC3_uncompress_generic : public TextureDecoder
 {
 public:
+	const char* getDiagnosticName() const override { return "BC3_uncompress"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -1958,6 +2076,8 @@ public:
 class TextureDecoder_BC3_To_R8G8B8A8 : public TextureDecoder, public SingletonClass<TextureDecoder_BC3_To_R8G8B8A8>
 {
 public:
+	sint32 getSourceReadBytes(LatteTextureLoaderCtx* textureLoader) override { return 16; }
+	const char* getDiagnosticName() const override { return "BC3_To_RGBA8"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -2015,6 +2135,7 @@ class TextureDecoder_BC3_SRGB_uncompress : public TextureDecoder_BC3_uncompress_
 class TextureDecoder_BC3 : public TextureDecoder, public SingletonClass<TextureDecoder_BC3>
 {
 public:
+	const char* getDiagnosticName() const override { return "BC3"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -2054,6 +2175,8 @@ public:
 class TextureDecoder_BC4_UNORM_uncompress : public TextureDecoder, public SingletonClass<TextureDecoder_BC4_UNORM_uncompress>
 {
 public:
+	sint32 getSourceReadBytes(LatteTextureLoaderCtx* textureLoader) override { return 8; }
+	const char* getDiagnosticName() const override { return "BC4_uncompress"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -2104,6 +2227,8 @@ public:
 class TextureDecoder_BC4_To_R8 : public TextureDecoder, public SingletonClass<TextureDecoder_BC4_To_R8>
 {
 public:
+	sint32 getSourceReadBytes(LatteTextureLoaderCtx* textureLoader) override { return 8; }
+	const char* getDiagnosticName() const override { return "BC4_To_R8"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -2149,9 +2274,68 @@ public:
 	}
 };
 
+static inline uint8 wyQuantizeSnorm8(float value)
+{
+	float q = value * 127.0f;
+	sint32 qi = (sint32)(q >= 0.0f ? q + 0.5f : q - 0.5f);
+	if (qi > 127)
+		qi = 127;
+	if (qi < -127)
+		qi = -127;
+	return (uint8)(sint8)qi;
+}
+
+class TextureDecoder_BC4_SNORM_To_R8 : public TextureDecoder, public SingletonClass<TextureDecoder_BC4_SNORM_To_R8>
+{
+public:
+	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
+	{
+		return 1;
+	}
+
+	void decode(LatteTextureLoaderCtx* textureLoader, uint8* outputData) override
+	{
+		for (sint32 y = 0; y < textureLoader->height; y += textureLoader->stepY)
+		{
+			for (sint32 x = 0; x < textureLoader->width; x += textureLoader->stepX)
+			{
+				uint8* blockData = LatteTextureLoader_GetInput(textureLoader, x, y);
+				sint32 blockSizeX = (std::min)(4, textureLoader->width - x);
+				sint32 blockSizeY = (std::min)(4, textureLoader->height - y);
+				float rBlock[4 * 4 * 1];
+				decodeBC4Block_SNORM(blockData, rBlock);
+
+				for (sint32 py = 0; py < blockSizeY; py++)
+				{
+					sint32 yc = y + py;
+					for (sint32 px = 0; px < blockSizeX; px++)
+					{
+						sint32 pixelOffset = (x + px + yc * textureLoader->width);
+						float red = rBlock[(px + py * 4) * 1 + 0];
+						*(outputData + pixelOffset + 0) = wyQuantizeSnorm8(red);
+					}
+				}
+			}
+		}
+	}
+
+	void decodePixelToRGBA(uint8* blockData, uint8* outputPixel, uint8 blockOffsetX, uint8 blockOffsetY) override
+	{
+		float rBlock[4 * 4 * 1];
+		decodeBC4Block_SNORM(blockData, rBlock);
+		float red = rBlock[(blockOffsetX + blockOffsetY * 4) * 1 + 0];
+		*(outputPixel + 0) = (uint8)((0.5f + red * 0.5f) * 255.0f);
+		*(outputPixel + 1) = 0;
+		*(outputPixel + 2) = 0;
+		*(outputPixel + 3) = 255;
+	}
+};
+
 class TextureDecoder_BC4 : public TextureDecoder, public SingletonClass<TextureDecoder_BC4>
 {
 public:
+	sint32 getSourceReadBytes(LatteTextureLoaderCtx* textureLoader) override { return 8; }
+	const char* getDiagnosticName() const override { return "BC4"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -2184,10 +2368,12 @@ public:
 		*(outputPixel + 3) = 255;
 	}
 };
-template<decodingFn fn>
-class TextureDecoder_BC5_To_R8G8 : public TextureDecoder, public SingletonClass<TextureDecoder_BC5_To_R8G8<fn>>
+template<decodingFn fn, bool isSnorm = false>
+class TextureDecoder_BC5_To_R8G8 : public TextureDecoder, public SingletonClass<TextureDecoder_BC5_To_R8G8<fn, isSnorm>>
 {
 public:
+	sint32 getSourceReadBytes(LatteTextureLoaderCtx* textureLoader) override { return 16; }
+	const char* getDiagnosticName() const override { return isSnorm ? "BC5_SNORM_To_RG8" : "BC5_UNORM_To_RG8"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -2215,8 +2401,16 @@ public:
 						sint32 pixelOffset = (x + px + yc * textureLoader->width) * 2; // write to target buffer
 						float red = rgBlock[(px + py * 4) * 2 + 0];
 						float green = rgBlock[(px + py * 4) * 2 + 1];
-						*(outputData + pixelOffset + 0) = (uint8)(red * 255);
-						*(outputData + pixelOffset + 1) = (uint8)(green * 255);
+						if constexpr (isSnorm)
+						{
+							*(outputData + pixelOffset + 0) = wyQuantizeSnorm8(red);
+							*(outputData + pixelOffset + 1) = wyQuantizeSnorm8(green);
+						}
+						else
+						{
+							*(outputData + pixelOffset + 0) = (uint8)(red * 255);
+							*(outputData + pixelOffset + 1) = (uint8)(green * 255);
+						}
 					}
 				}
 			}
@@ -2226,11 +2420,19 @@ public:
 	void decodePixelToRGBA(uint8* blockData, uint8* outputPixel, uint8 blockOffsetX, uint8 blockOffsetY) override
 	{
 		float rgBlock[4 * 4 * 2];
-		decodeBC5Block_UNORM(blockData, rgBlock);
+		fn(blockData, rgBlock);
 		float red = rgBlock[(blockOffsetX + blockOffsetY * 4) * 2 + 0];
 		float green = rgBlock[(blockOffsetX + blockOffsetY * 4) * 2 + 1];
-		*(outputPixel + 0) = (uint8)(red * 255.0f);
-		*(outputPixel + 1) = (uint8)(green * 255.0f);
+		if constexpr (isSnorm)
+		{
+			*(outputPixel + 0) = (uint8)((0.5f + red * 0.5f) * 255.0f);
+			*(outputPixel + 1) = (uint8)((0.5f + green * 0.5f) * 255.0f);
+		}
+		else
+		{
+			*(outputPixel + 0) = (uint8)(red * 255.0f);
+			*(outputPixel + 1) = (uint8)(green * 255.0f);
+		}
 		*(outputPixel + 2) = 0;
 		*(outputPixel + 3) = 255;
 	}
@@ -2239,6 +2441,8 @@ public:
 class TextureDecoder_BC5_UNORM_uncompress : public TextureDecoder, public SingletonClass<TextureDecoder_BC5_UNORM_uncompress>
 {
 public:
+	sint32 getSourceReadBytes(LatteTextureLoaderCtx* textureLoader) override { return 16; }
+	const char* getDiagnosticName() const override { return "BC5_UNORM_uncompress"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -2290,6 +2494,8 @@ public:
 class TextureDecoder_BC5_SNORM_uncompress : public TextureDecoder, public SingletonClass<TextureDecoder_BC5_SNORM_uncompress>
 {
 public:
+	sint32 getSourceReadBytes(LatteTextureLoaderCtx* textureLoader) override { return 16; }
+	const char* getDiagnosticName() const override { return "BC5_SNORM_uncompress"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{
@@ -2342,6 +2548,7 @@ public:
 class TextureDecoder_BC5 : public TextureDecoder, public SingletonClass<TextureDecoder_BC5>
 {
 public:
+	const char* getDiagnosticName() const override { return "BC5"; }
 
 	sint32 getBytesPerTexel(LatteTextureLoaderCtx* textureLoader) override
 	{

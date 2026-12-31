@@ -939,7 +939,6 @@ bool PPCRecompilerImlGen_PSQ_LX(ppcImlGenContext_t* ppcImlGenContext, uint32 opc
 void PPCRecompilerImlGen_EmitPSQStoreCase(ppcImlGenContext_t* ppcImlGenContext, sint32 gqrIndex, Espresso::PSQ_LOAD_TYPE storeType, bool storePS1, IMLReg gprA, sint32 imm, IMLReg fprDPS0, IMLReg fprDPS1)
 {
 	cemu_assert_debug(!storePS1 || fprDPS1.IsValid());
-	cemuLog_log(LogType::Force, "OE349g: PSQStoreCase gqr={} type={} gprA.name={} gprA.id={} imm={:#x} ps1={}", gqrIndex, (uint32)storeType, gprA.GetRegID(), gprA.GetRegID(), (uint32)imm, (uint32)storePS1);
 	if (storeType == Espresso::PSQ_LOAD_TYPE::TYPE_F32)
 	{
 		ppcImlGenContext->emitInst().make_fpr_memory_r(fprDPS0, gprA, imm, PPCREC_FPR_ST_MODE_SINGLE_FTZ, true);

@@ -32,6 +32,8 @@ void optimizedDecodeLoop_tm04_numSamples1_8x8(LatteTextureLoaderCtx* textureLoad
 					sint32 offset = baseOffset + elemOffset;
 
 					uint8* blockData = textureLoader->inputData + offset;
+					if constexpr (!isEncodeDirection)
+						LatteTextureLoader_WyDiagTrackRead(textureLoader, blockData, sizeof(texelBaseType) * texelBaseTypeCount, 2);
 					// copy as-is
 					if (texelBaseTypeCount == 1)
 					{
@@ -115,6 +117,14 @@ void optimizedDecodeLoop_tm04_numSamples1_8x8_optimizedRowCopy(LatteTextureLoade
 				if ((sizeof(texelBaseType)*texelBaseTypeCount) == 8)
 				{
 					// bpp = 64
+					if constexpr (!isEncodeDirection)
+					{
+						const uint8* bp = (const uint8*)blockData;
+						LatteTextureLoader_WyDiagTrackRead(textureLoader, bp + 0, 16, 2);
+						LatteTextureLoader_WyDiagTrackRead(textureLoader, bp + 32, 16, 2);
+						LatteTextureLoader_WyDiagTrackRead(textureLoader, bp + 64, 16, 2);
+						LatteTextureLoader_WyDiagTrackRead(textureLoader, bp + 96, 16, 2);
+					}
 					if (texelBaseTypeCount == 1)
 					{
 						if (isEncodeDirection)
@@ -151,6 +161,12 @@ void optimizedDecodeLoop_tm04_numSamples1_8x8_optimizedRowCopy(LatteTextureLoade
 					{
 						uint64* blockOutput64 = (uint64*)blockOutput;
 						uint64* blockData64 = (uint64*)blockData;
+						if constexpr (!isEncodeDirection)
+						{
+							const uint8* bp = (const uint8*)blockData64;
+							LatteTextureLoader_WyDiagTrackRead(textureLoader, bp + 0, 16, 2);
+							LatteTextureLoader_WyDiagTrackRead(textureLoader, bp + 32, 16, 2);
+						}
 						if (isEncodeDirection)
 						{
 							blockData64[0] = blockOutput64[0];
@@ -177,6 +193,8 @@ void optimizedDecodeLoop_tm04_numSamples1_8x8_optimizedRowCopy(LatteTextureLoade
 					{
 						uint64* blockOutput64 = (uint64*)blockOutput;
 						uint64* blockData64 = (uint64*)blockData;
+						if constexpr (!isEncodeDirection)
+							LatteTextureLoader_WyDiagTrackRead(textureLoader, (const uint8*)blockData64, 8, 2);
 						if (isEncodeDirection)
 							blockData64[0] = blockOutput64[0];
 						else
@@ -246,6 +264,8 @@ void optimizedDecodeLoops(LatteTextureLoaderCtx* textureLoader, uint8* outputDat
 			{
 				sint32 offset = ComputeSurfaceAddrFromCoordMacroTiledCached_tm04_sample1(xt, yt, &textureLoader->computeAddrInfo);
 				uint8* blockData = textureLoader->inputData + offset;
+				if constexpr (!isEncodeDirection)
+					LatteTextureLoader_WyDiagTrackRead(textureLoader, blockData, sizeof(texelBaseType) * texelBaseTypeCount, 2);
 				// copy as-is
 				if (texelBaseTypeCount == 1)
 				{
@@ -280,6 +300,8 @@ void optimizedDecodeLoops(LatteTextureLoaderCtx* textureLoader, uint8* outputDat
 			{
 				sint32 offset = ComputeSurfaceAddrFromCoordMacroTiledCached_tm04_sample1(xt, yt, &textureLoader->computeAddrInfo);
 				uint8* blockData = textureLoader->inputData + offset;
+				if constexpr (!isEncodeDirection)
+					LatteTextureLoader_WyDiagTrackRead(textureLoader, blockData, sizeof(texelBaseType) * texelBaseTypeCount, 2);
 				// copy as-is
 				if (texelBaseTypeCount == 1)
 				{
@@ -315,6 +337,8 @@ void optimizedDecodeLoops(LatteTextureLoaderCtx* textureLoader, uint8* outputDat
 			sint32 pixelOffset = (y*textureLoader->decodedTexelCountX) * (sizeof(texelBaseType)*texelBaseTypeCount);
 			texelBaseType* blockOutput = (texelBaseType*)(outputData + pixelOffset);
 			texelBaseType* blockData = (texelBaseType*)(textureLoader->inputData + (textureLoader->pitch * y + sliceOffset) * (sizeof(texelBaseType)*texelBaseTypeCount));
+			if constexpr (!isEncodeDirection)
+				LatteTextureLoader_WyDiagTrackRead(textureLoader, (const uint8*)blockData, texelCountX * (uint32)(sizeof(texelBaseType)*texelBaseTypeCount), 2);
 			for (sint32 x = 0; x < texelCountX; x++)
 			{
 				// copy as-is

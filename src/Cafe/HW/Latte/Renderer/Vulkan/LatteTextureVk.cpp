@@ -358,7 +358,7 @@ bool LatteTextureVk::WyEnsurePpImage()
 		delete ppTex;
 		return false;
 	}
-	if (!m_vkr->GetMemoryManager()->imageMemoryAllocateDedicated(ppTex->m_image, ppTex->m_wyDedicatedMem))
+	if (!m_vkr->GetMemoryManager()->imageMemoryAllocateDedicated(ppTex->m_image, ppTex->m_wyDedicatedMem, &ppTex->m_wyDedicatedAllocSize))
 	{
 		s_wyPpMirrorBytes.fetch_sub(mirrorBytes, std::memory_order_relaxed);
 		// VKRObjectTexture::~VKRObjectTexture destroys the image; do not destroy it twice here.

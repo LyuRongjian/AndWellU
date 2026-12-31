@@ -2,6 +2,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/WySpirvDepthOnlyGuard.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WySpirvPosEval.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WySubpassPp.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyR17DiagProbes.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "config/ActiveSettings.h"
@@ -145,39 +146,11 @@ static bool WySpvRewriteFastMath2(std::string& src)
 
 static bool WySpvRewriteFastMath(std::string& src)
 {
-	bool changed = false;
-	const std::string mulOld = "float mul_nonIEEE(float a, float b){ if( a == 0.0 || b == 0.0 ) return 0.0; return a*b; }";
-	const std::string mulNew = "#define mul_nonIEEE(a,b) ((a)*(b))";
-	size_t p = src.find(mulOld);
-	if (p != std::string::npos)
-	{
-		src.replace(p, mulOld.size(), mulNew);
-		changed = true;
-	}
-	const std::string mulOldMix = "float mul_nonIEEE(float a, float b){return mix(0.0, a*b, (a != 0.0) && (b != 0.0));}";
-	p = src.find(mulOldMix);
-	if (p != std::string::npos)
-	{
-		src.replace(p, mulOldMix.size(), mulNew);
-		changed = true;
-	}
-	const std::string clampOld =
-		"int clampFI32(int v)\r\n"
-		"{\r\n"
-		"if( v == 0x7FFFFFFF )\r\n"
-		"\treturn floatBitsToInt(1.0);\r\n"
-		"else if( v == 0xFFFFFFFF )\r\n"
-		"\treturn floatBitsToInt(0.0);\r\n"
-		"return floatBitsToInt(clamp(intBitsToFloat(v), 0.0, 1.0));\r\n"
-		"}";
-	const std::string clampNew = "#define clampFI32(v) floatBitsToInt(clamp(intBitsToFloat(v), 0.0, 1.0))";
-	p = src.find(clampOld);
-	if (p != std::string::npos)
-	{
-		src.replace(p, clampOld.size(), clampNew);
-		changed = true;
-	}
-	return changed;
+	// Keep the upstream single-evaluation helper functions (mul_nonIEEE / clampFI32)
+	// intact. Replacing them with macros changed NaN*0 and 0x7FFFFFFF/0xFFFFFFFF edge
+	// semantics, and even a corrected macro would evaluate its arguments multiple times.
+	(void)src;
+	return false;
 }
 
 bool WySpvB2Enabled()
@@ -1160,6 +1133,7 @@ uint64 WySpvCacheFlagSalt()
 	if (WySpvXEnabled())
 		salt ^= 0x4F2E8B6D1A9C3057ULL; // extra SPIRV-Tools passes
 	salt ^= 0x9F4B2D81C3E7A015ULL; // G-2B Round 64 (G40): macro-inlined mul_nonIEEE/clampFI32 + const bitcast fold
+	salt ^= 0x2C91E4A7B6D3F805ULL; // AndWellU: restore NaN*0 and clampFI32 0x7FFFFFFF/0xFFFFFFFF semantics
 	return salt;
 }
 
@@ -1418,6 +1392,18 @@ RendererShaderVk::~RendererShaderVk()
 
 void RendererShaderVk::Init()
 {
+	// OE340 R7 pipefail dump: retain SPIR-V words for diagnostic dumping only when the
+	// user asks for it via marker file; probed once here, default off => zero cost.
+	try
+	{
+		std::ifstream dumpFlag(ActiveSettings::GetUserDataPath("pipefaildumpfile"));
+		int v = 0;
+		if (dumpFlag >> v && v == 1)
+			s_spirvDumpEnabled = true;
+	}
+	catch (const std::exception&)
+	{
+	}
 	ShaderVkThreadPool.StartThreads();
 }
 
@@ -1428,6 +1414,8 @@ void RendererShaderVk::Shutdown()
 
 void RendererShaderVk::CreateVkShaderModule(std::span<uint32> spirvBuffer)
 {
+	if (s_spirvDumpEnabled)
+		m_spirvDump.assign(spirvBuffer.begin(), spirvBuffer.end());
 	VkShaderModuleCreateInfo createInfo{};
 	createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
 	createInfo.codeSize = spirvBuffer.size_bytes();
@@ -1445,7 +1433,8 @@ void RendererShaderVk::CreateVkShaderModule(std::span<uint32> spirvBuffer)
 		m_depthOnlyRejectDetail = m_isPureColorOutputOnly ? 0u : rejectDetail;
 		m_fragFullWriteMask = m_isPureColorOutputOnly ? WySpirvAnalyzeFragFullWriteMask(spvSpan) : 0u;
 		m_hasNoMemSideEffects = m_isPureColorOutputOnly || WySpirvModuleHasNoMemorySideEffects(spvSpan, true);
-		if (WySubpassPp::Enabled() && m_isPureColorOutputOnly && spirvBuffer.size() <= 2048u)
+		if ((WySubpassPp::Enabled() && m_isPureColorOutputOnly && spirvBuffer.size() <= 2048u) ||
+			(WyR17Probes::SpvDumpEnabled() && spirvBuffer.size() <= 65536u))
 			m_wySubpassSpv.assign(spirvBuffer.begin(), spirvBuffer.end());
 	}
 	else if (m_type == ShaderType::kVertex)

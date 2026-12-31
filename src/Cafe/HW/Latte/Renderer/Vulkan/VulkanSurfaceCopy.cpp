@@ -1121,6 +1121,16 @@ bool vkIsBitCompatibleColorDepthFormat(VkFormat format1, VkFormat format2)
 
 void VulkanRenderer::surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* sourceTexture, sint32 srcMip, sint32 srcSlice, LatteTexture* destinationTexture, sint32 dstMip, sint32 dstSlice, sint32 width, sint32 height)
 {
+	if (sourceTexture)
+	{
+		LatteTC_MarkTextureStillInUse(sourceTexture);
+		LatteTexture_WyDiagOnDrawTexture(sourceTexture, true);
+	}
+	if (destinationTexture)
+	{
+		LatteTC_MarkTextureStillInUse(destinationTexture);
+		LatteTexture_WyDiagOnDrawTexture(destinationTexture, true);
+	}
 	if (sourceTexture && destinationTexture && WyDrcSkip_GetState().activeTrackedCount.load(std::memory_order_relaxed) > 0)
 	{
 		const uint32 l_drcFc = LatteGPUState.frameCounter;

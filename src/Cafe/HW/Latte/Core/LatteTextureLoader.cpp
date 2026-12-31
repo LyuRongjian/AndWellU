@@ -7,6 +7,7 @@
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 //#define BENCHMARK_TEXTURE_DECODING		// if defined, time it takes to decode textures will be measured and logged to log.txt
 
@@ -107,6 +108,8 @@ uint8* LatteTextureLoader_GetInput(LatteTextureLoaderCtx* textureLoader, sint32 
 	else
 		offset = LatteAddrLib::ComputeSurfaceAddrFromCoordMacroTiledCached(x / textureLoader->stepX, y / textureLoader->stepY, &textureLoader->computeAddrInfo);
 	uint8* blockData = textureLoader->inputData + offset;
+	if (textureLoader->wyDiagTrackReads)
+		LatteTextureLoader_WyDiagTrackRead(textureLoader, blockData, textureLoader->wyDiagGenericReadBytes, 1);
 	return blockData;
 }
 
@@ -397,6 +400,62 @@ void decodeBC4Block_UNORM(uint8* blockStorage, float* rOutput)
 	}
 }
 
+static inline float decodeSnorm8(uint8 value)
+{
+	sint32 v = (sint32)(sint8)value;
+	if (v < -127)
+		v = -127;
+	return (float)v / 127.0f;
+}
+
+void decodeBC4Block_SNORM(uint8* blockStorage, float* rOutput)
+{
+	uint8* blockInput = (uint8*)blockStorage;
+	float red[8];
+
+	red[0] = decodeSnorm8(blockInput[0]);
+	red[1] = decodeSnorm8(blockInput[1]);
+
+	if (red[0] > red[1])
+	{
+		red[2] = (6 * red[0] + 1 * red[1]) / 7.0f;
+		red[3] = (5 * red[0] + 2 * red[1]) / 7.0f;
+		red[4] = (4 * red[0] + 3 * red[1]) / 7.0f;
+		red[5] = (3 * red[0] + 4 * red[1]) / 7.0f;
+		red[6] = (2 * red[0] + 5 * red[1]) / 7.0f;
+		red[7] = (1 * red[0] + 6 * red[1]) / 7.0f;
+	}
+	else
+	{
+		red[2] = (4 * red[0] + 1 * red[1]) / 5.0f;
+		red[3] = (3 * red[0] + 2 * red[1]) / 5.0f;
+		red[4] = (2 * red[0] + 3 * red[1]) / 5.0f;
+		red[5] = (1 * red[0] + 4 * red[1]) / 5.0f;
+		red[6] = -1.0f;
+		red[7] = 1.0f;
+	}
+
+	uint8* bitIndices = blockInput + 2;
+	uint32 redRow0 = (((uint32)bitIndices[2]) << 16) | (((uint32)bitIndices[1]) << 8) | (((uint32)bitIndices[0]) << 0);
+	uint32 redRow1 = (((uint32)bitIndices[5]) << 16) | (((uint32)bitIndices[4]) << 8) | (((uint32)bitIndices[3]) << 0);
+
+	uint8 pRed[16];
+	for (sint32 i = 0; i < 8; i++)
+	{
+		pRed[i] = (redRow0 >> (i * 3)) & 7;
+		pRed[i + 8] = (redRow1 >> (i * 3)) & 7;
+	}
+
+	float* pixelOutput = rOutput;
+	for (sint32 py = 0; py < 4; py++)
+	{
+		for (sint32 px = 0; px < 4; px++)
+		{
+			*pixelOutput++ = red[pRed[px + py * 4]];
+		}
+	}
+}
+
 void decodeBC5Block_UNORM(uint8* blockStorage, float* rgOutput)
 {
 	uint8* blockInput = (uint8*)blockStorage;
@@ -490,10 +549,8 @@ void decodeBC5Block_SNORM(uint8* blockStorage, float* rgOutput) // todo - can me
 	float red[8];
 	float green[8];
 
-	red[0] = ((float)(*(sint8*)(blockInput + 0)) + 128.0f) / 255.0f;
-	red[1] = ((float)(*(sint8*)(blockInput + 1)) + 128.0f) / 255.0f;
-	red[0] = (red[0] * 2.0f - 1.0f);
-	red[1] = (red[1] * 2.0f - 1.0f);
+	red[0] = decodeSnorm8(blockInput[0]);
+	red[1] = decodeSnorm8(blockInput[1]);
 
 	if (red[0] > red[1])
 	{
@@ -516,10 +573,8 @@ void decodeBC5Block_SNORM(uint8* blockStorage, float* rgOutput) // todo - can me
 		red[7] = 1.0f;                       // bit code 111
 	}
 
-	green[0] = ((float)(*(sint8*)(blockInput + 8)) + 128.0f) / 255.0f;
-	green[1] = ((float)(*(sint8*)(blockInput + 9)) + 128.0f) / 255.0f;
-	green[0] = (green[0] * 2.0f - 1.0f);
-	green[1] = (green[1] * 2.0f - 1.0f);
+	green[0] = decodeSnorm8(blockInput[8]);
+	green[1] = decodeSnorm8(blockInput[9]);
 
 	if (green[0] > green[1])
 	{
@@ -574,7 +629,53 @@ void decodeBC5Block_SNORM(uint8* blockStorage, float* rgOutput) // todo - can me
 	}
 }
 
-void LatteTextureLoader_loadTextureDataIntoSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, sint32 mipLevels, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize, sint32 decodedBytesPerTexel)
+static inline uint64 WyDiagFnvU32(uint64 h, uint32 v)
+{
+	h ^= (uint64)(v & 0xFFu); h *= 1099511628211ULL;
+	h ^= (uint64)((v >> 8) & 0xFFu); h *= 1099511628211ULL;
+	h ^= (uint64)((v >> 16) & 0xFFu); h *= 1099511628211ULL;
+	h ^= (uint64)((v >> 24) & 0xFFu); h *= 1099511628211ULL;
+	return h;
+}
+
+static inline uint64 WyDiagFnvBytes(uint64 h, const uint8* data, uint32 size)
+{
+	for (uint32 i = 0; i < size; i++)
+	{
+		h ^= (uint64)data[i];
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static void WyDiagHashUploadPayload(WyDiagUploadOut* out, const void* data, uint32 size, uint32 sliceIndex, uint32 mipIndex, const char* pathTag)
+{
+	if (!out)
+		return;
+	out->payloadHash = 14695981039346656037ULL;
+	out->payloadBytes = 0;
+	out->payloadSkipMask &= ~1u;
+	if (size == 0 || !data)
+	{
+		out->payloadSkipMask |= 4u;
+		return;
+	}
+	if (size > 4u * 1024u * 1024u)
+	{
+		out->payloadSkipMask |= 1u;
+		return;
+	}
+	uint64 h = 14695981039346656037ULL;
+	h = WyDiagFnvU32(h, sliceIndex);
+	h = WyDiagFnvU32(h, mipIndex);
+	h = WyDiagFnvU32(h, size);
+	h = WyDiagFnvBytes(h, (const uint8*)data, size);
+	out->payloadHash = h;
+	out->payloadBytes = size;
+	out->payloadSkipMask &= ~4u;
+}
+
+LatteTextureUploadResult LatteTextureLoader_loadTextureDataIntoSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, sint32 mipLevels, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize, sint32 decodedBytesPerTexel, WyDiagUploadOut* wyDiagOut)
 {
 	if (mipIndex == 0)
 	{
@@ -593,8 +694,10 @@ void LatteTextureLoader_loadTextureDataIntoSlice(LatteTexture* hostTexture, sint
 				hostTexture->overwriteInfo.width, hostTexture->overwriteInfo.height,
 				(uint32)hostTexture->format, hostTexture->isDepth ? 1 : 0, (int)hostTexture->tileMode);
 		// Format conversion/replacement still falls back to clear; resolution-only overwrite is scaled below.
+		if (wyDiagOut)
+			wyDiagOut->payloadSkipMask |= 4u;
 		g_renderer->texture_clearSlice(hostTexture, sliceIndex, mipIndex);
-		return;
+		return LatteTextureUploadResult::Cleared;
 	}
 	if (hostTexture->overwriteInfo.hasResolutionOverwrite && !Latte::IsCompressedFormat(hostTexture->format) &&
 		decodedBytesPerTexel > 0 && width > 0 && height > 0)
@@ -604,8 +707,15 @@ void LatteTextureLoader_loadTextureDataIntoSlice(LatteTexture* hostTexture, sint
 		const sint32 dstH = std::max<sint32>(1, hostTexture->overwriteInfo.height >> l_mipShift);
 		if (dstW == width && dstH == height)
 		{
-			g_renderer->texture_loadSlice(hostTexture, width, height, depth, pixelData, sliceIndex, mipIndex, compressedImageSize);
-			return;
+			const bool ok = g_renderer->texture_loadSlice(hostTexture, width, height, depth, pixelData, sliceIndex, mipIndex, compressedImageSize);
+			if (ok)
+			{
+				if (wyDiagOut && wyDiagOut->hashPayloadEligible)
+					WyDiagHashUploadPayload(wyDiagOut, pixelData, compressedImageSize, sliceIndex, mipIndex, "normal");
+			}
+			else if (wyDiagOut)
+				wyDiagOut->payloadSkipMask |= 4u;
+			return ok ? LatteTextureUploadResult::Uploaded : LatteTextureUploadResult::Error;
 		}
 		const uint64 srcRowBytes = (uint64)width * (uint64)decodedBytesPerTexel;
 		const uint64 srcBytes = srcRowBytes * (uint64)height;
@@ -627,18 +737,35 @@ void LatteTextureLoader_loadTextureDataIntoSlice(LatteTexture* hostTexture, sint
 					memcpy(dstRow + (size_t)x * (size_t)decodedBytesPerTexel, srcRow + (size_t)sx * (size_t)decodedBytesPerTexel, (size_t)decodedBytesPerTexel);
 				}
 			}
-			g_renderer->texture_loadSlice(hostTexture, dstW, dstH, depth, scaled.data(), sliceIndex, mipIndex, (uint32)scaled.size());
-			return;
+			const bool ok = g_renderer->texture_loadSlice(hostTexture, dstW, dstH, depth, scaled.data(), sliceIndex, mipIndex, (uint32)scaled.size());
+			if (ok)
+			{
+				if (wyDiagOut && wyDiagOut->hashPayloadEligible)
+					WyDiagHashUploadPayload(wyDiagOut, scaled.data(), (uint32)scaled.size(), sliceIndex, mipIndex, "scaled");
+			}
+			else if (wyDiagOut)
+				wyDiagOut->payloadSkipMask |= 4u;
+			return ok ? LatteTextureUploadResult::Uploaded : LatteTextureUploadResult::Error;
 		}
 	}
 	if (hostTexture->overwriteInfo.hasResolutionOverwrite)
 	{
 		// Resolution overwrite could not be represented safely at guest dimensions (compressed or
 		// unexpected decoder layout): clear instead of issuing an out-of-bounds image upload.
+		if (wyDiagOut)
+			wyDiagOut->payloadSkipMask |= 4u;
 		g_renderer->texture_clearSlice(hostTexture, sliceIndex, mipIndex);
-		return;
+		return LatteTextureUploadResult::Cleared;
 	}
-	g_renderer->texture_loadSlice(hostTexture, width, height, depth, pixelData, sliceIndex, mipIndex, compressedImageSize);
+	const bool ok = g_renderer->texture_loadSlice(hostTexture, width, height, depth, pixelData, sliceIndex, mipIndex, compressedImageSize);
+	if (ok)
+	{
+		if (wyDiagOut && wyDiagOut->hashPayloadEligible)
+			WyDiagHashUploadPayload(wyDiagOut, pixelData, compressedImageSize, sliceIndex, mipIndex, "normal");
+	}
+	else if (wyDiagOut)
+		wyDiagOut->payloadSkipMask |= 4u;
+	return ok ? LatteTextureUploadResult::Uploaded : LatteTextureUploadResult::Error;
 }
 
 static bool LatteTextureLoader_IsSourceInRam(uint32 offset, uint32 size, uint32& regionEnd)
@@ -663,12 +790,41 @@ static bool LatteTextureLoader_IsSourceInRam(uint32 offset, uint32 size, uint32&
 	return false;
 }
 
-void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIndex, uint32 mipIndex, MPTR physImagePtr, MPTR physMipPtr, Latte::E_DIM dim, uint32 width, uint32 height, uint32 depth, uint32 mipLevels, uint32 pitch, Latte::E_HWTILEMODE tileMode, uint32 swizzle, bool dumpTex)
+LatteTextureUploadResult LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIndex, uint32 mipIndex, MPTR physImagePtr, MPTR physMipPtr, Latte::E_DIM dim, uint32 width, uint32 height, uint32 depth, uint32 mipLevels, uint32 pitch, Latte::E_HWTILEMODE tileMode, uint32 swizzle, bool dumpTex, uint64* wyDiagOutHash, uint32* wyDiagOutHashBytes, WyDiagUploadOut* wyDiagOut)
 {
 	LatteTextureLoaderCtx textureLoader = { 0 };
+	WyDiagUploadOut* out = wyDiagOut;
+	const bool wyEnabled = LatteTexture_WyDiagEnabled();
+	const bool wyWantMipLog = wyEnabled && out && out->wantMipLog;
+	const bool wyTrackReads = wyEnabled && out && out->trackReadsRequested;
+	const bool wyHashPayloadEligible = wyEnabled && out && out->hashPayloadEligible;
+	if (out)
+	{
+		*out = WyDiagUploadOut{};
+		out->wantMipLog = wyWantMipLog;
+		out->trackReadsRequested = wyTrackReads;
+		out->hashPayloadEligible = wyHashPayloadEligible;
+	}
 
 	Latte::E_GX2SURFFMT format = tex->format;
 	LatteTextureLoader_begin(&textureLoader, sliceIndex, mipIndex, physImagePtr, physMipPtr, format, dim, width, height, depth, mipLevels, pitch, tileMode, swizzle);
+	bool l_firstLayout = false;
+	if (wyEnabled && out && mipIndex == 0 && sliceIndex == 0)
+	{
+		static std::unordered_set<uint64> s_wyDiagSeenLayoutKeys;
+		uint64 l_layoutKey = 14695981039346656037ULL;
+		l_layoutKey = WyDiagFnvU32(l_layoutKey, (uint32)dim);
+		l_layoutKey = WyDiagFnvU32(l_layoutKey, (uint32)format);
+		l_layoutKey = WyDiagFnvU32(l_layoutKey, width);
+		l_layoutKey = WyDiagFnvU32(l_layoutKey, height);
+		l_layoutKey = WyDiagFnvU32(l_layoutKey, depth);
+		l_layoutKey = WyDiagFnvU32(l_layoutKey, mipLevels);
+		l_layoutKey = WyDiagFnvU32(l_layoutKey, pitch);
+		l_layoutKey = WyDiagFnvU32(l_layoutKey, swizzle);
+		l_layoutKey = WyDiagFnvU32(l_layoutKey, (uint32)tileMode);
+		l_firstLayout = s_wyDiagSeenLayoutKeys.insert(l_layoutKey).second;
+	}
+	const bool wyLogMip = wyEnabled && out && (wyWantMipLog || l_firstLayout);
 
 	// enable texture dumping
 	textureLoader.dump = ActiveSettings::DumpTexturesEnabled();
@@ -699,10 +855,15 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 	}
 
 	if (texDecoder == nullptr)
-		return;
+	{
+		if (out) { out->uploadResult = 4; out->srcSkipMask |= 4u; out->payloadSkipMask |= 4u; }
+		return LatteTextureUploadResult::Error;
+	}
 
 	textureLoader.decodedTexelCountX = texDecoder->getTexelCountX(&textureLoader);
 	textureLoader.decodedTexelCountY = texDecoder->getTexelCountY(&textureLoader);
+	if (out)
+		out->decoderName = texDecoder->getDiagnosticName();
 
 	// allocate memory for decoded texture
 	uint32 imageSize = texDecoder->calculateImageSize(&textureLoader);
@@ -744,8 +905,64 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 				cemuLog_log(LogType::Force, "AndWellU overlay reject #{}: srcOff={:08x} size={} overflow={} mapped={} accessible={}",
 					rejectIndex, sourceOffset, sourceSize, (int)sourceRangeOverflows, (int)mmuRange_OVERLAY_AREA.isMapped(), (int)memory_isAddressRangeAccessible(sourceOffset, sourceSize));
 		}
+		if (out) { out->uploadResult = 3; out->srcSkipMask |= 4u; out->payloadSkipMask |= 4u; }
 		// Keep whatever the host texture already contains.
-		return;
+		return LatteTextureUploadResult::Skipped;
+	}
+
+	// AndWellU fix15j-diag: fingerprint the validated source bytes consumed by this slice/mip upload.
+	// Only enabled for the small mipmapped texture class (negligible load-time overhead); never used by eviction predicates.
+	if (wyDiagOutHash && wyDiagOutHashBytes && sourceSize > 0)
+	{
+		// fix15j-diag safety cap: never hash/scan huge ranges (some legacy loader surfSize values can be far larger than the texture)
+		if (sourceSize > 4u * 1024u * 1024u)
+		{
+			*wyDiagOutHashBytes = 0xFFFFFFFFu;
+			if (out) out->srcSkipMask |= 1u;
+		}
+		else if (*wyDiagOutHashBytes != 0xFFFFFFFFu)
+		{
+			if (*wyDiagOutHashBytes > 4u * 1024u * 1024u - sourceSize)
+			{
+				*wyDiagOutHashBytes = 0xFFFFFFFFu;
+				if (out) out->srcSkipMask |= 2u;
+			}
+			else
+			{
+				uint64 h = *wyDiagOutHash;
+				h = WyDiagFnvU32(h, sliceIndex);
+				h = WyDiagFnvU32(h, mipIndex);
+				h = WyDiagFnvU32(h, (uint32)dim);
+				h = WyDiagFnvU32(h, (uint32)format);
+				h = WyDiagFnvU32(h, width);
+				h = WyDiagFnvU32(h, height);
+				h = WyDiagFnvU32(h, depth);
+				h = WyDiagFnvU32(h, mipLevels);
+				h = WyDiagFnvU32(h, pitch);
+				h = WyDiagFnvU32(h, swizzle);
+				h = WyDiagFnvU32(h, (uint32)tileMode);
+				h = WyDiagFnvU32(h, sourceSize);
+				h = WyDiagFnvBytes(h, (const uint8*)textureLoader.inputData, sourceSize);
+				*wyDiagOutHash = h;
+				*wyDiagOutHashBytes += sourceSize;
+			}
+		}
+		else if (out)
+		{
+			out->srcSkipMask |= 2u;
+		}
+	}
+	else if (sourceSize == 0 && out)
+	{
+		out->srcSkipMask |= 4u;
+	}
+
+	if (wyTrackReads)
+	{
+		textureLoader.wyDiagTrackReads = true;
+		textureLoader.wyDiagSourceSize = sourceSize;
+		const sint32 l_srcReadBytes = texDecoder->getSourceReadBytes(&textureLoader);
+		textureLoader.wyDiagGenericReadBytes = (uint32)std::max<sint32>(0, l_srcReadBytes);
 	}
 
 	uint8* pixelData = (uint8*)g_renderer->texture_acquireTextureUploadBuffer(imageSize);
@@ -759,6 +976,22 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 	if (tex->overwriteInfo.hasFormatOverwrite == false)
 	{
 		texDecoder->decode(&textureLoader, pixelData);
+	}
+	textureLoader.wyDiagTrackReads = false;
+	if (out)
+	{
+		out->readAttempted = wyTrackReads;
+		out->readTracked = wyTrackReads && textureLoader.wyDiagReadHasAny && !textureLoader.wyDiagReadUntracked && (textureLoader.wyDiagReadPathMask & 4) == 0;
+		out->readPathMask = textureLoader.wyDiagReadPathMask;
+		out->readOps = (uint32)std::min<uint64>(textureLoader.wyDiagReadOps, 0xFFFFFFFFull);
+		out->readMin = textureLoader.wyDiagReadMin;
+		out->readMaxExclusive = textureLoader.wyDiagReadMaxExclusive;
+		out->readOverrunOps = (uint32)std::min<uint64>(textureLoader.wyDiagReadOverrunOps, 0xFFFFFFFFull);
+		out->readMaxOverrun = textureLoader.wyDiagReadMaxExclusive > sourceSize ? (textureLoader.wyDiagReadMaxExclusive - sourceSize) : 0;
+		out->firstOverrunStart = textureLoader.wyDiagFirstOverrunStart;
+		out->firstOverrunEnd = textureLoader.wyDiagFirstOverrunEnd;
+		out->readSpan = (textureLoader.wyDiagReadMaxExclusive >= textureLoader.wyDiagReadMin && textureLoader.wyDiagReadMin != 0xFFFFFFFFu)
+			? (textureLoader.wyDiagReadMaxExclusive - textureLoader.wyDiagReadMin) : 0;
 	}
 #ifdef BENCHMARK_TEXTURE_DECODING
 	QueryPerformanceCounter(&benchmark_end);
@@ -795,7 +1028,54 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 	}
 	// load slice
 	//debug_printf("[Load Slice] Addr: %08x MIP: %02d Slice: %02d Res %04x/%04x Texel Res %04x/%04x Fmt %04x Tm %d\n", textureLoader.physAddress, mipIndex, sliceIndex, textureLoader.width, textureLoader.height, textureLoader.texelCountX, textureLoader.texelCountY, (int)format, tileMode);
-	LatteTextureLoader_loadTextureDataIntoSlice(tex, textureLoader.width, textureLoader.height, depth, mipLevels, pixelData, sliceIndex, mipIndex, imageSize, texDecoder->getBytesPerTexel(&textureLoader));
+	const LatteTextureUploadResult l_loadResult = LatteTextureLoader_loadTextureDataIntoSlice(tex, textureLoader.width, textureLoader.height, depth, mipLevels, pixelData, sliceIndex, mipIndex, imageSize, texDecoder->getBytesPerTexel(&textureLoader), out);
+	if (out)
+	{
+		out->uploadResult = l_loadResult == LatteTextureUploadResult::Uploaded ? 1 : (l_loadResult == LatteTextureUploadResult::Cleared ? 2 : (l_loadResult == LatteTextureUploadResult::Skipped ? 3 : 4));
+		if (l_loadResult != LatteTextureUploadResult::Uploaded)
+			out->payloadSkipMask |= 4u;
+	}
+	if (wyLogMip && out)
+	{
+		static std::atomic<uint32> s_wyDiagMipLogCount{ 0 };
+		uint32 l_logIdx = s_wyDiagMipLogCount.load(std::memory_order_relaxed);
+		const bool l_force = tex->wyDiagRecreateOfId != 0 && tex->wyDiagRecreateSameKey;
+		bool l_allow = l_force;
+		if (!l_allow && l_logIdx < 20000)
+		{
+			uint32 l_old = s_wyDiagMipLogCount.fetch_add(1, std::memory_order_relaxed);
+			l_allow = l_old < 20000;
+			if (!l_allow)
+				l_logIdx = s_wyDiagMipLogCount.load(std::memory_order_relaxed);
+		}
+		if (l_allow)
+		{
+			const char* l_resName = out->uploadResult == 1 ? "uploaded" : (out->uploadResult == 2 ? "cleared" : (out->uploadResult == 3 ? "skipped" : "error"));
+			const char* l_pathName = LatteTextureLoader_WyDiagPathName(out->readPathMask);
+			const uint64 l_srcHashVal = (wyDiagOutHash != nullptr) ? *wyDiagOutHash : 0;
+			const uint32 l_srcBytesVal = (wyDiagOutHashBytes != nullptr) ? *wyDiagOutHashBytes : 0;
+			cemuLog_log(LogType::Force, "AndWellUTexDiagMip: id={} recreateOf={} sameKey={} reload={} slice={} mip={} fmt={:04x} dim={} texWHtD={}x{}x{} mips={} mipWHtD={}x{}x{} blkW={}x{} pitch={} surfH={} surfD={} bpp={} step={}x{} tileReq={:02x} tileEff={:02x} swz={:02x} pipeSW={} bankSW={} levelOff={:08x} phys={:08x} physMip={:08x} srcOff={:08x} srcSize={} imgSize={} texLow={:08x} texHigh={:08x} decoder={} path={} readAttempt={} readTracked={} readOps={} readMin={} readMaxExcl={} readSpan={} overrunOps={} firstOvStart={} firstOvEnd={} srcHash={:016x} srcBytes={} srcSkip={} payHash={:016x} payBytes={} paySkip={} result={}",
+				tex->wyDiagId, tex->wyDiagRecreateOfId, tex->wyDiagRecreateSameKey ? 1 : 0, tex->reloadCount,
+				sliceIndex, mipIndex, (uint32)format, (uint32)dim, width, height, depth, mipLevels,
+				textureLoader.width, textureLoader.height, textureLoader.surfaceInfoDepth,
+				(textureLoader.width + textureLoader.stepX - 1) / textureLoader.stepX,
+				(textureLoader.height + textureLoader.stepY - 1) / textureLoader.stepY,
+				textureLoader.pitch, textureLoader.surfaceInfoHeight, textureLoader.surfaceInfoDepth, textureLoader.bpp,
+				textureLoader.stepX, textureLoader.stepY, (uint32)tileMode, (uint32)textureLoader.tileMode, swizzle,
+				textureLoader.pipeSwizzle, textureLoader.bankSwizzle, textureLoader.levelOffset,
+				physImagePtr, physMipPtr, sourceOffset, sourceSize, imageSize,
+				tex->texDataPtrLow, tex->texDataPtrHigh, out->decoderName ? out->decoderName : "unknown", l_pathName,
+				out->readAttempted ? 1 : 0, out->readTracked ? 1 : 0, out->readOps,
+				out->readMin == 0xFFFFFFFFu ? 0xFFFFFFFFu : out->readMin, out->readMaxExclusive, out->readSpan,
+				out->readOverrunOps, out->firstOverrunStart, out->firstOverrunEnd,
+				l_srcHashVal, l_srcBytesVal, out->srcSkipMask,
+				out->payloadHash, out->payloadBytes, out->payloadSkipMask, l_resName);
+		}
+		else
+		{
+			tex->wyDiagTraceDroppedMipLines++;
+		}
+	}
 	// write texture dump
 	if (textureLoader.dump)
 	{
@@ -807,6 +1087,7 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 	// clean up
 	g_renderer->texture_releaseTextureUploadBuffer(pixelData);
 	catchOpenGLError();
+	return l_loadResult;
 }
 
 // optimized for linear tiling. Automatically handles block compressed formats
@@ -992,4 +1273,85 @@ void LatteTextureLoader_estimateAccessedDataRange(LatteTexture* texture, sint32 
 
 	addrStart = estimatedMinAddr;
 	addrEnd = estimatedMaxAddr;
+}
+
+// AndWellU fix15j-diag: recompute the same source fingerprint at delete time (same loader address math,
+// same metadata order, same slice/mip traversal as LatteTexture_ReloadData). Observation only.
+bool LatteTexture_WyDiagHashCurrentSource(LatteTexture* texture, uint64& outHash, uint32& outBytes)
+{
+	outHash = 14695981039346656037ULL;
+	outBytes = 0;
+	if (!texture || !LatteTexture_WyDiagEnabled())
+		return false;
+	uint64 h = 14695981039346656037ULL;
+	uint32 bytes = 0;
+	bool allOk = true;
+	auto hashSlice = [&](sint32 sliceIndex, sint32 mipIndex)
+	{
+		if (!allOk)
+			return;
+		LatteTextureLoaderCtx textureLoader = { 0 };
+		LatteTextureLoader_begin(&textureLoader, sliceIndex, mipIndex, texture->physAddress, texture->physMipAddress, texture->format, texture->dim, texture->width, texture->height, texture->depth, texture->mipLevels, texture->pitch, texture->tileMode, texture->swizzle);
+		uint32 sourceOffset = memory_getVirtualOffsetFromPointer(textureLoader.inputData);
+		uint32 sourceSize = (uint32)std::max<sint32>(0, textureLoader.maxOffsetOutdated);
+		if (sourceSize == 0)
+			return;
+		if (sourceSize > 4u * 1024u * 1024u || bytes > 4u * 1024u * 1024u - sourceSize)
+		{
+			allOk = false;
+			return;
+		}
+		uint32 sourceRegionEnd = 0;
+		bool inTextureRam = LatteTextureLoader_IsSourceInRam(sourceOffset, sourceSize, sourceRegionEnd);
+		bool sourceRangeOverflows = sourceOffset != 0 && sourceSize > sourceRegionEnd - std::min(sourceOffset, sourceRegionEnd);
+		if (!inTextureRam || sourceRangeOverflows || !memory_isAddressRangeAccessible(sourceOffset, sourceSize))
+		{
+			allOk = false;
+			return;
+		}
+		h = WyDiagFnvU32(h, (uint32)sliceIndex);
+		h = WyDiagFnvU32(h, (uint32)mipIndex);
+		h = WyDiagFnvU32(h, (uint32)texture->dim);
+		h = WyDiagFnvU32(h, (uint32)texture->format);
+		h = WyDiagFnvU32(h, (uint32)texture->width);
+		h = WyDiagFnvU32(h, (uint32)texture->height);
+		h = WyDiagFnvU32(h, (uint32)texture->depth);
+		h = WyDiagFnvU32(h, (uint32)texture->mipLevels);
+		h = WyDiagFnvU32(h, (uint32)texture->pitch);
+		h = WyDiagFnvU32(h, (uint32)texture->swizzle);
+		h = WyDiagFnvU32(h, (uint32)texture->tileMode);
+		h = WyDiagFnvU32(h, sourceSize);
+		h = WyDiagFnvBytes(h, (const uint8*)textureLoader.inputData, sourceSize);
+		bytes += sourceSize;
+	};
+	for (sint32 mip = 0; mip < texture->mipLevels; mip++)
+	{
+		if (texture->dim == Latte::E_DIM::DIM_2D_ARRAY || texture->dim == Latte::E_DIM::DIM_2D_ARRAY_MSAA)
+		{
+			sint32 numSlices = std::max(texture->depth, 1);
+			for (sint32 s = 0; s < numSlices; s++)
+				hashSlice(s, mip);
+		}
+		else if (texture->dim == Latte::E_DIM::DIM_CUBEMAP)
+		{
+			sint32 numFullCubeMaps = texture->depth / 6;
+			for (sint32 s = 0; s < numFullCubeMaps * 6; s++)
+				hashSlice(s, mip);
+		}
+		else if (texture->dim == Latte::E_DIM::DIM_3D)
+		{
+			sint32 mipDepth = std::max(texture->depth >> mip, 1);
+			for (sint32 s = 0; s < mipDepth; s++)
+				hashSlice(s, mip);
+		}
+		else
+		{
+			hashSlice(0, mip);
+		}
+	}
+	if (!allOk || bytes == 0)
+		return false;
+	outHash = h;
+	outBytes = bytes;
+	return true;
 }

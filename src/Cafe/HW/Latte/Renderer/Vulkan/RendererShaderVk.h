@@ -41,6 +41,10 @@ public:
 	static void Shutdown();
 
 	VkShaderModule& GetShaderModule() { return m_shader_module; }
+	// OE340 R7 pipefail dump: SPIR-V words retained only while the pipefaildumpfile
+	// marker is present (probed once in Init); empty otherwise, zero cost by default.
+	const std::vector<uint32>& GetSpirvDump() const { return m_spirvDump; }
+	static bool IsSpirvDumpEnabled() { return s_spirvDumpEnabled; }
 	bool IsPureColorOutputOnly() const { return m_isPureColorOutputOnly; }
 	bool HasNoMemorySideEffects() const { return m_hasNoMemSideEffects; }
 	uint32 GetFragFullWriteMask() const { return m_fragFullWriteMask; }
@@ -80,6 +84,8 @@ private:
 	uint32 m_fragFullWriteMask = 0;
 	std::unique_ptr<WySpirvPosProgram> m_posProgram;
 	std::vector<uint32> m_wySubpassSpv;
+	std::vector<uint32> m_spirvDump;
+	static inline bool s_spirvDumpEnabled = false;
 	const char* m_depthOnlyRejectReason = "unchecked";
 	uint32 m_depthOnlyRejectDetail = 0;
 

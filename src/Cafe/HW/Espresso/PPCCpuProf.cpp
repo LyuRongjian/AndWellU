@@ -11,6 +11,9 @@
 #include <sys/system_properties.h>
 #endif
 
+void WyPerf_FPSTracePrintf(const char* fmt, ...);
+bool WyPerf_FPSTraceEnabled();
+
 namespace
 {
 	constexpr uint32_t kCoreCount = 3;
@@ -142,10 +145,10 @@ void PPCCpuProf_RecordHle(uint32_t funcId, uint64_t tscDelta)
 	}
 }
 
-void PPCCpuProf_PrintSecond(FILE* f, const char* timebuf)
+void PPCCpuProf_PrintSecond(const char* timebuf)
 {
 	PPCCpuProf_Init();
-	if (!g_enabled || !f)
+	if (!g_enabled)
 		return;
 
 	double phaseMs[kCoreCount][PPC_PROF_PHASE_COUNT];
@@ -268,7 +271,9 @@ void PPCCpuProf_PrintSecond(FILE* f, const char* timebuf)
 	const double sumHle = phaseMs[0][3] + phaseMs[1][3] + phaseMs[2][3];
 	const double sumSched = phaseMs[0][0] + phaseMs[1][0] + phaseMs[2][0];
 
-	fprintf(f, "[C] %s%s | tot[j=%.1f i=%.1f h=%.1f s=%.1f] | hleN=%llu hleIncl=%.1f hleExcl=%.1f gx2=%.1f/%u | top=%s | cnt=%s\n",
+	if (!WyPerf_FPSTraceEnabled())
+		return;
+	WyPerf_FPSTracePrintf("[C] %s%s | tot[j=%.1f i=%.1f h=%.1f s=%.1f] | hleN=%llu hleIncl=%.1f hleExcl=%.1f gx2=%.1f/%u | top=%s | cnt=%s\n",
 		timebuf, coreBuf,
 		sumJit, sumInterp, sumHle, sumSched,
 		(unsigned long long)hleTotalCnt, tscToMs(hleInclTsc), sumHle, tscToMs(gx2Tsc), gx2Cnt,

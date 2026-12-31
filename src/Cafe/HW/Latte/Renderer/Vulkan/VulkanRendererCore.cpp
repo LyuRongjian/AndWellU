@@ -7,6 +7,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/WySpirvPosEval.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyDrcSkip.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WySubpassPp.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyR17DiagProbes.h"
 #include "Cafe/HW/Latte/Core/WyCpuShadowBits.h"
 
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
@@ -28,7 +29,23 @@
 #include <sys/system_properties.h>
 #endif
 
+#include "Cafe/HW/Latte/Core/LatteTexture.h"
+
 extern bool hasValidFramebufferAttached;
+
+// AndWellU fix15i-diag: observation-only actual draw reference stamp (never touches lastAccessTick or eviction predicates)
+std::atomic<uint32> g_wySubpassPpMergeTotal{ 0 };
+
+static void WyDiagMarkDrawDS(VkDescriptorSetInfo* ds)
+{
+	if (!ds)
+		return;
+	for (LatteTextureView* v : ds->list_referencedViews)
+	{
+		if (v && v->baseTexture)
+			LatteTexture_WyDiagOnDrawTexture(v->baseTexture);
+	}
+}
 
 static std::atomic<uint32> s_currentDrawIndex{0};
 static std::atomic<uint32> s_padContentDrawIndex{0};
@@ -2035,6 +2052,7 @@ namespace AndWellUSelfFeedback
 			return;
 		auto* tex = static_cast<LatteTextureVk*>(view->baseTexture);
 		tex->m_wyColorWriteGen++;
+		WyR17Probes::IntervalTracker::Inst().OnWrite(tex);
 		if (tex->depth <= 1)
 			return;
 		const uint32 firstMip = (uint32)std::max<sint32>(0, view->firstMip);
@@ -2093,6 +2111,753 @@ namespace AndWellUSelfFeedback
 #endif
 	}
 
+	// R17 Step B (zero-behavior-change diagnostic counters, gated by debug.andwellu.r17diag=1)
+	static bool IsR17DiagEnabled()
+	{
+#ifdef __ANDROID__
+		static const bool s_enabled = []() {
+			char p[PROP_VALUE_MAX] = { 0 };
+			const bool en = (__system_property_get("debug.andwellu.r17diag", p) > 0 && p[0] == '1');
+			cemuLog_log(LogType::Force, "AndWellU: r17diag={} (opt-in debug.andwellu.r17diag=1)", en ? 1u : 0u);
+			return en;
+		}();
+		return s_enabled;
+#else
+		return false;
+#endif
+	}
+
+	using R17Key = std::tuple<uint32, uint32, uint32, uint32, uint32>; // (physAddr, w, h, layers, mips)
+	struct R17DriftBucket
+	{
+		uint64 shortcutTotal{ 0 };
+		uint64 driftCount{ 0 };
+		uint64 lastFr{ 0 };
+		uint64 lastCleanWg{ 0 };
+		uint64 lastCurWg{ 0 };
+		uint32 lastSite{ 0 };
+	};
+	static std::map<R17Key, R17DriftBucket> s_r17Buckets;
+	static uint64 s_r17ShortcutTotal = 0;
+	static uint64 s_r17DriftTotal = 0;
+	static uint64 s_r17SampleAfterWriteTotal = 0;
+	static uint64 s_r17DriftLogCount = 0;
+	static uint64 s_r17TrimWithSnap = 0;
+	static uint64 s_r17TrimGpuDirty = 0;
+	static void R17M3L2PreCopyDiff(VulkanRenderer* vkr, VkCommandBuffer cmdBuf, VkDevice device,
+		VkPhysicalDevice physDev, VkImage srcImg, VkImage snapImg, bool snapHasContent,
+		uint32_t w, uint32_t h, uint32_t addr, uint32_t curFr)
+	{
+		if (WyR17Probes::M3Mode() != 2 || !WyR17Probes::M3Tracker::Inst().ShouldSampleL2(addr, curFr))
+			return;
+		static constexpr uint32_t kDw = 64u, kDh = 36u;
+		static constexpr VkDeviceSize kImgBytes = (VkDeviceSize)kDw * (VkDeviceSize)kDh * 4u;
+		struct Scratch {
+			bool tried = false, ready = false, pending = false, pendingFirstSnap = false;
+			uint32_t pendingAddr = 0, pendingFr = 0;
+			VkImage imgA = VK_NULL_HANDLE, imgB = VK_NULL_HANDLE;
+			VkDeviceMemory memA = VK_NULL_HANDLE, memB = VK_NULL_HANDLE;
+			VkBuffer buf = VK_NULL_HANDLE;
+			VkDeviceMemory bufMem = VK_NULL_HANDLE;
+			uint8_t* mapped = nullptr;
+		};
+		static Scratch s;
+		auto findMem = [&](uint32_t bits, VkMemoryPropertyFlags req) -> uint32_t {
+			VkPhysicalDeviceMemoryProperties mp{};
+			vkGetPhysicalDeviceMemoryProperties(physDev, &mp);
+			for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
+				if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & req) == req) return i;
+			return UINT32_MAX;
+		};
+		// First harvest previous sample (guaranteed >=100 frames old -> GPU already completed)
+		if (s.pending && s.mapped)
+		{
+			uint32_t changed = 0;
+			if (s.pendingFirstSnap)
+			{
+				changed = kDw * kDh;
+			}
+			else
+			{
+				const uint8_t* pA = s.mapped;
+				const uint8_t* pB = s.mapped + kImgBytes;
+				for (uint32_t i = 0; i < kDw * kDh; ++i)
+				{
+					const uint8_t* a = pA + i * 4;
+					const uint8_t* b = pB + i * 4;
+					if (std::abs((int)a[0] - (int)b[0]) > 2 || std::abs((int)a[1] - (int)b[1]) > 2 ||
+						std::abs((int)a[2] - (int)b[2]) > 2 || std::abs((int)a[3] - (int)b[3]) > 2)
+						changed++;
+				}
+			}
+			cemuLog_log(LogType::Force, "R17M3_DIFF fr={} addr={:08x} sampleSize=64x36 changedPixels={}/2304 changedPct={:.1f}% isFirstSnap={}",
+				s.pendingFr, s.pendingAddr, changed, 100.0 * (double)changed / (double)(kDw * kDh), s.pendingFirstSnap ? 1 : 0);
+			s.pending = false;
+		}
+		if (!s.tried)
+		{
+			s.tried = true;
+			auto mkImg = [&](VkImage& img, VkDeviceMemory& mem) -> bool {
+				VkImageCreateInfo ci{};
+				ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+				ci.imageType = VK_IMAGE_TYPE_2D;
+				ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+				ci.extent = { kDw, kDh, 1 };
+				ci.mipLevels = 1; ci.arrayLayers = 1;
+				ci.samples = VK_SAMPLE_COUNT_1_BIT;
+				ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+				ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+				ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+				if (vkCreateImage(device, &ci, nullptr, &img) != VK_SUCCESS) return false;
+				VkMemoryRequirements mr{};
+				vkGetImageMemoryRequirements(device, img, &mr);
+				uint32_t mt = findMem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+				if (mt == UINT32_MAX) return false;
+				VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt };
+				if (vkAllocateMemory(device, &ai, nullptr, &mem) != VK_SUCCESS) return false;
+				return vkBindImageMemory(device, img, mem, 0) == VK_SUCCESS;
+			};
+			if (!mkImg(s.imgA, s.memA) || !mkImg(s.imgB, s.memB)) return;
+			VkBufferCreateInfo bi{};
+			bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+			bi.size = kImgBytes * 2u;
+			bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+			if (vkCreateBuffer(device, &bi, nullptr, &s.buf) != VK_SUCCESS) return;
+			VkMemoryRequirements bmr{};
+			vkGetBufferMemoryRequirements(device, s.buf, &bmr);
+			uint32_t bmt = findMem(bmr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+			if (bmt == UINT32_MAX) return;
+			VkMemoryAllocateInfo bai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, bmr.size, bmt };
+			if (vkAllocateMemory(device, &bai, nullptr, &s.bufMem) != VK_SUCCESS) return;
+			if (vkBindBufferMemory(device, s.buf, s.bufMem, 0) != VK_SUCCESS) return;
+			void* ptr = nullptr;
+			if (vkMapMemory(device, s.bufMem, 0, kImgBytes * 2u, 0, &ptr) != VK_SUCCESS) return;
+			s.mapped = (uint8_t*)ptr;
+			s.ready = true;
+		}
+		if (!s.ready) return;
+		(void)vkr;
+		// Record read-only blit from src (TRANSFER_SRC_OPTIMAL) and old snap (TRANSFER_DST_OPTIMAL -> SRC -> DST) into scratch A/B
+		VkImageSubresourceRange rng{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		if (!snapHasContent)
+		{
+			s.pending = true; s.pendingFirstSnap = true; s.pendingAddr = addr; s.pendingFr = curFr;
+			return;
+		}
+		VkImageMemoryBarrier pre[3]{};
+		pre[0] = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, snapImg, rng };
+		pre[1] = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s.imgA, rng };
+		pre[2] = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s.imgB, rng };
+		vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 3, pre);
+
+		VkImageBlit bl{};
+		bl.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+		bl.srcOffsets[1] = { (int32_t)w, (int32_t)h, 1 };
+		bl.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+		bl.dstOffsets[1] = { (int32_t)kDw, (int32_t)kDh, 1 };
+		vkCmdBlitImage(cmdBuf, srcImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.imgA, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+		vkCmdBlitImage(cmdBuf, snapImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.imgB, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+
+		VkImageMemoryBarrier mid[3]{};
+		mid[0] = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, snapImg, rng };
+		mid[1] = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s.imgA, rng };
+		mid[2] = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s.imgB, rng };
+		vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 3, mid);
+
+		VkBufferImageCopy bicA{}; bicA.bufferOffset = 0; bicA.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; bicA.imageExtent = { kDw, kDh, 1 };
+		VkBufferImageCopy bicB{}; bicB.bufferOffset = kImgBytes; bicB.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; bicB.imageExtent = { kDw, kDh, 1 };
+		vkCmdCopyImageToBuffer(cmdBuf, s.imgA, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.buf, 1, &bicA);
+		vkCmdCopyImageToBuffer(cmdBuf, s.imgB, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.buf, 1, &bicB);
+
+		s.pending = true; s.pendingFirstSnap = false; s.pendingAddr = addr; s.pendingFr = curFr;
+	}
+
+	static uint64 s_r17TrimSnapLogCount = 0;
+	static uint32 s_r17LastSummaryFrame = 0;
+	static sint32 s_r17BreakTsSlot = -1;
+	static uint64 s_r17BreakTsCbId = 0;
+
+	// R17 Step 2 (Round 130): zero-behavior-change writeGen breakdown profiler (debug.andwellu.r17wgprof=1)
+	static bool IsR17WgProfEnabled()
+	{
+#ifdef __ANDROID__
+		static const bool s_enabled = []() {
+			char p[PROP_VALUE_MAX] = { 0 };
+			const bool en = (__system_property_get("debug.andwellu.r17wgprof", p) > 0 && p[0] == '1');
+			cemuLog_log(LogType::Force, "AndWellU: r17wgprof={} (opt-in debug.andwellu.r17wgprof=1)", en ? 1u : 0u);
+			return en;
+		}();
+		return s_enabled;
+#else
+		return false;
+#endif
+	}
+
+	using R17WgKey = std::tuple<uint32, uint32, uint32, uint32>; // (physAddr, w, h, layers)
+	struct R17WgBucket
+	{
+		uint64 s1{ 0 };
+		uint64 s2{ 0 };
+	};
+	static std::map<R17WgKey, R17WgBucket> s_r17WgBuckets;
+	static uint64 s_r17WgTrueWr = 0;
+	static uint64 s_r17WgFpNoPsOut = 0;
+	static uint64 s_r17WgFpScissorEmpty = 0;
+	static uint64 s_r17WgFpDupDraw = 0;
+	static uint64 s_r17WgS1Recap = 0;
+	static uint64 s_r17WgS2Recap = 0;
+	static uint32 s_r17WgLastFrame = 0;
+	static uint32 s_r17WgLastDrawCounter[8]{};
+	static LatteTexture* s_r17WgLastDrawTex[8]{};
+
+	static void R17WgMaybeDump()
+	{
+		const uint32 curFr = LatteGPUState.frameCounter;
+		if (s_r17WgLastFrame != 0 && (curFr - s_r17WgLastFrame) < 300)
+			return;
+		const uint32 dFr = std::max<uint32>(1, curFr - s_r17WgLastFrame);
+		s_r17WgLastFrame = curFr;
+		const uint64 totWr = s_r17WgTrueWr + s_r17WgFpNoPsOut + s_r17WgFpScissorEmpty + s_r17WgFpDupDraw;
+		cemuLog_log(LogType::Force, "AndWellU_R17WgProf: fr={} dFr={} totWr={} trueWr={} fpNoPsOut={} fpScissorEmpty={} fpDupDraw={} s1Recap={} s2Recap={} s1PerF={:.2f} s2PerF={:.2f}",
+			curFr, dFr, totWr, s_r17WgTrueWr, s_r17WgFpNoPsOut, s_r17WgFpScissorEmpty, s_r17WgFpDupDraw,
+			s_r17WgS1Recap, s_r17WgS2Recap, (double)s_r17WgS1Recap / (double)dFr, (double)s_r17WgS2Recap / (double)dFr);
+		// Top 5 recapture textures
+		std::vector<std::pair<uint64, std::pair<R17WgKey, R17WgBucket>>> ranked;
+		ranked.reserve(s_r17WgBuckets.size());
+		for (const auto& kv : s_r17WgBuckets)
+			ranked.push_back({ kv.second.s1 + kv.second.s2, kv });
+		std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+		const size_t n = std::min<size_t>(5, ranked.size());
+		for (size_t i = 0; i < n; ++i)
+		{
+			const auto& k = ranked[i].second.first;
+			const auto& b = ranked[i].second.second;
+			cemuLog_log(LogType::Force, "AndWellU_R17WgTop[{}]: fr={} addr={:08x} {}x{}x{} s1={} s2={} total={}",
+				(uint32)i, curFr, std::get<0>(k), std::get<1>(k), std::get<2>(k), std::get<3>(k), b.s1, b.s2, b.s1 + b.s2);
+		}
+		s_r17WgTrueWr = 0;
+		s_r17WgFpNoPsOut = 0;
+		s_r17WgFpScissorEmpty = 0;
+		s_r17WgFpDupDraw = 0;
+		s_r17WgS1Recap = 0;
+		s_r17WgS2Recap = 0;
+		s_r17WgBuckets.clear();
+	}
+
+	static void R17WgNoteWrite(LatteTextureView* view, uint32 slot, uint8 psOutMask, bool scissorEmpty)
+	{
+		if (!IsR17WgProfEnabled() || !view || !view->baseTexture || slot >= 8)
+			return;
+		LatteTexture* tex = view->baseTexture;
+		const uint32 dc = LatteGPUState.drawCallCounter;
+		if ((psOutMask & (1u << slot)) == 0)
+			s_r17WgFpNoPsOut++;
+		else if (scissorEmpty)
+			s_r17WgFpScissorEmpty++;
+		else if (s_r17WgLastDrawCounter[slot] == dc && s_r17WgLastDrawTex[slot] == tex)
+			s_r17WgFpDupDraw++;
+		else
+			s_r17WgTrueWr++;
+		s_r17WgLastDrawCounter[slot] = dc;
+		s_r17WgLastDrawTex[slot] = tex;
+		R17WgMaybeDump();
+	}
+
+	static void R17WgNoteRecap(const LatteTextureVk* tex, uint32 site)
+	{
+		if (!IsR17WgProfEnabled() || !tex)
+			return;
+		const R17WgKey key{ tex->physAddress, (uint32)tex->width, (uint32)tex->height, (uint32)std::max<sint32>(1, tex->depth) };
+		auto& b = s_r17WgBuckets[key];
+		if (site == 1) { s_r17WgS1Recap++; b.s1++; }
+		else if (site == 2) { s_r17WgS2Recap++; b.s2++; }
+		R17WgMaybeDump();
+	}
+
+	// R17 Round 132: zero-behavior-change FBO shape x sampling mode probe (debug.andwellu.r17probe=1)
+	static bool IsR17ProbeEnabled()
+	{
+#ifdef __ANDROID__
+		static const bool s_enabled = []() {
+			char p[PROP_VALUE_MAX] = { 0 };
+			const bool en = (__system_property_get("debug.andwellu.r17probe", p) > 0 && p[0] == '1');
+			cemuLog_log(LogType::Force, "AndWellU: r17probe={} (opt-in debug.andwellu.r17probe=1)", en ? 1u : 0u);
+			return en;
+		}();
+		return s_enabled;
+#else
+		return false;
+#endif
+	}
+
+	enum class R17SampleCls : uint8 { SimpleDirect = 0, SideEff = 1, EmptySpv = 2, OtherUv = 3 };
+	struct R17ProbeRT
+	{
+		uint64 total{ 0 };
+		uint64 s1{ 0 };
+		uint64 s2{ 0 };
+		uint64 subpassElig{ 0 };
+		uint64 pingPongElig{ 0 };
+		uint64 bothNo{ 0 };
+		// FBO attributes
+		uint64 cntMrt{ 0 };
+		uint64 cntDepth{ 0 };
+		uint64 cntBlend{ 0 };
+		uint64 cntRop{ 0 };
+		uint64 cntNonFs{ 0 };
+		// Sampling mode
+		uint64 smpSimple{ 0 };
+		uint64 smpSideEff{ 0 };
+		uint64 smpEmpty{ 0 };
+		uint64 smpOther{ 0 };
+		uint32 w{ 0 }, h{ 0 }, layers{ 0 };
+	};
+	static std::map<uint32, R17ProbeRT> s_r17ProbeRTs;
+	static std::unordered_map<uint64, std::pair<R17SampleCls, const char*>> s_r17SampleCache;
+	static std::map<std::string, uint64> s_r17SpvRejHist;
+	static std::map<std::string, uint64> s_r17EvalRejHist;
+	static uint32 s_r17ProbeLastFr = 0;
+
+	static void R17ProbeNoteEvalRej(const char* reason, uint32 detail)
+	{
+		if (!IsR17ProbeEnabled())
+			return;
+		char buf[96]{};
+		snprintf(buf, sizeof(buf), "%s:%u", reason ? reason : "null", detail);
+		s_r17EvalRejHist[buf]++;
+	}
+
+	static void R17ProbeMaybeDump()
+	{
+		const uint32 curFr = LatteGPUState.frameCounter;
+		if (s_r17ProbeLastFr != 0 && (curFr - s_r17ProbeLastFr) < 300)
+			return;
+		const uint32 dFr = std::max<uint32>(1, curFr - s_r17ProbeLastFr);
+		s_r17ProbeLastFr = curFr;
+		uint64 gTot = 0, gSub = 0, gPp = 0, gNo = 0;
+		for (const auto& kv : s_r17ProbeRTs)
+		{
+			gTot += kv.second.total; gSub += kv.second.subpassElig;
+			gPp += kv.second.pingPongElig; gNo += kv.second.bothNo;
+		}
+		if (gTot == 0)
+			return;
+		cemuLog_log(LogType::Force, "AndWellU_R17Probe: fr={} dFr={} total={} ({:.1f}/f) subpassElig={} ({:.1f}%) pingPongElig={} ({:.1f}%) bothNo={} ({:.1f}%)",
+			curFr, dFr, gTot, (double)gTot / dFr,
+			gSub, 100.0 * (double)gSub / gTot,
+			gPp, 100.0 * (double)gPp / gTot,
+			gNo, 100.0 * (double)gNo / gTot);
+		for (const auto& kv : s_r17ProbeRTs)
+		{
+			const auto& r = kv.second;
+			cemuLog_log(LogType::Force,
+				"AndWellU_R17ProbeRT: fr={} addr={:08x} {}x{}x{} tot={}({:.1f}/f) s1={} s2={} sub={} pp={} no={} | mrt={} dep={} bld={} rop={} nonFs={} | smp(dir={} side={} empty={} oth={})",
+				curFr, kv.first, r.w, r.h, r.layers, r.total, (double)r.total / dFr, r.s1, r.s2, r.subpassElig, r.pingPongElig, r.bothNo,
+				r.cntMrt, r.cntDepth, r.cntBlend, r.cntRop, r.cntNonFs,
+				r.smpSimple, r.smpSideEff, r.smpEmpty, r.smpOther);
+		}
+		if (!s_r17SpvRejHist.empty())
+		{
+			std::string s;
+			for (const auto& kv : s_r17SpvRejHist) { s += kv.first + "=" + std::to_string(kv.second) + " "; }
+			cemuLog_log(LogType::Force, "AndWellU_R17SpvRej: fr={} {}", curFr, s);
+			s_r17SpvRejHist.clear();
+		}
+		if (!s_r17EvalRejHist.empty())
+		{
+			std::string s;
+			for (const auto& kv : s_r17EvalRejHist) { s += kv.first + "=" + std::to_string(kv.second) + " "; }
+			cemuLog_log(LogType::Force, "AndWellU_R17EvalRej: fr={} {}", curFr, s);
+			s_r17EvalRejHist.clear();
+		}
+		s_r17ProbeRTs.clear();
+	}
+
+	static void R17ProbeRecordRecap(const LatteTextureVk* tex, CachedFBOVk* fbo, const VkDescriptorSetInfo* pixelDS,
+		const PipelineInfo* pi, const VkViewport& vp, uint32 site)
+	{
+		if (!IsR17ProbeEnabled() || !tex || !fbo)
+			return;
+		auto& r = s_r17ProbeRTs[tex->physAddress];
+		r.w = (uint32)tex->width;
+		r.h = (uint32)tex->height;
+		r.layers = (uint32)std::max<sint32>(1, tex->depth);
+		r.total++;
+		if (site == 1) r.s1++; else if (site == 2) r.s2++;
+
+		uint32 colorCount = 0;
+		for (uint32 i = 0; i < 8; ++i)
+			if (fbo->colorBuffer[i].texture) colorCount++;
+		const bool isMrt = (colorCount > 1);
+		const bool hasDepth = (fbo->depthBuffer.texture != nullptr);
+		const auto& lcr = LatteGPUState.contextNew;
+		const bool blendOn = ((lcr.CB_COLOR_CONTROL.get_BLEND_MASK() & 1u) != 0u);
+		const bool ropCopy = (lcr.CB_COLOR_CONTROL.get_ROP() == Latte::LATTE_CB_COLOR_CONTROL::E_LOGICOP::COPY);
+		const VkExtent2D ext = fbo->GetExtend();
+		const bool isFs = (ext.width > 0 && ext.height > 0 &&
+			std::fabs(std::fabs(vp.width) - (float)ext.width) < 1.0f &&
+			std::fabs(std::fabs(vp.height) - (float)ext.height) < 1.0f);
+
+		if (isMrt) r.cntMrt++;
+		if (hasDepth) r.cntDepth++;
+		if (blendOn) r.cntBlend++;
+		if (!ropCopy) r.cntRop++;
+		if (!isFs) r.cntNonFs++;
+
+		R17SampleCls scls = R17SampleCls::EmptySpv;
+		const char* sReason = "empty_spv";
+		if (pixelDS && pi && pi->pixelShaderVk)
+		{
+			uint32 tbBind = 0xFFFFFFFFu;
+			for (const auto& tb : pixelDS->wyTexBindings)
+				if (tb.baseTexture == tex) { tbBind = tb.binding; break; }
+			const uint64 psHash = pi->pixelShader ? pi->pixelShader->baseHash : 0ULL;
+			const uint64 cKey = (psHash ^ ((uint64)tbBind * 0x9e3779b97f4a7c15ULL));
+			auto cit = s_r17SampleCache.find(cKey);
+			if (cit != s_r17SampleCache.end())
+			{
+				scls = cit->second.first;
+				sReason = cit->second.second;
+			}
+			else
+			{
+				const auto& spv = pi->pixelShaderVk->GetWySubpassSpv();
+				if (spv.empty() || tbBind == 0xFFFFFFFFu)
+				{
+					scls = R17SampleCls::EmptySpv;
+					sReason = spv.empty() ? "empty_spv" : "no_bind";
+				}
+				else
+				{
+					uint32 uvLoc = 0;
+					const char* rr = nullptr;
+					if (WySubpassPp::AnalyzeFragSimpleSample(spv, tbBind, uvLoc, &rr))
+					{
+						scls = R17SampleCls::SimpleDirect;
+						sReason = "ok";
+					}
+					else if (rr && strcmp(rr, "side_eff") == 0)
+					{
+						scls = R17SampleCls::SideEff;
+						sReason = "side_eff";
+					}
+					else
+					{
+						scls = R17SampleCls::OtherUv;
+						sReason = rr ? rr : "other";
+					}
+				}
+				s_r17SampleCache[cKey] = { scls, sReason };
+			}
+		}
+
+		if (scls == R17SampleCls::SimpleDirect) r.smpSimple++;
+		else if (scls == R17SampleCls::SideEff) r.smpSideEff++;
+		else if (scls == R17SampleCls::EmptySpv) r.smpEmpty++;
+		else { r.smpOther++; s_r17SpvRejHist[sReason]++; }
+
+		const bool fboOk = (!isMrt && !hasDepth && !blendOn && ropCopy && isFs && tex->depth <= 1);
+		if (fboOk && scls == R17SampleCls::SimpleDirect) r.subpassElig++;
+		else if (fboOk) r.pingPongElig++;
+		else r.bothNo++;
+
+		R17ProbeMaybeDump();
+	}
+
+	// R17 Round 133: producer-vs-consumer reconciliation probe (debug.andwellu.r17reconcile=1, zero behavior change)
+	static bool IsR17RecEnabled()
+	{
+#ifdef __ANDROID__
+		static const bool s_en = []() {
+			char p[PROP_VALUE_MAX] = { 0 };
+			const bool en = (__system_property_get("debug.andwellu.r17reconcile", p) > 0 && p[0] == '1');
+			cemuLog_log(LogType::Force, "AndWellU: r17reconcile={} (opt-in debug.andwellu.r17reconcile=1)", en ? 1u : 0u);
+			return en;
+		}();
+		return s_en;
+#else
+		return false;
+#endif
+	}
+
+	struct R17ProdInfo
+	{
+		CachedFBOVk* fbo{ nullptr };
+		uint64 cmdBufId{ 0 };
+		uint64 writeGen{ 0 };
+		uint64 psHash{ 0 };
+		uint64 vsHash{ 0 };
+		uint32 fr{ 0 };
+		uint32 slot{ 0 };
+		uint32 colorCount{ 0 };
+		uint32 physAddr{ 0 };
+		sint32 firstMip{ 0 }, numMip{ 1 }, firstSlice{ 0 }, numSlice{ 1 };
+		bool hasDepth{ false };
+		bool blendOn{ false };
+		bool valid{ false };
+	};
+
+	struct R17RecRT
+	{
+		uint64 total{ 0 }, trueSame{ 0 }, aliasDisj{ 0 }, crossPass{ 0 }, noRec{ 0 };
+		uint64 prodMrt{ 0 }, prodDep{ 0 }, prodBld{ 0 }, prodSingleNoDep{ 0 };
+		uint64 smpDir{ 0 }, smpSide{ 0 }, smpEmpty{ 0 }, smpOth{ 0 };
+		uint32 w{ 0 }, h{ 0 }, layers{ 0 };
+	};
+
+	static std::unordered_map<const LatteTexture*, R17ProdInfo> s_r17ProdMap;
+	static std::map<uint32, R17RecRT> s_r17RecRTs;
+	static std::map<std::string, uint64> s_r17RecSpvRej;
+	static uint32 s_r17RecLastFr = 0;
+	static uint32 s_r17ChainLoggedMask = 0; // bit 0=trueSame, 1=aliasDisj, 2=crossPass
+
+	static void R17RecRecordWrite(LatteTextureView* view, CachedFBOVk* fbo, uint32 slot, uint64 cmdBufId, const PipelineInfo* pi)
+	{
+		if (!IsR17RecEnabled() || !view || !view->baseTexture || !fbo)
+			return;
+		auto* tex = static_cast<LatteTextureVk*>(view->baseTexture);
+		uint32 cc = 0;
+		for (uint32 i = 0; i < 8; ++i)
+			if (fbo->colorBuffer[i].texture) cc++;
+		R17ProdInfo info{};
+		info.fbo = fbo;
+		info.cmdBufId = cmdBufId;
+		info.writeGen = tex->m_wyColorWriteGen;
+		info.psHash = (pi && pi->pixelShader) ? pi->pixelShader->baseHash : 0ULL;
+		info.vsHash = (pi && pi->vertexShader) ? pi->vertexShader->baseHash : 0ULL;
+		info.fr = LatteGPUState.frameCounter;
+		info.slot = slot;
+		info.colorCount = cc;
+		info.physAddr = tex->physAddress;
+		info.firstMip = view->firstMip;
+		info.numMip = std::max<sint32>(1, view->numMip);
+		info.firstSlice = view->firstSlice;
+		info.numSlice = std::max<sint32>(1, view->numSlice);
+		info.hasDepth = (fbo->depthBuffer.texture != nullptr);
+		info.blendOn = ((LatteGPUState.contextNew.CB_COLOR_CONTROL.get_BLEND_MASK() & 1u) != 0u);
+		info.valid = true;
+		s_r17ProdMap[tex] = info;
+	}
+
+	static void R17RecMaybeDump()
+	{
+		const uint32 curFr = LatteGPUState.frameCounter;
+		if (s_r17RecLastFr != 0 && (curFr - s_r17RecLastFr) < 300)
+			return;
+		const uint32 dFr = std::max<uint32>(1, curFr - s_r17RecLastFr);
+		s_r17RecLastFr = curFr;
+		uint64 gTot = 0, gTrue = 0, gAlias = 0, gCross = 0, gNo = 0;
+		for (const auto& kv : s_r17RecRTs)
+		{
+			gTot += kv.second.total; gTrue += kv.second.trueSame;
+			gAlias += kv.second.aliasDisj; gCross += kv.second.crossPass; gNo += kv.second.noRec;
+		}
+		if (gTot == 0)
+			return;
+		cemuLog_log(LogType::Force,
+			"AndWellU_R17Rec: fr={} dFr={} tot={}({:.1f}/f) trueSame={}({:.1f}%) aliasDisj={}({:.1f}%) crossPass={}({:.1f}%) noRec={}({:.1f}%)",
+			curFr, dFr, gTot, (double)gTot / dFr,
+			gTrue, 100.0 * gTrue / gTot, gAlias, 100.0 * gAlias / gTot,
+			gCross, 100.0 * gCross / gTot, gNo, 100.0 * gNo / gTot);
+		for (const auto& kv : s_r17RecRTs)
+		{
+			const auto& r = kv.second;
+			cemuLog_log(LogType::Force,
+				"AndWellU_R17RecRT: fr={} addr={:08x} {}x{}x{} tot={}({:.1f}/f) true={} alias={} cross={} noRec={} | prod(mrt={} dep={} bld={} singleNoDep={}) | smp(dir={} side={} empty={} oth={})",
+				curFr, kv.first, r.w, r.h, r.layers, r.total, (double)r.total / dFr,
+				r.trueSame, r.aliasDisj, r.crossPass, r.noRec,
+				r.prodMrt, r.prodDep, r.prodBld, r.prodSingleNoDep,
+				r.smpDir, r.smpSide, r.smpEmpty, r.smpOth);
+		}
+		if (!s_r17RecSpvRej.empty())
+		{
+			std::string s;
+			for (const auto& kv : s_r17RecSpvRej) s += kv.first + "=" + std::to_string(kv.second) + " ";
+			cemuLog_log(LogType::Force, "AndWellU_R17RecSpvRej: fr={} {}", curFr, s);
+			s_r17RecSpvRej.clear();
+		}
+		s_r17RecRTs.clear();
+	}
+
+	static void R17RecRecordRecap(const LatteTextureVk* tex, CachedFBOVk* snapCleanFbo, CachedFBOVk* consFbo,
+		uint64 curCbId, const VkDescriptorSetInfo* pixelDS, const PipelineInfo* pi, uint32 site)
+	{
+		if (!IsR17RecEnabled() || !tex)
+			return;
+		auto& r = s_r17RecRTs[tex->physAddress];
+		r.w = (uint32)tex->width; r.h = (uint32)tex->height; r.layers = (uint32)std::max<sint32>(1, tex->depth);
+		r.total++;
+
+		const LatteTextureView* consView = nullptr;
+		uint32 consBind = 0xFFFFFFFFu;
+		if (pixelDS)
+		{
+			for (const auto& tb : pixelDS->wyTexBindings)
+			{
+				if (tb.baseTexture == tex) { consView = tb.view; consBind = tb.binding; break; }
+			}
+		}
+		R17SampleCls scls = R17SampleCls::EmptySpv;
+		const char* sReason = "empty_spv";
+		if (pixelDS && pi && pi->pixelShaderVk && consBind != 0xFFFFFFFFu)
+		{
+			const uint64 psHash = pi->pixelShader ? pi->pixelShader->baseHash : 0ULL;
+			const uint64 cKey = (psHash ^ ((uint64)consBind * 0x9e3779b97f4a7c15ULL));
+			auto cit = s_r17SampleCache.find(cKey);
+			if (cit != s_r17SampleCache.end())
+			{
+				scls = cit->second.first; sReason = cit->second.second;
+			}
+			else
+			{
+				const auto& spv = pi->pixelShaderVk->GetWySubpassSpv();
+				if (spv.empty()) { scls = R17SampleCls::EmptySpv; sReason = "empty_spv"; }
+				else
+				{
+					uint32 uvLoc = 0; const char* rr = nullptr;
+					if (WySubpassPp::AnalyzeFragSimpleSample(spv, consBind, uvLoc, &rr)) { scls = R17SampleCls::SimpleDirect; sReason = "ok"; }
+					else if (rr && strcmp(rr, "side_eff") == 0) { scls = R17SampleCls::SideEff; sReason = "side_eff"; }
+					else { scls = R17SampleCls::OtherUv; sReason = rr ? rr : "other"; }
+				}
+				s_r17SampleCache[cKey] = { scls, sReason };
+			}
+		}
+		if (scls == R17SampleCls::SimpleDirect) r.smpDir++;
+		else if (scls == R17SampleCls::SideEff) r.smpSide++;
+		else if (scls == R17SampleCls::EmptySpv) r.smpEmpty++;
+		else { r.smpOth++; s_r17RecSpvRej[sReason]++; }
+
+		auto it = s_r17ProdMap.find(tex);
+		if (it == s_r17ProdMap.end() || !it->second.valid)
+		{
+			r.noRec++;
+			R17RecMaybeDump();
+			return;
+		}
+		const R17ProdInfo& p = it->second;
+		if (p.colorCount > 1) r.prodMrt++;
+		if (p.hasDepth) r.prodDep++;
+		if (p.blendOn) r.prodBld++;
+		if (p.colorCount == 1 && !p.hasDepth && !p.blendOn) r.prodSingleNoDep++;
+
+		const sint32 cFm = consView ? consView->firstMip : 0;
+		const sint32 cNm = consView ? std::max<sint32>(1, consView->numMip) : 1;
+		const sint32 cFs = consView ? consView->firstSlice : 0;
+		const sint32 cNs = consView ? std::max<sint32>(1, consView->numSlice) : 1;
+		const uint32 cPhys = consView && consView->baseTexture ? consView->baseTexture->physAddress : tex->physAddress;
+		const bool mipOv = !(cFm + cNm <= p.firstMip || p.firstMip + p.numMip <= cFm);
+		const bool slOv = !(cFs + cNs <= p.firstSlice || p.firstSlice + p.numSlice <= cFs);
+
+		int clsBit = 0; const char* clsName = "TRUE_SAME";
+		if (p.fbo != snapCleanFbo || p.cmdBufId != curCbId)
+		{
+			r.crossPass++; clsBit = 2; clsName = "CROSS_PASS";
+		}
+		else if (p.physAddr != cPhys || !mipOv || !slOv)
+		{
+			r.aliasDisj++; clsBit = 1; clsName = "ALIAS_DISJ";
+		}
+		else
+		{
+			r.trueSame++; clsBit = 0; clsName = "TRUE_SAME";
+		}
+
+		if ((s_r17ChainLoggedMask & (1u << clsBit)) == 0 && r.total >= 10)
+		{
+			s_r17ChainLoggedMask |= (1u << clsBit);
+			uint32 consCc = 0;
+			if (consFbo) for (uint32 i = 0; i < 8; ++i) if (consFbo->colorBuffer[i].texture) consCc++;
+			cemuLog_log(LogType::Force,
+				"AndWellU_R17Chain[{}]: site={} prod(fr={} slot={} fbo={:x} c={} d={} b={} phys={:08x} m={}+{} sl={}+{} ps={:016x}) -> cons(fr={} bind={} fbo={:x} c={} d={} phys={:08x} m={}+{} sl={}+{} ps={:016x} smp={})",
+				clsName, site,
+				p.fr, p.slot, (uintptr_t)p.fbo & 0xFFFFFu, p.colorCount, p.hasDepth ? 1 : 0, p.blendOn ? 1 : 0,
+				p.physAddr, p.firstMip, p.numMip, p.firstSlice, p.numSlice, p.psHash,
+				LatteGPUState.frameCounter, consBind, (uintptr_t)consFbo & 0xFFFFFu, consCc, (consFbo && consFbo->depthBuffer.texture) ? 1 : 0,
+				cPhys, cFm, cNm, cFs, cNs, (pi && pi->pixelShader) ? pi->pixelShader->baseHash : 0ULL, sReason);
+		}
+		R17RecMaybeDump();
+	}
+
+	static void R17MaybeLogSummary()
+	{
+		const uint32 curFr = LatteGPUState.frameCounter;
+		if (s_r17LastSummaryFrame != 0 && (curFr - s_r17LastSummaryFrame) < 300)
+			return;
+		s_r17LastSummaryFrame = curFr;
+		cemuLog_log(LogType::Force, "AndWellU_R17Diag: fr={} shortcut={} sameFboShortcutWithDrift={} sampleAfterWriteInPass={} trimWithSnap={} trimGpuDirty={} buckets={}",
+			curFr, s_r17ShortcutTotal, s_r17DriftTotal, s_r17SampleAfterWriteTotal, s_r17TrimWithSnap, s_r17TrimGpuDirty, (uint32)s_r17Buckets.size());
+		for (const auto& kv : s_r17Buckets)
+		{
+			if (kv.second.driftCount == 0)
+				continue;
+			const auto& k = kv.first;
+			cemuLog_log(LogType::Force, "AndWellU_R17Bucket: fr={} addr={:08x} {}x{}x{} mips={} drift={} total={} lastFr={} cleanWg={} curWg={} site={}",
+				curFr, std::get<0>(k), std::get<1>(k), std::get<2>(k), std::get<3>(k), std::get<4>(k),
+				kv.second.driftCount, kv.second.shortcutTotal, kv.second.lastFr, kv.second.lastCleanWg, kv.second.lastCurWg, kv.second.lastSite);
+		}
+	}
+
+	static void R17RecordShortcut(const LatteTextureVk* tex, uint64 cleanWriteGen, bool isDrift, uint32 site)
+	{
+		if (!tex || !IsR17DiagEnabled())
+			return;
+		s_r17ShortcutTotal++;
+		const R17Key key{ tex->physAddress, (uint32)tex->width, (uint32)tex->height, (uint32)std::max<sint32>(1, tex->depth), (uint32)std::max<sint32>(1, tex->mipLevels) };
+		auto& b = s_r17Buckets[key];
+		b.shortcutTotal++;
+		if (isDrift)
+		{
+			s_r17DriftTotal++;
+			s_r17SampleAfterWriteTotal++;
+			b.driftCount++;
+			b.lastFr = LatteGPUState.frameCounter;
+			b.lastCleanWg = cleanWriteGen;
+			b.lastCurWg = tex->m_wyColorWriteGen;
+			b.lastSite = site;
+			const uint64 n = ++s_r17DriftLogCount;
+			if (n <= 20 || (n % 200) == 0)
+			{
+				cemuLog_log(LogType::Force, "AndWellU_R17Drift[{}]: fr={} site={} addr={:08x} {}x{}x{} mips={} cleanWg={} curWg={}",
+					n, LatteGPUState.frameCounter, site, tex->physAddress, tex->width, tex->height, std::max<sint32>(1, tex->depth), std::max<sint32>(1, tex->mipLevels), cleanWriteGen, tex->m_wyColorWriteGen);
+			}
+		}
+		R17MaybeLogSummary();
+	}
+
+	static void R17NoteTrimTexture(const LatteTexture* tex, bool isGpuDirty)
+	{
+		if (!tex || !IsR17DiagEnabled())
+			return;
+		if (isGpuDirty)
+			s_r17TrimGpuDirty++;
+		bool hasLiveSnap = false;
+		for (auto& kv : s_snapshots)
+		{
+			if (kv.second && kv.second->cleanValid && kv.second->cleanTex == tex)
+			{
+				hasLiveSnap = true;
+				break;
+			}
+		}
+		if (hasLiveSnap)
+		{
+			s_r17TrimWithSnap++;
+			const uint64 n = ++s_r17TrimSnapLogCount;
+			if (n <= 20)
+			{
+				cemuLog_log(LogType::Force, "AndWellU_R17TrimSnap[{}]: fr={} addr={:08x} {}x{}x{} mips={} gpuDirty={}",
+					n, LatteGPUState.frameCounter, tex->physAddress, tex->width, tex->height, std::max<sint32>(1, tex->depth), std::max<sint32>(1, tex->mipLevels), isGpuDirty ? 1u : 0u);
+			}
+		}
+		R17MaybeLogSummary();
+	}
+
 	static bool IsEnabled()
 	{
 #ifdef __ANDROID__
@@ -2107,6 +2872,11 @@ namespace AndWellUSelfFeedback
 		return true;
 #endif
 	}
+}
+
+void AndWellU_R17NoteTrim(const LatteTexture* tex, bool isGpuDirty)
+{
+	AndWellUSelfFeedback::R17NoteTrimTexture(tex, isGpuDirty);
 }
 
 struct WyD720SnapshotResource
@@ -2707,12 +3477,34 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 					ovSum += ov.destTexture->lastUpdateEventCounter;
 		}
 		curOverlapSums[k] = ovSum;
-		const bool l_sameOpenFboNoSync = (m_state.activeRenderpassFBO != nullptr &&
+		const bool l_sameOpenFboBase = (m_state.activeRenderpassFBO != nullptr &&
 			m_state.activeRenderpassFBO == m_state.activeFBO &&
 			!m_state.colorBufferSyncPending &&
 			snap->cleanFbo == m_state.activeFBO &&
-			snap->cleanSyncEpoch == m_wyColorSyncEpoch &&
-			snap->cleanWriteGen == t->m_wyColorWriteGen);
+			snap->cleanSyncEpoch == m_wyColorSyncEpoch);
+		const bool l_sameOpenFboNoSync = (l_sameOpenFboBase &&
+			(snap->cleanWriteGen == t->m_wyColorWriteGen ||
+			WyR17Probes::IsBisectAddr(t->physAddress)));
+		WyR17Probes::SlotStatTracker::Inst().OnTextureRead(t);
+		if (l_sameOpenFboBase && snap->cleanValid && snap->cleanTex == t &&
+			snap->cleanCmdBufId == l_curCbId &&
+			snap->cleanTransferSeq == t->m_wyTransferWriteSeq &&
+			snap->cleanOverlapSum == ovSum &&
+			snap->cleanWriteGen != t->m_wyColorWriteGen)
+		{
+			AndWellUSelfFeedback::R17WgNoteRecap(t, 1);
+			AndWellUSelfFeedback::R17ProbeRecordRecap(t, m_state.activeFBO, pixelDS, m_state.activePipelineInfo, m_state.currentViewport, 1);
+			AndWellUSelfFeedback::R17RecRecordRecap(t, snap->cleanFbo, m_state.activeFBO, l_curCbId, pixelDS, m_state.activePipelineInfo, 1);
+			WyR17Probes::IntervalTracker::Inst().OnSample(t, LatteGPUState.frameCounter);
+			if (WyR17Probes::SpvDumpEnabled() && pixelDS && m_state.activePipelineInfo && m_state.activePipelineInfo->pixelShaderVk)
+			{
+				uint32 bIdx = 0;
+				for (const auto& tb : pixelDS->wyTexBindings)
+					if (tb.baseTexture == t) { bIdx = tb.binding; break; }
+				WyR17Probes::MaybeDumpSpv(m_state.activePipelineInfo->pixelShader ? m_state.activePipelineInfo->pixelShader->baseHash : 0ULL,
+					bIdx, m_state.activePipelineInfo->pixelShaderVk->GetWySubpassSpv(), LatteGPUState.frameCounter);
+			}
+		}
 		const bool l_unmodified = (snap->cleanWriteGen == t->m_wyColorWriteGen &&
 			snap->cleanUpdateEvent == t->lastUpdateEventCounter &&
 			snap->cleanFlushWrite == t->m_vkFlushIndex_write);
@@ -2721,6 +3513,13 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 			snap->cleanTransferSeq == t->m_wyTransferWriteSeq &&
 			snap->cleanOverlapSum == ovSum &&
 			(l_sameOpenFboNoSync || l_unmodified));
+		if (l_sameOpenFboNoSync && snap->cleanValid && snap->cleanTex == t &&
+			snap->cleanCmdBufId == l_curCbId &&
+			snap->cleanTransferSeq == t->m_wyTransferWriteSeq &&
+			snap->cleanOverlapSum == ovSum)
+		{
+			AndWellUSelfFeedback::R17RecordShortcut(t, snap->cleanWriteGen, snap->cleanWriteGen != t->m_wyColorWriteGen, 1);
+		}
 	}
 
 	auto findTargetIdx = [&](LatteTextureVk* tex) -> sint32 {
@@ -2891,7 +3690,13 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 		region.srcSubresource = layer;
 		region.dstSubresource = layer;
 		region.extent = { targetWs[k], targetHs[k], 1 };
+		if (WyR17Probes::M3Mode() == 2)
+			AndWellUSelfFeedback::R17M3L2PreCopyDiff(this, cmdBuf, m_logicalDevice, m_physicalDevice, srcImageObj->m_image, snap->image, snap->cleanValid, targetWs[k], targetHs[k], t->physAddress, LatteGPUState.frameCounter);
+		if (WyR17Probes::M3Mode() == 1)
+			WyR17Probes::M3Tracker::Inst().OnCopy(t->physAddress, LatteGPUState.frameCounter);
+		const sint32 l_r17CpyTs1 = WyR17Probes::TsEnabled() ? wyGpuProbeBegin(0xFE000020u) : -1;
 		vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+		if (l_r17CpyTs1 >= 0) wyGpuProbeEnd(l_r17CpyTs1);
 
 		VkImageMemoryBarrier post[2]{};
 		post[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -3114,8 +3919,8 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		imageInfo.imageType = VK_IMAGE_TYPE_2D;
 		imageInfo.format = targetFormat;
 		imageInfo.extent = { targetW, targetH, 1 };
-		imageInfo.mipLevels = 1;
-		imageInfo.arrayLayers = 1;
+		imageInfo.mipLevels = targetMips;
+		imageInfo.arrayLayers = targetLayers;
 		imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
 		imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
 		imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -3199,7 +4004,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 	if (pixelDS->wyShadowDS == VK_NULL_HANDLE || pixelDS->wyShadowTarget != targetTex ||
 		pixelDS->wyShadowPpSig != l_shadowPpSig ||
 		(pixelDS->wyMirrorDS != VK_NULL_HANDLE && pixelDS->wyShadowMirrorDS == VK_NULL_HANDLE) ||
-		(targetTex->isDepth && pixelDS->wyShadowSnapKey != snapKey))
+		(pixelDS->wyShadowSnapKey != snapKey))
 	{
 		rebuiltShadow = true;
 		pixelDS->wyShadowSnapKey = snapKey;
@@ -3309,6 +4114,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			return VK_NULL_HANDLE;
 		pixelDS->wyShadowDS = shadow;
 		pixelDS->wyShadowTarget = targetTex;
+		pixelDS->wyShadowSnapKey = snapKey;
 		// OE375: also prepare the mirror-uniform variant of the self-feedback shadow when needed
 		VkDescriptorSet mirrorSrc = wyEnsureMirrorDescriptorSet(pixelDS);
 		if (mirrorSrc != VK_NULL_HANDLE)
@@ -3342,12 +4148,36 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			}
 		}
 		const uint64 l_curCbId = GetCurrentCommandBufferId();
-		const bool l_sameOpenFboNoSync = (m_state.activeRenderpassFBO != nullptr &&
+		const bool l_sameOpenFboBase = (m_state.activeRenderpassFBO != nullptr &&
 			m_state.activeRenderpassFBO == m_state.activeFBO &&
 			!m_state.colorBufferSyncPending &&
 			snap->cleanFbo == m_state.activeFBO &&
-			snap->cleanSyncEpoch == m_wyColorSyncEpoch &&
-			snap->cleanWriteGen == targetTex->m_wyColorWriteGen);
+			snap->cleanSyncEpoch == m_wyColorSyncEpoch);
+		const bool l_sameOpenFboNoSync = (l_sameOpenFboBase &&
+			(snap->cleanWriteGen == targetTex->m_wyColorWriteGen ||
+			WyR17Probes::IsBisectAddr(targetTex->physAddress)));
+		WyR17Probes::SlotStatTracker::Inst().OnTextureRead(targetTex);
+		if (l_sameOpenFboBase && snap->cleanValid && snap->cleanTex == targetTex &&
+			snap->cleanCmdBufId == l_curCbId &&
+			snap->cleanTransferSeq == targetTex->m_wyTransferWriteSeq &&
+			snap->cleanOverlapSum == l_curOverlapSum &&
+			snap->cleanUpdateEvent == targetTex->lastUpdateEventCounter &&
+			snap->cleanFlushWrite == targetTex->m_vkFlushIndex_write &&
+			snap->cleanWriteGen != targetTex->m_wyColorWriteGen)
+		{
+			AndWellUSelfFeedback::R17WgNoteRecap(targetTex, 2);
+			AndWellUSelfFeedback::R17ProbeRecordRecap(targetTex, m_state.activeFBO, pixelDS, m_state.activePipelineInfo, m_state.currentViewport, 2);
+			AndWellUSelfFeedback::R17RecRecordRecap(targetTex, snap->cleanFbo, m_state.activeFBO, l_curCbId, pixelDS, m_state.activePipelineInfo, 2);
+			WyR17Probes::IntervalTracker::Inst().OnSample(targetTex, LatteGPUState.frameCounter);
+			if (WyR17Probes::SpvDumpEnabled() && pixelDS && m_state.activePipelineInfo && m_state.activePipelineInfo->pixelShaderVk)
+			{
+				uint32 bIdx = 0;
+				for (const auto& tb : pixelDS->wyTexBindings)
+					if (tb.baseTexture == targetTex) { bIdx = tb.binding; break; }
+				WyR17Probes::MaybeDumpSpv(m_state.activePipelineInfo->pixelShader ? m_state.activePipelineInfo->pixelShader->baseHash : 0ULL,
+					bIdx, m_state.activePipelineInfo->pixelShaderVk->GetWySubpassSpv(), LatteGPUState.frameCounter);
+			}
+		}
 		const bool l_nonFboClean = (snap->cleanValid && snap->cleanTex == targetTex &&
 			snap->cleanCmdBufId == l_curCbId &&
 			snap->cleanTransferSeq == targetTex->m_wyTransferWriteSeq &&
@@ -3356,6 +4186,8 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			snap->cleanFlushWrite == targetTex->m_vkFlushIndex_write);
 		if (l_nonFboClean && (l_sameOpenFboNoSync || snap->cleanWriteGen == targetTex->m_wyColorWriteGen))
 		{
+			if (l_sameOpenFboNoSync)
+				AndWellUSelfFeedback::R17RecordShortcut(targetTex, snap->cleanWriteGen, snap->cleanWriteGen != targetTex->m_wyColorWriteGen, 2);
 			return pixelDS->wyShadowDS;
 		}
 		if (isArrayTex && l_nonFboClean && snap->layout != VK_IMAGE_LAYOUT_UNDEFINED &&
@@ -3529,7 +4361,13 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		(uint32_t)srcImageObj->m_format, (uint32_t)snap->format, targetW, targetH, targetW, targetH,
 		0, 0, 0, 0, targetW, targetH, 0, 0, 0, 0, isArrayTex ? "ArraySelfSnap" : "SelfSnap");
 	const sint32 l_wySnapProbe = wyGpuProbeBegin(0xFE000003u);
-	vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32)regions.size(), regions.data());
+		if (WyR17Probes::M3Mode() == 2 && !isArrayTex)
+			AndWellUSelfFeedback::R17M3L2PreCopyDiff(this, cmdBuf, m_logicalDevice, m_physicalDevice, srcImageObj->m_image, snap->image, snap->cleanValid, targetW, targetH, targetTex->physAddress, LatteGPUState.frameCounter);
+		if (WyR17Probes::M3Mode() == 1)
+			WyR17Probes::M3Tracker::Inst().OnCopy(targetTex->physAddress, LatteGPUState.frameCounter);
+		const sint32 l_r17CpyTs2 = WyR17Probes::TsEnabled() ? wyGpuProbeBegin(0xFE000020u) : -1;
+		vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32)regions.size(), regions.data());
+		if (l_r17CpyTs2 >= 0) wyGpuProbeEnd(l_r17CpyTs2);
 	wyGpuProbeEnd(l_wySnapProbe);
 	{
 		if (l_incrementalArrayCopy)
@@ -4177,7 +5015,19 @@ void VulkanRenderer::draw_prepareDescriptorSets(PipelineInfo* pipeline_info, VkD
 		if (!shader)
 			return nullptr;
 		auto descriptorSetInfo = draw_getOrCreateDescriptorSet(pipeline_info, shader);
-		descriptorSetInfo->m_vkObjDescriptorSet->flagForCurrentCommandBuffer();
+		if (descriptorSetInfo)
+		{
+			if (descriptorSetInfo->wyLastMarkedFrame != LatteGPUState.frameCounter)
+			{
+				descriptorSetInfo->wyLastMarkedFrame = LatteGPUState.frameCounter;
+				for (LatteTextureViewVk* v : descriptorSetInfo->list_referencedViews)
+				{
+					if (v && v->baseTexture)
+						LatteTC_MarkTextureStillInUse(v->baseTexture);
+				}
+			}
+			descriptorSetInfo->m_vkObjDescriptorSet->flagForCurrentCommandBuffer();
+		}
 		return descriptorSetInfo;
 	};
 
@@ -4587,6 +5437,8 @@ void VulkanRenderer::wyPpMaterialize(LatteTextureVk* tex)
 	region.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 	region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 	region.extent = { tex->m_wyImageExtentW, tex->m_wyImageExtentH, 1 };
+	// fix15h: PP image -> guest texture writeback makes the guest texture contents non-own-RAM.
+	LatteTexture_WyMarkContentNotFromOwnRam(tex, WY_FOREIGN_SRC_PP);
 	vkCmdCopyImage(cmdBuf, ppObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, baseObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 	// R16-c: PP writeback mutates base texture content; invalidate any self-feedback snapshot referencing it.
 	tex->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq;
@@ -6729,6 +7581,7 @@ bool VulkanRenderer::wySubpassPpTryFlipDraw(PipelineInfo* pi, VkDescriptorSetInf
 	LatteStreamout_FinishDrawcall(m_useHostMemoryForCache);
 	static std::atomic<uint32> s_hitCnt{ 0 };
 	const uint32 hn = s_hitCnt.fetch_add(1, std::memory_order_relaxed);
+	g_wySubpassPpMergeTotal.fetch_add(1, std::memory_order_relaxed);
 	if (hn < 16 || (hn % 2000) == 0)
 		cemuLog_log(LogType::Force, "WYSUBPASSPP merge #{}: f={} phys={:08x} {}x{} p={} ps={:016x}",
 			hn, LatteGPUState.frameCounter, targetTex->physAddress, ext.width, ext.height, srcParity, pi->pixelShader->baseHash);
@@ -7319,9 +8172,64 @@ void VulkanRenderer::draw_setRenderPass()
 			const uint32 l_wyTmask = LatteGPUState.contextNew.CB_TARGET_MASK.get_MASK() & LatteGPUState.contextRegister[mmCB_SHADER_MASK];
 			if (l_wyTmask != 0)
 			{
+				auto* l_wyPs = LatteSHRC_GetActivePixelShader();
+				const uint8 l_wyPsOut = l_wyPs ? l_wyPs->pixelColorOutputMask : 0;
+				const bool l_wyScEmpty = (m_state.currentScissorRect.extent.width == 0 || m_state.currentScissorRect.extent.height == 0);
 				for (int i = 0; i < 8; ++i)
 					if (((l_wyTmask >> (i * 4)) & 0xFu) != 0 && fboVk->colorBuffer[i].texture)
+					{
+						AndWellUSelfFeedback::R17WgNoteWrite(fboVk->colorBuffer[i].texture, (uint32)i, l_wyPsOut, l_wyScEmpty);
 						AndWellUSelfFeedback::RecordColorAttachmentWrite(fboVk->colorBuffer[i].texture);
+						AndWellUSelfFeedback::R17RecRecordWrite(fboVk->colorBuffer[i].texture, fboVk, (uint32)i, GetCurrentCommandBufferId(), m_state.activePipelineInfo);
+						if (WyR17Probes::M3Mode() == 1 && fboVk->colorBuffer[i].texture->baseTexture)
+						{
+							const uint32_t a3 = fboVk->colorBuffer[i].texture->baseTexture->physAddress;
+							if (WyR17Probes::TargetRtIndex(a3) >= 0)
+							{
+								const VkExtent2D ex = fboVk->GetExtend();
+								const VkRect2D& sc = m_state.currentScissorRect;
+								const VkViewport& vp = m_state.currentViewport;
+								const int32_t vx0 = (int32_t)std::floor(vp.x);
+								const int32_t vx1 = (int32_t)std::ceil(vp.x + std::fabs(vp.width));
+								const int32_t vy0 = (int32_t)std::floor(vp.height < 0.0f ? (vp.y + vp.height) : vp.y);
+								const int32_t vy1 = (int32_t)std::ceil(vp.height < 0.0f ? vp.y : (vp.y + vp.height));
+								const int32_t x0 = std::max<int32_t>(0, std::max(sc.offset.x, vx0));
+								const int32_t y0 = std::max<int32_t>(0, std::max(sc.offset.y, vy0));
+								const int32_t x1 = std::min<int32_t>((int32_t)ex.width, std::min(sc.offset.x + (int32_t)sc.extent.width, vx1));
+								const int32_t y1 = std::min<int32_t>((int32_t)ex.height, std::min(sc.offset.y + (int32_t)sc.extent.height, vy1));
+								const bool scFull = (ex.width > 0 && ex.height > 0 && x1 > x0 && y1 > y0 &&
+									(double)(x1 - x0) * (double)(y1 - y0) >= 0.99 * (double)ex.width * (double)ex.height);
+								bool provFull = false; const char* rejR = "not_sc_full"; uint32_t rejD = 0;
+								if (scFull && m_state.activePipelineInfo)
+								{
+									const auto& lcr = LatteGPUState.contextNew;
+									const uint64_t vpH = ((uint64_t)(uint32_t)vx0 << 32) ^ ((uint64_t)(uint32_t)vx1 << 16) ^ (uint64_t)(uint32_t)vy0 ^ (uint64_t)(uint32_t)vy1;
+									const uint64_t scH = ((uint64_t)(uint32_t)sc.offset.x << 32) ^ ((uint64_t)(uint32_t)sc.extent.width << 16) ^ (uint64_t)(uint32_t)sc.offset.y ^ (uint64_t)(uint32_t)sc.extent.height;
+									WyR17Probes::M3Tracker::ProofKey pk{
+										m_state.activePipelineInfo->vertexShader ? m_state.activePipelineInfo->vertexShader->baseHash : 0ULL,
+										m_state.activePipelineInfo->pixelShader ? m_state.activePipelineInfo->pixelShader->baseHash : 0ULL,
+										((uint64_t)ex.width << 32) | ex.height, vpH, scH,
+										(uint32_t)lcr.CB_COLOR_CONTROL.get_BLEND_MASK(),
+										(uint32_t)lcr.CB_TARGET_MASK.get_MASK(),
+										(uint32_t)lcr.DB_DEPTH_CONTROL.get_Z_WRITE_ENABLE()
+									};
+									WyR17Probes::M3Tracker::ProofVal pv{};
+									if (!WyR17Probes::M3Tracker::Inst().LookupProof(pk, pv))
+									{
+										sint32 cx0=0, cy0=0, cx1=0, cy1=0; uint32 pMask=0, pDet=0; const char* pR=nullptr;
+										const bool ok = wyProveFirstDrawCoveredRect(fboVk, fboVk->GetRenderPassObj(), false, true, cx0, cy0, cx1, cy1, pMask, &pR, pDet);
+										pv.ok = (ok && (pMask & (1u << (16u + (uint32)i))) != 0u && cx1 > cx0 && cy1 > cy0 &&
+											(double)(cx1 - cx0) * (double)(cy1 - cy0) >= 0.99 * (double)ex.width * (double)ex.height);
+										pv.reason = pv.ok ? "ok" : (pR ? pR : "partial_cov");
+										pv.detail = pDet;
+										WyR17Probes::M3Tracker::Inst().StoreProof(pk, pv);
+									}
+									provFull = pv.ok; rejR = pv.reason; rejD = pv.detail;
+								}
+								WyR17Probes::M3Tracker::Inst().OnDraw(a3, ex.width, ex.height, x0, y0, x1, y1, scFull, provFull, rejR, rejD);
+							}
+						}
+					}
 			}
 			return;
 		}
@@ -7767,9 +8675,64 @@ void VulkanRenderer::draw_setRenderPass()
 			wyG2BPassNoteSampled();
 		{
 			const uint32 l_wyTmask = LatteGPUState.contextNew.CB_TARGET_MASK.get_MASK() & LatteGPUState.contextRegister[mmCB_SHADER_MASK];
+			auto* l_wyPs = LatteSHRC_GetActivePixelShader();
+			const uint8 l_wyPsOut = l_wyPs ? l_wyPs->pixelColorOutputMask : 0;
+			const bool l_wyScEmpty = (m_state.currentScissorRect.extent.width == 0 || m_state.currentScissorRect.extent.height == 0);
 			for (int i = 0; i < 8; ++i)
 				if (fboVk->colorBuffer[i].texture && (((l_wyTmask >> (i * 4)) & 0xFu) != 0))
+				{
+					AndWellUSelfFeedback::R17WgNoteWrite(fboVk->colorBuffer[i].texture, (uint32)i, l_wyPsOut, l_wyScEmpty);
 					AndWellUSelfFeedback::RecordColorAttachmentWrite(fboVk->colorBuffer[i].texture);
+					AndWellUSelfFeedback::R17RecRecordWrite(fboVk->colorBuffer[i].texture, fboVk, (uint32)i, GetCurrentCommandBufferId(), m_state.activePipelineInfo);
+					if (WyR17Probes::M3Mode() == 1 && fboVk->colorBuffer[i].texture->baseTexture)
+					{
+						const uint32_t a3 = fboVk->colorBuffer[i].texture->baseTexture->physAddress;
+						if (WyR17Probes::TargetRtIndex(a3) >= 0)
+						{
+							const VkExtent2D ex = fboVk->GetExtend();
+							const VkRect2D& sc = m_state.currentScissorRect;
+							const VkViewport& vp = m_state.currentViewport;
+							const int32_t vx0 = (int32_t)std::floor(vp.x);
+							const int32_t vx1 = (int32_t)std::ceil(vp.x + std::fabs(vp.width));
+							const int32_t vy0 = (int32_t)std::floor(vp.height < 0.0f ? (vp.y + vp.height) : vp.y);
+							const int32_t vy1 = (int32_t)std::ceil(vp.height < 0.0f ? vp.y : (vp.y + vp.height));
+							const int32_t x0 = std::max<int32_t>(0, std::max(sc.offset.x, vx0));
+							const int32_t y0 = std::max<int32_t>(0, std::max(sc.offset.y, vy0));
+							const int32_t x1 = std::min<int32_t>((int32_t)ex.width, std::min(sc.offset.x + (int32_t)sc.extent.width, vx1));
+							const int32_t y1 = std::min<int32_t>((int32_t)ex.height, std::min(sc.offset.y + (int32_t)sc.extent.height, vy1));
+							const bool scFull = (ex.width > 0 && ex.height > 0 && x1 > x0 && y1 > y0 &&
+								(double)(x1 - x0) * (double)(y1 - y0) >= 0.99 * (double)ex.width * (double)ex.height);
+							bool provFull = false; const char* rejR = "not_sc_full"; uint32_t rejD = 0;
+							if (scFull && m_state.activePipelineInfo)
+							{
+								const auto& lcr = LatteGPUState.contextNew;
+								const uint64_t vpH = ((uint64_t)(uint32_t)vx0 << 32) ^ ((uint64_t)(uint32_t)vx1 << 16) ^ (uint64_t)(uint32_t)vy0 ^ (uint64_t)(uint32_t)vy1;
+								const uint64_t scH = ((uint64_t)(uint32_t)sc.offset.x << 32) ^ ((uint64_t)(uint32_t)sc.extent.width << 16) ^ (uint64_t)(uint32_t)sc.offset.y ^ (uint64_t)(uint32_t)sc.extent.height;
+								WyR17Probes::M3Tracker::ProofKey pk{
+									m_state.activePipelineInfo->vertexShader ? m_state.activePipelineInfo->vertexShader->baseHash : 0ULL,
+									m_state.activePipelineInfo->pixelShader ? m_state.activePipelineInfo->pixelShader->baseHash : 0ULL,
+									((uint64_t)ex.width << 32) | ex.height, vpH, scH,
+									(uint32_t)lcr.CB_COLOR_CONTROL.get_BLEND_MASK(),
+									(uint32_t)lcr.CB_TARGET_MASK.get_MASK(),
+									(uint32_t)lcr.DB_DEPTH_CONTROL.get_Z_WRITE_ENABLE()
+								};
+								WyR17Probes::M3Tracker::ProofVal pv{};
+								if (!WyR17Probes::M3Tracker::Inst().LookupProof(pk, pv))
+								{
+									sint32 cx0=0, cy0=0, cx1=0, cy1=0; uint32 pMask=0, pDet=0; const char* pR=nullptr;
+									const bool ok = wyProveFirstDrawCoveredRect(fboVk, fboVk->GetRenderPassObj(), false, true, cx0, cy0, cx1, cy1, pMask, &pR, pDet);
+									pv.ok = (ok && (pMask & (1u << (16u + (uint32)i))) != 0u && cx1 > cx0 && cy1 > cy0 &&
+										(double)(cx1 - cx0) * (double)(cy1 - cy0) >= 0.99 * (double)ex.width * (double)ex.height);
+									pv.reason = pv.ok ? "ok" : (pR ? pR : "partial_cov");
+									pv.detail = pDet;
+									WyR17Probes::M3Tracker::Inst().StoreProof(pk, pv);
+								}
+								provFull = pv.ok; rejR = pv.reason; rejD = pv.detail;
+							}
+							WyR17Probes::M3Tracker::Inst().OnDraw(a3, ex.width, ex.height, x0, y0, x1, y1, scFull, provFull, rejR, rejD);
+						}
+					}
+				}
 		}
 		return;
 	}
@@ -8423,6 +9386,7 @@ void VulkanRenderer::draw_setRenderPass()
 							}
 						}
 						s_dcRej.fetch_add(1, std::memory_order_relaxed);
+						AndWellUSelfFeedback::R17ProbeNoteEvalRej(l_dcReason, l_dcDetail);
 						if (m_state.activePipelineInfo && m_wyFirstDrawInfo.count <= 6 &&
 							l_dcReason && strcmp(l_dcReason, "blend") != 0 && strcmp(l_dcReason, "cwm") != 0)
 						{
@@ -8556,6 +9520,12 @@ void VulkanRenderer::draw_setRenderPass()
 			renderPassInfo.renderArea.extent = m_state.wyPassHasPartialRenderArea ? m_state.wyPassRenderArea.extent : extend;
 			renderPassInfo.clearValueCount = (l_wyClearMask & 0x3FFu) ? l_wyAttIdx : 0;
 			renderPassInfo.pClearValues = (l_wyClearMask & 0x3FFu) ? l_wyClearValues.data() : nullptr;
+			if (AndWellUSelfFeedback::s_r17BreakTsSlot >= 0)
+			{
+				if (AndWellUSelfFeedback::s_r17BreakTsCbId == GetCurrentCommandBufferId())
+					wyGpuProbeEnd(AndWellUSelfFeedback::s_r17BreakTsSlot);
+				AndWellUSelfFeedback::s_r17BreakTsSlot = -1;
+			}
 			vkCmdBeginRenderPass(m_state.currentCommandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 			{
 				// G-2C.3 op-model estimated attachment bytes for the legacy variant (actual ops).
@@ -8763,15 +9733,87 @@ void VulkanRenderer::draw_setRenderPass()
 	}
 	{
 		const uint32 l_wyTmask = LatteGPUState.contextNew.CB_TARGET_MASK.get_MASK() & LatteGPUState.contextRegister[mmCB_SHADER_MASK];
+		auto* l_wyPs = LatteSHRC_GetActivePixelShader();
+		const uint8 l_wyPsOut = l_wyPs ? l_wyPs->pixelColorOutputMask : 0;
+		const bool l_wyScEmpty = (m_state.currentScissorRect.extent.width == 0 || m_state.currentScissorRect.extent.height == 0);
 		for (int i = 0; i < 8; ++i)
 			if (fboVk->colorBuffer[i].texture && (((l_wyTmask >> (i * 4)) & 0xFu) != 0))
+			{
+				AndWellUSelfFeedback::R17WgNoteWrite(fboVk->colorBuffer[i].texture, (uint32)i, l_wyPsOut, l_wyScEmpty);
 				AndWellUSelfFeedback::RecordColorAttachmentWrite(fboVk->colorBuffer[i].texture);
+				AndWellUSelfFeedback::R17RecRecordWrite(fboVk->colorBuffer[i].texture, fboVk, (uint32)i, GetCurrentCommandBufferId(), m_state.activePipelineInfo);
+				if (WyR17Probes::M3Mode() == 1 && fboVk->colorBuffer[i].texture->baseTexture)
+				{
+					const uint32_t a3 = fboVk->colorBuffer[i].texture->baseTexture->physAddress;
+					if (WyR17Probes::TargetRtIndex(a3) >= 0)
+					{
+						const VkExtent2D ex = fboVk->GetExtend();
+						const VkRect2D& sc = m_state.currentScissorRect;
+						const VkViewport& vp = m_state.currentViewport;
+						const int32_t vx0 = (int32_t)std::floor(vp.x);
+						const int32_t vx1 = (int32_t)std::ceil(vp.x + std::fabs(vp.width));
+						const int32_t vy0 = (int32_t)std::floor(vp.height < 0.0f ? (vp.y + vp.height) : vp.y);
+						const int32_t vy1 = (int32_t)std::ceil(vp.height < 0.0f ? vp.y : (vp.y + vp.height));
+						const int32_t x0 = std::max<int32_t>(0, std::max(sc.offset.x, vx0));
+						const int32_t y0 = std::max<int32_t>(0, std::max(sc.offset.y, vy0));
+						const int32_t x1 = std::min<int32_t>((int32_t)ex.width, std::min(sc.offset.x + (int32_t)sc.extent.width, vx1));
+						const int32_t y1 = std::min<int32_t>((int32_t)ex.height, std::min(sc.offset.y + (int32_t)sc.extent.height, vy1));
+						const bool scFull = (ex.width > 0 && ex.height > 0 && x1 > x0 && y1 > y0 &&
+							(double)(x1 - x0) * (double)(y1 - y0) >= 0.99 * (double)ex.width * (double)ex.height);
+						bool provFull = false; const char* rejR = "not_sc_full"; uint32_t rejD = 0;
+						if (scFull && m_state.activePipelineInfo)
+						{
+							const auto& lcr = LatteGPUState.contextNew;
+							const uint64_t vpH = ((uint64_t)(uint32_t)vx0 << 32) ^ ((uint64_t)(uint32_t)vx1 << 16) ^ (uint64_t)(uint32_t)vy0 ^ (uint64_t)(uint32_t)vy1;
+							const uint64_t scH = ((uint64_t)(uint32_t)sc.offset.x << 32) ^ ((uint64_t)(uint32_t)sc.extent.width << 16) ^ (uint64_t)(uint32_t)sc.offset.y ^ (uint64_t)(uint32_t)sc.extent.height;
+							WyR17Probes::M3Tracker::ProofKey pk{
+								m_state.activePipelineInfo->vertexShader ? m_state.activePipelineInfo->vertexShader->baseHash : 0ULL,
+								m_state.activePipelineInfo->pixelShader ? m_state.activePipelineInfo->pixelShader->baseHash : 0ULL,
+								((uint64_t)ex.width << 32) | ex.height, vpH, scH,
+								(uint32_t)lcr.CB_COLOR_CONTROL.get_BLEND_MASK(),
+								(uint32_t)lcr.CB_TARGET_MASK.get_MASK(),
+								(uint32_t)lcr.DB_DEPTH_CONTROL.get_Z_WRITE_ENABLE()
+							};
+							WyR17Probes::M3Tracker::ProofVal pv{};
+							if (!WyR17Probes::M3Tracker::Inst().LookupProof(pk, pv))
+							{
+								sint32 cx0=0, cy0=0, cx1=0, cy1=0; uint32 pMask=0, pDet=0; const char* pR=nullptr;
+								const bool ok = wyProveFirstDrawCoveredRect(fboVk, fboVk->GetRenderPassObj(), false, true, cx0, cy0, cx1, cy1, pMask, &pR, pDet);
+								pv.ok = (ok && (pMask & (1u << (16u + (uint32)i))) != 0u && cx1 > cx0 && cy1 > cy0 &&
+									(double)(cx1 - cx0) * (double)(cy1 - cy0) >= 0.99 * (double)ex.width * (double)ex.height);
+								pv.reason = pv.ok ? "ok" : (pR ? pR : "partial_cov");
+								pv.detail = pDet;
+								WyR17Probes::M3Tracker::Inst().StoreProof(pk, pv);
+							}
+							provFull = pv.ok; rejR = pv.reason; rejD = pv.detail;
+						}
+						WyR17Probes::M3Tracker::Inst().OnDraw(a3, ex.width, ex.height, x0, y0, x1, y1, scFull, provFull, rejR, rejD);
+					}
+				}
+			}
 	}
 }
 
 void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* wyCopyAttr)
 {
 	wyEndSwapchainPassIfOpen();
+	if (wyReason == WyFboBrkSelfSnap && m_state.activeRenderpassFBO)
+	{
+		if (WyR17Probes::SlotStatEnabled())
+		{
+			auto* f = static_cast<CachedFBOVk*>(m_state.activeRenderpassFBO);
+			const void* cols[8]{};
+			for (uint32 i = 0; i < 8; ++i)
+				cols[i] = f->colorBuffer[i].texture ? f->colorBuffer[i].texture->baseTexture : nullptr;
+			const void* dep = f->depthBuffer.texture ? f->depthBuffer.texture->baseTexture : nullptr;
+			WyR17Probes::SlotStatTracker::Inst().OnBreak(cols, dep, LatteGPUState.frameCounter);
+		}
+		if (WyR17Probes::TsEnabled())
+		{
+			AndWellUSelfFeedback::s_r17BreakTsSlot = wyGpuProbeBegin(0xFE000021u);
+			AndWellUSelfFeedback::s_r17BreakTsCbId = GetCurrentCommandBufferId();
+		}
+	}
 	if (s_o58FsOpen)
 	{
 		const uint32 nowCmd = performanceMonitor.cmdParseCount;
@@ -9985,6 +11027,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	}
 
 	// OE349o81: bucket every draw that is NOT dropped by its active FBO, per frame.
+	if (WyPerf_FPSTraceEnabled())
 	{
 		auto& pm = performanceMonitor;
 		pm.wyPfDc++;
@@ -10320,6 +11363,9 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	}
 	if (geometryDS)
 		useMirrorG = draw_prepareDynamicOffsetsForDescriptorSet(VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY, dynamicOffsetsG, numDynOffsetsG, pipeline_info, geometryDS);
+	WyDiagMarkDrawDS(vertexDS);
+	WyDiagMarkDrawDS(pixelDS);
+	WyDiagMarkDrawDS(geometryDS);
 	if (l_wyDeferSubpassPpTex != nullptr)
 	{
 		if (!m_state.wySubpassPpActive && m_wySubpassReorderDeferred)
@@ -10651,6 +11697,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	}
 
 	// OE349o81: bucket every draw that is NOT dropped by its active FBO, per frame.
+	if (WyPerf_FPSTraceEnabled())
 	{
 		auto& pm = performanceMonitor;
 		pm.wyPfDc++;
@@ -10830,6 +11877,9 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	{
 		cemu_assert(false); // should never happen unless draw_prepareDescriptorSets can fail?
 	}
+	WyDiagMarkDrawDS(vertexDS);
+	WyDiagMarkDrawDS(pixelDS);
+	WyDiagMarkDrawDS(geometryDS);
 
 	// OE349o67c: ring-active uniform buffer bindings resolve to a fresh ring slot every draw
 	uint64 l_wyDpT5 = l_wyDp ? PPCTimer_getRawTsc() : 0;

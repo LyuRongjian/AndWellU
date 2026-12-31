@@ -1383,6 +1383,13 @@ void LattePerformanceMonitor_frameBegin();
 // tag 3 = guest Execute with empty backlog (starved). Gaps between tag-2 lines
 // reveal periods where the CG movie texture is not updating.
 void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c);
+// F16 P0: opt-in fps_trace.txt gate (debug.andwellu.fpstrace=1 / ANDWELLU_FPSTRACE=1, default off).
+bool WyPerf_FPSTraceEnabled();
+// F16 P0: tag-9 guest-sleep trace requires both master and debug.andwellu.fpstrace_sleep=1.
+bool WyPerf_FPSTraceSleepEnabled();
+void FPSTrace_SleepEvent(uint32 ticks, uint32 lr, uint32 threadPtr);
+// F16 P0: bounded trace output for external trace producers (e.g. PPCCpuProf [C] lines).
+void WyPerf_FPSTracePrintf(const char* fmt, ...);
 
 #define beginPerfMonProfiling(__obj) if( THasProfiling ) __obj.beginMeasuring()
 #define endPerfMonProfiling(__obj) if( THasProfiling ) __obj.endMeasuring()

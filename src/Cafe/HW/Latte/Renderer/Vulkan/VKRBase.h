@@ -124,6 +124,7 @@ public:
 	VkImageAspectFlags m_imageAspect;
 	struct VkImageMemAllocation* m_allocation{};
 	VkDeviceMemory m_wyDedicatedMem{ VK_NULL_HANDLE }; // optional non-fatal dedicated allocation (pp mirror)
+	uint64 m_wyDedicatedAllocSize{ 0 }; // exact vkAllocateMemory size for diagnostics accounting
 	uint64 m_wyPpMirrorBudgetBytes{ 0 }; // PP mirror bytes accounted in the global budget until real destruction
 
 };

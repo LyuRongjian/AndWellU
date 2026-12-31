@@ -154,6 +154,41 @@ public:
 	bool isUpdatedOnGPU{ false }; // set if any GPU-side operation modified this texture and strict one-way RAM->VRAM memory mirroring no longer applies
 	bool enableReadback{ false }; // if true, texture will be mirrored back to CPU RAM under specific circumstances
 	bool wyDynSynced{ false }; // AndWellU: set when content was populated via relation-sync from a GPU-written same-phys counterpart; RAM copy is stale by design and must not be reloaded over it
+	bool wyRamRestorable{ true }; // AndWellU: false when a RAM reload was overwritten/failed (Cleared/Error); evicting it could lose live host content
+	bool wyReadbackPending{ false }; // AndWellU: a GPU->CPU readback referencing this texture is queued/in flight (defense-in-depth eviction guard)
+	bool wyContentNotFromOwnRam{ false }; // AndWellU fix15h: content was written by a non-own-RAM source (copy/relation sync/HLE clear/PP writeback/clear-as-depth). Monotonic first round; blocks RAM eviction and overwrite/emergency delete
+	bool wyLastReloadAllSlices{ false }; // AndWellU fix15h: last LatteTexture_ReloadData uploaded every mip/slice from guest RAM successfully (C rule positive evidence; debug.andwellu.texrb=1 allows skipped/mixed B rule)
+	uint64 wyInUseBfsEpoch{ 0 }; // AndWellU: independent generation stamp for LatteTC_MarkTextureStillInUse traversal
+	// AndWellU fix15i-diag: observation-only fields (must never be used in eviction predicates)
+	uint64 wyDiagId{ 0 };
+	uint32 wyDiagCreateFrame{ 0 };
+	uint32 wyDiagLastDrawFrame{ 0 };
+	uint32 wyDiagLastDrawTick{ 0 };
+	uint32 wyDiagDrawUseCount{ 0 };
+	bool wyDiagSeenDraw{ false };
+	// AndWellU fix15j-diag: upload-time source fingerprint + recreate first-touch observation (never used by eviction predicates)
+	uint64 wyDiagUploadHash{ 0 };
+	uint32 wyDiagUploadHashBytes{ 0 };
+	bool wyDiagUploadHashEligible{ false };
+	bool wyDiagUploadHashValid{ false };
+	// AndWellU fix15k-diag: decoded upload payload fingerprint + per-slice read coverage evidence (observation only)
+	uint64 wyDiagPayloadHash{ 0 };
+	uint32 wyDiagPayloadHashBytes{ 0 };
+	bool wyDiagPayloadHashEligible{ false };
+	bool wyDiagPayloadHashValid{ false };
+	uint32 wyDiagSourceSkipMask{ 0 };
+	uint32 wyDiagPayloadSkipMask{ 0 };
+	uint32 wyDiagReadSlicesTracked{ 0 };
+	uint32 wyDiagReadSlicesUntracked{ 0 };
+	uint32 wyDiagReadSlicesOverrun{ 0 };
+	uint32 wyDiagReadMaxSpan{ 0 };
+	uint32 wyDiagReadMaxOverrun{ 0 };
+	uint32 wyDiagReadTotalOps{ 0 };
+	uint32 wyDiagTraceReloadCount{ 0 };
+	uint32 wyDiagTraceDroppedMipLines{ 0 };
+	uint64 wyDiagRecreateOfId{ 0 };
+	bool wyDiagRecreateSameKey{ false };
+	uint8 wyDiagRecreatedTouchMask{ 0 };
 	std::atomic<bool> wySyncDeferred{ false }; // AndWellU: deferred same-phys color RT sync waiting for first-draw coverage check
 	// OE381m: source-side update attribution between successive depth->color alias syncs (0=readonly draw,1=depth-write draw,2=other write,3=unknown)
 	uint32 wyAliasUpdEv[4]{};
@@ -345,7 +380,12 @@ std::vector<LatteTextureInformation> LatteTexture_QueryCacheInfo();
 float* LatteTexture_getEffectiveTextureScale(LatteConst::ShaderType shaderType, sint32 texUnit);
 
 LatteTextureView* LatteTexture_CreateTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels, uint32 swizzle, Latte::E_HWTILEMODE tileMode, bool isDepth);
-void LatteTexture_Delete(LatteTexture* texture);
+void LatteTexture_Delete(LatteTexture* texture, const char* wyDiagChannel = "other");
+bool LatteTexture_WyDiagEnabled();
+void LatteTexture_WyDiagOnCreateBegin(LatteTexture* texture);
+void LatteTexture_WyDiagOnCreate(LatteTexture* texture);
+void LatteTexture_WyDiagOnDrawTexture(LatteTexture* texture, bool wyDiagCopyTouch = false);
+bool LatteTexture_WyDiagHashCurrentSource(LatteTexture* texture, uint64& outHash, uint32& outBytes);
 
 void LatteTextureLoader_writeReadbackTextureToMemory(LatteTextureDefinition* textureData, uint32 sliceIndex, uint32 mipIndex, uint8* linearPixelData, uint32 sourceRowPitch);
 
@@ -357,6 +397,20 @@ uint64 LatteTexture_getNextUpdateEventCounter();
 void LatteTexture_UpdateCacheFromDynamicTextures(LatteTexture* texture);
 void LatteTexture_MarkConnectedTexturesForReloadFromDynamicTextures(LatteTexture* texture);
 void LatteTexture_TrackTextureGPUWrite(LatteTexture* texture, uint32 slice, uint32 mip, uint64 eventCounter, uint8 wyKind = 2);
+
+// AndWellU fix15h: content provenance marks for RAM-eviction safety (per-texture flag + diagnostic counters)
+enum LatteTextureWyForeignSource : uint32
+{
+	WY_FOREIGN_SRC_COPY = 0,      // VulkanRenderer::texture_copyImageSubData (recorded or accepted into G2B defer queue)
+	WY_FOREIGN_SRC_DYN = 1,       // LatteTexture_MarkDynamicTextureAsChanged (covers HLE clears + TrackTextureGPUWrite)
+	WY_FOREIGN_SRC_CONVERT = 2,   // reserved for surface format conversion paths that do not pass through COPY/DYN
+	WY_FOREIGN_SRC_RELATION = 3,  // LatteTexture_SyncSlice (relation snapshot target)
+	WY_FOREIGN_SRC_CLEAR = 4,     // RendererCore clear-as-depth direct clear bypassing MarkDynamicTextureAsChanged
+	WY_FOREIGN_SRC_PP = 5,        // wyPpMaterialize PP image -> guest texture writeback
+	WY_FOREIGN_SRC_COUNT = 6
+};
+void LatteTexture_WyMarkContentNotFromOwnRam(LatteTexture* texture, uint32 source);
+uint64 LatteTexture_WyGetForeignMarkCount(uint32 source);
 
 void LatteTexture_InitSliceAndMipInfo(LatteTexture* texture);
 void LatteTexture_RegisterTextureMemoryOccupancy(LatteTexture* texture);

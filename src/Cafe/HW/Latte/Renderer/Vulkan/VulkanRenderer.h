@@ -50,6 +50,7 @@ struct VkDescriptorSetInfo
 	~VkDescriptorSetInfo();
 
 	std::vector<LatteTextureViewVk*> list_referencedViews;
+	uint32 wyLastMarkedFrame{ 0xFFFFFFFFu }; // last frame where referenced textures were marked in-use for cache GC
 	std::vector<LatteTextureVk*> list_fboCandidates; // prefiltered list of textures which may need a barrier
 	LatteConst::ShaderType shaderType{};
 	uint64 stateHash{};
@@ -213,6 +214,7 @@ public:
 	// memory management
 	std::unique_ptr<VKRMemoryManager> memoryManager;
 	VKRMemoryManager* GetMemoryManager() const { return memoryManager.get(); };
+	bool GetTextureMemoryStats(uint64& dedicatedBytes, uint64& heapAllocBytes, uint64& heapTotalBytes) const override;
 
 	VkSupportedFormatInfo_t m_supportedFormatInfo;
 
@@ -315,6 +317,15 @@ public:
 	void InitFirstCommandBuffer();
 	void ProcessFinishedCommandBuffers();
 	void WaitForNextFinishedCommandBuffer();
+	// AndWellU: used by the staging ring budget. Reclaims completed command buffers first and
+	// then waits for the oldest in-flight one if available; returns true if any fence retired.
+	bool WyReclaimStagingBudget();
+	// AndWellU: safe-boundary staging coordinator. Called by upload paths after ending any
+	// active render pass; rotates the command buffer (and retires fences) only when the next
+	// staging request cannot fit inside the fixed 128 MiB reservation ceiling. Never called
+	// from inside the allocator itself.
+	bool WyEnsureStagingCapacity(uint32 size, uint32 alignment);
+	bool WyStagingBudgetFlushInProgress() const { return m_wyStagingBudgetFlush; }
 	void SubmitCommandBuffer(VkSemaphore signalSemaphore = VK_NULL_HANDLE, VkSemaphore waitSemaphore = VK_NULL_HANDLE);
 	void RequestSubmitSoon();
 	void RequestSubmitOnIdle();
@@ -393,7 +404,7 @@ public:
 	void texture_clearColorSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex, float r, float g, float b, float a) override;
 	void texture_clearDepthSlice(LatteTexture* hostTexture, uint32 sliceIndex, sint32 mipIndex, bool clearDepth, bool clearStencil, float depthValue, uint32 stencilValue) override;
 
-	void texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize) override;
+	bool texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize) override;
 
 	LatteTexture* texture_createTextureEx(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels, uint32 swizzle, Latte::E_HWTILEMODE tileMode, bool isDepth) override;
 
@@ -976,7 +987,7 @@ private:
 	VkQueryPool m_gpuTsQueryPool{ nullptr };
 	double m_gpuTsPeriodNs{ 1.0 };
 	// OE361: 每个 render pass 的 GPU 时间归因：每个命令缓冲预留 kWyGpuPassTsMax 对时间戳（begin 前 / end 后各一个）
-	static constexpr uint32 kWyGpuPassTsMax = 512;
+	static constexpr uint32 kWyGpuPassTsMax = 4096;
 	VkQueryPool m_gpuPassTsPool{ VK_NULL_HANDLE };
 	bool m_wyGpuProbeAlways{ false };
 	bool m_wyGpuProbeOneShotDone{ false };
@@ -1365,6 +1376,7 @@ private:
 	void wyTrySubsetFboStayInPass();
 	CachedFBOVk* m_wySubsetOrigFbo{ nullptr };
 	bool m_wyPendingThresholdSubmit{ false };
+	bool m_wyStagingBudgetFlush{ false };
 
 	// G-2B Round 3: L1 direct-mapped caches for pipeline & descriptor set lookups (invalidated on destroy)
 	static constexpr uint32 kWyPipelineL1Size = 256;

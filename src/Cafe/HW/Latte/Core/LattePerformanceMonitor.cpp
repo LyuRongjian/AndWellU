@@ -5,6 +5,7 @@
 #include "Cafe/HW/Latte/Core/WyCopyShadowState.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include "Cafe/HW/Espresso/PPCCpuProf.h" // OE363: [C]/[I] 归因
+#include "Cafe/HW/Latte/Core/WyTraceWriter.h"
 #if defined(ANDWELLU_ENABLE_JITMAP_DIAG) && ANDWELLU_ENABLE_JITMAP_DIAG
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h" // OE399: jitmap diagnostic
 #endif
@@ -17,6 +18,9 @@ extern "C" int WyLazyWatch_IsProcessEnabled();
 #include "config/ActiveSettings.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include <cstdio>
+#include <cstdarg>
+#include <cstdlib>
+#include <cstring>
 #include <chrono>
 #include <string>
 #include <ctime>
@@ -28,6 +32,14 @@ extern "C" int WyLazyWatch_IsProcessEnabled();
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
 #endif
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
+static void WyTracePrintf(FILE* f, const char* fmt, ...);
+static void WyTracePuts(FILE* f, const char* text);
 
 performanceMonitor_t performanceMonitor{};
 
@@ -388,7 +400,7 @@ bool WyPerf_VtxShadowSrcEnabled()
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
 		char p[PROP_VALUE_MAX] = { 0 };
-		return !(__system_property_get("debug.andwellu.vtxshadowsrc", p) > 0 && p[0] == '0');
+		return __system_property_get("debug.andwellu.vtxshadowsrc", p) > 0 && p[0] == '1';
 	}();
 	return s_enabled;
 #else
@@ -2551,7 +2563,7 @@ void WyPerf_CopyShadowPrintAndResetInterval(FILE* f, const char* tbuf)
 	const WyCopyShadow::State& s = s_wyCsState;
 	const WyCopyShadow::Counters& c = s.c;
 	const long long l_net = (long long)c.completeActualBegins - (long long)c.completeShadowBegins;
-	fprintf(f,
+	WyTracePrintf(f,
 		"[CS] %s ab=%llu ae=%llu sb=%llu so=%llu sc=%llu "
 		"A[brk=%llu,q=%llu,iss=%llu,fl=%llu,can=%llu,a2=%llu,nosh=%llu,iwp=%llu,swp=%llu] "
 		"p[skip=%llu,reop=%llu,noop=%llu,nreuse=%llu,asafe=%llu,aconf=%llu,sub=%llu,del=%llu] "
@@ -2605,7 +2617,7 @@ void WyPerf_CopyShadowPrintAndResetInterval(FILE* f, const char* tbuf)
 		(unsigned long long)s_wyCsNoopFlushReason[WyFboBrkSelfSnap],
 		(unsigned long long)s_wyCsNoopFlushReason[WyFboBrkSubmit]);
 	const WyCbStats& b = s_wyCbStats;
-	fprintf(f,
+	WyTracePrintf(f,
 		"[CB] %s B[brk=%llu,iss=%llu,skip=%llu,ow=%llu,np=%llu] req[same=%llu,diff=%llu,unk=%llu] "
 		"ops[any=%llu,bar=%llu,cpy=%llu,clr=%llu,noop=%llu,ext=%llu,sub=%llu,del=%llu,raw=%llu] "
 		"wops[s=%llu,d=%llu,u=%llu] pair[n=%u,ovf=%llu] tail[a=%d,iss=%d,req=%u,ops=%llu]\n",
@@ -2625,7 +2637,7 @@ void WyPerf_CopyShadowPrintAndResetInterval(FILE* f, const char* tbuf)
 	for (uint32 i = 0; i < s_wyCbPairN; ++i)
 	{
 		const WyCbPair& p = s_wyCbPairs[i];
-		fprintf(f,
+		WyTracePrintf(f,
 			"[CBP] %s idx=%u fbo=%llx src=%llx dst=%llx brk=%llu iss=%llu skip=%llu "
 			"req[s=%llu,d=%llu,u=%llu] ops=%llu\n",
 			tbuf, i, (unsigned long long)p.fbo, (unsigned long long)p.srcId, (unsigned long long)p.dstId,
@@ -2636,7 +2648,7 @@ void WyPerf_CopyShadowPrintAndResetInterval(FILE* f, const char* tbuf)
 	const WyCopyShadow::State& bs = s_wyCbState;
 	const WyCopyShadow::Counters& bc = bs.c;
 	const long long l_bnet = (long long)bs.CompleteNetSavingSigned();
-	fprintf(f,
+	WyTracePrintf(f,
 		"[BS] %s ab=%llu ae=%llu sb=%llu so=%llu sc=%llu "
 		"B[brk=%llu,q=%llu,iss=%llu,fl=%llu,can=%llu,a2=%llu,nosh=%llu,iwp=%llu,swp=%llu] "
 		"p[skip=%llu,reop=%llu,noop=%llu,nreuse=%llu,asafe=%llu,aconf=%llu,aunk=%llu,sub=%llu,del=%llu] "
@@ -4005,7 +4017,7 @@ void WyPerf_B1ShadowPrintSecond(FILE* f, const char* tbuf)
 	const double l_storeDontCareMB = (double)(pm.wyB1StoreDontCareBytes * l_mb);
 	const double l_storeMergeMB = (double)(pm.wyB1StoreMergeBytes * l_mb);
 	const double l_saveMB = l_loadSaveMB + l_storeSaveMB;
-	fprintf(f, "[B1] %s note=uncal_pass_ts frames=%u passes=%u metaOk=%u attUnk=%u ovf=%u qfail=%u candPass=%u candPassTotalMs=%.3f candPassTotalMsF=%.3f mergePairsCand=%u mergePairsRem=%u mergeElimEst=%u mergeablePasses=%u loadSaveMB=%.3f storeSaveMB=%.3f dontCareMB=%.3f g1LoadFoldMB=%.3f g2LoadMergeMB=%.3f g2StoreMergeMB=%.3f saveMB=%.3f saveMBF=%.3f estSaveMsF=uncal loadMB=%.3f storeMB=%.3f totalMs=%.3f\n",
+	WyTracePrintf(f, "[B1] %s note=uncal_pass_ts frames=%u passes=%u metaOk=%u attUnk=%u ovf=%u qfail=%u candPass=%u candPassTotalMs=%.3f candPassTotalMsF=%.3f mergePairsCand=%u mergePairsRem=%u mergeElimEst=%u mergeablePasses=%u loadSaveMB=%.3f storeSaveMB=%.3f dontCareMB=%.3f g1LoadFoldMB=%.3f g2LoadMergeMB=%.3f g2StoreMergeMB=%.3f saveMB=%.3f saveMBF=%.3f estSaveMsF=uncal loadMB=%.3f storeMB=%.3f totalMs=%.3f\n",
 		tbuf, l_frames, pm.wyB1Passes, pm.wyB1MetaOk, pm.wyB1AttUnknown, pm.wyB1Overflow, pm.wyB1QueryFail,
 		pm.wyB1CandPasses, l_candMs, l_candMsF,
 		pm.wyB1MergePairs, pm.wyB1MergePairs, pm.wyB1MergeElimPasses, pm.wyB1MergeElimPasses,
@@ -4013,7 +4025,7 @@ void WyPerf_B1ShadowPrintSecond(FILE* f, const char* tbuf)
 		l_saveMB, l_saveMB * l_invFrames,
 		(double)(pm.wyB1TotalLoadBytes * l_mb), (double)(pm.wyB1TotalStoreBytes * l_mb),
 		(double)(pm.wyB1TotalNs / 1e6));
-	fprintf(f, "[B1F7] %s passes=%llu totalMs=%.3f candPass=%llu candPassTotalMs=%.3f candPassTotalMsF=%.3f candNoNs=%llu mergePairsCand=%llu mergePairsRem=%llu mergeElimEst=%llu loadSaveMB=%.3f storeSaveMB=%.3f dontCareMB=%.3f g1LoadFoldMB=%.3f g2LoadMergeMB=%.3f g2StoreMergeMB=%.3f estSaveMsF=uncal\n",
+	WyTracePrintf(f, "[B1F7] %s passes=%llu totalMs=%.3f candPass=%llu candPassTotalMs=%.3f candPassTotalMsF=%.3f candNoNs=%llu mergePairsCand=%llu mergePairsRem=%llu mergeElimEst=%llu loadSaveMB=%.3f storeSaveMB=%.3f dontCareMB=%.3f g1LoadFoldMB=%.3f g2LoadMergeMB=%.3f g2StoreMergeMB=%.3f estSaveMsF=uncal\n",
 		tbuf, (unsigned long long)pm.wyB1F7Passes, (double)(pm.wyB1F7Ns / 1e6),
 		(unsigned long long)pm.wyB1F7CandPasses, (double)(pm.wyB1F7CandNs / 1e6),
 		(double)(pm.wyB1F7CandNs / 1e6 * l_invFrames), (unsigned long long)pm.wyB1F7NoNs,
@@ -4026,7 +4038,7 @@ void WyPerf_B1ShadowPrintSecond(FILE* f, const char* tbuf)
 		pm.wyB1UnkNonClearGap + pm.wyB1UnkCrossFrame + pm.wyB1UnkOverwrite + pm.wyB1UnkNoDraws +
 		pm.wyB1UnkRangeUnknown + pm.wyB1UnkSampleOvf + pm.wyB1UnkSampleStore + pm.wyB1UnkClearSample +
 		pm.wyB1PendOvf;
-	fprintf(f, "[B1K] %s unk=%u unkPasses=%u alias=%u stencilExcluded=%u selfDep=%u nonClearGap=%u rbCopy=%u subregion=%u crossFrame=%u overwrite=%u noDraws=%u candNoNs=%u rangeUnk=%u sampleOvf=%u sampleStore=%u clearSample=%u crossSubmitConsumed=%u crossCopy=%u crossStoreResolved=%u crossUnknownCleared=%u unkPassStoreSkipped=%u pendOvf=%u pendingBacklog=%u bucketOvf=%u\n",
+	WyTracePrintf(f, "[B1K] %s unk=%u unkPasses=%u alias=%u stencilExcluded=%u selfDep=%u nonClearGap=%u rbCopy=%u subregion=%u crossFrame=%u overwrite=%u noDraws=%u candNoNs=%u rangeUnk=%u sampleOvf=%u sampleStore=%u clearSample=%u crossSubmitConsumed=%u crossCopy=%u crossStoreResolved=%u crossUnknownCleared=%u unkPassStoreSkipped=%u pendOvf=%u pendingBacklog=%u bucketOvf=%u\n",
 		tbuf, l_unkSum, pm.wyB1UnkPasses, pm.wyB1UnkAlias, pm.wyB1UnkStencil, pm.wyB1UnkSelfDep,
 		pm.wyB1UnkNonClearGap, pm.wyB1UnkReadbackCopy, pm.wyB1UnkSubregion, pm.wyB1UnkCrossFrame,
 		pm.wyB1UnkOverwrite, pm.wyB1UnkNoDraws, pm.wyB1CandNoNs, pm.wyB1UnkRangeUnknown,
@@ -4034,7 +4046,7 @@ void WyPerf_B1ShadowPrintSecond(FILE* f, const char* tbuf)
 		pm.wyB1CrossSubmitConsumed, pm.wyB1CrossCopyConsumed, pm.wyB1CrossSubmitStoreResolved,
 		pm.wyB1CrossUnknownCleared, pm.wyB1UnkPassStoreSkipped,
 		pm.wyB1PendOvf, l_pendBacklog, pm.wyB1BucketOvf);
-	fprintf(f, "[B1S] %s mergeablePasses=%u dontCareMB=%.3f g1LoadFoldMB=%.3f g2LoadMergeMB=%.3f g2StoreMergeMB=%.3f unknown=%u mergePairsCand=%u mergePairsRem=%u estSaveMsF=uncal\n",
+	WyTracePrintf(f, "[B1S] %s mergeablePasses=%u dontCareMB=%.3f g1LoadFoldMB=%.3f g2LoadMergeMB=%.3f g2StoreMergeMB=%.3f unknown=%u mergePairsCand=%u mergePairsRem=%u estSaveMsF=uncal\n",
 		tbuf, pm.wyB1MergeElimPasses, l_storeDontCareMB, l_loadClearFoldMB, l_loadMergeMB, l_storeMergeMB,
 		l_unkSum, pm.wyB1MergePairs, pm.wyB1MergePairs);
 	// Top buckets by candidate pass GPU time upper bound (then total GPU time).
@@ -4077,7 +4089,7 @@ void WyPerf_B1ShadowPrintSecond(FILE* f, const char* tbuf)
 			if (bPos >= (int)sizeof(bBuf) - 1)
 				break;
 		}
-		fprintf(f, "[B1B] %s top=%s\n", tbuf, bBuf[0] ? bBuf : "none");
+		WyTracePrintf(f, "[B1B] %s top=%s\n", tbuf, bBuf[0] ? bBuf : "none");
 	}
 	// reset
 	pm.wyB1Frames = 0; pm.wyB1Passes = 0; pm.wyB1MetaOk = 0; pm.wyB1NoMeta = 0;
@@ -4780,7 +4792,7 @@ void WyFboSwAssocPrintAndReset(FILE* f, const char* tbuf, uint32 srcSw)
 	if (a.ev.pending)
 		WyFboSwFinalizeTargetEvent(a, false);
 	const uint32 l_potSum = a.potQual + a.potUnk;
-	fprintf(f, "[ST3] %s srcSw=%u qual=%u fin=%u potQual=%u potDep=%u potUnk=%u potSum=%u trunc=%u evOvf=%u tgtZero=%u srcMiss=%u "
+	WyTracePrintf(f, "[ST3] %s srcSw=%u qual=%u fin=%u potQual=%u potDep=%u potUnk=%u potSum=%u trunc=%u evOvf=%u tgtZero=%u srcMiss=%u "
 		"src[d=%u,t=%u,w=%u,s=%u,c0=%u,dp=%u,u=%u,clr=%u] "
 		"tgt[d=%u,t=%u,w=%u,s=%u,c0=%u,tdp=%u,sd=%u/%u/%u,alias=%u,shSrcD=%u,shOther=%u,mir=%u,u=%u] "
 		"syncEv[in=%u,load=%u,both=%u,none=%u,noTrig=%u] syncN[%u,%u] "
@@ -4914,7 +4926,7 @@ void WyFboSwTopoRecordSwitch(const WyFboSwDesc& src, const WyFboSwDesc& dst)
 void WyFboSwTopoPrintAndReset(FILE* f, const char* tbuf)
 {
 	WyFboSwTopoState& t = s_wyFboSwTopo;
-	fprintf(f, "[ST] %s srcSw=%u pair=%u qual=%u c0Same=%u c0Diff=%u c0Unk=%u otherSame=%u otherDiff=%u otherUnk=%u extSame=%u depthSrcOnly=%u srcOvf=%u\n",
+	WyTracePrintf(f, "[ST] %s srcSw=%u pair=%u qual=%u c0Same=%u c0Diff=%u c0Unk=%u otherSame=%u otherDiff=%u otherUnk=%u extSame=%u depthSrcOnly=%u srcOvf=%u\n",
 		tbuf, t.srcSw, t.pair, t.qual, t.c0Same, t.c0Diff, t.c0Unk,
 		t.otherSame, t.otherDiff, t.otherUnk, t.extSame, t.depthSrcOnly, t.srcOvf);
 	char buf[2048];
@@ -4929,7 +4941,7 @@ void WyFboSwTopoPrintAndReset(FILE* f, const char* tbuf)
 		if (pos >= (int)sizeof(buf) - 1)
 			break;
 	}
-	fprintf(f, "[ST2] %s %s\n", tbuf, (buf[0] ? buf : "none"));
+	WyTracePrintf(f, "[ST2] %s %s\n", tbuf, (buf[0] ? buf : "none"));
 	WyFboSwAssocPrintAndReset(f, tbuf, t.srcSw);
 	memset(&t, 0, sizeof(t));
 }
@@ -4940,7 +4952,7 @@ void WyFboSwPrintAndReset(FILE* f, const char* tbuf)
 		return;
 	WyFboSwState& st = s_wyFboSw;
 	// fmtSame means extent/colorMask/color/depth format equality, not Vulkan image layout or sync compatibility.
-	fprintf(f, "[SW] %s sw=%u exact=%u exactBack=%u sameAtt=%u fmtSame=%u shareOv=%u shareDis=%u noShare=%u unk=%u back=%u pairOvf=%u srcOvf=%u\n",
+	WyTracePrintf(f, "[SW] %s sw=%u exact=%u exactBack=%u sameAtt=%u fmtSame=%u shareOv=%u shareDis=%u noShare=%u unk=%u back=%u pairOvf=%u srcOvf=%u\n",
 		tbuf, st.total, st.cand, st.candBack, st.sameAtt, st.layout, st.shareOv, st.shareDis, st.noShare, st.unk,
 		st.back, st.pairOvf, st.srcOvf);
 	// Top source FBOs by switch count.
@@ -4964,7 +4976,7 @@ void WyFboSwPrintAndReset(FILE* f, const char* tbuf)
 			s.cand, s.candBack, s.sameAtt, s.layout, s.shareOv, s.shareDis, s.noShare, s.unk);
 		if (pos >= (int)sizeof(sbuf) - 1) break;
 	}
-	fprintf(f, "[SF] %s %s\n", tbuf, (sbuf[0] ? sbuf : "none"));
+	WyTracePrintf(f, "[SF] %s %s\n", tbuf, (sbuf[0] ? sbuf : "none"));
 	// Top ordered pairs by switch count.
 	l_n = st.pairN;
 	uint32 pord[kWyFboSwMaxPairs];
@@ -4986,7 +4998,7 @@ void WyFboSwPrintAndReset(FILE* f, const char* tbuf)
 			p.count, p.back, p.candBack, p.sameAtt, p.layout, p.shareOv, p.shareDis, p.noShare, p.cand, p.unk);
 		if (pos >= (int)sizeof(sbuf) - 1) break;
 	}
-	fprintf(f, "[SP] %s %s\n", tbuf, (sbuf[0] ? sbuf : "none"));
+	WyTracePrintf(f, "[SP] %s %s\n", tbuf, (sbuf[0] ? sbuf : "none"));
 	WyFboSwTopoPrintAndReset(f, tbuf);
 	memset(&st, 0, sizeof(st));
 }
@@ -5462,22 +5474,215 @@ static void FPSTrace_GetWallclock(char* buf, size_t bufSize)
 	snprintf(buf, bufSize, "%02d:%02d:%02d.%03d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (int)ms);
 }
 
+bool WyPerf_FPSTraceEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.fpstrace", p) > 0)
+			return p[0] == '1';
+		const char* env = std::getenv("ANDWELLU_FPSTRACE");
+		return env && env[0] == '1';
+	}();
+	return s_enabled;
+#else
+	static const bool s_enabled = []() {
+		const char* env = std::getenv("ANDWELLU_FPSTRACE");
+		return env && env[0] == '1';
+	}();
+	return s_enabled;
+#endif
+}
+
+bool WyPerf_FPSTraceSleepEnabled()
+{
+	if (!WyPerf_FPSTraceEnabled())
+		return false;
+#ifdef __ANDROID__
+	static const bool s_enabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.fpstrace_sleep", p) > 0)
+			return p[0] == '1';
+		const char* env = std::getenv("ANDWELLU_FPSTRACE_SLEEP");
+		return env && env[0] == '1';
+	}();
+	return s_enabled;
+#else
+	static const bool s_enabled = []() {
+		const char* env = std::getenv("ANDWELLU_FPSTRACE_SLEEP");
+		return env && env[0] == '1';
+	}();
+	return s_enabled;
+#endif
+}
+
+static constexpr uint64 kWyFpsTraceMaxBytes = 8ull * 1024ull * 1024ull;
+static constexpr size_t kWyFpsTracePendingLimit = 64 * 1024;
+
+using WyFpsTraceState = wy_trace::State;
+
+static WyFpsTraceState& FPSTrace_State()
+{
+	static WyFpsTraceState s_state;
+	return s_state;
+}
+
+static std::atomic<bool> g_wyFpsTraceStopped{false};
+
 static FILE* FPSTrace_Open()
 {
-	static FILE* s_file = nullptr;
-	static bool s_failed = false;
-	if (s_file)
-		return s_file;
-	if (s_failed)
+	if (!WyPerf_FPSTraceEnabled() || g_wyFpsTraceStopped.load(std::memory_order_relaxed))
+		return nullptr;
+	auto& st = FPSTrace_State();
+	std::lock_guard<std::mutex> lk(st.mutex);
+	if (st.file)
+		return st.file;
+	if (st.openFailed)
 		return nullptr;
 	auto path = ActiveSettings::GetUserDataPath("fps_trace.txt");
-	s_file = fopen(path.string().c_str(), "w"); // per-run file, overwrite
-	if (!s_file)
+	st.file = fopen(path.string().c_str(), "wb"); // per-run file, overwrite, binary so byte budget matches disk
+	if (!st.file)
 	{
-		s_failed = true;
+		st.openFailed = true;
+		g_wyFpsTraceStopped.store(true, std::memory_order_relaxed);
 		cemuLog_log(LogType::Force, "[FPSTrace] open FAILED path={}", path.string());
+		return nullptr;
 	}
-	return s_file;
+	st.bytes = 0;
+	return st.file;
+}
+
+static void FPSTrace_ReportStop(bool capped, uint64 bytes, const char* detail)
+{
+	if (capped)
+		cemuLog_log(LogType::Force, "[FPSTrace] capped at {} bytes (limit {})", bytes, kWyFpsTraceMaxBytes);
+	else
+		cemuLog_log(LogType::Force, "[FPSTrace] I/O error ({}); trace stopped (committed complete bytes {})", detail ? detail : "unknown", bytes);
+}
+
+// F16 P0: serialize trace output across threads, keep only whole lines, enforce a hard 8 MiB cap,
+// and distinguish budget cap from real I/O failure.
+static void WyTraceEmitLine(const std::string& line)
+{
+	auto& st = FPSTrace_State();
+	wy_trace::RealFileOps ops;
+	const wy_trace::StopReport report = wy_trace::EmitLine(st, line, kWyFpsTraceMaxBytes, g_wyFpsTraceStopped, ops);
+	if (report.report)
+		FPSTrace_ReportStop(report.capped, report.bytes, report.detail.c_str());
+}
+
+static void WyTraceFlush()
+{
+	if (!WyPerf_FPSTraceEnabled() || g_wyFpsTraceStopped.load(std::memory_order_relaxed))
+		return;
+	auto& st = FPSTrace_State();
+	wy_trace::RealFileOps ops;
+	const wy_trace::StopReport report = wy_trace::Flush(st, g_wyFpsTraceStopped, ops);
+	if (report.report)
+		FPSTrace_ReportStop(false, report.bytes, "flush failed");
+}
+
+static void WyTraceAppend(const char* text, size_t len)
+{
+	if (!text || len == 0 || g_wyFpsTraceStopped.load(std::memory_order_relaxed))
+		return;
+	thread_local std::string s_pending;
+	thread_local bool s_pendingDropped = false;
+	size_t offset = 0;
+	while (offset < len)
+	{
+		const char* nl = (const char*)memchr(text + offset, '\n', len - offset);
+		if (!nl)
+		{
+			if (!s_pendingDropped)
+			{
+				const size_t chunk = len - offset;
+				if (chunk > kWyFpsTracePendingLimit || s_pending.size() + chunk > kWyFpsTracePendingLimit)
+				{
+					s_pending.clear();
+					s_pendingDropped = true;
+				}
+				else
+				{
+					s_pending.append(text + offset, chunk);
+				}
+			}
+			return;
+		}
+		const size_t chunk = (size_t)(nl - (text + offset)) + 1;
+		if (!s_pendingDropped)
+		{
+			if (chunk > kWyFpsTracePendingLimit || s_pending.size() + chunk > kWyFpsTracePendingLimit)
+			{
+				s_pending.clear();
+				s_pendingDropped = true;
+			}
+			else
+			{
+				s_pending.append(text + offset, chunk);
+			}
+		}
+		if (s_pendingDropped)
+		{
+			s_pending.clear();
+			s_pendingDropped = false;
+			WyTraceEmitLine("[TRUNC] dropped oversize partial record\n");
+		}
+		else
+		{
+			WyTraceEmitLine(s_pending);
+			s_pending.clear();
+		}
+		offset += chunk;
+	}
+}
+
+static void WyTraceVPrintf(const char* fmt, va_list args)
+{
+	if (!WyPerf_FPSTraceEnabled() || !fmt || g_wyFpsTraceStopped.load(std::memory_order_relaxed))
+		return;
+	va_list args2;
+	va_copy(args2, args);
+	const int need = vsnprintf(nullptr, 0, fmt, args);
+	if (need <= 0)
+	{
+		va_end(args2);
+		return;
+	}
+	std::string chunk;
+	chunk.resize((size_t)need + 1);
+	vsnprintf(chunk.data(), chunk.size(), fmt, args2);
+	va_end(args2);
+	WyTraceAppend(chunk.data(), (size_t)need);
+}
+
+static void WyTracePrintf(FILE* f, const char* fmt, ...)
+{
+	(void)f;
+	if (!WyPerf_FPSTraceEnabled() || !fmt || g_wyFpsTraceStopped.load(std::memory_order_relaxed))
+		return;
+	va_list args;
+	va_start(args, fmt);
+	WyTraceVPrintf(fmt, args);
+	va_end(args);
+}
+
+void WyPerf_FPSTracePrintf(const char* fmt, ...)
+{
+	if (!WyPerf_FPSTraceEnabled() || !fmt || g_wyFpsTraceStopped.load(std::memory_order_relaxed))
+		return;
+	va_list args;
+	va_start(args, fmt);
+	WyTraceVPrintf(fmt, args);
+	va_end(args);
+}
+
+static void WyTracePuts(FILE* f, const char* text)
+{
+	(void)f;
+	if (!WyPerf_FPSTraceEnabled() || !text || g_wyFpsTraceStopped.load(std::memory_order_relaxed))
+		return;
+	WyTraceAppend(text, strlen(text));
 }
 
 // OE349o86: video decode delivery probe. Called from the H264 decode backend on
@@ -5505,14 +5710,54 @@ static inline void FPSTrace_AccountIo(std::chrono::steady_clock::time_point t0)
 
 void FPSTrace_VideoEvent(uint32 tag, uint32 a, uint32 b, uint32 c)
 {
+	if (!WyPerf_FPSTraceEnabled())
+		return;
 	FILE* f = FPSTrace_Open();
 	if (!f)
 		return;
 	char tbuf[32];
 	FPSTrace_GetWallclock(tbuf, sizeof(tbuf));
 	auto t0 = std::chrono::steady_clock::now();
-	fprintf(f, "[V] %s tag=%u a=%u b=%u c=%u\n", tbuf, tag, a, b, c);
+	WyTracePrintf(f, "[V] %s tag=%u a=%u b=%u c=%u\n", tbuf, tag, a, b, c);
 	FPSTrace_AccountIo(t0);
+}
+
+// F16 P0: tag-9 guest-sleep probe is separately gated and bounded to 64 lines/s when explicitly enabled.
+void FPSTrace_SleepEvent(uint32 ticks, uint32 lr, uint32 threadPtr)
+{
+	if (!WyPerf_FPSTraceSleepEnabled())
+		return;
+	static std::mutex s_rateMutex;
+	static uint64 s_rateSec = ~0ull;
+	static uint32 s_rateCount = 0;
+	static uint32 s_rateDropped = 0;
+	bool l_emit = false;
+	uint32 l_summaryDrop = 0;
+	{
+		std::lock_guard<std::mutex> lk(s_rateMutex);
+		const uint64 nowSec = (uint64)std::chrono::duration_cast<std::chrono::seconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+		if (nowSec != s_rateSec)
+		{
+			l_summaryDrop = s_rateDropped;
+			s_rateSec = nowSec;
+			s_rateCount = 0;
+			s_rateDropped = 0;
+		}
+		if (s_rateCount < 64)
+		{
+			s_rateCount++;
+			l_emit = true;
+		}
+		else
+		{
+			s_rateDropped++;
+		}
+	}
+	if (l_summaryDrop != 0)
+		FPSTrace_VideoEvent(40, l_summaryDrop, 0, 0);
+	if (l_emit)
+		FPSTrace_VideoEvent(9, ticks, lr, threadPtr);
 }
 
 // OE397: S1(b) opt-in GX2DrawDone read-only attribution (debug.andwellu.ddprof=1, default off).
@@ -5545,7 +5790,7 @@ static std::atomic<uint32> s_wyDdCpSeq{0};
 // Buffer [DDC] lines in memory and emit once per frame from FPSTrace_RecordFrame to avoid
 // per-call FUSE/trace I/O inside GX2DrawDone (keeps probe perturbation in the noise band).
 static constexpr uint32 kWyDdPendingMax = 32;
-static char s_wyDdPending[kWyDdPendingMax][512];
+static char s_wyDdPending[kWyDdPendingMax][1024];
 static uint32 s_wyDdPendingN = 0;
 static inline uint64 WyDdDelta(uint64 a, uint64 b) { return a >= b ? (a - b) : 0; }
 
@@ -5672,8 +5917,8 @@ void WyPerf_DrawDoneProfFinish(uint32 seq, uint64 waitEndTsc, uint64 tsWait, uin
 	const auto toUs = [](uint64 tsc) { return (double)PPCTimer_tscToMicroseconds(tsc); };
 	if (s_wyDdPendingN < kWyDdPendingMax)
 	{
-		char* dst = s_wyDdPending[s_wyDdPendingN++];
-		snprintf(dst, 512, "[DDC] %s frame=%u seq=%u caller=%u core=%u entry=%llu emit=%llu flushSt=%llu flushEn=%llu waitSt=%llu waitEn=%llu sync=%llu syncDone=%llu eop=%llu tsWait=%llu rdP=%u qP=%u preUs=%.1f flushUs=%.1f waitUs=%.1f catchUs=%.1f gpuFenceUs=%.1f rdUs=%.1f qUs=%.1f tailUs=%.1f cls=%s\n",
+		char* dst = s_wyDdPending[s_wyDdPendingN];
+		const int n = snprintf(dst, sizeof(s_wyDdPending[0]), "[DDC] %s frame=%u seq=%u caller=%u core=%u entry=%llu emit=%llu flushSt=%llu flushEn=%llu waitSt=%llu waitEn=%llu sync=%llu syncDone=%llu eop=%llu tsWait=%llu rdP=%u qP=%u preUs=%.1f flushUs=%.1f waitUs=%.1f catchUs=%.1f gpuFenceUs=%.1f rdUs=%.1f qUs=%.1f tailUs=%.1f cls=%s\n",
 			tbuf, ddFrameId, seq, caller, core,
 			(unsigned long long)entryTsc, (unsigned long long)emitTsc,
 			(unsigned long long)flushStartTsc, (unsigned long long)flushEndTsc,
@@ -5683,6 +5928,8 @@ void WyPerf_DrawDoneProfFinish(uint32 seq, uint64 waitEndTsc, uint64 tsWait, uin
 			rdPending, qPending,
 			toUs(preTsc), toUs(flushTsc), toUs(waitTsc), toUs(catchTsc), toUs(gpuFenceTsc),
 			toUs(rdTsc), toUs(qTsc), toUs(tailTsc), cls);
+		if (n > 0 && (size_t)n < sizeof(s_wyDdPending[0]) && dst[n - 1] == '\n')
+			s_wyDdPendingN++;
 	}
 }
 
@@ -5855,10 +6102,12 @@ void WyPerf_FrameCorrNotePresentWait(uint32 targetPresentId, uint64 startTsc, ui
 	}
 	if (s_wyFcPendingN < kWyFcPendingMax)
 	{
-		char* dst = s_wyFcPending[s_wyFcPendingN++];
-		snprintf(dst, 256, "[PW] targetPresId=%u targetFrame=%u st=%llu en=%llu durUs=%.1f result=%d actualPresent=unknown\n",
+		char* dst = s_wyFcPending[s_wyFcPendingN];
+		const int n = snprintf(dst, sizeof(s_wyFcPending[0]), "[PW] targetPresId=%u targetFrame=%u st=%llu en=%llu durUs=%.1f result=%d actualPresent=unknown\n",
 			targetPresentId, fid, (unsigned long long)startTsc, (unsigned long long)endTsc,
 			(double)PPCTimer_tscToMicroseconds(endTsc >= startTsc ? endTsc - startTsc : 0), (int)result);
+		if (n > 0 && (size_t)n < sizeof(s_wyFcPending[0]) && dst[n - 1] == '\n')
+			s_wyFcPendingN++;
 	}
 }
 
@@ -5895,7 +6144,7 @@ static void WyPerf_JitMapDiagOnFrameBoundary(FILE* f, uint64_t frameId, const ch
 	PPCRecompilerJitMapStats st{};
 	const bool ok = PPCRecompiler_debugDumpJitMap(mapPath.string().c_str(), codePath.string().c_str(), &st);
 	const double dumpMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-	fprintf(f, "[JITMAP] %s frame=%llu ok=%u funcs=%u jumps=%u codeBytes=%llu writeErr=%u dumpMs=%.1f\n",
+	WyTracePrintf(f, "[JITMAP] %s frame=%llu ok=%u funcs=%u jumps=%u codeBytes=%llu writeErr=%u dumpMs=%.1f\n",
 		tbuf, (unsigned long long)frameId, ok ? 1u : 0u, st.functionCount, st.jumpCount,
 		(unsigned long long)st.codeBytes, st.writeErrors, dumpMs);
 }
@@ -5905,8 +6154,6 @@ static void FPSTrace_RecordFrame()
 {
 	WyPerf_B1ShadowNoteFrame();
 	FILE* f = FPSTrace_Open();
-	if (!f)
-		return;
 	static uint64 s_frameId = 0;
 	char tbuf[32];
 	FPSTrace_GetWallclock(tbuf, sizeof(tbuf));
@@ -5941,7 +6188,7 @@ static void FPSTrace_RecordFrame()
 	static uint32 pKN=0xFFFFFFFF, pK1=0xFFFFFFFF, pK2=0xFFFFFFFF, pS5=0xFFFFFFFF, pS8=0xFFFFFFFF, pFS=0xFFFFFFFF, pFF=0xFFFFFFFF;
 	static uint64 pKV=0xFFFFFFFFFFFFFFFFull;
 	const bool wyAnom = (kN!=pKN)||(kV!=pKV)||(k1!=pK1)||(k2!=pK2)||(sp5!=pS5)||(sp8!=pS8)||(frs!=pFS)||(frf!=pFF);
-	fprintf(f, "[F] %s frame=%llu ft=%.2f idle=%.2f fence=%.2f shd=%.2f async=%.2f dcCpu=%.2f sk=%u skPipe=%u skRast=%u skNoRT=%u kN=%u kV=%llu k1=%u k2=%u sp5=%u sp8=%u frS=%u frF=%u dc=%u vtx=%llu nF=%u ovf=%u\n",
+	WyTracePrintf(f, "[F] %s frame=%llu ft=%.2f idle=%.2f fence=%.2f shd=%.2f async=%.2f dcCpu=%.2f sk=%u skPipe=%u skRast=%u skNoRT=%u kN=%u kV=%llu k1=%u k2=%u sp5=%u sp8=%u frS=%u frF=%u dc=%u vtx=%llu nF=%u ovf=%u\n",
 		tbuf, (unsigned long long)s_frameId, ftMs, idleMs, fenceMs, shdMs, asyncMs, dcCpuMs, skTot, skPipe, skRast, skNoRT,
 		kN, (unsigned long long)kV, k1, k2, sp5, sp8, frs, frf, pfDc, (unsigned long long)pfVx, pfN, pfO);
 	// OE378: full wall-clock frame + swap stage breakdown (gated by debug.andwellu.wallprof=1)
@@ -5949,7 +6196,7 @@ static void FPSTrace_RecordFrame()
 	{
 		const auto wyMs = [](uint64 tsc) { return PPCTimer_tscToMicroseconds(tsc) / 1000.0; };
 		const auto wyCpuMs = [](uint64 ns) -> double { return (ns == kWyCpuNsInvalid) ? -1.0 : (ns / 1000000.0); };
-		fprintf(f, "[W] %s frame=%llu wall=%.2f log=%.2f swp=%.2f sAcq=%.2f sSub=%.2f sFnc=%.2f sWAv=%.2f sPrs=%.2f sPW=%.2f post=%.2f tCpu=%.2f cpCpu=%.2f swpCnt=%u\n",
+		WyTracePrintf(f, "[W] %s frame=%llu wall=%.2f log=%.2f swp=%.2f sAcq=%.2f sSub=%.2f sFnc=%.2f sWAv=%.2f sPrs=%.2f sPW=%.2f post=%.2f tCpu=%.2f cpCpu=%.2f swpCnt=%u\n",
 			tbuf, (unsigned long long)s_frameId, wyMs(performanceMonitor.wyFramePeriodTsc),
 			wyMs(performanceMonitor.wyFrameLogTsc), wyMs(performanceMonitor.wySwapTotalTsc),
 			wyMs(performanceMonitor.wySwapAcquireTsc), wyMs(performanceMonitor.wySwapSubmitTsc),
@@ -5966,7 +6213,7 @@ static void FPSTrace_RecordFrame()
 		const uint64 l_cur = performanceMonitor.c1CpThrCpuTotalNs.load(std::memory_order_relaxed);
 		const double l_dMs = (s_lastCpCpuTotal != 0 && l_cur >= s_lastCpCpuTotal) ? (double)(l_cur - s_lastCpCpuTotal) / 1000000.0 : 0.0;
 		s_lastCpCpuTotal = l_cur;
-		fprintf(f, "[C1] %s frame=%llu cpThrCpuMs=%.3f\n", tbuf, (unsigned long long)s_frameId, l_dMs);
+		WyTracePrintf(f, "[C1] %s frame=%llu cpThrCpuMs=%.3f\n", tbuf, (unsigned long long)s_frameId, l_dMs);
 	}
 	// OE395: opt-in per-frame wait attribution + first 10 frames of coarse interval trace
 	if (WyPerf_WaitProfEnabled())
@@ -5977,25 +6224,25 @@ static void FPSTrace_RecordFrame()
 		static uint32 s_lastIdleCnt[3]{};
 		static uint32 s_waitFrame = 0;
 		const auto toMs = [](uint64 tsc) { return (double)PPCTimer_tscToMicroseconds(tsc) / 1000.0; };
-		fprintf(f, "[WP] %s frame=%u", tbuf, s_waitFrame);
+		WyTracePrintf(f, "[WP] %s frame=%u", tbuf, s_waitFrame);
 		for (uint32 c = 0; c < 9; ++c)
 		{
 			const uint64 curT = performanceMonitor.wyWaitTsc[c].load(std::memory_order_relaxed);
 			const uint32 curN = performanceMonitor.wyWaitCnt[c].load(std::memory_order_relaxed);
 			const uint64 dT = curT - s_lastWaitTsc[c];
 			const uint32 dN = curN - s_lastWaitCnt[c];
-			fprintf(f, " c%u=%u/%.2f", c, dN, toMs(dT));
+			WyTracePrintf(f, " c%u=%u/%.2f", c, dN, toMs(dT));
 			s_lastWaitTsc[c] = curT; s_lastWaitCnt[c] = curN;
 		}
-		fprintf(f, " idle=");
+		WyTracePrintf(f, " idle=");
 		for (uint32 c = 0; c < 3; ++c)
 		{
 			const uint64 curT = performanceMonitor.wyWaitCoreIdleTsc[c].load(std::memory_order_relaxed);
 			const uint32 curN = performanceMonitor.wyWaitCoreIdleCnt[c].load(std::memory_order_relaxed);
-			fprintf(f, "C%u:%u/%.2f ", c, curN - s_lastIdleCnt[c], toMs(curT - s_lastIdleTsc[c]));
+			WyTracePrintf(f, "C%u:%u/%.2f ", c, curN - s_lastIdleCnt[c], toMs(curT - s_lastIdleTsc[c]));
 			s_lastIdleTsc[c] = curT; s_lastIdleCnt[c] = curN;
 		}
-		fprintf(f, "drop=%llu\n", (unsigned long long)performanceMonitor.wyWaitDropped.load(std::memory_order_relaxed));
+		WyTracePrintf(f, "drop=%llu\n", (unsigned long long)performanceMonitor.wyWaitDropped.load(std::memory_order_relaxed));
 		{
 			static uint64 s_prevC1CpuNs = 0, s_prevC1WallNs = 0;
 			const uint32 n8 = std::min<uint32>(s_wyC8DurIdx.exchange(0, std::memory_order_relaxed), 4);
@@ -6006,30 +6253,30 @@ static void FPSTrace_RecordFrame()
 			const double c1WallMs = (s_prevC1WallNs && curC1Wall >= s_prevC1WallNs) ? (double)(curC1Wall - s_prevC1WallNs) / 1e6 : 0.0;
 			s_prevC1CpuNs = curC1Cpu; s_prevC1WallNs = curC1Wall;
 			const double c6MaxMs = toMs(s_wyC6MaxTsc.exchange(0, std::memory_order_relaxed));
-			fprintf(f, "[C1D] %s frame=%u c1Cpu=%.2f c1Wall=%.2f c1Core=%d cpCore=%d c6Max=%.2f c8=[",
+			WyTracePrintf(f, "[C1D] %s frame=%u c1Cpu=%.2f c1Wall=%.2f c1Core=%d cpCore=%d c6Max=%.2f c8=[",
 				tbuf, s_waitFrame, c1CpuMs, c1WallMs,
 				s_wyC1LastCpu.load(std::memory_order_relaxed),
 				s_wyCpLastCpu.load(std::memory_order_relaxed),
 				c6MaxMs);
 			for (uint32 i = 0; i < n8; ++i)
-				fprintf(f, "%s%.2f", i ? "," : "", toMs(s_wyC8DursTsc[i].exchange(0, std::memory_order_relaxed)));
-			fprintf(f, "] c2=[");
+				WyTracePrintf(f, "%s%.2f", i ? "," : "", toMs(s_wyC8DursTsc[i].exchange(0, std::memory_order_relaxed)));
+			WyTracePrintf(f, "] c2=[");
 			for (uint32 i = 0; i < n2; ++i)
-				fprintf(f, "%s%.2f", i ? "," : "", toMs(s_wyC2DursTsc[i].exchange(0, std::memory_order_relaxed)));
-			fprintf(f, "]\n");
+				WyTracePrintf(f, "%s%.2f", i ? "," : "", toMs(s_wyC2DursTsc[i].exchange(0, std::memory_order_relaxed)));
+			WyTracePrintf(f, "]\n");
 		}
 		{
 			static uint64 s_lastC1Tsc[9]{};
 			static uint32 s_lastC1Cnt[9]{};
-			fprintf(f, "[WPC] %s frame=%u core1", tbuf, s_waitFrame);
+			WyTracePrintf(f, "[WPC] %s frame=%u core1", tbuf, s_waitFrame);
 			for (uint32 c = 0; c < 9; ++c)
 			{
 				const uint64 curT = performanceMonitor.wyWaitCoreTsc[1][c].load(std::memory_order_relaxed);
 				const uint32 curN = performanceMonitor.wyWaitCoreCnt[1][c].load(std::memory_order_relaxed);
-				fprintf(f, " c%u=%u/%.2f", c, curN - s_lastC1Cnt[c], toMs(curT - s_lastC1Tsc[c]));
+				WyTracePrintf(f, " c%u=%u/%.2f", c, curN - s_lastC1Cnt[c], toMs(curT - s_lastC1Tsc[c]));
 				s_lastC1Tsc[c] = curT; s_lastC1Cnt[c] = curN;
 			}
-			fprintf(f, "\n");
+			WyTracePrintf(f, "\n");
 		}
 		if (s_waitFrame < 10)
 		{
@@ -6038,7 +6285,7 @@ static void FPSTrace_RecordFrame()
 			for (uint32 i = s_wyWaitPrintedEvents; i < written; ++i)
 			{
 				const WyWaitEventRec& e = s_wyWaitEvents[i];
-				fprintf(f, "[WG] f=%u cat=%u core=%u st=%llu en=%llu durUs=%.1f\n",
+				WyTracePrintf(f, "[WG] f=%u cat=%u core=%u st=%llu en=%llu durUs=%.1f\n",
 					s_waitFrame, e.cat, e.core, (unsigned long long)e.startTsc, (unsigned long long)e.endTsc,
 					toMs(e.endTsc - e.startTsc) * 1000.0);
 			}
@@ -6055,7 +6302,7 @@ static void FPSTrace_RecordFrame()
 		{
 			std::lock_guard<std::mutex> lk(s_wyFcMutex);
 			for (uint32 wyI = 0; wyI < s_wyFcPendingN; ++wyI)
-				fputs(s_wyFcPending[wyI], f);
+				WyTracePuts(f, s_wyFcPending[wyI]);
 			s_wyFcPendingN = 0;
 			const uint32 curId = s_wyFcActiveId.load(std::memory_order_relaxed);
 			if (curId > 0)
@@ -6074,7 +6321,7 @@ static void FPSTrace_RecordFrame()
 			const double gpuObsLagMs = (pv.gpuSeen && pv.gpuObservedTsc != 0 && pv.submitTsc != 0 && pv.gpuObservedTsc >= pv.submitTsc) ? us(pv.gpuObservedTsc - pv.submitTsc) / 1000.0 : -1.0;
 			const double vsyncMs = (pv.vsyncCnt && pv.vsyncEn >= pv.vsyncSt) ? us(pv.vsyncEn - pv.vsyncSt) / 1000.0 : 0.0;
 			const double flipMs = (pv.flipCnt && pv.flipEn >= pv.flipSt) ? us(pv.flipEn - pv.flipSt) / 1000.0 : 0.0;
-			fprintf(f, "[FC] %s frame=%u entry=%llu buildSt=%llu buildMs=%.2f exit=%llu submitCnt=%u submitCmd=%u submitTsc=%llu presCnt=%u presId=%u presTsc=%llu rsSubPresUs=%.1f gpuSeen=%u gpuCmd=%u gpuStart=%llu gpuEnd=%llu gpuPeriodNs=%.6f gpuMs=%.2f gpuObsTsc=%llu gpuObsLagMs=%.2f vsyncCnt=%u vsyncMs=%.2f vsyncSt=%llu vsyncEn=%llu flipCnt=%u flipMs=%.2f drawWaitCnt=%u drawWaitMs=%.2f cpIdleCnt=%u cpIdleMs=%.2f c0Cnt=%u c0Ms=%.2f c0Last=%llu c0Cat=%u c1Cnt=%u c1Ms=%.2f c1Last=%llu c1Cat=%u c2Cnt=%u c2Ms=%.2f c2Last=%llu c2Cat=%u gpuAllCnt=%u gpuAllMs=%.2f presWaitCnt=%u presWaitSt=%llu presWaitEn=%llu presWaitRes=%d\n",
+			WyTracePrintf(f, "[FC] %s frame=%u entry=%llu buildSt=%llu buildMs=%.2f exit=%llu submitCnt=%u submitCmd=%u submitTsc=%llu presCnt=%u presId=%u presTsc=%llu rsSubPresUs=%.1f gpuSeen=%u gpuCmd=%u gpuStart=%llu gpuEnd=%llu gpuPeriodNs=%.6f gpuMs=%.2f gpuObsTsc=%llu gpuObsLagMs=%.2f vsyncCnt=%u vsyncMs=%.2f vsyncSt=%llu vsyncEn=%llu flipCnt=%u flipMs=%.2f drawWaitCnt=%u drawWaitMs=%.2f cpIdleCnt=%u cpIdleMs=%.2f c0Cnt=%u c0Ms=%.2f c0Last=%llu c0Cat=%u c1Cnt=%u c1Ms=%.2f c1Last=%llu c1Cat=%u c2Cnt=%u c2Ms=%.2f c2Last=%llu c2Cat=%u gpuAllCnt=%u gpuAllMs=%.2f presWaitCnt=%u presWaitSt=%llu presWaitEn=%llu presWaitRes=%d\n",
 				tbuf, pv.id, (unsigned long long)pv.entryTsc, (unsigned long long)pv.buildStartTsc, buildMs,
 				(unsigned long long)pv.exitTsc, pv.submitCnt, pv.submitCmd, (unsigned long long)pv.submitTsc,
 				pv.presCnt, pv.presId, (unsigned long long)pv.presTsc, rsSubPresUs,
@@ -6094,7 +6341,7 @@ static void FPSTrace_RecordFrame()
 	if (WyPerf_DrawDoneProfEnabled())
 	{
 		for (uint32 wyI = 0; wyI < s_wyDdPendingN; ++wyI)
-			fputs(s_wyDdPending[wyI], f);
+			WyTracePuts(f, s_wyDdPending[wyI]);
 		s_wyDdPendingN = 0;
 		const uint32 calls = performanceMonitor.wyDdCalls.exchange(0, std::memory_order_relaxed);
 		const uint32 active = performanceMonitor.wyDdFullActive.exchange(0, std::memory_order_relaxed);
@@ -6123,20 +6370,20 @@ static void FPSTrace_RecordFrame()
 			s_wyDdLastMainCpuNs = curCpuNs;
 			s_wyDdMainCpuInit = true;
 		}
-		fprintf(f, "[DD] %s frame=%llu calls=%u active=%u empty=%u unk=%u cp=%u gpu=%u oth=%u pre=%.2f flush=%.2f wait=%.2f catch=%.2f gpuF=%.2f rd=%.2f q=%.2f tail=%.2f mCpu=%.2f fc=%u\n",
+		WyTracePrintf(f, "[DD] %s frame=%llu calls=%u active=%u empty=%u unk=%u cp=%u gpu=%u oth=%u pre=%.2f flush=%.2f wait=%.2f catch=%.2f gpuF=%.2f rd=%.2f q=%.2f tail=%.2f mCpu=%.2f fc=%u\n",
 			tbuf, (unsigned long long)s_frameId, calls, active, empty, unk, ccCp, ccGpu, ccOth,
 			toMs(preTsc), toMs(flushTsc), toMs(waitTsc), toMs(catchTsc), toMs(gpuFTsc), toMs(rdTsc), toMs(qTsc), toMs(tailTsc), mCpuMs, WyPerf_FrameCorrCurrentFrameId());
 	}
 	// OE349o81: per-FBO histogram of the draws that actually executed this frame
-	fprintf(f, "[H] %s frame=%llu n=%u", tbuf, (unsigned long long)s_frameId, pfN);
+	WyTracePrintf(f, "[H] %s frame=%llu n=%u", tbuf, (unsigned long long)s_frameId, pfN);
 	for (uint32 wyI = 0; wyI < pfN; wyI++)
-		fprintf(f, " %p:%u/%llu", performanceMonitor.wyPfFbo[wyI], performanceMonitor.wyPfFboN[wyI],
+		WyTracePrintf(f, " %p:%u/%llu", performanceMonitor.wyPfFbo[wyI], performanceMonitor.wyPfFboN[wyI],
 			(unsigned long long)performanceMonitor.wyPfFboV[wyI]);
-	fprintf(f, "\n");
+	WyTracePrintf(f, "\n");
 	for (uint32 wyI = 0; wyI < pfN; wyI++) { performanceMonitor.wyPfFboN[wyI] = 0; performanceMonitor.wyPfFboV[wyI] = 0; }
 	performanceMonitor.wyPfFN = 0;
 	if (wyAnom)
-		fprintf(f, "[X] %s frame=%llu kN=%u->%u kV=%llu->%llu k1=%u k2=%u sp5=%u sp8=%u frS=%u frF=%u big(n=%u prim=%u vs=%016llx ps=%016llx rsn=%u fbo=%p)\n",
+		WyTracePrintf(f, "[X] %s frame=%llu kN=%u->%u kV=%llu->%llu k1=%u k2=%u sp5=%u sp8=%u frS=%u frF=%u big(n=%u prim=%u vs=%016llx ps=%016llx rsn=%u fbo=%p)\n",
 			tbuf, (unsigned long long)s_frameId, (pKN==0xFFFFFFFF?0:pKN), kN,
 			(pKV==0xFFFFFFFFFFFFFFFFull?0ull:(unsigned long long)pKV), (unsigned long long)kV, k1, k2, sp5, sp8, frs, frf,
 			performanceMonitor.wySkMaxN, performanceMonitor.wySkMaxPrim,
@@ -6149,7 +6396,7 @@ static void FPSTrace_RecordFrame()
 	WyPerf_JitMapDiagOnFrameBoundary(f, s_frameId, tbuf);
 #endif
 	s_frameId++;
-	fflush(f);
+	WyTraceFlush();
 }
 
 uint32_t g_wyRingOn = 0; // OE349o66: ring active
@@ -6200,7 +6447,7 @@ static void WyCopyAttrPrintAndReset(FILE* f, const char* tbuf)
 	if (!WyPerf_CopyAttrEnabled())
 		return;
 	performanceMonitor_t& pm = performanceMonitor;
-	fprintf(f, "[CA] %s tot=%u ent[img=%u,surf=%u,dc=%u,buf=%u,strm=%u,unk=%u] relUnk[src=%u,dst=%u,any=%u] unkSlc[src=%u,dst=%u] ovf[cmp=%u,fbo=%u] fboN=%u cmpN=%u\n",
+	WyTracePrintf(f, "[CA] %s tot=%u ent[img=%u,surf=%u,dc=%u,buf=%u,strm=%u,unk=%u] relUnk[src=%u,dst=%u,any=%u] unkSlc[src=%u,dst=%u] ovf[cmp=%u,fbo=%u] fboN=%u cmpN=%u\n",
 		tbuf, pm.wyCopyAttrTot,
 		pm.wyCopyAttrEnt[0], pm.wyCopyAttrEnt[1], pm.wyCopyAttrEnt[2],
 		pm.wyCopyAttrEnt[3], pm.wyCopyAttrEnt[4], pm.wyCopyAttrEnt[5],
@@ -6251,7 +6498,7 @@ static void WyCopyAttrPrintAndReset(FILE* f, const char* tbuf)
 			if (l_fbPos >= (int)sizeof(l_fbBuf) - 1)
 				break;
 		}
-		fprintf(f, "[CF] %s top=%s\n", tbuf, (l_fbBuf[0] ? l_fbBuf : "none"));
+		WyTracePrintf(f, "[CF] %s top=%s\n", tbuf, (l_fbBuf[0] ? l_fbBuf : "none"));
 	}
 	// top resource combinations, sorted by count
 	{
@@ -6287,7 +6534,7 @@ static void WyCopyAttrPrintAndReset(FILE* f, const char* tbuf)
 		{
 			const uint32 i = order[rank];
 			WyCopyAttrFormatCombo(l_cBuf, sizeof(l_cBuf), pm.wyCopyAttrCmpFbo[i], pm.wyCopyAttrCmp[i], pm.wyCopyAttrCmpCnt[i]);
-			fprintf(f, "[CT] %s rank=%u %s\n", tbuf, rank, l_cBuf);
+			WyTracePrintf(f, "[CT] %s rank=%u %s\n", tbuf, rank, l_cBuf);
 		}
 	}
 	pm.wyCopyAttrTot = 0;
@@ -6307,8 +6554,6 @@ static void WyCopyAttrPrintAndReset(FILE* f, const char* tbuf)
 static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint32 tlps, uint32 shdBindsPerFrame)
 {
 	FILE* f = FPSTrace_Open();
-	if (!f)
-		return;
 	char tbuf[32];
 	FPSTrace_GetWallclock(tbuf, sizeof(tbuf));
 	const bool l_wyFirstT = WyPerf_DrawFirstTimerEnabled() || WyPerf_DrawProfEnabled();
@@ -6438,7 +6683,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 					performanceMonitor.wyExtCnt[id], performanceMonitor.wyExtFr[id]);
 				if (xpos >= (int)sizeof(xBuf) - 1) break;
 			}
-			fprintf(f, "[X] %s extTop=%s\n", tbuf, (xBuf[0] ? xBuf : "none"));
+			WyTracePrintf(f, "[X] %s extTop=%s\n", tbuf, (xBuf[0] ? xBuf : "none"));
 		}
 		for (int i = 0; i < (int)performanceMonitor.wyExtN; ++i) { performanceMonitor.wyExtBytes[i] = 0; performanceMonitor.wyExtCnt[i] = 0; performanceMonitor.wyExtFr[i] = 0; }
 		performanceMonitor.wyExtN = 0;
@@ -6451,7 +6696,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	const uint64 curAttL = performanceMonitor.wyAttLoadBytes, curAttS = performanceMonitor.wyAttStoreBytes, curCpL = performanceMonitor.wyCopyAttLoadBytes;
 	const uint64 curAttLE = performanceMonitor.wyAttLoadEstBytes, curAttSE = performanceMonitor.wyAttStoreEstBytes;
 	const uint32 curPass = performanceMonitor.wyPassCnt, curCp = performanceMonitor.wyCopyCnt, curClrC = performanceMonitor.wyClearColorCnt, curClrD = performanceMonitor.wyClearDepthCnt;
-	fprintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f dcA=%.2f dcN=%.2f cmd=%.2f cmdN=%u cmdSet=%.2f cmdIdx=%.2f cmdInd=%.2f cmdFast=%.2f upMB=%.2f upCnt=%u upFull=%u upReuse=%u upRam=%u upEnd=%.2f upAlc=%.2f upMcp=%.2f upFls=%.2f upBr1=%.2f upCpy=%.2f upBr2=%.2f wB=%.2f wR=%.2f wV=%.2f wBM=%u wBC=%u wRC=%u gpu=%.2f pass=%u attL=%.1f attS=%.1f cpN=%u cpL=%.1f clrC=%u clrD=%u rt=%s bcMB=%.1f bcN=%u dyn=%u rz=%u sc=%.3f fpc=%u fpd=%.1f nb=%u fr=%u sw=%u un=%u er=%s upS=%s upB=%s bcOn=%u bcU=%u bcS=%u bcF=%u bcP=%u bcX=%u bcFi=%u bcW=%u sk=%u skP=%u skR=%u skN=%u uMir=%u scEx=%u bcH=%u bcD=%u bcZ=%u bcY=%u clrR=%u clrX=%u fpT=%u dfT=%u clrLc=%u clrLd=%u clrLf=%u clrCRe=%u clrCSkp=%u clrDef=%u clrDefFl=%u clrDefGd=%u clrHit=%u clrHitMB=%.2f attLE=%.1f attSE=%.1f\n",
+	WyTracePrintf(f, "[S] %s fps=%.1f dcFrame=%u rlps=%u tlps=%u shdBinds=%u dcFirst=%u dcCont=%u dcU=%.2f dcI=%.2f dcB=%.2f dcP=%.2f dcD=%.2f dcQ=%.2f dcH=%.2f dcUp=%.2f dcA=%.2f dcN=%.2f cmd=%.2f cmdN=%u cmdSet=%.2f cmdIdx=%.2f cmdInd=%.2f cmdFast=%.2f upMB=%.2f upCnt=%u upFull=%u upReuse=%u upRam=%u upEnd=%.2f upAlc=%.2f upMcp=%.2f upFls=%.2f upBr1=%.2f upCpy=%.2f upBr2=%.2f wB=%.2f wR=%.2f wV=%.2f wBM=%u wBC=%u wRC=%u gpu=%.2f pass=%u attL=%.1f attS=%.1f cpN=%u cpL=%.1f clrC=%u clrD=%u rt=%s bcMB=%.1f bcN=%u dyn=%u rz=%u sc=%.3f fpc=%u fpd=%.1f nb=%u fr=%u sw=%u un=%u er=%s upS=%s upB=%s bcOn=%u bcU=%u bcS=%u bcF=%u bcP=%u bcX=%u bcFi=%u bcW=%u sk=%u skP=%u skR=%u skN=%u uMir=%u scEx=%u bcH=%u bcD=%u bcZ=%u bcY=%u clrR=%u clrX=%u fpT=%u dfT=%u clrLc=%u clrLd=%u clrLf=%u clrCRe=%u clrCSkp=%u clrDef=%u clrDefFl=%u clrDefGd=%u clrHit=%u clrHitMB=%.2f attLE=%.1f attSE=%.1f\n",
 		tbuf, fps, dcFrame, rlps, tlps, shdBindsPerFrame, performanceMonitor.dcFirstCount, performanceMonitor.dcContinuedCount, su, si, sb, sp, sd, sq, sh_, su_, sa, sn, cmdMs, performanceMonitor.cmdParseCount, fSet, fIdx, fInd, fFast, upMB, performanceMonitor.wySnapUploadCnt, performanceMonitor.wySnapUploadFullCnt, performanceMonitor.wySnapReuseCnt, performanceMonitor.wySnapRamCnt, upEnd, upAlc, upMcp, upFls, upBr1, upCpy, upBr2, wB, wR, wV, performanceMonitor.wySnapMissCnt, performanceMonitor.wyBindCnt, performanceMonitor.wyRetCnt, gpuMs,
 		// OE349o56: per-second attachment bandwidth account
 		performanceMonitor.wyPassCnt - s_lastPass, (double)((performanceMonitor.wyAttLoadBytes - s_lastAttL) / (1024.0 * 1024.0)),
@@ -6530,7 +6775,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		const uint32 dVtxUnsafe = l_vtxUnsafe - s_lVtxUnsafe;
 		const double dVtxSpanKB = (double)(l_vtxSpanBytes - s_lVtxSpanBytes) / 1024.0;
 		const uint64 dVtxOwnerUnits = l_vtxOwnerUnits - s_lVtxOwnerUnits;
-		fprintf(f, "[CST] %s sub=%u/%u thr=%u rb=%u pres=%u ppres=%u flush=%u idle=%u acq=%u oth=%u rst=%u subMs=%.2f rstMs=%.2f qMs=%.2f fenceMs=%.2f cpMs=%.2f perF=%.2f/%.2f/%.2f/%.2f/%.2f vbN=%u vbBind=%u vbKB=%.1f asmN=%u dropN=%u dropSnap=%llu dropRec=%llu tryRec=%u invGpu=%u vtxCmdCand=%u vtxCmdHit=%u vtxCand=%u vtxHit=%u vtxHitF=%.2f vtxTailMiss=%u vtxRingRej=%u vtxSpanRej=%u vtxSpanRejF=%.2f vtxSpanKB=%.1f vtxDrawFail=%u vtxUnsafe=%u ownerUnits=%llu ownerUnitsF=%.2f\n",
+		WyTracePrintf(f, "[CST] %s sub=%u/%u thr=%u rb=%u pres=%u ppres=%u flush=%u idle=%u acq=%u oth=%u rst=%u subMs=%.2f rstMs=%.2f qMs=%.2f fenceMs=%.2f cpMs=%.2f perF=%.2f/%.2f/%.2f/%.2f/%.2f vbN=%u vbBind=%u vbKB=%.1f asmN=%u dropN=%u dropSnap=%llu dropRec=%llu tryRec=%u invGpu=%u vtxCmdCand=%u vtxCmdHit=%u vtxCand=%u vtxHit=%u vtxHitF=%.2f vtxTailMiss=%u vtxRingRej=%u vtxSpanRej=%u vtxSpanRejF=%.2f vtxSpanKB=%.1f vtxDrawFail=%u vtxUnsafe=%u ownerUnits=%llu ownerUnitsF=%.2f\n",
 			tbuf, dSub, l_subTotal, dThr, dRb, dPres, dPpres, dFlush, dIdle, dAcq, dOther, l_rst - s_lRst,
 			dSubMs, dRstMs, dQMs, dFenceMs, dCpMs,
 			dSubMs / fDiv, dRstMs / fDiv, dQMs / fDiv, dFenceMs / fDiv, dCpMs / fDiv,
@@ -6572,7 +6817,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		const uint64 dDropRecs = l_dropRecs - s_lDropRecs;
 		const uint64 dDropIndChk = l_dropIndChk - s_lDropIndChk;
 		const double l_samePct = dHashPages ? (100.0 * (double)dHashSame / (double)dHashPages) : 0.0;
-		fprintf(f, "[C2] %s bcPages=%llu bcSame=%llu bcChg=%llu bcSamePct=%.2f bcMB=%.2f bcStreamPages=%llu bcStreamSame=%llu dropRecs=%llu dropIndChk=%llu\n",
+		WyTracePrintf(f, "[C2] %s bcPages=%llu bcSame=%llu bcChg=%llu bcSamePct=%.2f bcMB=%.2f bcStreamPages=%llu bcStreamSame=%llu dropRecs=%llu dropIndChk=%llu\n",
 			tbuf, (unsigned long long)dHashPages, (unsigned long long)dHashSame, (unsigned long long)dHashChanged, l_samePct,
 			(double)dHashBytes / (1024.0 * 1024.0), (unsigned long long)dHashStreamPages, (unsigned long long)dHashStreamSame,
 			(unsigned long long)dDropRecs, (unsigned long long)dDropIndChk);
@@ -6586,7 +6831,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		const uint32 curDcX = performanceMonitor.wyDcCopyCnt;
 		const uint32 curDcFall = performanceMonitor.wyDcFallCnt;
 		if (curDcX != s_lastDcX || curDcFall != s_lastDcFall || curCp != s_lastCp)
-			fprintf(f, "[C] %s dcxN=%u dcxTot=%u dcxFall=%u dcxFallTot=%u cpN=%u\n",
+			WyTracePrintf(f, "[C] %s dcxN=%u dcxTot=%u dcxFall=%u dcxFallTot=%u cpN=%u\n",
 				tbuf, curDcX - s_lastDcX, curDcX, curDcFall - s_lastDcFall, curDcFall, curCp - s_lastCp);
 		s_lastDcX = curDcX; s_lastDcFall = curDcFall;
 	}
@@ -6595,7 +6840,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		performanceMonitor.wyAliasEvWrite != 0 || performanceMonitor.wyAliasEvOther != 0 ||
 		performanceMonitor.wyAliasEvUnknown != 0)
 	{
-		fprintf(f, "[H] %s sync=%u skipN=%u evRO/WR/OT/UN=%u/%u/%u/%u bktAllRO/WR/OT/None=%u/%u/%u/%u lastRO/WR/OT/UN/None=%u/%u/%u/%u/%u\n",
+		WyTracePrintf(f, "[H] %s sync=%u skipN=%u evRO/WR/OT/UN=%u/%u/%u/%u bktAllRO/WR/OT/None=%u/%u/%u/%u lastRO/WR/OT/UN/None=%u/%u/%u/%u/%u\n",
 			tbuf, performanceMonitor.wyAliasSyncN, performanceMonitor.wyAliasSkipN,
 			performanceMonitor.wyAliasEvReadOnly, performanceMonitor.wyAliasEvWrite,
 			performanceMonitor.wyAliasEvOther, performanceMonitor.wyAliasEvUnknown,
@@ -6617,10 +6862,10 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 #if defined(__ANDROID__)
 				WyLazyWatch_GetStats(&l_wpOk, &l_wpFail, &l_wpFault);
 #endif
-			fprintf(f, "[L] %s lazyClean=%llu lazyDirty=%llu diagSafeDirty=%llu diagUnsafeMiss=%llu watchProt=%u watchFail=%u watchFault=%u\n", tbuf,
+			WyTracePrintf(f, "[L] %s lazyClean=%llu lazyDirty=%llu diagSafeDirty=%llu diagUnsafeMiss=%llu watchProt=%u watchFail=%u watchFault=%u\n", tbuf,
 				(unsigned long long)l_lazyClean, (unsigned long long)l_lazyDirty,
 				(unsigned long long)l_safeDirty, (unsigned long long)l_unsafeMiss, l_wpOk, l_wpFail, l_wpFault);
-		fprintf(f, "[Z] %s call=%u noSnap=%u meta=%u inacc=%u match=%u mis=%u pages=%u bytes=%llu firstP0/1/2/3/4+=%u/%u/%u/%u/%u firstSum=%llu mPages=%u mRuns=%u rcUnk=%u szMatch=%u/%u/%u/%u/%u szMis=%u/%u/%u/%u/%u\n",
+		WyTracePrintf(f, "[Z] %s call=%u noSnap=%u meta=%u inacc=%u match=%u mis=%u pages=%u bytes=%llu firstP0/1/2/3/4+=%u/%u/%u/%u/%u firstSum=%llu mPages=%u mRuns=%u rcUnk=%u szMatch=%u/%u/%u/%u/%u szMis=%u/%u/%u/%u/%u\n",
 			tbuf, performanceMonitor.wySnapCmpCall, performanceMonitor.wySnapCmpNoSnap,
 			performanceMonitor.wySnapCmpMeta, performanceMonitor.wySnapCmpInacc,
 			performanceMonitor.wySnapCmpMatch, performanceMonitor.wySnapCmpMismatch,
@@ -6647,7 +6892,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			bcSum += performanceMonitor.wySnapScanBktCalls[i];
 			bsSum += performanceMonitor.wySnapScanBktScans[i];
 		}
-		fprintf(f, "[SI] %s call=%u size0=%u nz=%u scans=%llu ex=%u end=%u inv=%u bcSum=%u bsSum=%llu bc=%u/%u/%u/%u/%u/%u/%u/%u/%u bs=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
+		WyTracePrintf(f, "[SI] %s call=%u size0=%u nz=%u scans=%llu ex=%u end=%u inv=%u bcSum=%u bsSum=%llu bc=%u/%u/%u/%u/%u/%u/%u/%u/%u bs=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
 			tbuf, performanceMonitor.wySnapScanCall, performanceMonitor.wySnapScanSize0,
 			performanceMonitor.wySnapScanCall - performanceMonitor.wySnapScanSize0,
 			(unsigned long long)performanceMonitor.wySnapScanScans,
@@ -6664,7 +6909,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			(unsigned long long)performanceMonitor.wySnapScanBktScans[6], (unsigned long long)performanceMonitor.wySnapScanBktScans[7],
 			(unsigned long long)performanceMonitor.wySnapScanBktScans[8]);
 		// OE390: shadow upper-bound diagnostic (read-only, same snapscanprof prop)
-		fprintf(f, "[SB] %s origScans=%llu skip=%llu keep=%llu err=%llu skipPct=%.2f boundMax=%u\n",
+		WyTracePrintf(f, "[SB] %s origScans=%llu skip=%llu keep=%llu err=%llu skipPct=%.2f boundMax=%u\n",
 			tbuf, (unsigned long long)performanceMonitor.wySnapScanScans,
 			(unsigned long long)performanceMonitor.wySnapShadowSkipped,
 			(unsigned long long)performanceMonitor.wySnapShadowKept,
@@ -6681,7 +6926,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		for (uint32 i = 0; i < 8; ++i)
 			pos += snprintf(spBuf + pos, sizeof(spBuf) - pos, "%ss%u=%u/%u/%u", (i ? " " : ""), i,
 				performanceMonitor.wySpillCall[i], performanceMonitor.wySpillHit[i], performanceMonitor.wySpillBreak[i]);
-		fprintf(f, "[B] %s %s vtx=%u/%u/%u/%u/%u/%lluKB sp=%u bf=%u bm=%u bs=%u mm=%u ma=%u ms=%u mo=%u mx=%u gc=%u pb=%u ck=%lluKB mz=%u sd=%u\n", tbuf, spBuf,
+		WyTracePrintf(f, "[B] %s %s vtx=%u/%u/%u/%u/%u/%lluKB sp=%u bf=%u bm=%u bs=%u mm=%u ma=%u ms=%u mo=%u mx=%u gc=%u pb=%u ck=%lluKB mz=%u sd=%u\n", tbuf, spBuf,
 			performanceMonitor.wyVtxSnapTry, performanceMonitor.wyVtxSnapCover,
 			performanceMonitor.wyVtxSnapOk, performanceMonitor.wyVtxSnapHit,
 			performanceMonitor.wyVtxSnapFail, (unsigned long long)(performanceMonitor.wyVtxSnapBytes / 1024),
@@ -6696,7 +6941,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	// OE383: vertex-base reuse shadow diagnostic (opt-in via debug.andwellu.vtxbasediag=1)
 	if (performanceMonitor.wyVtxBaseDiagTry != 0 || performanceMonitor.wyVtxBaseDiagAllCopyBytes != 0)
 	{
-		fprintf(f, "[BR] %s try=%u smp=%u eq=%u mis=%u pcs=%u eqPcs=%u cmpB=%llu needB=%llu saveB=%llu allCopyB=%llu\n",
+		WyTracePrintf(f, "[BR] %s try=%u smp=%u eq=%u mis=%u pcs=%u eqPcs=%u cmpB=%llu needB=%llu saveB=%llu allCopyB=%llu\n",
 			tbuf, performanceMonitor.wyVtxBaseDiagTry, performanceMonitor.wyVtxBaseDiagSampled,
 			performanceMonitor.wyVtxBaseDiagEq, performanceMonitor.wyVtxBaseDiagMis,
 			performanceMonitor.wyVtxBaseDiagPieces, performanceMonitor.wyVtxBaseDiagEqPieces,
@@ -6708,7 +6953,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	// OE383f: multi-piece contiguous ring direct-bind shadow diagnostic (opt-in via debug.andwellu.vtxmultidiag=1)
 	if (WyPerf_VtxMultiDiagEnabled())
 	{
-		fprintf(f, "[MD] %s asmCalls=%u asmBytes=%llu singleReq=%u singleBytes=%llu candReq=%u candCalls=%u candBytes=%llu cand2=%u cand3=%u cand4=%u candBaseReq=%u candBaseBytes=%llu failRec=%u failCov=%u failDelta=%u failAlign=%u failLife=%u\n",
+		WyTracePrintf(f, "[MD] %s asmCalls=%u asmBytes=%llu singleReq=%u singleBytes=%llu candReq=%u candCalls=%u candBytes=%llu cand2=%u cand3=%u cand4=%u candBaseReq=%u candBaseBytes=%llu failRec=%u failCov=%u failDelta=%u failAlign=%u failLife=%u\n",
 			tbuf, performanceMonitor.wyVtxMultiDiagAsmCalls,
 			(unsigned long long)performanceMonitor.wyVtxMultiDiagAsmBytes,
 			performanceMonitor.wyVtxMultiDiagSingleReq,
@@ -6797,11 +7042,11 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				snprintf(asMix[s], sizeof(asMix[s]), "-");
 		}
 		const uint32 l_trySum = performanceMonitor.wyAsmProfSrcTry[0] + performanceMonitor.wyAsmProfSrcTry[1] + performanceMonitor.wyAsmProfSrcTry[2];
-		fprintf(f, "[A] %s try=%u inv=%u v:%s o:%s u:%s\n", tbuf, l_trySum, performanceMonitor.wyAsmProfInvalid,
+		WyTracePrintf(f, "[A] %s try=%u inv=%u v:%s o:%s u:%s\n", tbuf, l_trySum, performanceMonitor.wyAsmProfInvalid,
 			asSrc[0], asSrc[1], asSrc[2]);
-		fprintf(f, "[AM] %s v:%s o:%s u:%s\n", tbuf, asMix[0], asMix[1], asMix[2]);
-			fprintf(f, "[AP] %s v:%s o:%s u:%s\n", tbuf, asPub[0], asPub[1], asPub[2]);
-		fprintf(f, "[AG] %s skip=%u/%u/%u err=%u/%u/%u\n", tbuf,
+		WyTracePrintf(f, "[AM] %s v:%s o:%s u:%s\n", tbuf, asMix[0], asMix[1], asMix[2]);
+			WyTracePrintf(f, "[AP] %s v:%s o:%s u:%s\n", tbuf, asPub[0], asPub[1], asPub[2]);
+		WyTracePrintf(f, "[AG] %s skip=%u/%u/%u err=%u/%u/%u\n", tbuf,
 			performanceMonitor.wyAsmGuardSkip[0], performanceMonitor.wyAsmGuardSkip[1], performanceMonitor.wyAsmGuardSkip[2],
 			performanceMonitor.wyAsmGuardErr[0], performanceMonitor.wyAsmGuardErr[1], performanceMonitor.wyAsmGuardErr[2]);
 	}
@@ -6863,7 +7108,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 					const uint32 l_shFixed = l_slot.shNormal + l_slot.shFlush + l_slot.shNoopForce + l_slot.shNoopClearForce + l_slot.shNoopRaw;
 					const uint32 l_shBrk = l_shFixed + l_slot.shNoopUnk;
 					const uint32 l_shUpper = l_slot.actualBreaks > l_shFixed ? (l_slot.actualBreaks - l_shFixed) : 0u;
-					fprintf(f, "[CB] %s fbo=%08x calls=%u col=%u dep=%u self=%u other=%u nzMip=%u nzSl=%u match=%u unmat=%u noBrk=%u unk=%u ovf=%u actualBrk=%u defer=%u alias=%u/%u/%u ev=%s shBrk=%u shNorm=%u shFlush=%u shNF=%u shNCF=%u shNU=%u shNRaw=%u shCont=%u shDup=%u shSame=%u shSNO=%u shUp=%u top=%s\n",
+					WyTracePrintf(f, "[CB] %s fbo=%08x calls=%u col=%u dep=%u self=%u other=%u nzMip=%u nzSl=%u match=%u unmat=%u noBrk=%u unk=%u ovf=%u actualBrk=%u defer=%u alias=%u/%u/%u ev=%s shBrk=%u shNorm=%u shFlush=%u shNF=%u shNCF=%u shNU=%u shNRaw=%u shCont=%u shDup=%u shSame=%u shSNO=%u shUp=%u top=%s\n",
 						tbuf, l_slot.fbo, l_slot.calls, l_slot.colCalls, l_slot.depCalls,
 						l_slot.selfCalls, l_slot.otherCalls, l_slot.nzMip, l_slot.nzSlice,
 						l_slot.matchedClr, l_slot.unmatchedClr, l_slot.noBrk, l_slot.unknown,
@@ -6878,9 +7123,9 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 					}
 				}
 				if (s_wyClrProfFboOvf != 0)
-					fprintf(f, "[CB] %s fboOvf=%u\n", tbuf, s_wyClrProfFboOvf);
+					WyTracePrintf(f, "[CB] %s fboOvf=%u\n", tbuf, s_wyClrProfFboOvf);
 			}
-			fprintf(f, "[CS] %s shadowOpen=%u shadowFbo=%08x actualOpen=%u needReop=%u shadowBrk=%u normal=%u flush=%u noop=%u noopForce=%u noopClearForce=%u noopRaw=%u noopUnk=%u noopDup=%u contClr=%u fifo=%u noopCalls=%u noopSame=%u noopTot=%u skipClr=%u skipNoOpen=%u pendTrack=%u pendCalls=%u trackOvf=%u trkRec=%u trkEv=%u trkEvCalls=%u trkEvUnk=%u activeCall=%u activeState=%u lastCmd=%llu\n",
+			WyTracePrintf(f, "[CS] %s shadowOpen=%u shadowFbo=%08x actualOpen=%u needReop=%u shadowBrk=%u normal=%u flush=%u noop=%u noopForce=%u noopClearForce=%u noopRaw=%u noopUnk=%u noopDup=%u contClr=%u fifo=%u noopCalls=%u noopSame=%u noopTot=%u skipClr=%u skipNoOpen=%u pendTrack=%u pendCalls=%u trackOvf=%u trkRec=%u trkEv=%u trkEvCalls=%u trkEvUnk=%u activeCall=%u activeState=%u lastCmd=%llu\n",
 				tbuf, s_wyShadow.open ? 1u : 0u, s_wyShadow.fbo, s_wyShadow.actualTargetOpen ? 1u : 0u,
 				s_wyShadow.needsReopen ? 1u : 0u, s_wyShadowBreaks, s_wyShadowNormal, s_wyShadowFlush,
 				s_wyShadowNoop, s_wyShadowNoopForce, s_wyShadowNoopClearForce, s_wyShadowNoopRaw,
@@ -6909,7 +7154,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 					if (evPos >= (int)sizeof(evBuf) - 1)
 						break;
 				}
-				fprintf(f, "[CT] %s fbo=%08x key=%08x:%ux%u/f%04x:s%d/m%d range=%08x-%08x calls=%u resolved=%u pend=%u/%u alias=%u/%u/%u ev=%s first=%s@%llu last=%s@%llu unk=%u\n",
+				WyTracePrintf(f, "[CT] %s fbo=%08x key=%08x:%ux%u/f%04x:s%d/m%d range=%08x-%08x calls=%u resolved=%u pend=%u/%u alias=%u/%u/%u ev=%s first=%s@%llu last=%s@%llu unk=%u\n",
 					tbuf, t.fbo, t.texPhys, t.texExt >> 16, t.texExt & 0xFFFF, t.texFmt,
 					(int)t.slice, (int)t.mip, t.rangeStart, t.rangeEnd, t.clearCalls, t.resolvedCalls,
 					tMeta.pending ? 1u : 0u, tMeta.pendingCalls, t.aliasOv, t.aliasNo, t.aliasUnk,
@@ -6948,7 +7193,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				performanceMonitor.wyVtxSnapBrkPU[i]);
 			if (bkPos >= (int)sizeof(bkBuf) - 1) break;
 		}
-		fprintf(f, "[B2] %s brk=%s ovf=%u reopen=%u/%u/%u unipure=%u ual=%u urg=%u uno=%u ucand=%u udir=%u/%u uf=%u/%u/%u/%u csh=%u/%u/%llu/%u osf=%u/%u/%llu o3=%u/%u/%u/%u/%llu/%llu\n", tbuf,
+		WyTracePrintf(f, "[B2] %s brk=%s ovf=%u reopen=%u/%u/%u unipure=%u ual=%u urg=%u uno=%u ucand=%u udir=%u/%u uf=%u/%u/%u/%u csh=%u/%u/%llu/%u osf=%u/%u/%llu o3=%u/%u/%u/%u/%llu/%llu\n", tbuf,
 			(bkBuf[0] ? bkBuf : "none"), performanceMonitor.wyVtxSnapBrkOverflow,
 			performanceMonitor.wyVtxSnapBrkReopenSame, performanceMonitor.wyVtxSnapBrkReopenDiff,
 			performanceMonitor.wyVtxSnapBrkOther, performanceMonitor.wyVtxSnapUniPureEvents,
@@ -6975,7 +7220,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		performanceMonitor.wyRingShadowRecordInvalid != 0 || performanceMonitor.wyRingShadowBitmapFallback != 0 ||
 		performanceMonitor.wyRingShadowCpuBytes != 0)
 	{
-		fprintf(f, "[US] %s hit=%u fallback=%u bytes=%llu coalesce=%u cmp=%u unsafe=%u gpuWr=%u gpuUnits=%llu gpuBad=%u wrapClr=%u wrapBad=%u rebuild=%u rbPieces=%llu rbBad=%u recInv=%u bmFb=%u cpuBytes=%llu\n", tbuf,
+		WyTracePrintf(f, "[US] %s hit=%u fallback=%u bytes=%llu coalesce=%u cmp=%u unsafe=%u gpuWr=%u gpuUnits=%llu gpuBad=%u wrapClr=%u wrapBad=%u rebuild=%u rbPieces=%llu rbBad=%u recInv=%u bmFb=%u cpuBytes=%llu\n", tbuf,
 			performanceMonitor.wyVtxShadowSrcHit, performanceMonitor.wyVtxShadowSrcFallback,
 			(unsigned long long)performanceMonitor.wyVtxShadowSrcBytes, performanceMonitor.wyVtxShadowSrcCoalesce,
 			performanceMonitor.wyVtxShadowDiagCmp, performanceMonitor.wyVtxShadowDiagUnsafe,
@@ -6991,7 +7236,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	if (performanceMonitor.wyRingShadowSampleMemcmpCalls != 0 || performanceMonitor.wyRingShadowSampleMemcmpBytes != 0 ||
 		performanceMonitor.wyRingShadowSampleMemcmpNs != 0)
 	{
-		fprintf(f, "[UQ] %s sampCalls=%llu sampBytes=%llu sampNs=%llu\n", tbuf,
+		WyTracePrintf(f, "[UQ] %s sampCalls=%llu sampBytes=%llu sampNs=%llu\n", tbuf,
 			(unsigned long long)performanceMonitor.wyRingShadowSampleMemcmpCalls,
 			(unsigned long long)performanceMonitor.wyRingShadowSampleMemcmpBytes,
 			(unsigned long long)performanceMonitor.wyRingShadowSampleMemcmpNs);
@@ -7036,7 +7281,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				performanceMonitor.wyFboBrkCatE[i][10]);
 			if (kbPos >= (int)sizeof(kbBuf) - 1) break;
 		}
-		fprintf(f, "[N] %s tot=%u ovf=%u cat[oth,same,sw,clr,cpy,rb,qry,vtxv,vtxu,self,sub]=%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u top=%s\n",
+		WyTracePrintf(f, "[N] %s tot=%u ovf=%u cat[oth,same,sw,clr,cpy,rb,qry,vtxv,vtxu,self,sub]=%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u top=%s\n",
 			tbuf, performanceMonitor.wyFboBrkTot, performanceMonitor.wyFboBrkOverflow,
 			performanceMonitor.wyFboBrkCat[0], performanceMonitor.wyFboBrkCat[1],
 			performanceMonitor.wyFboBrkCat[2], performanceMonitor.wyFboBrkCat[3],
@@ -7047,7 +7292,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		// OE381w: same-FBO split condition diagnostics (same event predicates; independent of deprelax switch)
 		if (performanceMonitor.wySameSplitTot != 0)
 		{
-			fprintf(f, "[M] %s tot=%u depthOnly=%u readOnly=%u touched=%u noNonPixel=%u wouldHit=%u selfDep=%u forceWrite=%u barrierAvoid=%u nonPixel=%u vertexDepthDep=%u colorOrMixed=%u actualRelax=%u\n",
+			WyTracePrintf(f, "[M] %s tot=%u depthOnly=%u readOnly=%u touched=%u noNonPixel=%u wouldHit=%u selfDep=%u forceWrite=%u barrierAvoid=%u nonPixel=%u vertexDepthDep=%u colorOrMixed=%u actualRelax=%u\n",
 				tbuf, performanceMonitor.wySameSplitTot,
 				performanceMonitor.wySameSplitDepthOnly, performanceMonitor.wySameSplitReadOnly,
 				performanceMonitor.wySameSplitPassTouched, performanceMonitor.wySameSplitNoNonPixelDep,
@@ -7069,7 +7314,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		performanceMonitor.wyD720SampleUnmatched != 0 || performanceMonitor.wyD720SampleLive != 0 || performanceMonitor.wyD720UnknownLive != 0 ||
 		performanceMonitor.wyD720ShadowTry != 0 || performanceMonitor.wyD720ShadowCopy != 0 || performanceMonitor.wyD720ShadowReuse != 0 || performanceMonitor.wyD720ShadowFail != 0)
 	{
-		fprintf(f, "[D720] %s sameDepth=%u wouldRelax=%u barrierBlock=%u split=%u relaxHit=%u writeOn=%u clear=%u inPassClear=%u copy=%u sample=%u refresh=%u candDep=%u candFbo=%u candNon=%u barOther=%u wrAtt=%u wrClr=%u wrLoad=%u wrCpy=%u wrSD=%u unk=%u unkChg=%u unmatched=%u smpLive=%u unkLive=%u shTry=%u shCpy=%u shReuse=%u shFail=%u\n",
+		WyTracePrintf(f, "[D720] %s sameDepth=%u wouldRelax=%u barrierBlock=%u split=%u relaxHit=%u writeOn=%u clear=%u inPassClear=%u copy=%u sample=%u refresh=%u candDep=%u candFbo=%u candNon=%u barOther=%u wrAtt=%u wrClr=%u wrLoad=%u wrCpy=%u wrSD=%u unk=%u unkChg=%u unmatched=%u smpLive=%u unkLive=%u shTry=%u shCpy=%u shReuse=%u shFail=%u\n",
 			tbuf, performanceMonitor.wyD720SameDepth, performanceMonitor.wyD720WouldRelax,
 			performanceMonitor.wyD720BarrierBlock, performanceMonitor.wyD720Split, performanceMonitor.wyD720RelaxHit,
 			performanceMonitor.wyD720WriteOnset, performanceMonitor.wyD720Clear, performanceMonitor.wyD720InPassClear,
@@ -7125,7 +7370,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				performanceMonitor.wyVtxMixFbo[i], l_ext >> 16, l_ext & 0xFFFF, l_fmt & 0xFF, (l_fmt >> 8) & 0xFF);
 			if (mxPos >= (int)sizeof(mxBuf) - 1) break;
 		}
-		fprintf(f, "[T] %s vtx=%u uni=%u open=%u noBase=%u topFirst=%s\n", tbuf,
+		WyTracePrintf(f, "[T] %s vtx=%u uni=%u open=%u noBase=%u topFirst=%s\n", tbuf,
 			performanceMonitor.wyVtxMixTot, performanceMonitor.wyVtxMixUni, performanceMonitor.wyVtxMixOpen,
 			performanceMonitor.wyVtxMixNoBase, (mxBuf[0] ? mxBuf : "none"));
 	}
@@ -7189,7 +7434,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 								if (vwPos >= (int)sizeof(vwBuf) - 1) break;
 							}
 						}
-						fprintf(f, "[VW] %s %s\n", tbuf, vwBuf);
+						WyTracePrintf(f, "[VW] %s %s\n", tbuf, vwBuf);
 					}
 				}
 	// OE365: 拷贝/快照/same-FBO 切分归因
@@ -7206,7 +7451,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				(double)(performanceMonitor.wyCpTopPix[i] * 4ULL) / (1024.0 * 1024.0));
 			if (pos >= (int)sizeof(cpBuf) - 1) break;
 		}
-		fprintf(f, "[Y] %s snapN=%u snapPix=%.1fMp cpK=%u/%u/%u/%u cpPix=%.1f/%.1f/%.1f/%.1fMp top=%s spC=%u spD=%u spV=%u spO=%u dRel=%u spDF=%u/%u/%u/%u spDT=%u\n",
+		WyTracePrintf(f, "[Y] %s snapN=%u snapPix=%.1fMp cpK=%u/%u/%u/%u cpPix=%.1f/%.1f/%.1f/%.1fMp top=%s spC=%u spD=%u spV=%u spO=%u dRel=%u spDF=%u/%u/%u/%u spDT=%u\n",
 			tbuf, performanceMonitor.wySelfSnapN, (double)performanceMonitor.wySelfSnapPix / 1e6,
 			performanceMonitor.wyCpKindN[0], performanceMonitor.wyCpKindN[1], performanceMonitor.wyCpKindN[2], performanceMonitor.wyCpKindN[3],
 			(double)performanceMonitor.wyCpKindPix[0] / 1e6, (double)performanceMonitor.wyCpKindPix[1] / 1e6,
@@ -7227,15 +7472,15 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	// OE350b: HLE op-level breakdown this cycle
 	{
 		static const char* wyHleNames[16] = { "clr", "cpySurf", "scanCpy", "swapScan", "waitFlip", "reqSwap", "surfSync", "texUp", "quad", "imgui", "h10", "h11", "h12", "h13", "h14", "h15" };
-		fprintf(f, "[P] %s", tbuf);
+		WyTracePrintf(f, "[P] %s", tbuf);
 		for (uint32 i = 0; i < 16; ++i)
 		{
 			if (performanceMonitor.wyHleN[i] == 0) continue;
-			fprintf(f, " %s=%.1fms/%u", wyHleNames[i],
+			WyTracePrintf(f, " %s=%.1fms/%u", wyHleNames[i],
 				(double)(PPCTimer_tscToMicroseconds(performanceMonitor.wyHleNs[i]) / 1000.0),
 				performanceMonitor.wyHleN[i]);
 		}
-		fprintf(f, "\n");
+		WyTracePrintf(f, "\n");
 		for (uint32 i = 0; i < 16; ++i) { performanceMonitor.wyHleNs[i] = 0; performanceMonitor.wyHleN[i] = 0; }
 	}
 	// OE350: top-6 opcodes by parse+execute time this cycle
@@ -7268,7 +7513,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				(double)(PPCTimer_tscToMicroseconds(performanceMonitor.cmdParseOpNs[idx]) / 1000.0),
 				performanceMonitor.cmdParseOpN[idx]);
 		}
-		fprintf(f, "[O] %s opTop=%s\n", tbuf, (pos ? opBuf : "none"));
+		WyTracePrintf(f, "[O] %s opTop=%s\n", tbuf, (pos ? opBuf : "none"));
 		for (uint32 i = 0; i < 256; ++i) { performanceMonitor.cmdParseOpNs[i] = 0; performanceMonitor.cmdParseOpN[i] = 0; }
 	}
 	// OE360: texture readback attribution
@@ -7299,7 +7544,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				(j ? "," : ""), e.phys, (uint32)e.w, (uint32)e.h, (uint32)e.fmt, (uint32)e.origin, e.cnt, (double)(e.bytes / (1024.0 * 1024.0)));
 			if (pos >= (int)sizeof(rbTop) - 1) break;
 		}
-		fprintf(f, "[R] %s rbInit=%u rbRe=%u rbSkipRes=%u rbO=%u/%u/%u/%u rbStart=%u rbFail=%u rbDone=%u rbForce=%u rbMB=%.2f rbBlk=%u rbBlkMB=%.2f rbSkipTest=%u top=%s\n",
+		WyTracePrintf(f, "[R] %s rbInit=%u rbRe=%u rbSkipRes=%u rbO=%u/%u/%u/%u rbStart=%u rbFail=%u rbDone=%u rbForce=%u rbMB=%.2f rbBlk=%u rbBlkMB=%.2f rbSkipTest=%u top=%s\n",
 			tbuf, performanceMonitor.wyRbInit, performanceMonitor.wyRbRequeue, performanceMonitor.wyRbSkipRes,
 			performanceMonitor.wyRbOrig[0], performanceMonitor.wyRbOrig[1], performanceMonitor.wyRbOrig[2], performanceMonitor.wyRbOrig[3],
 			performanceMonitor.wyRbStart, performanceMonitor.wyRbFail, performanceMonitor.wyRbDone, performanceMonitor.wyRbForce,
@@ -7346,7 +7591,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				(j ? "," : ""), k >> 16, k & 0xFFFF,
 				(double)(performanceMonitor.wyGpuPassNs[id] / 1e6), performanceMonitor.wyGpuPassCnt[id]);
 		}
-		fprintf(f, "[G] %s gpuPassSum=%.2fms gpuN=%u top=%s\n", tbuf, (double)(sumNs / 1e6),
+		WyTracePrintf(f, "[G] %s gpuPassSum=%.2fms gpuN=%u top=%s\n", tbuf, (double)(sumNs / 1e6),
 			performanceMonitor.wyGpuPassTotal, (gpBuf[0] ? gpBuf : "none"));
 		performanceMonitor.wyGpuPassN = 0;
 		performanceMonitor.wyGpuPassTotal = 0;
@@ -7380,7 +7625,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 					(double)(performanceMonitor.wyGpuFboNs[id] / 1e6), performanceMonitor.wyGpuFboCnt[id]);
 				if (qpos >= (int)sizeof(qBuf) - 1) break;
 			}
-			fprintf(f, "[Q] %s fboTop=%s\n", tbuf, (qBuf[0] ? qBuf : "none"));
+			WyTracePrintf(f, "[Q] %s fboTop=%s\n", tbuf, (qBuf[0] ? qBuf : "none"));
 			performanceMonitor.wyGpuFboN = 0;
 			performanceMonitor.wyGpuFboTotal = 0;
 		}
@@ -7388,7 +7633,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		if (WyPerf_GpuPassDetailEnabled())
 		{
 			auto& pm = performanceMonitor;
-			fprintf(f, "[PD] %s tgt=%u ok=%u inv=%u noMeta=%u qfail=%u ovfT=%u ovfAll=%u sum=%.3fms min=%.3fus max=%.3fus draws=%llu verts=%llu area=%llu scissor=%llu loadMB=%.3f storeMB=%.3f fbo=%u/%u/%u/%u/%u\n",
+			WyTracePrintf(f, "[PD] %s tgt=%u ok=%u inv=%u noMeta=%u qfail=%u ovfT=%u ovfAll=%u sum=%.3fms min=%.3fus max=%.3fus draws=%llu verts=%llu area=%llu scissor=%llu loadMB=%.3f storeMB=%.3f fbo=%u/%u/%u/%u/%u\n",
 				tbuf, pm.wyPdTargetPass, pm.wyPdTargetOk, pm.wyPdTargetInv, pm.wyPdTargetNoMeta,
 				pm.wyPdTargetQFail, pm.wyPdTargetOvf, pm.wyPdAllOvf, (double)(pm.wyPdNs / 1e6),
 				(double)(pm.wyPdMinNs / 1e3), (double)(pm.wyPdMaxNs / 1e3),
@@ -7403,7 +7648,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 					(i ? "," : ""), pm.wyPdDurCnt[i], (double)(pm.wyPdDurNs[i] / 1e6));
 				if (hPos >= (int)sizeof(hBuf) - 1) break;
 			}
-			fprintf(f, "[PDH] %s dur=%s\n", tbuf, hBuf);
+			WyTracePrintf(f, "[PDH] %s dur=%s\n", tbuf, hBuf);
 			char dBuf[256]; dBuf[0] = 0; int dPos = 0;
 			for (uint32 i = 0; i < kWyPassDetailDrawBuckets; ++i)
 			{
@@ -7411,7 +7656,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 					(i ? "," : ""), pm.wyPdDrawCnt[i], (double)(pm.wyPdDrawNs[i] / 1e6));
 				if (dPos >= (int)sizeof(dBuf) - 1) break;
 			}
-			fprintf(f, "[PDD] %s draw=%s\n", tbuf, dBuf);
+			WyTracePrintf(f, "[PDD] %s draw=%s\n", tbuf, dBuf);
 			{
 				bool used[kWyPassDetailPipeGroups] = {};
 				char pBuf[1400]; pBuf[0] = 0; int pPos = 0;
@@ -7433,7 +7678,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 						g.cnt, (double)(g.ns / 1e6), g.draws);
 					if (pPos >= (int)sizeof(pBuf) - 1) break;
 				}
-				fprintf(f, "[PDP] %s single=%u/%.3f/%llu multi=%u/%.3f/%llu oth=%u/%.3f/%llu top=%s\n",
+				WyTracePrintf(f, "[PDP] %s single=%u/%.3f/%llu multi=%u/%.3f/%llu oth=%u/%.3f/%llu top=%s\n",
 					tbuf, pm.wyPdSinglePipeCnt, (double)(pm.wyPdSinglePipeNs / 1e6), (unsigned long long)pm.wyPdSinglePipeDraws,
 					pm.wyPdMultiPipeCnt, (double)(pm.wyPdMultiPipeNs / 1e6), (unsigned long long)pm.wyPdMultiPipeDraws,
 					pm.wyPdPipeOthCnt, (double)(pm.wyPdPipeOthNs / 1e6), (unsigned long long)pm.wyPdPipeOthDraws,
@@ -7461,7 +7706,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 						(double)(g.loadBytes / (1024.0 * 1024.0)), (double)(g.storeBytes / (1024.0 * 1024.0)));
 					if (aPos >= (int)sizeof(aBuf) - 1) break;
 				}
-				fprintf(f, "[PDA] %s loadMB=%.3f storeMB=%.3f oth=%u/%.3f/%llu/%.3f/%.3f top=%s\n",
+				WyTracePrintf(f, "[PDA] %s loadMB=%.3f storeMB=%.3f oth=%u/%.3f/%llu/%.3f/%.3f top=%s\n",
 					tbuf, (double)(pm.wyPdLoadBytes / (1024.0 * 1024.0)), (double)(pm.wyPdStoreBytes / (1024.0 * 1024.0)),
 					pm.wyPdAttOthCnt, (double)(pm.wyPdAttOthNs / 1e6), (unsigned long long)pm.wyPdAttOthDraws,
 					(double)(pm.wyPdAttOthLoad / (1024.0 * 1024.0)), (double)(pm.wyPdAttOthStore / (1024.0 * 1024.0)),
@@ -7489,7 +7734,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 						g.cnt, (double)(g.ns / 1e6), (unsigned long long)g.draws, (unsigned long long)g.domDraws);
 					if (sPos >= (int)sizeof(sBuf) - 1) break;
 				}
-				fprintf(f, "[PDS] %s n64=%u ms64=%.3f draws64=%llu unk=%u/%.3f/%llu/%llu ovfC=%u/%.3f/%llu ovfG=%u/%.3f/%llu/%llu top=%s\n",
+				WyTracePrintf(f, "[PDS] %s n64=%u ms64=%.3f draws64=%llu unk=%u/%.3f/%llu/%llu ovfC=%u/%.3f/%llu ovfG=%u/%.3f/%llu/%llu top=%s\n",
 					tbuf, pm.wyP64Passes, (double)(pm.wyP64Ns / 1e6), (unsigned long long)pm.wyP64Draws,
 					pm.wyP64UnkCnt, (double)(pm.wyP64UnkNs / 1e6), (unsigned long long)pm.wyP64UnkDraws, (unsigned long long)pm.wyP64UnkDom,
 					pm.wyP64ComboOvfCnt, (double)(pm.wyP64ComboOvfNs / 1e6), (unsigned long long)pm.wyP64ComboOvfDraws,
@@ -7534,7 +7779,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 						g.domDraws, (uint32)g.reason, g.cnt, (unsigned long long)g.draws, (double)(g.ns / 1e6));
 					l_line += l_g;
 				}
-				fprintf(f, "%s\n", l_line.c_str());
+				WyTracePrintf(f, "%s\n", l_line.c_str());
 				pm.wyP815OkCnt = 0; pm.wyP815OkDraws = 0; pm.wyP815OkNs = 0;
 				pm.wyP815InvCnt = 0; pm.wyP815InvDraws = 0;
 				pm.wyP815QFailCnt = 0; pm.wyP815QFailDraws = 0;
@@ -7587,7 +7832,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 					(j ? "," : ""), sw, sh, sf, dw, dh, df, performanceMonitor.wyImgCopyCnt[best]);
 				if (kpos >= (int)sizeof(kBuf) - 1) break;
 			}
-			fprintf(f, "[K] %s imgCopy=%s\n", tbuf, (kBuf[0] ? kBuf : "none"));
+			WyTracePrintf(f, "[K] %s imgCopy=%s\n", tbuf, (kBuf[0] ? kBuf : "none"));
 			performanceMonitor.wyImgCopyN = 0;
 			for (uint32 i = 0; i < 24; ++i) { performanceMonitor.wyImgCopyCnt[i] = 0; performanceMonitor.wyImgCopyPix[i] = 0; }
 		}
@@ -7603,7 +7848,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 			idlePart[i] = PPCTimer_tscToMicroseconds(performanceMonitor.wyIdleNs[i]) / 1000.0;
 			idleSum += idlePart[i];
 		}
-		fprintf(f, "[I] %s idleFrameMs=%.2f idleSumMs=%.2f loops=%u spin=%.2f osScreen=%.2f vsync=%.2f async=%.2f wait=%.2f ret=%.2f\n",
+		WyTracePrintf(f, "[I] %s idleFrameMs=%.2f idleSumMs=%.2f loops=%u spin=%.2f osScreen=%.2f vsync=%.2f async=%.2f wait=%.2f ret=%.2f\n",
 			tbuf, idleFrame, idleSum, performanceMonitor.wyIdleLoops,
 			idlePart[0], idlePart[1], idlePart[2], idlePart[3], idlePart[4], idlePart[5]);
 	}
@@ -7612,7 +7857,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 	performanceMonitor.wyIdleLoops = 0;
 	performanceMonitor.wyIdleFrameNs = 0;
 	// OE363: [C] guest CPU 相位归因 + HLE Top（debug.andwellu.cpuprof=1）
-	PPCCpuProf_PrintSecond(f, tbuf);
+	PPCCpuProf_PrintSecond(tbuf);
 	// OE379: draw/stage CPU breakdown (gated by debug.andwellu.drawprof=1)
 	if (WyPerf_DrawProfEnabled())
 	{
@@ -7622,7 +7867,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		const uint32 cN = performanceMonitor.wyDpContCnt;
 		const uint32 bN = performanceMonitor.wyDpBeginCnt;
 		const uint32 eN = performanceMonitor.wyDpEndCnt;
-		fprintf(f, "[D] %s bgn=%.2f/%u bCpu=%.2f b0=%.2f b1=%.2f b2=%.2f b3=%.2f end=%.2f/%u eCpu=%.2f f=%.2f/%u fCpu=%.2f fAvg=%.3f fSkip=%u f0=%.2f f1=%.2f f2=%.2f f3=%.2f f4=%.2f f5=%.2f f6=%.2f f7=%.2f f8=%.2f f9=%.2f c=%.2f/%u cCpu=%.2f cAvg=%.3f cSkip=%u c0=%.2f c1=%.2f c2=%.2f c3=%.2f c4=%.2f c5=%.2f c6=%.2f c7=%.2f c8=%.2f c9=%.2f desc=%.2f/%u hit=%u miss=%u alloc=%u cpuFail=%u/%u/%u/%u\n",
+		WyTracePrintf(f, "[D] %s bgn=%.2f/%u bCpu=%.2f b0=%.2f b1=%.2f b2=%.2f b3=%.2f end=%.2f/%u eCpu=%.2f f=%.2f/%u fCpu=%.2f fAvg=%.3f fSkip=%u f0=%.2f f1=%.2f f2=%.2f f3=%.2f f4=%.2f f5=%.2f f6=%.2f f7=%.2f f8=%.2f f9=%.2f c=%.2f/%u cCpu=%.2f cAvg=%.3f cSkip=%u c0=%.2f c1=%.2f c2=%.2f c3=%.2f c4=%.2f c5=%.2f c6=%.2f c7=%.2f c8=%.2f c9=%.2f desc=%.2f/%u hit=%u miss=%u alloc=%u cpuFail=%u/%u/%u/%u\n",
 			tbuf, wyMs(performanceMonitor.wyDpBeginNs), bN, wyCpu(performanceMonitor.wyDpBeginCpuNs, performanceMonitor.wyDpBeginCpuFail, bN),
 			wyMs(performanceMonitor.wyDpBeginStageNs[0]), wyMs(performanceMonitor.wyDpBeginStageNs[1]),
 			wyMs(performanceMonitor.wyDpBeginStageNs[2]), wyMs(performanceMonitor.wyDpBeginStageNs[3]),
@@ -7654,7 +7899,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 		performanceMonitor.wyDpDescPrepNs = 0; performanceMonitor.wyDpDescPrepN = 0;
 		performanceMonitor.wyDpDescHit = 0; performanceMonitor.wyDpDescMiss = 0; performanceMonitor.wyDpDescAlloc = 0;
 		// OE380: vertex bind sub-breakdown
-		fprintf(f, "[V] %s call=%.2f/%u avgUs=%.2f bindN=%u hist=%u/%u/%u/%u/%u chg=%u dedup=%u runs=%u noRing=%u resOk=%u resMiss=%u asmOk=%u asmMiss=%u spill=%u tRes=%.2f tAsm=%.2f tSpill=%.2f tVk=%.2f tShadow=%.2f ownHit=%u exaHit=%u ownUnits=%llu exaScan=%llu snapScan=%llu recScan=%llu\n",
+		WyTracePrintf(f, "[V] %s call=%.2f/%u avgUs=%.2f bindN=%u hist=%u/%u/%u/%u/%u chg=%u dedup=%u runs=%u noRing=%u resOk=%u resMiss=%u asmOk=%u asmMiss=%u spill=%u tRes=%.2f tAsm=%.2f tSpill=%.2f tVk=%.2f tShadow=%.2f ownHit=%u exaHit=%u ownUnits=%llu exaScan=%llu snapScan=%llu recScan=%llu\n",
 			tbuf, wyMs(performanceMonitor.wyVbCallNs), performanceMonitor.wyVbCallN,
 			performanceMonitor.wyVbCallN ? (wyMs(performanceMonitor.wyVbCallNs) * 1000.0 / performanceMonitor.wyVbCallN) : 0.0,
 			performanceMonitor.wyVbBindN,
@@ -7850,7 +8095,7 @@ performanceMonitor.wyRingShadowCpuBytes = 0;
 	performanceMonitor.wyFsPassCnt = 0; performanceMonitor.wyFsCmdSum = 0;
 	performanceMonitor.wyNbSameFbo = 0; performanceMonitor.wyNbForced = 0; performanceMonitor.wyNbSwitch = 0;
 	performanceMonitor.wyFboN = 0;
-	fflush(f);
+	WyTraceFlush();
 	// OE354: report trace-file I/O cost for the last second. If this is large the
 	// probes themselves are blocking on /sdcard and any "guest stall" measured with
 	// them is suspect.
@@ -7858,8 +8103,8 @@ performanceMonitor.wyRingShadowCpuBytes = 0;
 		uint64 ioNs = g_traceIoNames.exchange(0, std::memory_order_relaxed);
 		uint32 ioCalls = g_traceIoCalls.exchange(0, std::memory_order_relaxed);
 		uint32 ioMax = g_traceIoMaxMs.exchange(0, std::memory_order_relaxed);
-		fprintf(f, "[T] %s tio=%.2f tioN=%u tioMax=%u\n", tbuf, ioNs / 1e6, ioCalls, ioMax);
-		fflush(f);
+		WyTracePrintf(f, "[T] %s tio=%.2f tioN=%u tioMax=%u\n", tbuf, ioNs / 1e6, ioCalls, ioMax);
+		WyTraceFlush();
 	}
 	performanceMonitor.dcFirstCount = 0;
 	performanceMonitor.dcContinuedCount = 0;

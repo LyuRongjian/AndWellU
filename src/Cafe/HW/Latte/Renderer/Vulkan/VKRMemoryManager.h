@@ -38,6 +38,7 @@ struct VkImageMemAllocation
 	VkImageMemAllocation(uint32 _typeFilter, CHAddr _mem, uint32 _allocationSize) : typeFilter(_typeFilter), mem(_mem), allocationSize(_allocationSize) { };
 
 	uint32 typeFilter;
+	VkDeviceMemory dedicatedMem{ VK_NULL_HANDLE };
 	CHAddr mem;
 	uint32 allocationSize;
 
@@ -189,17 +190,31 @@ public:
 	VkBuffer GetBufferByIndex(uint32 index) const;
 
 	void GetStats(uint32& numBuffers, size_t& totalBufferSize, size_t& freeBufferSize) const;
+	size_t GetPeakUsedBytes() const { return m_peakUsedBytes; }
+	uint64 GetStagingBudgetReclaimCount() const { return m_budgetReclaimCount; }
+	uint64 GetStagingBudgetRejectCount() const { return m_budgetRejectCount; }
+	size_t GetReservedBytes() const;
+	// Hard staging budget: true if a request can fit into existing ring space or
+	// a new ring buffer without exceeding the fixed 128 MiB reservation ceiling.
+	bool CanAllocateWithinBudget(uint32 size, uint32 alignment) const;
+	static constexpr size_t kStagingBudgetBytes = 128ull * 1024 * 1024;
+	static bool IsValidReservation(const AllocatorReservation_t& r) { return r.memPtr != nullptr && r.vkBuffer != VK_NULL_HANDLE && r.size != 0; }
 
 private:
-	void allocateAdditionalUploadBuffer(uint32 sizeRequiredForAlloc);
+	bool allocateAdditionalUploadBuffer(uint32 sizeRequiredForAlloc);
 	void addUploadBufferSyncPoint(AllocatorBuffer_t& buffer, uint32 offset);
+	void updatePeakUsage();
 
-	const class VulkanRenderer* m_vkr;
+	class VulkanRenderer* m_vkr;
 	const class VKRMemoryManager* m_vkrMemMgr;
 	const VKR_BUFFER_TYPE m_bufferType;
 	const uint32 m_minimumBufferAllocSize;
 
 	std::vector<AllocatorBuffer_t> m_buffers;
+	size_t m_peakUsedBytes{ 0 };
+	uint64 m_budgetReclaimCount{ 0 };
+	uint64 m_budgetRejectCount{ 0 };
+	bool m_inBudgetReclaim{ false };
 
 };
 
@@ -294,7 +309,8 @@ public:
 	// image memory allocation
 	void imageMemoryFree(VkImageMemAllocation* imageMemAllocation);
 	VkImageMemAllocation* imageMemoryAllocate(VkImage image);
-	bool imageMemoryAllocateDedicated(VkImage image, VkDeviceMemory& outMemory); // non-fatal optional allocation, never throws/deletes other textures
+	bool imageMemoryAllocateDedicated(VkImage image, VkDeviceMemory& outMemory, uint64* outAllocationSize = nullptr); // non-fatal optional allocation, never throws/deletes other textures
+	void imageMemoryFreeDedicatedRaw(VkDeviceMemory& memory, uint64 allocationSize) const;
 
 	// buffer management
 	size_t GetTotalMemoryForBufferType(VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, size_t minimumBufferSize = 16 * 1024 * 1024);
@@ -306,6 +322,10 @@ public:
 
 	// overlay info
 	void appendOverlayHeapDebugInfo();
+	// AndWellU: periodic Vulkan memory ownership breakdown (diagnostics only)
+	void wyLogMemoryStatsOnce();
+	// AndWellU: texture host-memory usage for cache pressure budgeting (dedicated image allocations + chunk heaps)
+	void wyGetTextureMemoryStats(uint64& dedicatedBytes, uint64& heapAllocBytes, uint64& heapTotalBytes) const;
 
 	private:
 		class VulkanRenderer* m_vkr;

@@ -32,6 +32,25 @@ std::vector<TexMemOccupancyEntry> list_texMemOccupancyBucket[TEX_OCCUPANCY_BUCKE
 std::atomic_bool s_refreshTextureQueryList;
 std::vector<LatteTextureInformation> s_cacheInfoList;
 
+// AndWellU fix15h: provenance flag/counters for content not backed by the texture's own guest RAM.
+// The flag is monotonic during the first validation round (see .diag/fix15h_cross_*.md).
+static std::atomic<uint64> s_wyForeignMarkCounts[WY_FOREIGN_SRC_COUNT];
+
+void LatteTexture_WyMarkContentNotFromOwnRam(LatteTexture* texture, uint32 source)
+{
+	if (source < WY_FOREIGN_SRC_COUNT)
+		s_wyForeignMarkCounts[source].fetch_add(1, std::memory_order_relaxed);
+	if (texture)
+		texture->wyContentNotFromOwnRam = true;
+}
+
+uint64 LatteTexture_WyGetForeignMarkCount(uint32 source)
+{
+	if (source >= WY_FOREIGN_SRC_COUNT)
+		return 0;
+	return s_wyForeignMarkCounts[source].load(std::memory_order_relaxed);
+}
+
 std::vector<LatteTextureInformation> LatteTexture_QueryCacheInfo()
 {
 	// raise request flag to refresh cache
@@ -510,6 +529,7 @@ bool LatteTexture_GetSubtextureSliceAndMip(LatteTexture* baseTexture, LatteTextu
 void LatteTexture_MarkDynamicTextureAsChanged(LatteTextureView* textureView, sint32 sliceIndex, sint32 mipIndex, uint64 eventCounter, uint8 wyKind)
 {
 	LatteTexture* baseTexture = textureView->baseTexture;
+	LatteTexture_WyMarkContentNotFromOwnRam(baseTexture, WY_FOREIGN_SRC_DYN);
 	baseTexture->lastWriteEventCounter = eventCounter;
 	if (!baseTexture->isDepth || wyKind != 0)
 		baseTexture->lastContentWriteEventCounter = eventCounter;
@@ -545,6 +565,7 @@ void LatteTexture_MarkDynamicTextureAsChanged(LatteTextureView* textureView, sin
 
 void LatteTexture_SyncSlice(LatteTexture* srcTexture, sint32 srcSliceIndex, sint32 srcMipIndex, LatteTexture* dstTexture, sint32 dstSliceIndex, sint32 dstMipIndex)
 {
+	LatteTexture_WyMarkContentNotFromOwnRam(dstTexture, WY_FOREIGN_SRC_RELATION);
 	// AndWellU: trace atlas slice sync
 	if (srcTexture->physAddress == 0x144c2b00 || srcTexture->physAddress == 0x146c2c00 || srcTexture->physAddress == 0x1a24dc00 ||
 		dstTexture->physAddress == 0x144c2b00 || dstTexture->physAddress == 0x146c2c00 || dstTexture->physAddress == 0x1a24dc00)
@@ -695,6 +716,35 @@ static bool WySyncClipEnabled()
 #else
 	return false;
 #endif
+}
+
+bool LatteTexture_IsGuardEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_wyGuard = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return !(__system_property_get("debug.andwellu.guard", p) > 0 && p[0] == '0');
+	}();
+	return s_wyGuard;
+#else
+	return true;
+#endif
+}
+
+bool LatteTexture_GuardBlocksRamReload(const char* site, const LatteTexture* texture)
+{
+	if (!texture->wyDynSynced || texture->enableReadback)
+		return false;
+	if (!LatteTexture_IsGuardEnabled())
+		return false;
+	static std::atomic<uint64> s_wyGuardBlocked{0};
+	uint64 n = s_wyGuardBlocked.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (n <= 20 || (n % 2000) == 0)
+	{
+		cemuLog_log(LogType::Force, "AndWellUGuardSkip[{}]: #{} frame={} addr={:08x} {}x{} fmt={}",
+			site, n, LatteGPUState.frameCounter, texture->physAddress, texture->width, texture->height, (uint32)texture->format);
+	}
+	return true;
 }
 
 static void WyUnregisterDeferredRtSync(LatteTexture* tex)
@@ -1749,8 +1799,16 @@ void LatteTexture_UpdateDataToLatest(LatteTexture* texture)
 	static std::atomic<uint32> s_wyRtSyncLog{0};
 	if (wyIsaacCompose && s_wyRtSyncLog.fetch_add(1) < 3)
 		cemuLog_log(LogType::Force, "AndWellURTSync: frame {} addr {:08x} {}x{} forced RAM->GPU reload", LatteGPUState.frameCounter, texture->physAddress, texture->width, texture->height);
-	if (wyIsaacCompose || (LatteTC_HasTextureChanged(texture) && (!texture->wyDynSynced || texture->enableReadback)))
+	if (wyIsaacCompose)
+	{
 		LatteTexture_ReloadData(texture);
+	}
+	else if (LatteTC_HasTextureChanged(texture))
+	{
+		const bool wyGuardBlocksReload = LatteTexture_GuardBlocksRamReload("latest", texture);
+		if (!wyGuardBlocksReload && (texture->enableReadback || !texture->wyDynSynced || !LatteTexture_IsGuardEnabled()))
+			LatteTexture_ReloadData(texture);
+	}
 
 	if (texture->reloadFromDynamicTextures)
 	{
@@ -1763,10 +1821,18 @@ void LatteTexture_UpdateDataToLatestDeferRt(LatteTexture* texture)
 {
 	if (s_wyHasDeferredRtSync.load(std::memory_order_relaxed))
 		LatteTexture_FlushAllDeferredRtSyncs(texture);
-	if (LatteTC_HasTextureChanged(texture) && (!texture->wyDynSynced || texture->enableReadback))
+	if (LatteTC_HasTextureChanged(texture))
 	{
-		WyUnregisterDeferredRtSync(texture);
-		LatteTexture_ReloadData(texture);
+		const bool wyGuardBlocksReload = LatteTexture_GuardBlocksRamReload("defer", texture);
+		if (wyGuardBlocksReload)
+		{
+			// suppressed: GPU-resident content must not be overwritten by stale RAM
+		}
+		else if (texture->enableReadback || !texture->wyDynSynced || !LatteTexture_IsGuardEnabled())
+		{
+			WyUnregisterDeferredRtSync(texture);
+			LatteTexture_ReloadData(texture);
+		}
 	}
 	if (texture->reloadFromDynamicTextures)
 	{

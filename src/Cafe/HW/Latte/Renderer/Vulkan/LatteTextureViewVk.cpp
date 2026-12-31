@@ -3,6 +3,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
+#include "Cafe/HW/Latte/Core/LatteCachedFBO.h"
 
 uint32 LatteTextureVk_AdjustTextureCompSel(Latte::E_GX2SURFFMT format, uint32 compSel)
 {
@@ -95,6 +96,12 @@ LatteTextureViewVk::LatteTextureViewVk(VkDevice device, LatteTextureVk* texture,
 
 LatteTextureViewVk::~LatteTextureViewVk()
 {
+	// Delete associated FBOs (and close any active render pass) while this derived object is
+	// still alive: fallback copies/subpass bookkeeping may still query the FBO's attachment
+	// views during pass teardown. The base destructor's loop becomes a no-op afterwards.
+	while (!list_associatedFbo.empty())
+		LatteMRT::DeleteCachedFBO(list_associatedFbo[0]);
+
 	while (!list_descriptorSets.empty())
 		delete list_descriptorSets[0];
 

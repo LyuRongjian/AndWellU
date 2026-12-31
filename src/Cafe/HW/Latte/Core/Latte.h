@@ -129,7 +129,18 @@ void LatteTC_RegisterTexture(LatteTexture* tex);
 void LatteTC_UnregisterTexture(LatteTexture* tex);
 
 uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture);
-void LatteTexture_ReloadData(LatteTexture* hostTexture);
+// Result of loading one slice/mip from guest memory. Only Uploaded may be treated as
+// proof that the GPU texture now mirrors RAM; Cleared/Skipped/Error preserve/fail.
+enum class LatteTextureUploadResult : uint8
+{
+	Uploaded = 0,
+	Cleared = 1,
+	Skipped = 2,
+	Error = 3,
+};
+bool LatteTexture_ReloadData(LatteTexture* hostTexture);
+bool LatteTexture_IsGuardEnabled();
+bool LatteTexture_GuardBlocksRamReload(const char* site, const LatteTexture* texture);
 
 bool LatteTC_HasTextureChanged(LatteTexture* hostTexture, bool force = false);
 void LatteTC_ResetTextureChangeTracker(LatteTexture* hostTexture, bool force = false);

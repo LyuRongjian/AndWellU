@@ -1,6 +1,9 @@
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
+#include <vector>
+#include <utility>
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
+#include "Cafe/HW/Latte/Core/LatteTextureLoader.h"
 
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 
@@ -34,11 +37,95 @@ void LatteTexture_setEffectiveTextureScale(LatteConst::ShaderType shaderType, si
 	t[1] = v;
 }
 
-void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIndex, uint32 mipIndex, MPTR physImagePtr, MPTR physMipPtr, Latte::E_DIM dim, uint32 width, uint32 height, uint32 depth, uint32 mipLevels, uint32 pitch, Latte::E_HWTILEMODE tileMode, uint32 swizzle, bool dumpTex);
+LatteTextureUploadResult LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIndex, uint32 mipIndex, MPTR physImagePtr, MPTR physMipPtr, Latte::E_DIM dim, uint32 width, uint32 height, uint32 depth, uint32 mipLevels, uint32 pitch, Latte::E_HWTILEMODE tileMode, uint32 swizzle, bool dumpTex, uint64* wyDiagOutHash = nullptr, uint32* wyDiagOutHashBytes = nullptr, WyDiagUploadOut* wyDiagOut = nullptr);
 
-void LatteTexture_ReloadData(LatteTexture* tex)
+static inline uint64 WyDiagCombineHash(uint64 acc, uint64 v)
 {
+	acc ^= v + 0x9e3779b97f4a7c15ULL + (acc << 6) + (acc >> 2);
+	return acc;
+}
+
+bool LatteTexture_ReloadData(LatteTexture* tex)
+{
+	const bool l_wasDataDefined = tex->isDataDefined;
 	tex->reloadCount++;
+	tex->wyLastReloadAllSlices = false;
+	const bool l_traceEligible = LatteTexture_WyDiagEnabled() && (tex->mipLevels >= 2 && std::max(tex->width, tex->height) <= 256);
+	const bool l_traceDetail = l_traceEligible && (tex->reloadCount <= 2 || tex->wyDiagRecreateOfId != 0 || (tex->reloadCount % 100) == 0);
+	uint64 l_wyDiagUploadHash = 14695981039346656037ULL;
+	uint32 l_wyDiagUploadHashBytes = 0;
+	uint64 l_wyDiagPayloadHash = 14695981039346656037ULL;
+	uint32 l_wyDiagPayloadBytes = 0;
+	uint32 l_wyDiagSrcSkipMask = 0;
+	uint32 l_wyDiagPaySkipMask = 0;
+	uint32 l_wyDiagReadTrackedSlices = 0;
+	uint32 l_wyDiagReadUntrackedSlices = 0;
+	uint32 l_wyDiagReadOverrunSlices = 0;
+	uint32 l_wyDiagReadMaxSpan = 0;
+	uint32 l_wyDiagReadMaxOverrun = 0;
+	uint32 l_wyDiagReadOps = 0;
+	bool allSlicesUploaded = true;
+	uint32 l_countUploaded = 0, l_countCleared = 0, l_countSkipped = 0, l_countError = 0;
+	std::vector<std::pair<sint32, sint32>> l_freshSkippedSlices;
+	auto l_loadSlice = [&](sint32 sliceIndex, sint32 mipIndex)
+	{
+		WyDiagUploadOut l_out{};
+		l_out.wantMipLog = l_traceDetail;
+		l_out.trackReadsRequested = l_traceDetail;
+		l_out.hashPayloadEligible = l_traceEligible;
+		const LatteTextureUploadResult l_result = LatteTextureLoader_UpdateTextureSliceData(tex, sliceIndex, mipIndex, tex->physAddress, tex->physMipAddress, tex->dim, tex->width, tex->height, tex->depth, tex->mipLevels, tex->pitch, tex->tileMode, tex->swizzle, true,
+			l_traceEligible ? &l_wyDiagUploadHash : nullptr, l_traceEligible ? &l_wyDiagUploadHashBytes : nullptr, l_traceEligible ? &l_out : nullptr);
+		if (l_traceEligible)
+		{
+			l_wyDiagSrcSkipMask |= l_out.srcSkipMask;
+			l_wyDiagPaySkipMask |= (l_out.payloadSkipMask & ~2u);
+			if (l_out.payloadBytes > 0)
+			{
+				if (l_wyDiagPayloadBytes == 0xFFFFFFFFu || l_wyDiagPayloadBytes > 4u * 1024u * 1024u - l_out.payloadBytes)
+				{
+					l_wyDiagPayloadBytes = 0xFFFFFFFFu;
+					l_wyDiagPaySkipMask |= 2u;
+				}
+				else
+				{
+					l_wyDiagPayloadHash = WyDiagCombineHash(l_wyDiagPayloadHash, l_out.payloadHash);
+					l_wyDiagPayloadBytes += l_out.payloadBytes;
+				}
+			}
+			else if (l_out.payloadSkipMask & 1u)
+			{
+				l_wyDiagPaySkipMask |= 1u;
+			}
+			if (l_out.readAttempted)
+			{
+				if (l_out.readTracked)
+				{
+					l_wyDiagReadTrackedSlices++;
+					l_wyDiagReadMaxSpan = std::max(l_wyDiagReadMaxSpan, l_out.readSpan);
+					l_wyDiagReadMaxOverrun = std::max(l_wyDiagReadMaxOverrun, l_out.readMaxOverrun);
+					if (l_out.readOverrunOps > 0)
+						l_wyDiagReadOverrunSlices++;
+				}
+				else
+				{
+					l_wyDiagReadUntrackedSlices++;
+				}
+				l_wyDiagReadOps += l_out.readOps;
+			}
+		}
+		switch (l_result)
+		{
+		case LatteTextureUploadResult::Uploaded: l_countUploaded++; break;
+		case LatteTextureUploadResult::Cleared: l_countCleared++; allSlicesUploaded = false; break;
+		case LatteTextureUploadResult::Skipped:
+			l_countSkipped++;
+			allSlicesUploaded = false;
+			if (!l_wasDataDefined)
+				l_freshSkippedSlices.emplace_back(sliceIndex, mipIndex);
+			break;
+		case LatteTextureUploadResult::Error: l_countError++; allSlicesUploaded = false; break;
+		}
+	};
 	for(sint32 mip=0; mip<tex->mipLevels; mip++)
 	{
 		if(tex->dim == Latte::E_DIM::DIM_2D_ARRAY ||
@@ -46,30 +133,131 @@ void LatteTexture_ReloadData(LatteTexture* tex)
 		{
 			sint32 numSlices = std::max(tex->depth, 1);
 			for(sint32 s=0; s<numSlices; s++)
-				LatteTextureLoader_UpdateTextureSliceData(tex, s, mip, tex->physAddress, tex->physMipAddress, tex->dim, tex->width, tex->height, tex->depth, tex->mipLevels, tex->pitch, tex->tileMode, tex->swizzle, true);
+				l_loadSlice(s, mip);
 		}
 		else if( tex->dim == Latte::E_DIM::DIM_CUBEMAP )
 		{
 			cemu_assert_debug((tex->depth % 6) == 0);
 			sint32 numFullCubeMaps = tex->depth/6; // number of cubemaps (if numFullCubeMaps is >1 then this texture is a cubemap array)
 			for(sint32 s=0; s<numFullCubeMaps*6; s++)
-				LatteTextureLoader_UpdateTextureSliceData(tex, s, mip, tex->physAddress, tex->physMipAddress, tex->dim, tex->width, tex->height, tex->depth, tex->mipLevels, tex->pitch, tex->tileMode, tex->swizzle, true);
+				l_loadSlice(s, mip);
 		}
 		else if( tex->dim == Latte::E_DIM::DIM_3D )
 		{
 			sint32 mipDepth = std::max(tex->depth>>mip, 1);
 			for(sint32 s=0; s<mipDepth; s++)
 			{
-				LatteTextureLoader_UpdateTextureSliceData(tex, s, mip, tex->physAddress, tex->physMipAddress, tex->dim, tex->width, tex->height, tex->depth, tex->mipLevels, tex->pitch, tex->tileMode, tex->swizzle, true);
+				l_loadSlice(s, mip);
 			}
 		}
 		else
 		{
 			// load slice 0
-			LatteTextureLoader_UpdateTextureSliceData(tex, 0, mip, tex->physAddress, tex->physMipAddress, tex->dim, tex->width, tex->height, tex->depth, tex->mipLevels, tex->pitch, tex->tileMode, tex->swizzle, true);
+			l_loadSlice(0, mip);
 		}
 	}
-	tex->lastUpdateEventCounter = LatteTexture_getNextUpdateEventCounter();
+	if (!l_wasDataDefined && l_countSkipped > 0 && g_renderer)
+	{
+		// A brand-new texture whose some slices failed source validation would otherwise stay in
+		// VK_IMAGE_LAYOUT_UNDEFINED for those slices. Give them a deterministic zero clear once
+		// on creation so the initial state is well-defined and reproducible after eviction+recreate.
+		// Never do this on reloads: Skipped on an existing texture intentionally preserves its content.
+		for (const auto& l_skipped : l_freshSkippedSlices)
+		{
+			if (tex->isDepth)
+				g_renderer->texture_clearDepthSlice(tex, (uint32)l_skipped.first, l_skipped.second, true, tex->hasStencil, 0.0f, 0);
+			else
+				g_renderer->texture_clearColorSlice(tex, l_skipped.first, l_skipped.second, 0.0f, 0.0f, 0.0f, 0.0f);
+		}
+	}
+	// AndWellU fix15h:
+	//  - wyLastReloadAllSlices is true only when every mip/slice uploaded from own guest RAM (rule C,
+	//    default eviction positive evidence until the provenance mechanism is validated).
+	//  - wyRamRestorable keeps fix15d/e rule (skipped/mixed with cleared==0 && error==0; cleared/error
+	//    stay non-restorable) so debug.andwellu.texrb=1 can switch to rule B at runtime without rebuild.
+	//  - wyContentNotFromOwnRam is monotonic and NOT cleared here in the first round (see fix15h cross).
+	if (l_traceEligible)
+	{
+		// fix15k-diag: commit source/payload baselines only after every slice/mip uploaded successfully.
+		// A failed/partial reload keeps the last successful baseline; a full reload whose summary was
+		// skipped/incomplete invalidates the baseline instead of letting an older digest masquerade as newest.
+		tex->wyDiagUploadHashEligible = true;
+		tex->wyDiagPayloadHashEligible = true;
+		tex->wyDiagSourceSkipMask = l_wyDiagSrcSkipMask;
+		tex->wyDiagPayloadSkipMask = l_wyDiagPaySkipMask;
+		tex->wyDiagReadSlicesTracked = l_wyDiagReadTrackedSlices;
+		tex->wyDiagReadSlicesUntracked = l_wyDiagReadUntrackedSlices;
+		tex->wyDiagReadSlicesOverrun = l_wyDiagReadOverrunSlices;
+		tex->wyDiagReadMaxSpan = l_wyDiagReadMaxSpan;
+		tex->wyDiagReadMaxOverrun = l_wyDiagReadMaxOverrun;
+		tex->wyDiagReadTotalOps = l_wyDiagReadOps;
+		if (allSlicesUploaded)
+		{
+			if (l_wyDiagUploadHashBytes > 0 && l_wyDiagUploadHashBytes != 0xFFFFFFFFu)
+			{
+				tex->wyDiagUploadHash = l_wyDiagUploadHash;
+				tex->wyDiagUploadHashBytes = l_wyDiagUploadHashBytes;
+				tex->wyDiagUploadHashValid = true;
+			}
+			else
+			{
+				tex->wyDiagUploadHash = 0;
+				tex->wyDiagUploadHashBytes = l_wyDiagUploadHashBytes;
+				tex->wyDiagUploadHashValid = false;
+			}
+			if (l_wyDiagPayloadBytes > 0 && l_wyDiagPayloadBytes != 0xFFFFFFFFu && (l_wyDiagPaySkipMask & (1u | 2u | 4u)) == 0)
+			{
+				tex->wyDiagPayloadHash = l_wyDiagPayloadHash;
+				tex->wyDiagPayloadHashBytes = l_wyDiagPayloadBytes;
+				tex->wyDiagPayloadHashValid = true;
+			}
+			else
+			{
+				tex->wyDiagPayloadHash = 0;
+				tex->wyDiagPayloadHashBytes = l_wyDiagPayloadBytes;
+				tex->wyDiagPayloadHashValid = false;
+			}
+		}
+		if (l_traceDetail)
+		{
+			cemuLog_log(LogType::Force, "AndWellUTexDiagTx: id={} recreateOf={} sameKey={} reload={} phys={:08x} physMip={:08x} dim={} fmt={:04x} texWHtD={}x{}x{} mips={} pitch={} swz={:04x} tile={:02x} uploaded={} cleared={} skipped={} error={} allSlices={} srcHash={:016x} srcBytes={} srcValid={} srcSkip={} payHash={:016x} payBytes={} payValid={} paySkip={} readTrackedSlices={} readUntrackedSlices={} readOverrunSlices={} readMaxSpan={} readMaxOverrun={} readOps={} droppedMipLines={}",
+				tex->wyDiagId, tex->wyDiagRecreateOfId, tex->wyDiagRecreateSameKey ? 1 : 0, tex->reloadCount,
+				tex->physAddress, tex->physMipAddress, (uint32)tex->dim, (uint32)tex->format,
+				tex->width, tex->height, tex->depth, tex->mipLevels, tex->pitch, tex->swizzle, (uint32)tex->tileMode,
+				l_countUploaded, l_countCleared, l_countSkipped, l_countError, allSlicesUploaded ? 1 : 0,
+				tex->wyDiagUploadHash, tex->wyDiagUploadHashBytes, tex->wyDiagUploadHashValid ? 1 : 0, l_wyDiagSrcSkipMask,
+				tex->wyDiagPayloadHash, tex->wyDiagPayloadHashBytes, tex->wyDiagPayloadHashValid ? 1 : 0, l_wyDiagPaySkipMask,
+				l_wyDiagReadTrackedSlices, l_wyDiagReadUntrackedSlices, l_wyDiagReadOverrunSlices,
+				l_wyDiagReadMaxSpan, l_wyDiagReadMaxOverrun, l_wyDiagReadOps, tex->wyDiagTraceDroppedMipLines);
+		}
+	}
+	tex->wyLastReloadAllSlices = allSlicesUploaded;
+	if (allSlicesUploaded)
+	{
+		tex->lastUpdateEventCounter = LatteTexture_getNextUpdateEventCounter();
+		tex->wyDynSynced = false;
+		tex->wyRamRestorable = true;
+	}
+	else
+	{
+		if (l_countSkipped > 0)
+		{
+			tex->wyRamRestorable = (l_countCleared == 0 && l_countError == 0);
+			tex->lastUpdateEventCounter = LatteTexture_getNextUpdateEventCounter();
+		}
+		else
+		{
+			tex->wyRamRestorable = false;
+		}
+		static std::atomic<uint32> s_wyReloadFailLog{ 0 };
+		const uint32 l_idx = s_wyReloadFailLog.fetch_add(1, std::memory_order_relaxed);
+		if (l_idx < 20 || (l_idx % 500) == 0)
+			cemuLog_log(LogType::Force, "AndWellUUploadIncomplete[{}]: frame={} addr={:08x} {}x{} fmt={:04x} uploaded={} cleared={} skipped={} error={} wyDynSynced={} ramRestorable={} reload={} wasDefined={}",
+				l_idx, LatteGPUState.frameCounter, tex->physAddress, tex->width, tex->height, (uint32)tex->format,
+				l_countUploaded, l_countCleared, l_countSkipped, l_countError, tex->wyDynSynced ? 1 : 0, tex->wyRamRestorable ? 1 : 0,
+				tex->reloadCount, l_wasDataDefined ? 1 : 0);
+	}
+	return allSlicesUploaded;
 }
 
 LatteTextureView* LatteTexture_CreateTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels, uint32 swizzle, Latte::E_HWTILEMODE tileMode, bool isDepth)
@@ -81,7 +269,9 @@ LatteTextureView* LatteTexture_CreateTexture(Latte::E_DIM dim, MPTR physAddress,
 	LatteTexture_RegisterTextureMemoryOccupancy(tex);
 	cemu_assert_debug(mipLevels != 0);
 
+	LatteTexture_WyDiagOnCreateBegin(tex);
 	LatteTexture_ReloadData(tex);
+	LatteTexture_WyDiagOnCreate(tex);
 	LatteTC_MarkTextureStillInUse(tex);
 	LatteTC_RegisterTexture(tex);
 
@@ -300,21 +490,24 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
 			cemu_assert_debug(physMipAddr != MPTR_NULL);
 		}
 		// check for changes
-		// AndWellU: skip RAM reload when content was populated via relation-sync from a GPU-written same-phys counterpart (RAM is stale by design, e.g. Isaac GPU-composed atlas)
-		if ((LatteTC_HasTextureChanged(textureView->baseTexture) && !textureView->baseTexture->wyDynSynced) || swizzleChanged)
+		// AndWellU: unified guard decision (honors debug.andwellu.guard=0 just like LatteTexture.cpp)
+		LatteTexture* l_baseTexture = textureView->baseTexture;
+		const bool l_textureChanged = LatteTC_HasTextureChanged(l_baseTexture);
+		const bool l_guardBlocks = l_textureChanged && LatteTexture_GuardBlocksRamReload("legacy", l_baseTexture);
+		if ((l_textureChanged && !l_guardBlocks) || swizzleChanged)
 		{
-			debug_printf("Reload texture 0x%08x res %dx%d memRange %08x-%08x SwizzleChange: %s\n", textureView->baseTexture->physAddress, textureView->baseTexture->width, textureView->baseTexture->height, textureView->baseTexture->texDataPtrLow, textureView->baseTexture->texDataPtrHigh, swizzleChanged ? "yes" : "no");
+			debug_printf("Reload texture 0x%08x res %dx%d memRange %08x-%08x SwizzleChange: %s\n", l_baseTexture->physAddress, l_baseTexture->width, l_baseTexture->height, l_baseTexture->texDataPtrLow, l_baseTexture->texDataPtrHigh, swizzleChanged ? "yes" : "no");
 			// update swizzle / changed mip address
 			if (swizzleChanged)
 			{
-				textureView->baseTexture->swizzle = swizzle;
+				l_baseTexture->swizzle = swizzle;
 				if ((viewFirstMip + viewNumMips) > 1)
 				{
-					textureView->baseTexture->physMipAddress = physMipAddr;
+					l_baseTexture->physMipAddress = physMipAddr;
 				}
 			}
-			debug_printf("Reload reason: Data-change when bound as texture (new hash 0x%08x)\n", textureView->baseTexture->texDataHash2);
-			LatteTexture_ReloadData(textureView->baseTexture);
+			debug_printf("Reload reason: Data-change when bound as texture (new hash 0x%08x)\n", l_baseTexture->texDataHash2);
+			LatteTexture_ReloadData(l_baseTexture);
 		}
 		LatteTexture* baseTexture = textureView->baseTexture;
 		if (baseTexture->reloadFromDynamicTextures)

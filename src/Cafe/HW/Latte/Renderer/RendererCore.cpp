@@ -70,6 +70,8 @@ void LatteDraw_handleSpecialState8_clearAsDepth()
 #endif
 		default:
 		{
+			// fix15h: clearAsDepth bypasses LatteTexture_MarkDynamicTextureAsChanged; mark foreign content.
+			LatteTexture_WyMarkContentNotFromOwnRam(view->baseTexture, WY_FOREIGN_SRC_CLEAR);
 			if (view->baseTexture->isDepth)
 				g_renderer->texture_clearDepthSlice(view->baseTexture, sliceIndex + view->firstSlice, mipIndex + view->firstMip, true, view->baseTexture->hasStencil, 0.0f, 0);
 			else

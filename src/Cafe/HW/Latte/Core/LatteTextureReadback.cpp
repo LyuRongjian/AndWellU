@@ -97,8 +97,11 @@ bool LatteTextureReadback_Update(bool forceStart)
 			else
 			{
 				// Permanent failure (unsupported/oversized format): drop as before.
+				LatteTexture* l_base = entry.textureView ? entry.textureView->baseTexture : nullptr;
 				vectorRemoveByIndex(sTextureScheduledReadbacks, i);
 				i--;
+				if (l_base)
+					l_base->wyReadbackPending = false;
 			}
 		}
 	}
@@ -120,6 +123,7 @@ void LatteTextureReadback_NotifyTextureDeletion(LatteTexture* texture)
 			break;
 		}
 	}
+	texture->wyReadbackPending = false;
 }
 
 void LatteTextureReadback_Initate(LatteTextureView* textureView, uint32 origin)
@@ -160,6 +164,7 @@ void LatteTextureReadback_Initate(LatteTextureView* textureView, uint32 origin)
 	queueEntry.textureView = textureView;
 	queueEntry.lastUpdateDrawcallIndex = LatteGPUState.drawCallCounter;
 	sTextureScheduledReadbacks.emplace_back(queueEntry);
+	textureView->baseTexture->wyReadbackPending = true;
 	// OE360: attribution
 	{
 		LatteTexture* bt = textureView->baseTexture;
@@ -214,6 +219,7 @@ void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish, uint64 maxFo
 				// rerun logic since ->ForceFinish() can recurively call this function and thus modify the queue
 				continue;
 			}
+			mustFreeRingSlot = false;
 		}
 		else
 		{
@@ -246,7 +252,10 @@ void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish, uint64 maxFo
 		// get the original texture if it still exists and invalidate the current data hash
 		LatteTextureView* origTexView = LatteTextureViewLookupCache::lookupSlice(readbackInfo->hostTextureCopy.physAddress, readbackInfo->hostTextureCopy.width, readbackInfo->hostTextureCopy.height, readbackInfo->hostTextureCopy.pitch, 0, 0, readbackInfo->hostTextureCopy.format);
 		if (origTexView)
+		{
+			origTexView->baseTexture->wyReadbackPending = false;
 			LatteTC_ResetTextureChangeTracker(origTexView->baseTexture, true);
+		}
 		delete readbackInfo;
 		// remove from queue
 		cemu_assert_debug(!sTextureActiveReadbackQueue.empty());

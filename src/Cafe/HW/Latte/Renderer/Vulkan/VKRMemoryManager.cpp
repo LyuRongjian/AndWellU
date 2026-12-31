@@ -1,6 +1,11 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include <imgui.h>
+#include <atomic>
+
+// AndWellU: live counters for dedicated image allocations (diagnostics only)
+static std::atomic<uint64> s_wyDedicatedBytes{ 0 };
+static std::atomic<uint32> s_wyDedicatedCount{ 0 };
 
 /* VKRSynchronizedMemoryBuffer */
 
@@ -21,7 +26,7 @@ void VKRSynchronizedRingAllocator::addUploadBufferSyncPoint(AllocatorBuffer_t& b
 	buffer.queue_syncPoints.emplace(cmdBufferId, offset);
 }
 
-void VKRSynchronizedRingAllocator::allocateAdditionalUploadBuffer(uint32 sizeRequiredForAlloc)
+bool VKRSynchronizedRingAllocator::allocateAdditionalUploadBuffer(uint32 sizeRequiredForAlloc)
 {
 	// calculate buffer size, should be a multiple of bufferAllocSize that is at least as large as sizeRequiredForAlloc
 	uint32 bufferAllocSize = m_minimumBufferAllocSize;
@@ -31,21 +36,79 @@ void VKRSynchronizedRingAllocator::allocateAdditionalUploadBuffer(uint32 sizeReq
 	AllocatorBuffer_t newBuffer{};
 	newBuffer.writeIndex = 0;
 	newBuffer.basePtr = nullptr;
+	bool l_created = false;
 	if (m_bufferType == VKR_BUFFER_TYPE::STAGING)
-		m_vkrMemMgr->CreateBuffer(bufferAllocSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, newBuffer.vk_buffer, newBuffer.vk_mem);
+		l_created = m_vkrMemMgr->CreateBuffer(bufferAllocSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, newBuffer.vk_buffer, newBuffer.vk_mem);
 	else if (m_bufferType == VKR_BUFFER_TYPE::INDEX)
-		m_vkrMemMgr->CreateBuffer(bufferAllocSize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, newBuffer.vk_buffer, newBuffer.vk_mem);
+		l_created = m_vkrMemMgr->CreateBuffer(bufferAllocSize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, newBuffer.vk_buffer, newBuffer.vk_mem);
 	else if (m_bufferType == VKR_BUFFER_TYPE::STRIDE)
-		m_vkrMemMgr->CreateBuffer(bufferAllocSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, newBuffer.vk_buffer, newBuffer.vk_mem);
+		l_created = m_vkrMemMgr->CreateBuffer(bufferAllocSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, newBuffer.vk_buffer, newBuffer.vk_mem);
 	else
 		cemu_assert_debug(false);
+	if (!l_created)
+	{
+		cemuLog_log(LogType::Force, "VKRSynchronizedRingAllocator: CreateBuffer failed (type={} size={})", (uint32)m_bufferType, bufferAllocSize);
+		return false;
+	}
 
 	void* bufferPtr = nullptr;
-	vkMapMemory(m_vkr->GetLogicalDevice(), newBuffer.vk_mem, 0, VK_WHOLE_SIZE, 0, &bufferPtr);
+	const VkResult l_mapResult = vkMapMemory(m_vkr->GetLogicalDevice(), newBuffer.vk_mem, 0, VK_WHOLE_SIZE, 0, &bufferPtr);
+	if (l_mapResult != VK_SUCCESS || bufferPtr == nullptr)
+	{
+		cemuLog_log(LogType::Force, "VKRSynchronizedRingAllocator: vkMapMemory failed (type={} size={} result={})", (uint32)m_bufferType, bufferAllocSize, (sint32)l_mapResult);
+		m_vkrMemMgr->DeleteBuffer(newBuffer.vk_buffer, newBuffer.vk_mem);
+		return false;
+	}
 	newBuffer.basePtr = (uint8*)bufferPtr;
 	newBuffer.size = bufferAllocSize;
 	newBuffer.index = (uint32)m_buffers.size();
 	m_buffers.push_back(newBuffer);
+	return true;
+}
+
+size_t VKRSynchronizedRingAllocator::GetReservedBytes() const
+{
+	size_t l_reserved = 0;
+	for (const auto& itr : m_buffers)
+		l_reserved += itr.size;
+	return l_reserved;
+}
+
+bool VKRSynchronizedRingAllocator::CanAllocateWithinBudget(uint32 size, uint32 alignment) const
+{
+	if (m_bufferType != VKR_BUFFER_TYPE::STAGING)
+		return true;
+	if (alignment < 128)
+		alignment = 128;
+	size = (size + 127) & ~127u;
+	for (const auto& itr : m_buffers)
+	{
+		const uint32 alignmentPadding = (alignment - (itr.writeIndex % alignment)) % alignment;
+		uint32 distanceToSyncPoint;
+		if (!itr.queue_syncPoints.empty())
+		{
+			if (itr.queue_syncPoints.front().offset < itr.writeIndex)
+				distanceToSyncPoint = 0xFFFFFFFFu;
+			else
+				distanceToSyncPoint = itr.queue_syncPoints.front().offset - itr.writeIndex;
+		}
+		else
+			distanceToSyncPoint = 0xFFFFFFFFu;
+		uint32 spaceNeeded = alignmentPadding + size;
+		if (spaceNeeded <= distanceToSyncPoint)
+		{
+			if ((itr.writeIndex + spaceNeeded) <= itr.size)
+				return true;
+			if (!itr.queue_syncPoints.empty() && size <= itr.queue_syncPoints.front().offset)
+				return true;
+			if (itr.queue_syncPoints.empty() && size <= itr.size)
+				return true;
+		}
+	}
+	uint32 l_nextSize = m_minimumBufferAllocSize;
+	while (l_nextSize < size)
+		l_nextSize += m_minimumBufferAllocSize;
+	return GetReservedBytes() + l_nextSize <= kStagingBudgetBytes;
 }
 
 VKRSynchronizedRingAllocator::AllocatorReservation_t VKRSynchronizedRingAllocator::AllocateBufferMemory(uint32 size, uint32 alignment)
@@ -54,56 +117,117 @@ VKRSynchronizedRingAllocator::AllocatorReservation_t VKRSynchronizedRingAllocato
 		alignment = 128;
 	size = (size + 127) & ~127;
 
-	for (auto& itr : m_buffers)
+	// Staging budget: 4 x 32MB = 128MB fixed reservation ceiling. Completed command
+	// buffers are retired before growing; the allocator never submits by itself and
+	// never grows past the ceiling. The safe-boundary coordinator in VulkanRenderer
+	// rotates the command buffer when a request no longer fits.
+	uint32 l_reclaimAttempts = 0;
+	for (;;)
 	{
-		// align pointer
-		uint32 alignmentPadding = (alignment - (itr.writeIndex % alignment)) % alignment;
-		uint32 distanceToSyncPoint;
-		if (!itr.queue_syncPoints.empty())
+		for (auto& itr : m_buffers)
 		{
-			if (itr.queue_syncPoints.front().offset < itr.writeIndex)
-				distanceToSyncPoint = 0xFFFFFFFF;
-			else
-				distanceToSyncPoint = itr.queue_syncPoints.front().offset - itr.writeIndex;
-		}
-		else
-			distanceToSyncPoint = 0xFFFFFFFF;
-		uint32 spaceNeeded = alignmentPadding + size;
-		if (spaceNeeded > distanceToSyncPoint)
-			continue; // not enough space in current buffer
-		if ((itr.writeIndex + spaceNeeded) > itr.size)
-		{
-			// wrap-around
-			spaceNeeded = size;
-			alignmentPadding = 0;
-			// check if there is enough space in current buffer after wrap-around
+			// align pointer
+			uint32 alignmentPadding = (alignment - (itr.writeIndex % alignment)) % alignment;
+			uint32 distanceToSyncPoint;
 			if (!itr.queue_syncPoints.empty())
 			{
-				distanceToSyncPoint = itr.queue_syncPoints.front().offset - 0;
-				if (spaceNeeded > distanceToSyncPoint)
-					continue;
+				if (itr.queue_syncPoints.front().offset < itr.writeIndex)
+					distanceToSyncPoint = 0xFFFFFFFF;
+				else
+					distanceToSyncPoint = itr.queue_syncPoints.front().offset - itr.writeIndex;
 			}
-			else if (spaceNeeded > itr.size)
-				continue;
-			itr.writeIndex = 0;
+			else
+				distanceToSyncPoint = 0xFFFFFFFF;
+			uint32 spaceNeeded = alignmentPadding + size;
+			if (spaceNeeded > distanceToSyncPoint)
+				continue; // not enough space in current buffer
+			if ((itr.writeIndex + spaceNeeded) > itr.size)
+			{
+				// wrap-around
+				spaceNeeded = size;
+				alignmentPadding = 0;
+				// check if there is enough space in current buffer after wrap-around
+				if (!itr.queue_syncPoints.empty())
+				{
+					distanceToSyncPoint = itr.queue_syncPoints.front().offset - 0;
+					if (spaceNeeded > distanceToSyncPoint)
+						continue;
+				}
+				else if (spaceNeeded > itr.size)
+					continue;
+				itr.writeIndex = 0;
+			}
+			addUploadBufferSyncPoint(itr, itr.writeIndex);
+			itr.writeIndex += alignmentPadding;
+			uint32 offset = itr.writeIndex;
+			itr.writeIndex += size;
+			itr.cleanupCounter = 0;
+			VKRSynchronizedRingAllocator::AllocatorReservation_t res{};
+			res.vkBuffer = itr.vk_buffer;
+			res.vkMem = itr.vk_mem;
+			res.memPtr = itr.basePtr + offset;
+			res.bufferOffset = offset;
+			res.size = size;
+			res.bufferIndex = itr.index;
+			updatePeakUsage();
+			return res;
 		}
-		addUploadBufferSyncPoint(itr, itr.writeIndex);
-		itr.writeIndex += alignmentPadding;
-		uint32 offset = itr.writeIndex;
-		itr.writeIndex += size;
-		itr.cleanupCounter = 0;
-		VKRSynchronizedRingAllocator::AllocatorReservation_t res;
-		res.vkBuffer = itr.vk_buffer;
-		res.vkMem = itr.vk_mem;
-		res.memPtr = itr.basePtr + offset;
-		res.bufferOffset = offset;
-		res.size = size;
-		res.bufferIndex = itr.index;
-		return res;
+
+		if (m_bufferType == VKR_BUFFER_TYPE::STAGING && m_buffers.size() > 1 &&
+			l_reclaimAttempts < 8 && !m_inBudgetReclaim)
+		{
+			const size_t l_reserved = GetReservedBytes();
+			uint32 l_nextSize = m_minimumBufferAllocSize;
+			while (l_nextSize < size)
+				l_nextSize += m_minimumBufferAllocSize;
+			if (l_reserved + l_nextSize > kStagingBudgetBytes)
+			{
+				m_inBudgetReclaim = true;
+				const bool l_retired = m_vkr->WyReclaimStagingBudget();
+				m_inBudgetReclaim = false;
+				l_reclaimAttempts++;
+				if (l_retired)
+				{
+					m_budgetReclaimCount++;
+					continue; // rescan all buffers after a fence retired
+				}
+			}
+		}
+		break;
 	}
-	// allocate new buffer
-	allocateAdditionalUploadBuffer(size);
-	return AllocateBufferMemory(size, alignment);
+
+	if (m_bufferType == VKR_BUFFER_TYPE::STAGING)
+	{
+		uint32 l_nextSize = m_minimumBufferAllocSize;
+		while (l_nextSize < size)
+			l_nextSize += m_minimumBufferAllocSize;
+		if (GetReservedBytes() + l_nextSize > kStagingBudgetBytes)
+		{
+			m_budgetRejectCount++;
+			return VKRSynchronizedRingAllocator::AllocatorReservation_t{};
+		}
+	}
+
+	// Allocate a fresh buffer and hand out its beginning directly (avoid recursing back into
+	// the budget check right after growing).
+	if (!allocateAdditionalUploadBuffer(size))
+	{
+		m_budgetRejectCount++;
+		return VKRSynchronizedRingAllocator::AllocatorReservation_t{};
+	}
+	AllocatorBuffer_t& l_newBuffer = m_buffers.back();
+	addUploadBufferSyncPoint(l_newBuffer, 0);
+	l_newBuffer.writeIndex = size;
+	l_newBuffer.cleanupCounter = 0;
+	VKRSynchronizedRingAllocator::AllocatorReservation_t l_res;
+	l_res.vkBuffer = l_newBuffer.vk_buffer;
+	l_res.vkMem = l_newBuffer.vk_mem;
+	l_res.memPtr = l_newBuffer.basePtr;
+	l_res.bufferOffset = 0;
+	l_res.size = size;
+	l_res.bufferIndex = l_newBuffer.index;
+	updatePeakUsage();
+	return l_res;
 }
 
 void VKRSynchronizedRingAllocator::FlushReservation(AllocatorReservation_t& uploadReservation)
@@ -120,12 +244,14 @@ void VKRSynchronizedRingAllocator::FlushReservation(AllocatorReservation_t& uplo
 
 void VKRSynchronizedRingAllocator::CleanupBuffer(uint64 latestFinishedCommandBufferId)
 {
-	if (latestFinishedCommandBufferId > 1)
-		latestFinishedCommandBufferId -= 1;
-
+	// ProcessFinishedCommandBuffers calls this with the id of the command buffer whose fence
+	// just signaled (ids are dense and monotonic). Any sync point with id <= that fence is
+	// already complete and its ring space is safe to reuse immediately. The old "-1 / strict >"
+	// cushion retained every ring for two extra command buffers, which under staging pressure
+	// forced the allocator to keep growing while completed memory sat unreachable.
 	for (auto& itr : m_buffers)
 	{
-		while (!itr.queue_syncPoints.empty() && latestFinishedCommandBufferId > itr.queue_syncPoints.front().commandBufferId)
+		while (!itr.queue_syncPoints.empty() && latestFinishedCommandBufferId >= itr.queue_syncPoints.front().commandBufferId)
 		{
 			itr.queue_syncPoints.pop();
 		}
@@ -133,18 +259,27 @@ void VKRSynchronizedRingAllocator::CleanupBuffer(uint64 latestFinishedCommandBuf
 			itr.cleanupCounter++;
 	}
 
-	// check if last buffer is available for deletion
-	if (m_buffers.size() >= 2)
+	// Release idle trailing buffers promptly. Previously a buffer was only freed after
+	// cleanupCounter reached 1000 frames, which retained gigabytes of staging memory at low FPS.
+	while (m_buffers.size() > 1)
 	{
 		auto& lastBuffer = m_buffers.back();
-		if (lastBuffer.cleanupCounter >= 1000)
-		{
-			// release buffer
-			vkUnmapMemory(m_vkr->GetLogicalDevice(), lastBuffer.vk_mem);
-			m_vkrMemMgr->DeleteBuffer(lastBuffer.vk_buffer, lastBuffer.vk_mem);
-			m_buffers.pop_back();
-		}
+		if (!lastBuffer.queue_syncPoints.empty() || lastBuffer.cleanupCounter < 60)
+			break;
+		vkUnmapMemory(m_vkr->GetLogicalDevice(), lastBuffer.vk_mem);
+		m_vkrMemMgr->DeleteBuffer(lastBuffer.vk_buffer, lastBuffer.vk_mem);
+		m_buffers.pop_back();
 	}
+}
+
+void VKRSynchronizedRingAllocator::updatePeakUsage()
+{
+	uint32 l_numBuffers = 0;
+	size_t l_total = 0, l_free = 0;
+	GetStats(l_numBuffers, l_total, l_free);
+	const size_t l_used = l_total > l_free ? l_total - l_free : 0;
+	if (l_used > m_peakUsedBytes)
+		m_peakUsedBytes = l_used;
 }
 
 VkBuffer VKRSynchronizedRingAllocator::GetBufferByIndex(uint32 index) const
@@ -480,6 +615,8 @@ bool VKRMemoryManager::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
 	if (!FindMemoryType(memRequirements.memoryTypeBits, properties, allocInfo.memoryTypeIndex))
 	{
 		vkDestroyBuffer(m_vkr->GetLogicalDevice(), buffer, nullptr);
+		buffer = VK_NULL_HANDLE;
+		bufferMemory = VK_NULL_HANDLE;
 		return false;
 	}
 	if (outMemoryTypeIndex)
@@ -487,12 +624,17 @@ bool VKRMemoryManager::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
 	if (vkAllocateMemory(m_vkr->GetLogicalDevice(), &allocInfo, nullptr, &bufferMemory) != VK_SUCCESS)
 	{
 		vkDestroyBuffer(m_vkr->GetLogicalDevice(), buffer, nullptr);
+		buffer = VK_NULL_HANDLE;
+		bufferMemory = VK_NULL_HANDLE;
 		return false;
 	}
 	if (vkBindBufferMemory(m_vkr->GetLogicalDevice(), buffer, bufferMemory, 0) != VK_SUCCESS)
 	{
-		vkDestroyBuffer(m_vkr->GetLogicalDevice(), buffer, nullptr);
 		cemuLog_log(LogType::Force, "Failed to bind buffer (CreateBuffer)");
+		vkDestroyBuffer(m_vkr->GetLogicalDevice(), buffer, nullptr);
+		vkFreeMemory(m_vkr->GetLogicalDevice(), bufferMemory, nullptr);
+		buffer = VK_NULL_HANDLE;
+		bufferMemory = VK_NULL_HANDLE;
 		return false;
 	}
 	return true;
@@ -538,17 +680,24 @@ bool VKRMemoryManager::CreateBufferFromHostMemory(void* hostPointer, VkDeviceSiz
 	if (!FindMemoryType(memRequirements.memoryTypeBits, properties, allocInfo.memoryTypeIndex))
 	{
 		vkDestroyBuffer(m_vkr->GetLogicalDevice(), buffer, nullptr);
+		buffer = VK_NULL_HANDLE;
+		bufferMemory = VK_NULL_HANDLE;
 		return false;
 	}
 	if (vkAllocateMemory(m_vkr->GetLogicalDevice(), &allocInfo, nullptr, &bufferMemory) != VK_SUCCESS)
 	{
 		vkDestroyBuffer(m_vkr->GetLogicalDevice(), buffer, nullptr);
+		buffer = VK_NULL_HANDLE;
+		bufferMemory = VK_NULL_HANDLE;
 		return false;
 	}
 	if (vkBindBufferMemory(m_vkr->GetLogicalDevice(), buffer, bufferMemory, 0) != VK_SUCCESS)
 	{
-		vkDestroyBuffer(m_vkr->GetLogicalDevice(), buffer, nullptr);
 		cemuLog_log(LogType::Force, "Failed to bind buffer (CreateBufferFromHostMemory)");
+		vkDestroyBuffer(m_vkr->GetLogicalDevice(), buffer, nullptr);
+		vkFreeMemory(m_vkr->GetLogicalDevice(), bufferMemory, nullptr);
+		buffer = VK_NULL_HANDLE;
+		bufferMemory = VK_NULL_HANDLE;
 		return false;
 	}
 	return true;
@@ -569,6 +718,22 @@ VkImageMemAllocation* VKRMemoryManager::imageMemoryAllocate(VkImage image)
 	VkMemoryRequirements memRequirements;
 	vkGetImageMemoryRequirements(m_vkr->GetLogicalDevice(), image, &memRequirements);
 	uint32 typeFilter = memRequirements.memoryTypeBits;
+	uint32 allocationSize = (uint32)memRequirements.size;
+
+	// Large textures use dedicated allocations so their memory is returned to the driver
+	// immediately on eviction instead of staying resident in long-lived chunk heaps.
+	// Keep the threshold at 1MB: making every small texture dedicated inflates GL memory on Mali
+	// because each vkAllocateMemory carries per-allocation driver overhead.
+	if (allocationSize >= 1024 * 1024)
+	{
+		VkDeviceMemory dedicatedMem = VK_NULL_HANDLE;
+		if (imageMemoryAllocateDedicated(image, dedicatedMem))
+		{
+			auto* allocation = new VkImageMemAllocation(typeFilter, CHAddr::getInvalid(), allocationSize);
+			allocation->dedicatedMem = dedicatedMem;
+			return allocation;
+		}
+	}
 
 	// get or create heap for this type filter
 	VkTextureChunkedHeap* texHeap;
@@ -582,8 +747,6 @@ VkImageMemAllocation* VKRMemoryManager::imageMemoryAllocate(VkImage image)
 		texHeap = it->second.get();
 
 	// alloc mem from heap
-	uint32 allocationSize = (uint32)memRequirements.size;
-
 	CHAddr mem = texHeap->allocMem(allocationSize, (uint32)memRequirements.alignment);
 	if (!mem.isValid())
 	{
@@ -597,7 +760,7 @@ VkImageMemAllocation* VKRMemoryManager::imageMemoryAllocate(VkImage image)
 			if (numDelete > 20)
 				numDelete = 20;
 			for (size_t i = 0; i < numDelete; i++)
-				LatteTexture_Delete(deleteableTextures[i]);
+				LatteTexture_Delete(deleteableTextures[i], "emergency");
 			deleteableTextures.erase(deleteableTextures.begin(), deleteableTextures.begin() + numDelete);
 			mem = texHeap->allocMem(allocationSize, (uint32)memRequirements.alignment);
 			if (mem.isValid())
@@ -614,54 +777,89 @@ VkImageMemAllocation* VKRMemoryManager::imageMemoryAllocate(VkImage image)
 	return new VkImageMemAllocation(typeFilter, mem, allocationSize);
 }
 
-bool VKRMemoryManager::imageMemoryAllocateDedicated(VkImage image, VkDeviceMemory& outMemory)
+bool VKRMemoryManager::imageMemoryAllocateDedicated(VkImage image, VkDeviceMemory& outMemory, uint64* outAllocationSize)
 {
 	outMemory = VK_NULL_HANDLE;
 	VkMemoryRequirements memRequirements;
 	vkGetImageMemoryRequirements(m_vkr->GetLogicalDevice(), image, &memRequirements);
-	uint32 memoryTypeIndex = 0;
 	VkPhysicalDeviceMemoryProperties l_memProps;
 	vkGetPhysicalDeviceMemoryProperties(m_vkr->GetPhysicalDevice(), &l_memProps);
-	auto l_findType = [&](VkMemoryPropertyFlags l_req, VkMemoryPropertyFlags l_forbid, uint32& l_outIdx) -> bool {
-		for (uint32 l_i = 0; l_i < l_memProps.memoryTypeCount; ++l_i)
+
+	// Try every compatible non-lazily-allocated memory type, preferring device-local heaps.
+	// Previously only the first matching type was attempted and a failure fell back to binding
+	// the dedicated image into the chunk heap (invalid without VkMemoryDedicatedAllocateInfo).
+	uint32 l_candidates[32];
+	uint32 l_candidateCount = 0;
+	for (uint32 l_i = 0; l_i < l_memProps.memoryTypeCount && l_candidateCount < 32; ++l_i)
+	{
+		if (!(memRequirements.memoryTypeBits & (1u << l_i)))
+			continue;
+		if (l_memProps.memoryTypes[l_i].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
+			continue;
+		l_candidates[l_candidateCount++] = l_i;
+	}
+	// stable partition: device-local types first
+	uint32 l_write = 0;
+	for (uint32 l_i = 0; l_i < l_candidateCount; ++l_i)
+	{
+		if (l_memProps.memoryTypes[l_candidates[l_i]].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
 		{
-			if (!(memRequirements.memoryTypeBits & (1u << l_i)))
-				continue;
-			const VkMemoryPropertyFlags l_flags = l_memProps.memoryTypes[l_i].propertyFlags;
-			if ((l_flags & l_req) != l_req || (l_flags & l_forbid) != 0)
-				continue;
-			l_outIdx = l_i;
-			return true;
+			uint32 l_tmp = l_candidates[l_write];
+			l_candidates[l_write] = l_candidates[l_i];
+			l_candidates[l_i] = l_tmp;
+			++l_write;
 		}
-		return false;
-	};
-	// Dedicated images must not land in lazily allocated memory.
-	if (!l_findType(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, memoryTypeIndex) &&
-		!l_findType(0, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, memoryTypeIndex))
-		return false;
+	}
 	VkMemoryDedicatedAllocateInfo dedicatedInfo{};
 	dedicatedInfo.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
 	dedicatedInfo.pNext = nullptr;
 	dedicatedInfo.image = image;
 	dedicatedInfo.buffer = VK_NULL_HANDLE;
-	VkMemoryAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-	allocInfo.pNext = &dedicatedInfo;
-	allocInfo.allocationSize = memRequirements.size;
-	allocInfo.memoryTypeIndex = memoryTypeIndex;
-	VkDeviceMemory mem = VK_NULL_HANDLE;
-	if (vkAllocateMemory(m_vkr->GetLogicalDevice(), &allocInfo, nullptr, &mem) != VK_SUCCESS)
-		return false;
-	if (vkBindImageMemory(m_vkr->GetLogicalDevice(), image, mem, 0) != VK_SUCCESS)
+	for (uint32 l_i = 0; l_i < l_candidateCount; ++l_i)
 	{
-		vkFreeMemory(m_vkr->GetLogicalDevice(), mem, nullptr);
-		return false;
+		VkMemoryAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+		allocInfo.pNext = &dedicatedInfo;
+		allocInfo.allocationSize = memRequirements.size;
+		allocInfo.memoryTypeIndex = l_candidates[l_i];
+		VkDeviceMemory mem = VK_NULL_HANDLE;
+		if (vkAllocateMemory(m_vkr->GetLogicalDevice(), &allocInfo, nullptr, &mem) != VK_SUCCESS)
+			continue;
+		if (vkBindImageMemory(m_vkr->GetLogicalDevice(), image, mem, 0) != VK_SUCCESS)
+		{
+			vkFreeMemory(m_vkr->GetLogicalDevice(), mem, nullptr);
+			continue;
+		}
+		outMemory = mem;
+		if (outAllocationSize)
+			*outAllocationSize = memRequirements.size;
+		s_wyDedicatedBytes.fetch_add(memRequirements.size, std::memory_order_relaxed);
+		s_wyDedicatedCount.fetch_add(1, std::memory_order_relaxed);
+		return true;
 	}
-	outMemory = mem;
-	return true;
+	return false;
+}
+
+void VKRMemoryManager::imageMemoryFreeDedicatedRaw(VkDeviceMemory& memory, uint64 allocationSize) const
+{
+	if (memory == VK_NULL_HANDLE)
+		return;
+	vkFreeMemory(m_vkr->GetLogicalDevice(), memory, nullptr);
+	memory = VK_NULL_HANDLE;
+	s_wyDedicatedBytes.fetch_sub(allocationSize, std::memory_order_relaxed);
+	s_wyDedicatedCount.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void VKRMemoryManager::imageMemoryFree(VkImageMemAllocation* imageMemAllocation)
 {
+	if (imageMemAllocation->dedicatedMem != VK_NULL_HANDLE)
+	{
+		vkFreeMemory(m_vkr->GetLogicalDevice(), imageMemAllocation->dedicatedMem, nullptr);
+		s_wyDedicatedBytes.fetch_sub(imageMemAllocation->allocationSize, std::memory_order_relaxed);
+		s_wyDedicatedCount.fetch_sub(1, std::memory_order_relaxed);
+		imageMemAllocation->dedicatedMem = VK_NULL_HANDLE;
+		delete imageMemAllocation;
+		return;
+	}
 	auto heapItr = map_textureHeap.find(imageMemAllocation->typeFilter);
 	if (heapItr == map_textureHeap.end())
 	{
@@ -670,6 +868,49 @@ void VKRMemoryManager::imageMemoryFree(VkImageMemAllocation* imageMemAllocation)
 	}
 	heapItr->second->freeMem(imageMemAllocation->mem);
 	delete imageMemAllocation;
+}
+
+void VKRMemoryManager::wyLogMemoryStatsOnce()
+{
+	static uint32 s_calls = 0;
+	if (!cemuLog_spam() || (++s_calls % 150 != 0))
+		return;
+	uint32 stN = 0, idxN = 0, strN = 0;
+	size_t stTotal = 0, stFree = 0, idxTotal = 0, idxFree = 0, strTotal = 0, strFree = 0;
+	m_stagingBuffer.GetStats(stN, stTotal, stFree);
+	m_indexBuffer.GetStats(idxN, idxTotal, idxFree);
+	m_vertexStrideMetalBuffer.GetStats(strN, strTotal, strFree);
+	uint64 heapTotal = 0, heapAlloc = 0;
+	for (auto& itr : map_textureHeap)
+	{
+		uint32 hs = 0, ab = 0;
+		itr.second->getStatistics(hs, ab);
+		heapTotal += hs;
+		heapAlloc += ab;
+	}
+	const size_t stUsed = stTotal > stFree ? stTotal - stFree : 0;
+	const size_t idxUsed = idxTotal > idxFree ? idxTotal - idxFree : 0;
+	const size_t strUsed = strTotal > strFree ? strTotal - strFree : 0;
+	cemuLog_log(LogType::Force, "AndWellUMem: cmd={} staging={}x used={}MB reserved={}MB peak={}MB reclaim={} reject={} idx={}x used={}MB reserved={}MB stride={}x used={}MB reserved={}MB texHeap={}x {}/{}MB dedicated={}x/{}MB",
+		s_calls, stN, stUsed / (1024 * 1024), stTotal / (1024 * 1024), m_stagingBuffer.GetPeakUsedBytes() / (1024 * 1024), m_stagingBuffer.GetStagingBudgetReclaimCount(), m_stagingBuffer.GetStagingBudgetRejectCount(),
+		idxN, idxUsed / (1024 * 1024), idxTotal / (1024 * 1024),
+		strN, strUsed / (1024 * 1024), strTotal / (1024 * 1024),
+		(uint32)map_textureHeap.size(), heapAlloc / (1024 * 1024), heapTotal / (1024 * 1024),
+		s_wyDedicatedCount.load(std::memory_order_relaxed), s_wyDedicatedBytes.load(std::memory_order_relaxed) / (1024 * 1024));
+}
+
+void VKRMemoryManager::wyGetTextureMemoryStats(uint64& dedicatedBytes, uint64& heapAllocBytes, uint64& heapTotalBytes) const
+{
+	dedicatedBytes = s_wyDedicatedBytes.load(std::memory_order_relaxed);
+	heapAllocBytes = 0;
+	heapTotalBytes = 0;
+	for (auto& itr : map_textureHeap)
+	{
+		uint32 hs = 0, ab = 0;
+		itr.second->getStatistics(hs, ab);
+		heapTotalBytes += hs;
+		heapAllocBytes += ab;
+	}
 }
 
 void VKRMemoryManager::appendOverlayHeapDebugInfo()

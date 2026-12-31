@@ -139,6 +139,17 @@ void LatteStreamout_PrepareDrawcall(uint32 count, uint32 instanceCount)
 
 		g_renderer->streamout_setupXfbBuffer(i, ringBufferOffset, rangeAddr, rangeSize);
 	}
+	{
+		static std::atomic<uint64> s_wyStreamoutDraws{0};
+		const uint64 wySoN = s_wyStreamoutDraws.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (cemuLog_spam() && (wySoN <= 20 || (wySoN % 60) == 0))
+		{
+			uint32 wySoRange0 = (streamoutWriteMask & 1) ? activeStreamoutOperation.streamoutBufferWrite[0].rangeSize : 0;
+			cemuLog_log(LogType::Force, "AndWellUStreamout: #{} frame={} verts={} inst={} mask={:x} gs={} range0={}",
+				wySoN, LatteGPUState.frameCounter, activeStreamoutOperation.vertexCount, activeStreamoutOperation.instanceCount,
+				streamoutWriteMask, geometryShader ? 1 : 0, wySoRange0);
+		}
+	}
 	g_renderer->streamout_begin();
 	_transformFeedbackIsActive = true;
 }

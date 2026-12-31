@@ -36,4 +36,4 @@ uint64_t PPCCpuProf_Now(); // PPCTimer_getRawTsc()
 void PPCCpuProf_RecordHle(uint32_t funcId, uint64_t tscDelta);
 
 // 由 FPSTrace_RecordSecond 在 [S]/[G] 之后调用：打印一行 [C] 并清零本周期累计
-void PPCCpuProf_PrintSecond(FILE* f, const char* timebuf);
+void PPCCpuProf_PrintSecond(const char* timebuf);
