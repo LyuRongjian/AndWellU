@@ -1,6 +1,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanTextureReadback.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyDeadStoreCensus.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include <algorithm>
 #include <cmath>
@@ -182,6 +183,8 @@ void LatteTextureReadbackInfoVk::StartTransfer()
 	renderer->wyG2BAnyPendingOverlapsTexture(baseTexture, "readback");
 	renderer->wyFlushAttachClears(5, baseTexture);
 	renderer->draw_endRenderPass(WyFboBrkReadback); // OE381v
+	if (WyDeadStoreCensus::Enabled())
+		WyDeadStoreCensus::OnRead(baseTexture, (uint32)m_firstMip, 1, (uint32)m_firstSlice, 1, LatteGPUState.frameCounter);
 
 	renderer->barrier_image<VulkanRenderer::ANY_TRANSFER | VulkanRenderer::IMAGE_WRITE, VulkanRenderer::TRANSFER_READ>(baseTexture, l_imageSubresource, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 

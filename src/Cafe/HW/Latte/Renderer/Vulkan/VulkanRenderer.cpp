@@ -15,6 +15,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyDrcSkip.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyBc2Astc.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyR17DiagProbes.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyDeadStoreCensus.h"
 
 #include <atomic>
 #include <chrono>
@@ -9060,6 +9061,16 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 			if (effectiveCopyWidth <= 0 || effectiveCopyHeight <= 0)
 				return;
 		}
+	}
+	if (WyDeadStoreCensus::Enabled())
+	{
+		const uint32_t l_dscFrame = LatteGPUState.frameCounter;
+		WyDeadStoreCensus::OnRead(src, (uint32)srcMip, 1, (uint32)srcSlice, 1, l_dscFrame);
+		sint32 dscDstW = 0, dscDstH = 0;
+		dst->GetEffectiveSize(dscDstW, dscDstH, dstMip);
+		const bool l_dscFullDst = effectiveDstX == 0 && effectiveDstY == 0 &&
+			effectiveCopyWidth >= dscDstW && effectiveCopyHeight >= dscDstH;
+		WyDeadStoreCensus::OnCopyDst(dst, (uint32)dstMip, (uint32)dstSlice, l_dscFullDst, l_dscFrame);
 	}
 	const uint64 l_cpProfCpyT0 = WyPerf_GetThreadCpuNs();
 	// G-2B Round 4: defer non-current-FBO image copies so they don't split the active render pass!

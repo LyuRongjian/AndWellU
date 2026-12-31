@@ -8,6 +8,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyDrcSkip.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WySubpassPp.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyR17DiagProbes.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyDeadStoreCensus.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyS1bProbe.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyS1cProbe.h"
 #include "Cafe/HW/Latte/Core/WyCpuShadowBits.h"
@@ -4460,6 +4461,19 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 			imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 			imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 			WyS1eLogSnapImg(imageInfo, "multi");
+			if (WyDeadStoreCensus::Enabled())
+			{
+				static std::atomic<uint32> s_dscSnapLog{ 0 };
+				const uint32 li = s_dscSnapLog.fetch_add(1, std::memory_order_relaxed);
+				if (li < 24)
+				{
+					sint32 ew = 0, eh = 0;
+					t->GetEffectiveSize(ew, eh, 0);
+					cemuLog_log(LogType::Force, "[DSC] snap#{} tex={:08x} fmt={} snap={}x{} eff={}x{} host={}x{} gx2fmt={:04x} bppBits={}",
+						li, t->physAddress, (uint32)targetFmts[k], targetWs[k], targetHs[k], (uint32)ew, (uint32)eh,
+						(uint32)t->width, (uint32)t->height, (uint32)t->format, (uint32)t->GetBPP());
+				}
+			}
 			if (vkCreateImage(m_logicalDevice, &imageInfo, nullptr, &snap->image) != VK_SUCCESS)
 			{
 				delete snap;
@@ -4764,6 +4778,16 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 			}
 			draw_endRenderPass(WyFboBrkSelfSnap);
 			VkCommandBuffer cmdBuf = m_state.currentCommandBuffer;
+			if (WyDeadStoreCensus::Enabled())
+			{
+				for (uint32 i = 0; i < l_dirtyCnt; ++i)
+				{
+					const uint32 k = l_dirtyIdx[i];
+					LatteTextureVk* t = targets[k];
+					if (t)
+						WyDeadStoreCensus::OnRead(t, 0, 1, 0, 1, LatteGPUState.frameCounter);
+				}
+			}
 			const sint32 l_s1hPre = WyS1hEnabled() ? wyGpuProbeBegin(0xFE000030u) : -1;
 			vkCmdPipelineBarrier(cmdBuf,
 				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -4871,6 +4895,15 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 
 	draw_endRenderPass(WyFboBrkSelfSnap);
 	VkCommandBuffer cmdBuf = m_state.currentCommandBuffer;
+	if (WyDeadStoreCensus::Enabled())
+	{
+		for (uint32 k = 0; k < numTargets; ++k)
+		{
+			if (isClean[k] || !targets[k])
+				continue;
+			WyDeadStoreCensus::OnRead(targets[k], 0, 1, 0, 1, LatteGPUState.frameCounter);
+		}
+	}
 	for (uint32 k = 0; k < numTargets; ++k)
 	{
 		if (isClean[k])
@@ -6362,6 +6395,14 @@ void VulkanRenderer::draw_prepareDescriptorSets(PipelineInfo* pipeline_info, VkD
 				}
 			}
 			descriptorSetInfo->m_vkObjDescriptorSet->flagForCurrentCommandBuffer();
+			if (WyDeadStoreCensus::Enabled())
+			{
+				for (LatteTextureViewVk* v : descriptorSetInfo->list_referencedViews)
+				{
+					if (v && v->baseTexture)
+						WyDeadStoreCensus::OnRead(v->baseTexture, (uint32)v->firstMip, (uint32)v->numMip, (uint32)v->firstSlice, (uint32)v->numSlice, LatteGPUState.frameCounter);
+				}
+			}
 		}
 		return descriptorSetInfo;
 	};
@@ -10475,6 +10516,28 @@ void VulkanRenderer::draw_setRenderPass()
 					wyG2BCommitConsumed(l_g2bTokC[i], l_g2bBytesC[i]);
 			if (l_g2bHitD)
 				wyG2BCommitConsumed(l_g2bTokD, l_g2bBytesD);
+			if (WyDeadStoreCensus::Enabled())
+			{
+				for (uint32 i = 0; i < l_ri.colorAttachmentCount && i < 8; ++i)
+				{
+					LatteTextureView* v = fboVk->colorBuffer[i].texture;
+					if (!v || !v->baseTexture)
+						continue;
+					const uint32_t l_lo = (uint32_t)l_col[i].loadOp;
+					const bool l_killOk = l_wyAreaExact && l_isWholeView(v) && (l_lo == (uint32_t)VK_ATTACHMENT_LOAD_OP_CLEAR || l_lo == (uint32_t)VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+					WyDeadStoreCensus::OnAttachBegin(v->baseTexture, (uint32)v->firstMip, (uint32)v->firstSlice, l_lo, l_killOk, LatteGPUState.frameCounter);
+				}
+				LatteTextureView* dv = fboVk->depthBuffer.texture;
+				if (dv && dv->baseTexture)
+				{
+					const uint32_t l_dlo = (uint32_t)l_dep.loadOp;
+					const uint32_t l_slo = l_hasStc ? (uint32_t)l_stc.loadOp : l_dlo;
+					const bool l_cleared = (l_dlo == (uint32_t)VK_ATTACHMENT_LOAD_OP_CLEAR || l_dlo == (uint32_t)VK_ATTACHMENT_LOAD_OP_DONT_CARE) &&
+						(!l_hasStc || l_slo == (uint32_t)VK_ATTACHMENT_LOAD_OP_CLEAR || l_slo == (uint32_t)VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+					const bool l_killOk = l_wyAreaExact && l_isWholeView(dv) && l_cleared;
+					WyDeadStoreCensus::OnAttachBegin(dv->baseTexture, (uint32)dv->firstMip, (uint32)dv->firstSlice, l_dlo, l_killOk, LatteGPUState.frameCounter);
+				}
+			}
 			vkCmdBeginRenderingKHR(m_state.currentCommandBuffer, &l_ri);
 			{
 				// G-2C.3 op-model estimated attachment bytes (actual loadOp/storeOp x bpp x area).
@@ -10864,6 +10927,33 @@ void VulkanRenderer::draw_setRenderPass()
 				AndWellUSelfFeedback::s_r17BreakTsSlot = -1;
 			}
 			WyS1cProbe::OnRenderPassBegin();
+			if (WyDeadStoreCensus::Enabled())
+			{
+				const bool l_areaFull = renderPassInfo.renderArea.offset.x == 0 && renderPassInfo.renderArea.offset.y == 0 &&
+					renderPassInfo.renderArea.extent.width == extend.width && renderPassInfo.renderArea.extent.height == extend.height;
+				for (uint32 i = 0; i < 8; ++i)
+				{
+					LatteTextureView* v = fboVk->colorBuffer[i].texture;
+					if (!v || !v->baseTexture)
+						continue;
+					const bool l_clr = (l_wyClearMask & (1u << i)) != 0;
+					const bool l_dc = (l_wyClearMask & (1u << (16 + i))) != 0;
+					const uint32_t l_lo = l_clr ? 1u : (l_dc ? 2u : 0u);
+					const bool l_killOk = l_areaFull && l_isWholeView(v) && (l_clr || l_dc);
+					WyDeadStoreCensus::OnAttachBegin(v->baseTexture, (uint32)v->firstMip, (uint32)v->firstSlice, l_lo, l_killOk, LatteGPUState.frameCounter);
+				}
+				LatteTextureView* dv = fboVk->depthBuffer.texture;
+				if (dv && dv->baseTexture)
+				{
+					const bool l_ro = (l_wyClearMask & CachedFBOVk::kWyRpMaskDepthReadOnly) != 0;
+					const bool l_clr = (l_wyClearMask & (1u << 8)) != 0;
+					const bool l_dc = (l_wyClearMask & CachedFBOVk::kWyRpMaskDepthDontCare) != 0;
+					const bool l_stcClr = !dv->baseTexture->hasStencil || (l_wyClearMask & (1u << 9)) != 0;
+					const uint32_t l_lo = (!l_ro && l_clr && l_stcClr) ? 1u : ((!l_ro && l_dc && l_stcClr) ? 2u : 0u);
+					const bool l_killOk = !l_ro && l_areaFull && l_isWholeView(dv) && l_stcClr && (l_clr || l_dc);
+					WyDeadStoreCensus::OnAttachBegin(dv->baseTexture, (uint32)dv->firstMip, (uint32)dv->firstSlice, l_lo, l_killOk, LatteGPUState.frameCounter);
+				}
+			}
 			vkCmdBeginRenderPass(m_state.currentCommandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 			WyS1ePassOpen(fboVk, l_wyClearMask);
 			{
@@ -11199,6 +11289,36 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 			WyPerf_CopyShadowOnNoopPassEnd(wyReason, GetCurrentCommandBufferId());
 		// G-2C.3: queued clears survive pass end / no-op ends; explicit sync points drain.
 		return;
+	}
+	if (WyDeadStoreCensus::Enabled())
+	{
+		auto* l_dscFbo = static_cast<CachedFBOVk*>(m_state.activeRenderpassFBO);
+		VKRObjectRenderPass* l_dscRp = l_dscFbo->GetRenderPassObj();
+		const uint32 l_dscFrame = LatteGPUState.frameCounter;
+		for (uint32 i = 0; i < 8; ++i)
+		{
+			LatteTextureView* v = l_dscFbo->colorBuffer[i].texture;
+			if (!v || !v->baseTexture)
+				continue;
+			auto* tv = static_cast<LatteTextureVk*>(v->baseTexture);
+			sint32 ew = 0, eh = 0;
+			tv->GetEffectiveSize(ew, eh, v->firstMip);
+			const VkFormat vf = l_dscRp ? l_dscRp->GetColorFormat(i) : tv->GetFormat();
+			WyDeadStoreCensus::OnStore(v->baseTexture, tv->physAddress, (uint32)v->firstMip, (uint32)v->firstSlice, (uint32)v->numSlice,
+				(uint32)vf, false, (uint32)std::max<sint32>(1, ew), (uint32)std::max<sint32>(1, eh),
+				(uint64)std::max<uint32>(WyVkFormatBpp(vf), 1u), l_dscFrame);
+		}
+		LatteTextureView* dv = l_dscFbo->depthBuffer.texture;
+		if (dv && dv->baseTexture && !m_state.wyPassDepthReadOnly)
+		{
+			auto* tv = static_cast<LatteTextureVk*>(dv->baseTexture);
+			sint32 ew = 0, eh = 0;
+			tv->GetEffectiveSize(ew, eh, dv->firstMip);
+			const VkFormat vf = l_dscRp ? l_dscRp->GetDepthFormat() : tv->GetFormat();
+			WyDeadStoreCensus::OnStore(dv->baseTexture, tv->physAddress, (uint32)dv->firstMip, (uint32)dv->firstSlice, (uint32)dv->numSlice,
+				(uint32)vf, true, (uint32)std::max<sint32>(1, ew), (uint32)std::max<sint32>(1, eh),
+				(uint64)std::max<uint32>(WyVkFormatBpp(vf), 1u), l_dscFrame);
+		}
 	}
 	if (WyPerf_FboSwDiagEnabled())
 	{

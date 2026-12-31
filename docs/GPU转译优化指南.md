@@ -285,3 +285,20 @@
 - 结论（三方一致）：**恒等坐标不成立**——无 FragCoord 基准；583 以约 0.5× 采样（近半分辨率），fb2d 为 resample（scale≈0.998 非 1、bias 逐 draw 变化且非 0.5texel 邻域）。按 Qoder 门控**不接续 `shader_tile_image` spike**；`shader_tile_image` 免 copy 路线闭环。
 - Qoder 追加线索：583 以 0.499 缩放读快照 → 源可能本就是半分辨率，值得查快照尺寸是否已被高估（bytes 口径，S1l 统计 bytesMB/f 可能多算）。
 - 会诊决定与下一阶段：Qoder、AG 均同意 **commit S1n 诊断代码（仅 `s1k=1` 启用）+ 本节记录**；下一阶段转 AG 提出的 **dead-store 普查（已写但后续全覆盖/清屏前无人读的附件 → `STORE_OP_DONT_CARE` 砍 Mali DRAM 写回）**与 Qoder/AG 共识的 **修 renderscale 剪影**；同时可查 583 半分辨率快照尺寸是否高估。目标 1080p45/2K28 不变。
+
+## 17. dead-store 普查（S1o，负结果）+ 快照尺寸核对 + renderscale=1.5 异常复现
+
+- 三方开工前/提交前确认：Qoder 与 AG 同意先做纯诊断 dead-store 普查（默认关、无渲染改动）+ kpad 复现 renderscale 剪影按 prop 二分 + 打印 `snap->width/height/format` 核对；Qoder 撤回“fullDst 改 host extent”建议（镜像按 effective 分配，原判定自洽），改为核查 `region.dstOffset` 与 `effectiveCopyWidth` 是否同一缩放；AG 提醒 `drcskip` 默认已是 OFF，二分以 `fsovw=0 → fsovwpp=0 → clrdropcopy=0 → subpasspp=0` 为准（实测代码中不存在 `syncclip` prop）。
+- 实现（纯诊断，`debug.andwellu.dscensus=1` 时启用，默认 0，不改任何渲染/拷贝/storeOp）：
+  - 新增 `src/Cafe/HW/Latte/Renderer/Vulkan/WyDeadStoreCensus.h`：按 `(tex, mip, slice)` 跟踪附件 STORE，后续首次触碰归类 `READ`（采样/LOAD/拷贝源/读回/快照源）vs `KILL`（整子资源 CLEAR/DONT_CARE/全覆盖 copy dst）vs `NONE`（跨帧未触碰）；按 `(VkFormat,isDepth,w×h)` 聚合，每 300 帧输出 `[DSC] bucket=... stores/f read/f kill/f none/f stMB/f killMB/f` 与 Top12。
+  - 挂点：`draw_endRenderPass` 登记本 pass 实际 STORE 附件；dynamic `vkCmdBeginRenderingKHR` 与 legacy `vkCmdBeginRenderPass` 前按最终 loadOp/整覆盖判定；`draw_prepareDescriptorSets` 对 `list_referencedViews` 记 READ；`texture_copyImageSubData` 记 src READ/dst 全覆 KILL 或部分 READ；`TextureReadbackVk::StartTransfer` 记 READ；自快照单目标/多目标拷贝前记 READ。
+  - 自快照首次创建时打印 `[DSC] snap# fmt snap=WxH eff=WxH host=WxH gx2fmt bppBits`（最多 24 条）。
+- kpad 实测（25079RPDCC，720p，`dscensus=1 s1l=1 s1k=0 r17ts=0 s1h=0 featx=0`，初始台地营地稳态，buckets 9–16 一致）：
+  - `[DSC] bucket=16 fr=5101 frames=300 stores/f=1825.22 read/f=1773.38 kill/f=0.00 none/f=51.84 stMB/f=5225.09 killMB/f=0.00 pend=0`（buckets 9–15 同量级：stores 1808–1830、read 1758–1778、kill 恒 0、none 50–52、stMB 5174–5234）。
+  - Top：`fmt16 dep0 1280x720 st/f=353.96 rd/f=353.96`、`fmt126 dep1 1280x720 341.60/340.60`、`fmt43 dep0 1280x720 332.83/332.83`、`fmt37 dep0 1280x720 332.83/332.83`、`fmt122 dep0 1280x720 211.06/211.06`、`fmt100 dep0 1280x720 62.00/62.00`；其余 768x720/640x360/8x8 组均为 0–18/f；所有组 `kRatio=0.000`。启动到稳态全部 bucket `killMB/f=0.00`。
+  - 结论：BOTW 当前路径中附件 STORE 后首次触碰几乎全是 LOAD/采样（READ），没有“STORE→整覆盖 CLEAR/DONT_CARE”的样本；按 fail-closed 判据 **dead-store elision 可优化字节为 0 MB/f**，该方向在本负载关闭（不接 `STORE_OP_DONT_CARE` 改写，不保留任何默认分支）。统计中 `stMB/f≈5.2GB/f` 为全部附件 STORE 量级，仅作带宽画像。
+- 快照尺寸核对（同一 `dscensus=1` 日志）：`[DSC] snap#0 tex=f45c6000 fmt=43 snap=1280x720 eff=1280x720 host=1280x720 gx2fmt=041a bppBits=32`、`snap#1 fmt=37 gx2fmt=001a bppBits=32`、`snap#2 fmt=100 gx2fmt=080e bppBits=32`；三张均 1280x720×32bit = 3.6864MB，与既有 `bpc max=3.686MB` 精确吻合（S1l 用 `t->GetBPP()/8` 非 `WyVkFormatBpp`）。**快照尺寸/字节统计无 ×4 高估**；583 的 0.499 缩放应理解为采样本就是约半分辨率源，不是快照尺寸记错。Qoder 该疑点撤回。
+- renderscale 异常复现（kpad 720p 同存档点位）：
+  - `renderscale=1.5` 默认 props：HUD `12.00FPS / 83.62ms/f`、GPU 100%；截图 `rs15_camp_small.jpg` 相比 1.0 正常基线 `s1l_default_on_small2.jpg`（17.46FPS/56.74ms）出现岩壁与角色大片死黑暗部、草地色偏，无崩溃。
+  - 再设 `fsovw=0 fsovwpp=0 clrdropcopy=0 subpasspp=0`（`syncclip` prop 不存在）：反而更差，HUD `15.35FPS / 65.04ms/f`，出现巨型棕色色块遮屏（`rs15_alloff_small.jpg`）。说明问题不只来自这些 pass 优化，renderscale 自身几何/缩放路径在非整数缩放或通用缩放上存在未写/错位。
+- 下一步三方一致：先跑 `renderscale=2.0` 整数对照（Qoder 要求同轮带中文补丁 off 对照，以排除 2018 pack 干扰；AG 同意先测 2.0 定“分数取整 bug”还是“通用缩放 bug”），同时排查逐 RT 的 `dstOffset/effective/extent` 缩放一致性与 shadow/snap extent；若 2.0 干净则修分数缩放取整，否则修通用缩放几何。备选主优化：AG 提的“非自快照 switch 断 pass 合并”（约 104/f，估 1–2ms/f），优先级排在 renderscale 定位之后。目标 1080p45/2K28 不变。
