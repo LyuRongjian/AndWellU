@@ -1839,6 +1839,115 @@ namespace AndWellUS1k
 		}
 	}
 
+	struct UboReqEntry
+	{
+		uint64_t psHash = 0;
+		uint32_t fmt = 0;
+		uint8_t sample = 0;
+	};
+	struct UboReq
+	{
+		uint64_t psHash = 0;
+		uint32_t count = 0;
+		UboReqEntry e[16] = {};
+	};
+	inline UboReq& UboRequest()
+	{
+		static UboReq r;
+		return r;
+	}
+	struct UboPairState
+	{
+		uint32_t hits = 0;
+		uint32_t captures = 0;
+		uint32_t bindN[16] = {};
+		uint32_t len0[16] = {};
+		uint8_t s0[16][512] = {};
+	};
+	inline std::map<std::pair<uint64_t, uint32_t>, UboPairState>& UboMap()
+	{
+		static std::map<std::pair<uint64_t, uint32_t>, UboPairState> m;
+		return m;
+	}
+	inline uint32_t& UboStartedPairs()
+	{
+		static uint32_t c = 0;
+		return c;
+	}
+
+	// S1n diagnostic: capture the first 512 bytes of every direct-access (BC-cache) uniform binding
+	// for a (psHash,fmt) pair, twice (sample 0/1) to report whether the constants vary draw-to-draw.
+	// Pure diagnostic; only called when s1k=1 and the pair's snapshot hit count reaches 1024.
+	inline void TryCaptureDirectUbo(uint64_t psHash, uint32_t count, const uint32_t* binds, const uint32_t* sizes,
+		const uint32_t* offs, const uint8_t* const* ptrs, const uint8_t* srcs, uint32_t curFr)
+	{
+		UboReq& r = UboRequest();
+		if (r.count == 0 || r.psHash != psHash)
+			return;
+		std::error_code ec;
+		const char* dir = "/sdcard/Android/data/dev.andwellu.emulator.debug/files/s1k_spv";
+		std::filesystem::create_directories(dir, ec);
+		for (uint32_t ei = 0; ei < r.count; ++ei)
+		{
+			const UboReqEntry e = r.e[ei];
+			if (e.psHash != psHash)
+				continue;
+			UboPairState& st = UboMap()[std::make_pair(psHash, e.fmt)];
+			uint32_t valid = 0;
+			for (uint32_t k = 0; k < count && k < 16; ++k)
+			{
+				const uint32_t sz = sizes[k];
+				const uint32_t len = sz ? std::min<uint32_t>(sz, 512u) : 0u;
+				const uint8_t* p = ptrs[k];
+				const uint32_t bind = binds[k];
+				if (!p || len == 0)
+					continue;
+				char stem[128]{};
+				std::snprintf(stem, sizeof(stem), "s1n_ps_%016llx_ub%u_f%u_s%u", (unsigned long long)psHash, bind, e.fmt, (uint32_t)e.sample);
+				const std::string path = std::string(dir) + "/" + stem + ".bin";
+				std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+				bool wrote = false;
+				if (ofs.is_open())
+				{
+					ofs.write(reinterpret_cast<const char*>(p), (std::streamsize)len);
+					ofs.close();
+					wrote = true;
+				}
+				cemuLog_log(LogType::Force, "[S1N] capture fr={} ps={:016x} fmt={} sample={} bind={} size={} off={} len={} src={} wrote={} file={}.bin",
+					curFr, psHash, e.fmt, (uint32_t)e.sample, bind, sz, offs[k], len, (uint32_t)srcs[k], wrote ? 1 : 0, stem);
+				if (!wrote)
+					continue;
+				valid++;
+				if (e.sample == 0)
+				{
+					st.bindN[k] = bind;
+					st.len0[k] = len;
+					std::memcpy(st.s0[k], p, len);
+				}
+				else
+				{
+					uint32_t diff = 0;
+					bool sameMeta = (st.bindN[k] == bind && st.len0[k] == len);
+					const uint32_t cmpLen = std::min(len, st.len0[k]);
+					if (sameMeta)
+					{
+						for (uint32_t j = 0; j < cmpLen; ++j)
+							if (p[j] != st.s0[k][j])
+								diff++;
+					}
+					cemuLog_log(LogType::Force, "[S1N] diff ps={:016x} fmt={} bind={} same={} diffBytes={} cmpLen={} metaSame={}",
+						psHash, e.fmt, bind, (sameMeta && diff == 0) ? 1 : 0, diff, cmpLen, sameMeta ? 1 : 0);
+				}
+			}
+			if (st.captures < 2)
+				st.captures++;
+			cemuLog_log(LogType::Force, "[S1N] pair fr={} ps={:016x} fmt={} sample={} bindings={} valid={} captures={}",
+				curFr, psHash, e.fmt, (uint32_t)e.sample, count, valid, st.captures);
+		}
+		r.count = 0;
+		r.psHash = 0;
+	}
+
 	inline void FlushPending(PipelineInfo* pi, LatteDecompilerShader* ps, const float* uni, uint32_t uniCap, uint32_t curFr)
 	{
 		PendingDump& p = Pending();
@@ -1851,6 +1960,32 @@ namespace AndWellUS1k
 			const auto& spv = pi->pixelShaderVk->GetWySubpassSpv();
 			for (uint32_t i = 0; i < p.fmtCount; ++i)
 				MaybeDumpSpv(psHash, p.fmts[i], spv, reinterpret_cast<const uint8_t*>(uni), uniBytes, curFr);
+			// S1n: direct-access UBO capture requests for high-hit direct-UBO shaders (uniBytes==0).
+			if (pi->dynamicOffsetInfo.hasUniformBuffers[VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT] && uniBytes == 0 && psHash != 0)
+			{
+				UboReq& r = UboRequest();
+				if (r.count != 0 && r.psHash != psHash)
+					r.count = 0;
+				r.psHash = psHash;
+				for (uint32_t i = 0; i < p.fmtCount; ++i)
+				{
+					UboPairState& st = UboMap()[std::make_pair(psHash, p.fmts[i])];
+					st.hits++;
+					if (st.hits >= 1024 && st.captures < 2 && r.count < 16)
+					{
+						if (st.captures == 0)
+						{
+							if (UboStartedPairs() >= 24)
+								continue;
+							UboStartedPairs()++;
+						}
+						r.e[r.count].psHash = psHash;
+						r.e[r.count].fmt = p.fmts[i];
+						r.e[r.count].sample = (uint8_t)st.captures;
+						r.count++;
+					}
+				}
+			}
 		}
 		p.valid = false;
 		p.fmtCount = 0;
@@ -2234,6 +2369,38 @@ bool VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderSta
 					cemuLog_log(LogType::Force, "OE375: uniform mirror descriptor unavailable (stage=%u ds=%p)", shaderStageIndex, (void*)dsInfo);
 				}
 			}
+		}
+		// S1n: capture direct-access UBO bytes after dynamic offsets are fully resolved for this draw.
+		if (shaderStageIndex == VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT && WyR17Probes::S1kEnabled() &&
+			pipeline_info && pipeline_info->pixelShader && m_state.activePipelineInfo == pipeline_info)
+		{
+			uint32_t l_b[16]{}, l_sz[16]{}, l_of[16]{};
+			const uint8_t* l_p[16]{};
+			uint8_t l_src[16]{};
+			const auto& l_list = pipeline_info->dynamicOffsetInfo.list_uniformBuffers[shaderStageIndex];
+			const uint32_t l_n = std::min<uint32_t>((uint32_t)l_list.size(), 16u);
+			for (uint32_t k = 0; k < l_n; ++k)
+			{
+				const uint32_t ubIdx = (uint32_t)l_list[k];
+				l_of[k] = dynamicOffsets[l_baseOffsetIndex + k];
+				l_sz[k] = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferSize[ubIdx];
+				const sint32 b = pipeline_info->pixelShader->resourceMapping.uniformBuffersBindingPoint[ubIdx];
+				l_b[k] = b >= 0 ? (uint32_t)b : 0xFFFFFFFFu;
+				const uint32_t len = l_sz[k] ? std::min<uint32_t>(l_sz[k], 512u) : 0u;
+				if (len > 0 && !useMirror && m_wyRingActive && m_wyRingPtr != nullptr &&
+					l_of[k] <= m_wyRingCacheSize && len <= m_wyRingCacheSize - l_of[k])
+				{
+					l_p[k] = m_wyRingPtr + l_of[k];
+					l_src[k] = 1;
+				}
+				else if (len > 0 && (useMirror || !m_wyRingActive) && m_wyCpuShadow != nullptr &&
+					wyCpuShadowRangeValid(l_of[k], len))
+				{
+					l_p[k] = m_wyCpuShadow + l_of[k];
+					l_src[k] = 2;
+				}
+			}
+			AndWellUS1k::TryCaptureDirectUbo((uint64_t)pipeline_info->pixelShader->baseHash, l_n, l_b, l_sz, l_of, l_p, l_src, (uint32_t)LatteGPUState.frameCounter);
 		}
 	}
 	return useMirror;

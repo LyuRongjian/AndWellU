@@ -269,3 +269,19 @@
   - 画面：`s1m_on2` 截图正常（初始台地营地，HUD 19.39FPS/51.29ms，与 baseline 一致）；`s1m_on` 一帧视角偏低疑为瞬态，无花屏/崩溃/镜像。
 - 结论与三方会诊：blit 与 copy 在单目标 RG8 路径为同量级、无稳定收益；按 Qoder 门控不接续全屏 Fragment Blit Pass（新增 185/f pass 边界在无 copy 净收益前提下只会更差）。Qoder 与 AG 均同意 **revert S1m 代码，仅在本节记录负结果**（无收益默认关闭分支属死代码；日志与设备特性检查方式已写入本节可复现），不保留 `s1m` 开关。
 - 下一阶段独立提案与交叉评审（进行中/已收敛方向）：S1m 失败后，Qoder 首选“补抓 direct-UBO 常量离线判定 `shader_tile_image` 恒等坐标”——若成立可免 copy 15–19ms，是免 copy 的最后未关门；否则带宽路线收尾，转内部分辨率（先修 renderscale 剪影），因 passMs 中 57% 是快照 break 前正常渲染。AG 首选 ①已实证 −2.6~3.0ms/f 的 S1l 升默认 ON（留 `=0` 逃生）；②dead-store elision（对“已写但后续全覆盖/清屏前无人读”的附件设 `STORE_OP_DONT_CARE` 砍 Mali DRAM 写回）。AG 已回复赞同 Qoder 的 direct-UBO 离线侦察（零风险），S1l 默认 ON 独立提交，侦察若否掉恒等坐标再同时推进 dead-store 与修 renderscale 剪影。目标 1080p45/2K28 不变。
+
+## 16. S1n direct-UBO 补抓与 `shader_tile_image` 恒等坐标判定（诊断入库，默认仅在 `s1k=1` 时启用）
+
+- 三方开工前确认：S1n 纯诊断、不改渲染，仅 `debug.andwellu.s1k=1` 时运行；Qoder 要求同一 `(psHash,fmt,binding)` 采两份（sample0/1）并保留 diff 标记（若常量随 draw 变化，恒等判定需按 draw 而非按 psHash 分桶）；AG 同意并要求 `off+len` 越界校验；psHash 仅用于分析分桶，不做渲染分支。目标：验证 Qoder 提出的 `shader_tile_image` 恒等坐标假说——若快照采样坐标可归约成 `FragCoord*a+b` 且 `a≈(1/W,1/H)`（相对误差 ≤1e-3）、`b≈0.5texel`，才能用 Mali tile image 免去自快照 copy（15–19ms/f）。
+- 实现（`VulkanRendererCore.cpp` 的 `AndWellUS1k` 命名空间，无渲染改动）：
+  - 在 `FlushPending`（快照命中诊断路径）对 `uniBytes==0` 且有 fragment uniform buffers 的高命中 shader（同一 `(psHash,fmt)` 快照命中 ≥1024，最多 24 对）排入 UBO 抓取请求，采样序号 0/1；
+  - 在 `draw_prepareDynamicOffsetsForDescriptorSet` 解析完本 draw 的 `dynamicOffsets` 后（`hasUniformBuffers[FRAGMENT]` 块末尾），按 `list_uniformBuffers[FRAGMENT]` 顺序取 `off=dynamicOffsets[l_baseOffsetIndex+k]`、`size=shaderUB.uniformBufferSize[ubIdx]`、`binding=uniformBuffersBindingPoint[ubIdx]`；ring 路径要求 `len=min(size,512)>0 && off<=m_wyRingCacheSize && len<=m_wyRingCacheSize-off` 才从 `m_wyRingPtr+off` 读取；mirror/非 ring 路径仅当 `m_wyCpuShadow!=nullptr && wyCpuShadowRangeValid(off,len)` 才从 CPU shadow 读取；否则记 `valid=0` 跳过；
+  - 落盘 `/sdcard/Android/data/dev.andwellu.emulator.debug/files/s1k_spv/s1n_ps_<psHash>_ub<binding>_f<fmt>_s{0,1}.bin`（每绑定最多 512B），日志 `[S1N] capture ...` / `[S1N] diff ... same=0/1 diffBytes=N` / `[S1N] pair ... captures=...`。
+- kpad 实测（25079RPDCC，720p，`s1k=1 s1l` 默认 ON、`r17ts=0 s1h=0`，初始台地营地稳态）：抓到 S1k Top2 direct-UBO shader `583ea8604da62310`（5 绑定）与 `fb2d0efc923bf516`（6 绑定）× fmt37/43/100 各两份共 66 个 bin；`[S1N]` 日志显示全部来自 `src=1`（ring）且 `wrote=1`。
+  - 两次采样 diff：`583ea8604da62310` 全部绑定 `same=1 diffBytes=0`（常量稳定）；`fb2d0efc923bf516` 的 binding12 与 binding13 变化（视图常量逐 draw 变：binding12[14] bias 从 `-0.0506094,-0.4791817` 变为 `-0.2708477,+0.0148672`，scale 保持 `0.99804306` 不变；binding13[14] 同步变化），其余绑定 `same=1`。
+  - SPIR-V 坐标链（`spirv-dis` 离线）：两个 shader 的 SPIR-V **均无任何 BuiltIn 输入（BuiltIn=0）、无 FragCoord**；所有 12 个 `OpImageSampleImplicitLod` 的坐标均来自 `Location` 插值输入经 Function int 数组与 uniform 常量变换，不存在 `FragCoord*a+b` 基准：
+    - `583ea8604da62310` 样本 1（Vulkan binding4）：`int(input.xy * ub11[14].xy + ub11[14].zw)`（`ub11` 为 arr20 vec4）；抓到 `ub11[14]=(0.49902153, 0.49902153, 0.202623531, -0.233884305)`，scale≈0.499（约半分辨率）且 bias 非 0.5texel 邻域；
+    - `fb2d0efc923bf516` 样本 1（uniform `ub12[14]`，arr20）：`int(input.xy * ub12[14].xy + ub12[14].zw)`；抓到 `ub12[14]=(0.99804306, 0.99804306, -0.0506094, -0.4791817)`，且 bias 逐采样变化（见上），scale≠1（相对误差 1.96e-3 >1e-3），bias 非固定 0.5texel。
+- 结论（三方一致）：**恒等坐标不成立**——无 FragCoord 基准；583 以约 0.5× 采样（近半分辨率），fb2d 为 resample（scale≈0.998 非 1、bias 逐 draw 变化且非 0.5texel 邻域）。按 Qoder 门控**不接续 `shader_tile_image` spike**；`shader_tile_image` 免 copy 路线闭环。
+- Qoder 追加线索：583 以 0.499 缩放读快照 → 源可能本就是半分辨率，值得查快照尺寸是否已被高估（bytes 口径，S1l 统计 bytesMB/f 可能多算）。
+- 会诊决定与下一阶段：Qoder、AG 均同意 **commit S1n 诊断代码（仅 `s1k=1` 启用）+ 本节记录**；下一阶段转 AG 提出的 **dead-store 普查（已写但后续全覆盖/清屏前无人读的附件 → `STORE_OP_DONT_CARE` 砍 Mali DRAM 写回）**与 Qoder/AG 共识的 **修 renderscale 剪影**；同时可查 583 半分辨率快照尺寸是否高估。目标 1080p45/2K28 不变。
