@@ -240,17 +240,42 @@ static const uint64 kWyS1gMemCapDefault = 64ull * 1024 * 1024;
 uint64 g_wys1hSnaps = 0;
 uint64 g_wys1hCandLayout = 0;
 
-static bool WyS1hEnabled()
+static uint32 WyS1hMode()
 {
 #ifdef __ANDROID__
-	static bool s_on = []() {
+	static uint32 s_mode = []() -> uint32 {
 		char p[PROP_VALUE_MAX] = { 0 };
-		return __system_property_get("debug.andwellu.s1h", p) > 0 && p[0] == '1';
+		uint32 v = 0;
+		if (__system_property_get("debug.andwellu.s1h", p) > 0)
+			v = (uint32)atoi(p);
+		return (v == 1 || v == 2) ? v : 0;
 	}();
-	return s_on;
+	return s_mode;
 #else
-	return false;
+	return 0;
 #endif
+}
+
+static bool WyS1hEnabled()
+{
+	return WyS1hMode() >= 1;
+}
+
+static bool WyS1hSplitPost()
+{
+	return WyS1hMode() == 2;
+}
+
+static std::unordered_map<uint64, uint32> g_wys1iLayoutSeen;
+
+static void WyS1iLogLayouts(VkImageLayout tgtPre, VkImageLayout snapPre, VkImageLayout tgtPost, VkImageLayout snapPost)
+{
+	const uint64 key = ((uint64)tgtPre << 56) ^ ((uint64)snapPre << 48) ^ ((uint64)tgtPost << 40) ^ ((uint64)snapPost << 32);
+	uint32& n = g_wys1iLayoutSeen[key];
+	n++;
+	if (n <= 3)
+		cemuLog_log(LogType::Force, "[S1I] layouts tgtPre={} snapPre={} tgtPost={} snapPost={} n={}",
+			(uint32)tgtPre, (uint32)snapPre, (uint32)tgtPost, (uint32)snapPost, n);
 }
 
 static bool WyS1hIsAttachmentLayout(VkImageLayout l)
@@ -4910,8 +4935,11 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		: VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
 	if (WyS1hEnabled())
 	{
+		const VkImageLayout l_s1iTgtPre = targetTex->GetImageLayout(snapRange);
+		const VkImageLayout l_s1iSnapPre = snap->layout;
+		WyS1iLogLayouts(l_s1iTgtPre, l_s1iSnapPre, l_tgtDefLayout, l_snapRestLayout);
 		g_wys1hSnaps++;
-		if (WyS1hIsAttachmentLayout(targetTex->GetImageLayout(snapRange)))
+		if (WyS1hIsAttachmentLayout(l_s1iTgtPre))
 			g_wys1hCandLayout++;
 	}
 	{
@@ -5130,14 +5158,30 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			post[1].srcAccessMask = 0; // src was only read by TRANSFER_READ
 			post[1].dstAccessMask = l_attRead | l_attWrite | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 
-			if (WyPerf_CopyShadowEnabled())
-				WyPerf_CopyShadowOnBarrier(0);
-			const sint32 l_s1hPostB = WyS1hEnabled() ? wyGpuProbeBegin(0xFE000031u) : -1;
-			vkCmdPipelineBarrier(cmdBuf,
-				VK_PIPELINE_STAGE_TRANSFER_BIT,
-				l_attStage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-				0, 0, nullptr, 0, nullptr, 2, post);
-			if (l_s1hPostB >= 0) wyGpuProbeEnd(l_s1hPostB);
+			if (WyS1hSplitPost())
+			{
+				const sint32 l_s1hPostSnap = wyGpuProbeBegin(0xFE000032u);
+				vkCmdPipelineBarrier(cmdBuf,
+					VK_PIPELINE_STAGE_TRANSFER_BIT,
+					l_attStage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					0, 0, nullptr, 0, nullptr, 1, &post[0]);
+				if (l_s1hPostSnap >= 0) wyGpuProbeEnd(l_s1hPostSnap);
+				const sint32 l_s1hPostTgt = wyGpuProbeBegin(0xFE000033u);
+				vkCmdPipelineBarrier(cmdBuf,
+					VK_PIPELINE_STAGE_TRANSFER_BIT,
+					l_attStage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					0, 0, nullptr, 0, nullptr, 1, &post[1]);
+				if (l_s1hPostTgt >= 0) wyGpuProbeEnd(l_s1hPostTgt);
+			}
+			else
+			{
+				const sint32 l_s1hPostB = WyS1hEnabled() ? wyGpuProbeBegin(0xFE000031u) : -1;
+				vkCmdPipelineBarrier(cmdBuf,
+					VK_PIPELINE_STAGE_TRANSFER_BIT,
+					l_attStage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					0, 0, nullptr, 0, nullptr, 2, post);
+				if (l_s1hPostB >= 0) wyGpuProbeEnd(l_s1hPostB);
+			}
 			snap->layout = l_snapRestLayout;
 			targetTex->SetImageLayout(snapRange, l_tgtDefLayout);
 		}

@@ -184,3 +184,15 @@
   2) 真正大头是 **copy 18ms/f + post barrier 8.0–8.6ms/f**（快照 copy 后 post 同步与布局转回），合计约 26ms/f，占当前总帧近一半。
   3) `candLayout=0` 同时说明“读附件”本身就必须离开 tile；Qoder 指出真正消除路径可能是**让快照图作为本 pass 的额外交付附件（或 tile-local 路径），在 pass 内做 tile→tile 拷贝**，替代 `vkCmdCopyImage` + pre/post 两次布局翻转；快照是另一张 image，不违反 `AFL=0`。需在 S1i 记录两图 pre/post 布局以验证可行性。
 - 下一步 **S1i（三方已确认，纯诊断 opt-in）**：`s1h=2` 将 post barrier 拆为 snap-only 与 target-only 两个独立 `vkCmdPipelineBarrier` 分别打戳（新 id 0xFE000032/0xFE000033），并记录每次快照两图 pre/post 布局（转移前/后）及次数；先定性 8ms 是 snap→SHADER_READ 还是 target→default 布局转回，同时评估 tile→tile 附加快照替代整块 copy+post 的可行性。
+
+## 12. S1i post barrier 拆分 + 布局实测（s1h=2，纯诊断）
+
+- 实现（默认 0，opt-in）：`debug.andwellu.s1h=2` 时，单目标非增量路径把 copy 后 post barrier 拆为 snap-only（0xFE000032）与 target-only（0xFE000033）两次 `vkCmdPipelineBarrier` 分别打戳（两次 barrier 的 stage/access 掩码与未拆时完全一致，仅拆分以便归因）；`[S1I]` 打印每次快照两图 pre/post 布局，按组合前 3 次记录。`s1h=1` 保持原未拆诊断不变。
+- 实测（kpad 25079RPDCC，720p，featx=0，snapring=0，r17ts=1，s1cprobe=1，s1h=2，fr3002→3600 稳态 bucket9/10）：
+  - `R17TS bucket=9/10`：`copyMs/f=14.38/14.39`、`copyCnt/f=506.6/510.0`、`brkExclMs/f=14.77/14.30`、`passMs/f=27.20/26.50`、`totalGpuMs/f=56.34/55.19`、ident=OK。
+  - `[S1H]`：`preBarMs/f=0.25`；`postBarMs/f=4.93/4.49`（323.0/f，未拆的多目标/数组路径仍走 0xFE31）；`snapPostMs/f=2.47`（187.0/f）；`tgtPostMs/f=2.43`（187.0/f）。合计 post≈9.4ms/f（对比 s1h=1 未拆 8.0–8.56ms/f，多组时间戳略增开销；其中单目标 187/f 内 snap 与 target 两半几乎相等，多目标每条均摊≈13.9µs vs 单目标≈26µs）。
+  - `[S1I]` 布局（Vulkan 枚举 5=SHADER_READ_ONLY_OPTIMAL，0=UNDEFINED）：`tgtPre=5 snapPre=5`（少数 snapPre=0）→ `tgtPost=5 snapPost=5`。即 copy 前 target 已在 SHADER_READ_ONLY（非 attachment），copy 后两图都回到 SHADER_READ_ONLY。
+- 三方结论（Qoder + AG + 主控）：
+  - 同意 S1i 提交；post 成本是“copy 后两图布局翻转+同步”的整块代价（单目标内 snap/target 对半），覆盖单目标 187/f + 多目标 323/f 两条路径，总 post≈8.5–9.4ms/f。
+  - 提醒1（Qoder/AG）：`tgtPre=5` 说明快照发生在断 pass 之后（附件已回 finalLayout），8.5–9.4ms 里可能混入 pass resolve/store 等待；S1j 前需用现有戳核算 `brkExcl + post` 重叠，避免把同一笔 tile flush 重复计价。
+  - 提醒2：真正消除路径候选是让快照图作为本 pass 额外 color attachment，在 pass 内 tile→tile 写快照（替代 `vkCmdCopyImage` + pre/post 两次翻转；快照是另一张 image 不违反 AFL=0）。S1j 预研先不改码，核对三件事：(a) 设备 `maxColorAttachments` 与现有 MRT 槽余量（快照≈510/f、目标≈5 可能超限）；(b) 源/快照格式不同（RG8 vs RGBA8 等）需逐槽校验并给快照槽 blend=disabled + full mask；(c) tile 内 `gl_FragCoord` 取源 texel 中心必须与源视口 Y 翻转一致（否则整幅上下镜像）。AG 另建议核对 Mali-G925 `maxColorAttachments`/写放大与更轻量的 `GENERAL` 布局免翻转（是否保留 AFBC）。

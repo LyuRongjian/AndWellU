@@ -3062,6 +3062,7 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 						static uint64 s_r17CopyCnt = 0, s_r17BreakCnt = 0;
 						static uint64 s_r17CopyInNs = 0, s_r17CopyOutNs = 0, s_r17CopyInCnt = 0, s_r17CopyOutCnt = 0;
 						static uint64 s_r17PreBarNs = 0, s_r17PostBarNs = 0, s_r17PreBarCnt = 0, s_r17PostBarCnt = 0;
+						static uint64 s_r17SnapPostNs = 0, s_r17TgtPostNs = 0, s_r17SnapPostCnt = 0, s_r17TgtPostCnt = 0;
 						static uint32 s_r17TsBucket = 0, s_r17TsLastFr = 0;
 						for (uint32 i = 0; i < l_n; ++i)
 						{
@@ -3078,6 +3079,8 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 							else if (l_key[i] == 0xFE000021u) { s_r17BreakNs += l_ns; s_r17BreakCnt++; }
 							else if (l_key[i] == 0xFE000030u) { s_r17PreBarNs += l_ns; s_r17PreBarCnt++; }
 							else if (l_key[i] == 0xFE000031u) { s_r17PostBarNs += l_ns; s_r17PostBarCnt++; }
+							else if (l_key[i] == 0xFE000032u) { s_r17SnapPostNs += l_ns; s_r17SnapPostCnt++; }
+							else if (l_key[i] == 0xFE000033u) { s_r17TgtPostNs += l_ns; s_r17TgtPostCnt++; }
 						}
 						const uint32 curFr = LatteGPUState.frameCounter;
 						if (s_r17TsLastFr == 0) { s_r17TsLastFr = curFr; s_r17PrevGpuNs = s_r17TsAllCbNs; }
@@ -3112,22 +3115,26 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 								breakMs, brkExclMs, totExclMs, passMs, l_ident);
 							s_r17CopyNs = 0; s_r17BreakNs = 0; s_r17CopyCnt = 0; s_r17BreakCnt = 0;
 							s_r17CopyInNs = 0; s_r17CopyOutNs = 0; s_r17CopyInCnt = 0; s_r17CopyOutCnt = 0;
-							if (s_r17PreBarCnt || s_r17PostBarCnt)
+							if (s_r17PreBarCnt || s_r17PostBarCnt || s_r17SnapPostCnt || s_r17TgtPostCnt)
 							{
 								extern uint64 g_wys1hSnaps;
 								extern uint64 g_wys1hCandLayout;
 								const double preMs = (double)s_r17PreBarNs / (1e6 * dFr);
 								const double postMs = (double)s_r17PostBarNs / (1e6 * dFr);
-								const double barMs = preMs + postMs;
+								const double snapPostMs = (double)s_r17SnapPostNs / (1e6 * dFr);
+								const double tgtPostMs = (double)s_r17TgtPostNs / (1e6 * dFr);
+								const double barMs = preMs + postMs + snapPostMs + tgtPostMs;
 								const double share = (barMs + copyMs > 1e-9) ? (barMs / (barMs + copyMs)) : 0.0;
 								const double candPct = g_wys1hSnaps ? (100.0 * (double)g_wys1hCandLayout / (double)g_wys1hSnaps) : 0.0;
 								const double upperMs = barMs * candPct / 100.0;
-								cemuLog_log(LogType::Force, "[S1H] fr={} preBarMs/f={:.2f}({:.1f}/f) copyMs/f={:.2f}({:.1f}/f) postBarMs/f={:.2f}({:.1f}/f) barrierShare={:.1f}% candLayoutPct={:.1f}% upperTrimMs/f={:.2f} snaps={} candLayout={}",
+								cemuLog_log(LogType::Force, "[S1H] fr={} preBarMs/f={:.2f}({:.1f}/f) copyMs/f={:.2f}({:.1f}/f) postBarMs/f={:.2f}({:.1f}/f) snapPostMs/f={:.2f}({:.1f}/f) tgtPostMs/f={:.2f}({:.1f}/f) barrierShare={:.1f}% candLayoutPct={:.1f}% upperTrimMs/f={:.2f} snaps={} candLayout={}",
 									curFr, preMs, (double)s_r17PreBarCnt / dFr, copyMs, (double)s_r17CopyCnt / dFr,
-									postMs, (double)s_r17PostBarCnt / dFr, share * 100.0, candPct, upperMs,
+									postMs, (double)s_r17PostBarCnt / dFr, snapPostMs, (double)s_r17SnapPostCnt / dFr,
+									tgtPostMs, (double)s_r17TgtPostCnt / dFr, share * 100.0, candPct, upperMs,
 									g_wys1hSnaps, g_wys1hCandLayout);
 							}
 							s_r17PreBarNs = 0; s_r17PostBarNs = 0; s_r17PreBarCnt = 0; s_r17PostBarCnt = 0;
+							s_r17SnapPostNs = 0; s_r17TgtPostNs = 0; s_r17SnapPostCnt = 0; s_r17TgtPostCnt = 0;
 						}
 					}
 					if (!WyR17Probes::TsEnabled() && !m_wyGpuProbeAlways && !m_wyGpuProbeOneShotDone && l_n > 0)
