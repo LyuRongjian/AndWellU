@@ -1,6 +1,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/CachedFBOVk.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyS1bProbe.h"
 
 std::atomic<uint64> CachedFBOVk::s_wyNextInstanceId{ 1 };
 
@@ -393,5 +394,61 @@ CachedFBOVk::RendertargetSelfDependencyMask CachedFBOVk::CheckForSelfDependency(
 	VkImageAspectFlags pixelAspectFlags = psHasCand ? getSelfDependencyMask(psDS) : 0;
 	selfDepInfo.aspectMaskFlags = vertexAspectFlags | geometryAspectFlags | pixelAspectFlags;
 	selfDepInfo.hasNonPixelSelfDependency = (vertexAspectFlags | geometryAspectFlags) != 0;
+	if (selfDepInfo.aspectMaskFlags != 0 && WyS1bProbe::Enabled())
+	{
+		bool anyNonIdent = false, anyIdent = false, aspectMix = false;
+		auto wyS1bClassify = [&](VkDescriptorSetInfo* ds)
+		{
+			if (!ds || ds->list_fboCandidates.empty())
+				return;
+			for (auto* sv : ds->list_referencedViews)
+			{
+				if (!sv || !sv->baseTexture)
+					continue;
+				LatteTextureVk* vkTex = static_cast<LatteTextureVk*>(sv->baseTexture);
+				if (vkTex->m_selfDependencyCheckIndex != curColIndex)
+					continue;
+				for (auto& ca : colorBuffer)
+				{
+					if (ca.texture && ca.texture->baseTexture == sv->baseTexture && wyViewOverlaps(sv, ca.texture))
+					{
+						if (ca.texture == sv)
+							anyIdent = true;
+						else
+							anyNonIdent = true;
+					}
+				}
+				if (depthBuffer.texture && depthBuffer.texture->baseTexture == sv->baseTexture && wyViewOverlaps(sv, depthBuffer.texture))
+				{
+					if (depthBuffer.texture == sv)
+						anyIdent = true;
+					else
+						anyNonIdent = true;
+					if (depthBuffer.hasStencil)
+						aspectMix = true;
+				}
+			}
+		};
+		wyS1bClassify(vsDS);
+		wyS1bClassify(gsDS);
+		wyS1bClassify(psDS);
+		uint32_t flags = 0;
+		if (selfDepInfo.aspectMaskFlags & VK_IMAGE_ASPECT_COLOR_BIT)
+			flags |= 1u;
+		if (selfDepInfo.aspectMaskFlags & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+			flags |= 2u;
+		if (anyNonIdent)
+			flags |= 4u;
+		if (anyIdent)
+			flags |= 8u;
+		if (aspectMix)
+			flags |= 16u;
+		uint32_t fmt = 0;
+		if (colorBuffer[0].texture && colorBuffer[0].texture->baseTexture)
+			fmt = (uint32_t)colorBuffer[0].texture->baseTexture->format;
+		else if (depthBuffer.texture && depthBuffer.texture->baseTexture)
+			fmt = (uint32_t)depthBuffer.texture->baseTexture->format;
+		WyS1bProbe::OnSelfDep((uintptr_t)this, m_extend.width, m_extend.height, fmt, flags);
+	}
 	return selfDepInfo;
 }

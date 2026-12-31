@@ -1,0 +1,78 @@
+# AndWellU GPU 转译优化指南（三方共识稿）
+
+> 参与方：主控（Doubao）、Qoder、AG。所有阶段完成后须三方共同确认通过才可合并（commit）。
+> 背景实测（kpad 25079RPDCC / 天玑 9400+ / Mali-G925，BOTW 720p）：GPU 99% 绑定，55ms/帧；pass break≈31ms/f、self-dep 6726/s（67% 在 3 个 1280×720 FBO）、snapshot copy≈23.4ms/f（595 次/f）、attL=attS=107GB/s、passes 525/f。
+
+## 0. 总原则
+
+1. **不推倒重写、不换着色器编译器**。主战场是「状态 → Vulkan 渲染」层（对应 ANGLE 的 `ContextVk` 层），不是着色器/纹理转译器。
+2. **正确性优先**，其次才是性能；任何改动必须经实测数据验证。
+3. **每项改动带开关**（`debug.andwellu.*`，默认关闭或保持原行为），可回退。
+4. **先探针、后改逻辑**：没有归因数据不做结构性改动。
+5. **每个阶段须三方（主控 + Qoder + AG）确认通过后才合并**。
+
+## 1. 参考项目取舍（三方逐项确认）
+
+| 项目 | 抄什么 | 不抄什么 |
+|---|---|---|
+| ANGLE | 把 pass 边界当显式、可计量、有预算的一等资源：dirty bits 驱动 `syncState`、开新 pass 先 flush 并把开销归因到造成它的状态差、deferred clear 先合并再提交、render pass 生命周期管理 | 完整 GLES 状态机的代码量；其 framebuffer-fetch 的 copy 慢路径（Mali 优先查 `VK_EXT_shader_tile_image`） |
+| Mesa | 方法论：单一分析层 + 通用 pass 流水线；抽共用的「附件读写集合 + 输出位图」分析层 | 不引入 NIR 本体/整套 NIR→ACO 后端；r600 32→52fps 不能直接类比 |
+| Dolphin | shader UID 特化、后台预编译管线缓存、**ubershader 兜底**、跨会话缓存卫生 | 不指望它解决稳态帧率；GC/DSP 细节 |
+| box64 | 发射前「整块属性传播」（块级 write-mask / 常量传播）→ 死 CR 位消除、CR 惰性物化、compare-branch 融合 | x86 专用假设、共享库 thunking |
+| FEX-Emu | 后端按 ALU/Branch/Memory/Vector 模块化（便于加 peephole/位域匹配） | 推倒重做前后端解耦 |
+| QEMU TCG | 仅「IR 可验证」纪律 | 多宿主通用 TCG 抽象层 |
+| SwiftShader | 「把整段 draw 序列特化/合并成可复用单元」的思路 | CPU 软件光栅化、Reactor/LLVM/Subzero JIT |
+
+**优先级（三方）**：① ANGLE 的 pass 边界/可计量归因；② Mesa 式共用附件读写分析层（地基）；③ dead-store elision / `STORE_OP_NONE` 等 Mali TBDR 收益；④ Dolphin 式 ubershader 兜底 + 预编译（治卡顿/冷启动，非稳态主攻）；⑤ 后续 CPU 侧 box64 式属性传播 + FEX 式 peephole。
+
+**已确认误区**：Pipeline Cache 只治首次编译卡顿；Mali 上不要用 `dynamic rendering` 替代多 subpass；Mali 对 input-attachment 同像素反馈环路支持有限，subpass 路线须先证伪；`attL==attS` 只是估算，dead-store 需新建机制。
+
+## 2. 阶段路线图与验收门槛
+
+### Stage 0：设备能力探测（零代码）
+- 查 kpad（Mali-G925）Vulkan 扩展/特性：`VK_EXT_shader_tile_image`、`VK_EXT_attachment_feedback_loop_layout`、`attachment_feedback_loop_dynamic_state`、`VK_EXT_attachment_store_op_none`、transient/lazily-allocated 支持等，产出能力表。
+- 通过条件：扩展清单有 log 证据。
+
+### Stage 1：S1b 探针 + 度量（当前起点）
+- 新增总开关 `debug.andwellu.s1bprobe`（默认关），热路径只做 relaxed 计数，抽样突发内才格式化。
+- **P1 self-dep 探针**：`CachedFBOVk::CheckForSelfDependency` 命中分支 + `VulkanRendererCore.cpp` `selfDependencyNeedsPassSplit` 置位处；按 FBO 槽统计 byReason{sameBase+nonIdentityView（假阳性）, sameBase+identityView（真依赖）, aspectMix, vtxShadow, unknown}；带 ps hash、`wyDepthROHandlesSelfDep`、`feedbackLoopHandlesSelfDependency`。每 60 帧一行 `[S1BSELF-SUM]`。
+- **P2 snapshot 归因**：埋点就在 `VulkanRendererCore.cpp` L3697 与 L4368（0xFE000020 两处 `vkCmdCopyImage`），记录 site/fbo/tex/phys/尺寸/格式/是否同帧重复拷同一纹理；每 30 帧一行 `[S1BSNAP]`；`[CA] unk` 补调用点归因。
+- **P3** 仅纯计数（整面对拷 768x720→720x720 等）。
+- **P4 惰性硬门槛**：探针版 APK 在 bc2astc=0、其余同 S1 配置跑 20 帧，要求 `totalGpuMs/f` 差 ≤0.5ms、fps 差 ≤0.3、breakCnt 一致；否则降密度为纯计数、每 300 帧格式化。
+- **P5 剪影属性实验**（零改码）：同次上机测 `fsovw=0` / `fsovwpp=0` / `clrdropcopy=0` 各一次 + 三关同开，各截图 + 采 `[S]` 行。
+- 通过条件：P4 达标；产出 `[S1BSELF-SUM]`/`[S1BSNAP]` 数据并出结论（假阳性 ≥30% → 先修 self-dep 判定；<10% → 多 subpass/其他路线）。
+
+### Stage 2：共用附件读写分析层（地基）
+- 抽一个共用的「附件读写集合 + 输出位图」分析层，同时喂给 self-dep 判定、load 降级（`WySpirvPosEval`/`WySpirvDepthOnlyGuard`）、subpass 合法性（`WySubpassPp`），替换三套互不复用的手写白名单，根治 fail-open / 漏改调用点。
+- 通过条件：既有 fail-open 用例回归通过；画面正确；帧时间不退化。
+
+### Stage 3：Mali TBDR 附件/存储优化
+- dead-store elision、`STORE_OP_DONT_CARE`/`VK_ATTACHMENT_STORE_OP_NONE_EXT`、`TRANSIENT_ATTACHMENT + LAZILY_ALLOCATED`（中间/depth 附件不再读取时不写回 DRAM）。
+- 主指标：`attL/attS MB/f`（核心）、`passes/f`（从 525 压降）、`copyCnt/f`（从 595 压降）、`totalGpuMs/f`、`renderCpuMs/f`。
+
+### Stage 4：按 Stage 1/0 数据分流
+- 若 `VK_EXT_shader_tile_image` 可用 → 走 tile-order attachment read 路线（目标 snapshot→0）。
+- 否则评估多 subpass（须先证伪 Mali input-attachment 自反馈支持问题）与 snapshot 减量。
+
+### Stage 5：卡顿治理（低成本可感项）
+- Dolphin 式 ubershader 兜底 + 管线预编译/后台编译缓存（仓库当前无 ubershader）；shader 层仅在证明是瓶颈后，在 SPIR-V 前做轻量 DCE/特化。
+
+### Stage 6：CPU 侧（GPU 达标后）
+- box64 式块级属性传播 → 死 CR 位消除 / CR 惰性物化 + compare-branch 融合；FEX 式后端按类模块化 + ARM64 peephole（NZCV 直出分支、`rlwinm/rlwimi`→UBFM/BFI，严格测 `mb>me` 边界）。
+
+## 3. 每阶段统一门禁（Gate）
+
+1. 设计评审：三方（主控 + Qoder + AG）一致。
+2. 实现：带开关、默认不改变原行为；改完编译通过。
+3. 上机实测（kpad，正确性截图 + 性能五元组）：
+   - `totalGpuMs/f`、`wall`、`renderCpuMs/f`、`copyCnt/f`、`breakMs/f + break 直方图`
+   - `attL/attS MB/f`、`passes/f`、`fps`
+   - 正确性：场景截图对比、无花屏/剪影/黑块。
+4. 三方确认通过 → 合并（commit + push）。未通过不得合并。
+5. 禁止把伪桶（`breakMs`、`fe000021` self 伪桶）当可回收收益；收益一律看 `attL/attS MB/f` 与 `breaks/f`、`passes/f`、`copyCnt/f`。
+
+## 4. 当前状态与下一步
+
+- 已完成：S0（频/热/BC 现状）、S1（break/copy 归因基线）、S2（bc2astc=1 证伪，无收益，保持 0）。
+- 进行中：Stage 0 扩展探测 + Stage 1 S1b 探针实现（改码中，未合并且未 commit）。
+- 工作区另有未提交改动：`GamePackageImporter.kt`（sdcafiine 布局兼容，已实测，待三方确认后一并提交）。

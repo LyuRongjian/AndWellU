@@ -8,6 +8,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyDrcSkip.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WySubpassPp.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyR17DiagProbes.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyS1bProbe.h"
 #include "Cafe/HW/Latte/Core/WyCpuShadowBits.h"
 
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
@@ -3697,6 +3698,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 		const sint32 l_r17CpyTs1 = WyR17Probes::TsEnabled() ? wyGpuProbeBegin(0xFE000020u) : -1;
 		vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 		if (l_r17CpyTs1 >= 0) wyGpuProbeEnd(l_r17CpyTs1);
+		WyS1bProbe::OnSnapshot(0, (uintptr_t)t->physAddress, targetWs[k], targetHs[k], (uint32_t)t->format, (uintptr_t)snap->image, LatteGPUState.frameCounter);
 
 		VkImageMemoryBarrier post[2]{};
 		post[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -4368,6 +4370,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		const sint32 l_r17CpyTs2 = WyR17Probes::TsEnabled() ? wyGpuProbeBegin(0xFE000020u) : -1;
 		vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32)regions.size(), regions.data());
 		if (l_r17CpyTs2 >= 0) wyGpuProbeEnd(l_r17CpyTs2);
+		WyS1bProbe::OnSnapshot(1, (uintptr_t)targetTex->physAddress, targetW, targetH, (uint32_t)targetTex->format, (uintptr_t)snap->image, LatteGPUState.frameCounter);
 	wyGpuProbeEnd(l_wySnapProbe);
 	{
 		if (l_incrementalArrayCopy)
@@ -8526,6 +8529,8 @@ void VulkanRenderer::draw_setRenderPass()
 
 	bool feedbackLoopHandlesSelfDependency = UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.HasSelfDependency() && !currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency();
 	bool selfDependencyNeedsPassSplit = currentSelfDependencyInfo.HasSelfDependency() && !feedbackLoopHandlesSelfDependency && !wyRelaxDepthDep && !wyDepthROHandlesSelfDep;
+	if (selfDependencyNeedsPassSplit && WyS1bProbe::Enabled())
+		WyS1bProbe::OnSelfDepSplit((uint32_t)currentSelfDependencyInfo.GetAspectMask(), currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency());
 	// if the current renderpass is already the one we want to use, we dont have to do anything
 	auto wyDsHasPendingTransferWriteRp = [&](const VkDescriptorSetInfo* ds, bool isVertexStage) -> bool {
 		const uint64 l_syncedSeq = isVertexStage ? m_state.wyVsTransferSyncSeq : m_state.wyGsTransferSyncSeq;
