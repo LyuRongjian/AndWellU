@@ -2927,7 +2927,11 @@ bool WyPerf_GpuPassDetailEnabled()
 #ifdef __ANDROID__
 	static const bool s_enabled = []() {
 		char p[PROP_VALUE_MAX] = { 0 };
-		return __system_property_get("debug.andwellu.passdetail", p) > 0 && p[0] == '1';
+		if (__system_property_get("debug.andwellu.passdetail", p) > 0 && p[0] == '1')
+			return true;
+		// S1k diagnostic bundle needs per-pass metadata for its Top-10 pass census.
+		char s1k[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.s1k", s1k) > 0 && s1k[0] == '1';
 	}();
 	return s_enabled;
 #else

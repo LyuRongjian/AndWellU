@@ -59,6 +59,13 @@ namespace WyR17Probes
 		return s_en;
 	}
 
+	// S1k: pure diagnostics bundle (debug.andwellu.s1k=1, default off, no rendering behavior change)
+	inline bool S1kEnabled()
+	{
+		static const bool s_en = ReadPropEq1("debug.andwellu.s1k");
+		return s_en;
+	}
+
 	// M6: debug.andwellu.r17slotstat=1
 	inline bool SlotStatEnabled()
 	{

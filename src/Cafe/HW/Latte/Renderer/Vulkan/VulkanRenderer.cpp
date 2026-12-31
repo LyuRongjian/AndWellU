@@ -61,6 +61,117 @@
 #define VK_API_VERSION_MINOR(version) (((uint32_t)(version) >> 12) & 0x3FFU)
 #endif
 
+// S1k: passMs Top-10 non-snapshot pass census (debug.andwellu.s1k=1, pure diagnostics).
+namespace AndWellUS1kPass
+{
+	struct Key
+	{
+		uint64_t fbo = 0;
+		uint32_t ext = 0, cf = 0, df = 0, colorCnt = 0, ldMask = 0, stMask = 0, reason = 0;
+		uint64_t psHash = 0;
+		bool operator==(const Key& o) const
+		{
+			return fbo == o.fbo && ext == o.ext && cf == o.cf && df == o.df && colorCnt == o.colorCnt &&
+				ldMask == o.ldMask && stMask == o.stMask && reason == o.reason && psHash == o.psHash;
+		}
+	};
+	struct KeyHash
+	{
+		size_t operator()(const Key& k) const
+		{
+			uint64_t h = 1469598103934665603ULL;
+			auto mix = [&h](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+			mix(k.fbo); mix(((uint64_t)k.ext << 32) | k.cf); mix(((uint64_t)k.df << 32) | k.colorCnt);
+			mix(((uint64_t)k.ldMask << 32) | k.stMask); mix(((uint64_t)k.reason << 32) | (k.psHash & 0xffffffffu)); mix(k.psHash >> 32);
+			return (size_t)h;
+		}
+	};
+	struct Agg
+	{
+		uint64_t ns = 0;
+		uint32_t cnt = 0;
+		uint64_t draws = 0;
+		uint64_t loadBytes = 0, storeBytes = 0;
+	};
+	struct State
+	{
+		std::unordered_map<Key, Agg, KeyHash> m;
+		uint32_t bucket = 0, lastFr = 0;
+		uint64_t allNs = 0, allCnt = 0;
+	};
+	inline State& St()
+	{
+		static State s;
+		return s;
+	}
+	inline void Flush(State& s, uint32_t curFr)
+	{
+		const uint32_t dfr = std::max<uint32_t>(1, curFr - s.lastFr);
+		const double inv = 1.0 / (double)dfr;
+		uint64_t selfNs = 0, selfCnt = 0;
+		std::vector<std::pair<Key, Agg>> list;
+		list.reserve(s.m.size());
+		for (const auto& kv : s.m)
+		{
+			if (kv.first.reason == (uint32_t)WyFboBrkSelfSnap)
+			{
+				selfNs += kv.second.ns;
+				selfCnt += kv.second.cnt;
+			}
+			else
+				list.push_back(kv);
+		}
+		cemuLog_log(LogType::Force, "[S1K] passTop bucket={} frs={} passMs/f={:.2f} passCnt/f={:.1f} uniq={} selfBrkMs/f={:.2f} selfBrkCnt/f={:.1f}",
+			s.bucket, dfr, (double)s.allNs / 1e6 * inv, (double)s.allCnt * inv, (uint32_t)s.m.size(), (double)selfNs / 1e6 * inv, (double)selfCnt * inv);
+		std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+		for (size_t i = 0; i < list.size() && i < 10; ++i)
+		{
+			const Key& k = list[i].first;
+			const Agg& a = list[i].second;
+			const uint32_t w = k.ext >> 16, h = k.ext & 0xFFFFu;
+			cemuLog_log(LogType::Force,
+				"[S1K] pass#{} cnt/f={:.1f} ms/f={:.2f} us/p={:.0f} fbo={:016x} size={}x{} fmt={}/{} ps={:016x} draws/f={:.1f} dr/p={:.1f} color={} ldKB/f={:.1f} stKB/f={:.1f} ldMask={:x} stMask={:x} rsn={} selfBrk=0",
+				(uint32_t)(i + 1), (double)a.cnt * inv, (double)a.ns / 1e6 * inv, (double)a.ns / 1000.0 / std::max<uint32_t>(1, a.cnt),
+				(unsigned long long)k.fbo, w, h, k.cf, k.df, (unsigned long long)k.psHash,
+				(double)a.draws * inv, (double)a.draws / (double)std::max<uint32_t>(1, a.cnt),
+				k.colorCnt, (double)a.loadBytes / 1024.0 * inv, (double)a.storeBytes / 1024.0 * inv, k.ldMask, k.stMask, k.reason);
+		}
+		s.bucket++;
+		s.lastFr = curFr;
+		s.m.clear();
+		s.allNs = s.allCnt = 0;
+	}
+	inline void OnPass(const WyGpuPassMeta& m, uint64_t ns, uint32_t curFr)
+	{
+		if (!WyR17Probes::S1kEnabled() || !m.valid)
+			return;
+		State& s = St();
+		if (s.lastFr == 0)
+			s.lastFr = curFr;
+		else if (curFr >= s.lastFr + 300)
+			Flush(s, curFr);
+		Key k{};
+		k.fbo = m.fboFull;
+		k.ext = m.ext;
+		k.cf = m.cf;
+		k.df = m.df;
+		k.colorCnt = m.colorCount;
+		k.ldMask = m.loadMask;
+		k.stMask = m.storeMask;
+		k.reason = m.reason;
+		k.psHash = m.psHash ? m.psHash : m.domPS;
+		Agg& a = s.m[k];
+		a.ns += ns;
+		a.cnt++;
+		a.draws += m.draws;
+		a.loadBytes += m.loadBytes;
+		a.storeBytes += m.storeBytes;
+		s.allNs += ns;
+		s.allCnt++;
+	}
+}
+
+
 // OE403 V3: standard-Vulkan render target experiment, default off and strictly opt-in.
 static std::atomic<bool> s_wyOptMutableRuntimeFailed{ false };
 // B-1R: mismatch ban is process-wide, not renderer-instance-local (renderer recreation
@@ -874,6 +985,14 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 	{
 		cemuLog_log(LogType::Force, "No physical GPU could be found with the required extensions and swap chain support.");
 		throw std::runtime_error("No physical GPU could be found with the required extensions and swap chain support.");
+	}
+	if (WyR17Probes::S1kEnabled())
+	{
+		VkPhysicalDeviceProperties l_s1kProps{};
+		vkGetPhysicalDeviceProperties(m_physicalDevice, &l_s1kProps);
+		cemuLog_log(LogType::Force, "[S1K] device maxColorAttachments={} maxImageDimension2D={} maxFramebufferLayers={} apiVersion={}.{}.{}",
+			l_s1kProps.limits.maxColorAttachments, l_s1kProps.limits.maxImageDimension2D, l_s1kProps.limits.maxFramebufferLayers,
+			VK_VERSION_MAJOR(l_s1kProps.apiVersion), VK_VERSION_MINOR(l_s1kProps.apiVersion), VK_VERSION_PATCH(l_s1kProps.apiVersion));
 	}
 
 	CheckDeviceExtensionSupport(m_physicalDevice, m_featureControl); // todo - merge this with GetDeviceFeatures and separate from IsDeviceSuitable?
@@ -2994,6 +3113,8 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 							continue;
 						}
 						const uint64 l_ns = (uint64)((double)(ts[i * 2 + 1] - ts[i * 2]) * l_period + 0.5);
+						if (l_meta && l_meta[i].valid)
+							AndWellUS1kPass::OnPass(l_meta[i], l_ns, LatteGPUState.frameCounter);
 						if (l_b1ShadowOn)
 							l_b1Ns[i] = l_ns;
 						if (l_pdTarget && l_meta[i].valid)

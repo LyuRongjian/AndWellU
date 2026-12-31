@@ -1616,6 +1616,247 @@ float s_vkUniformDataVS[512 * 4];
 float s_vkUniformDataPS[512 * 4];
 float s_vkUniformDataGS[512 * 4];
 
+// S1k: pure diagnostics bundle (debug.andwellu.s1k=1, default off).
+// Collects: (1) per-break snapshot count / multi-target barrier accounting,
+// (2) exact psHash SPIR-V + current PS uniform bytes dump for top snapshot shaders.
+namespace AndWellUS1k
+{
+	struct Stats
+	{
+		uint32_t bucket = 0;
+		uint32_t lastFr = 0;
+		uint64_t singleReuse = 0;
+		uint64_t singleBreaks = 0;
+		uint64_t multiCalls = 0;
+		uint64_t multiReuse = 0;
+		uint64_t multiBreaks = 0;
+		uint64_t multiTargets = 0;
+		uint64_t multiDirty = 0;
+		uint64_t multiClean = 0;
+		uint32_t maxTargets = 0;
+		uint64_t hist[9] = {}; // index = copied dirty targets per break (1..8)
+		uint64_t preCmds = 0, postCmds = 0;
+		uint64_t preBars = 0, postBars = 0;
+		std::map<uint32_t, uint64_t> fmtDirty;
+	};
+
+	inline Stats& St()
+	{
+		static Stats s;
+		return s;
+	}
+
+	inline void ResetStats(Stats& s)
+	{
+		s.singleReuse = s.singleBreaks = 0;
+		s.multiCalls = s.multiReuse = s.multiBreaks = 0;
+		s.multiTargets = s.multiDirty = s.multiClean = 0;
+		s.maxTargets = 0;
+		for (auto& h : s.hist) h = 0;
+		s.preCmds = s.postCmds = s.preBars = s.postBars = 0;
+		s.fmtDirty.clear();
+	}
+
+	inline void MaybeFlush(Stats& s, uint32_t curFr)
+	{
+		if (s.lastFr == 0)
+		{
+			s.lastFr = curFr;
+			return;
+		}
+		if (curFr < s.lastFr + 300)
+			return;
+		const uint32_t dfr = std::max<uint32_t>(1, curFr - s.lastFr);
+		const double inv = 1.0 / (double)dfr;
+		const uint64_t anySnap = s.singleReuse + s.singleBreaks + s.multiCalls;
+		if (anySnap != 0)
+		{
+			const uint64_t h4p = s.hist[4] + s.hist[5] + s.hist[6] + s.hist[7] + s.hist[8];
+			cemuLog_log(LogType::Force,
+				"[S1K] snap bucket={} frs={} singleReuse/f={:.1f} singleBreak/f={:.1f} multiCall/f={:.1f} multiReuse/f={:.1f} multiBreak/f={:.1f} targets/f={:.1f} dirty/f={:.1f} clean/f={:.1f} maxT={} preCmd/f={:.1f} postCmd/f={:.1f} preBars/f={:.1f} postBars/f={:.1f}",
+				s.bucket, dfr,
+				(double)s.singleReuse * inv, (double)s.singleBreaks * inv,
+				(double)s.multiCalls * inv, (double)s.multiReuse * inv, (double)s.multiBreaks * inv,
+				(double)s.multiTargets * inv, (double)s.multiDirty * inv, (double)s.multiClean * inv,
+				s.maxTargets, (double)s.preCmds * inv, (double)s.postCmds * inv,
+				(double)s.preBars * inv, (double)s.postBars * inv);
+			cemuLog_log(LogType::Force,
+				"[S1K] snapPerBreak bucket={} multiBrk/f={:.1f} n1/f={:.1f} n2/f={:.1f} n3/f={:.1f} n4/f={:.1f} n5p/f={:.1f} (breaks={} dirty={})",
+				s.bucket, (double)s.multiBreaks * inv,
+				(double)s.hist[1] * inv, (double)s.hist[2] * inv, (double)s.hist[3] * inv, (double)s.hist[4] * inv, (double)h4p * inv,
+				s.multiBreaks, s.multiDirty);
+			std::vector<std::pair<uint64_t, uint32_t>> fmts;
+			for (const auto& kv : s.fmtDirty)
+				fmts.push_back({ kv.second, kv.first });
+			std::sort(fmts.begin(), fmts.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+			for (size_t i = 0; i < fmts.size() && i < 8; ++i)
+				cemuLog_log(LogType::Force, "[S1K] snapFmt bucket={} fmt={} copies/f={:.1f}", s.bucket, fmts[i].second, (double)fmts[i].first * inv);
+		}
+		s.bucket++;
+		s.lastFr = curFr;
+		ResetStats(s);
+	}
+
+	inline void OnSingleReuse(uint32_t curFr)
+	{
+		Stats& s = St();
+		MaybeFlush(s, curFr);
+		s.singleReuse++;
+	}
+
+	inline void OnSingleBreak(uint32_t curFr)
+	{
+		Stats& s = St();
+		MaybeFlush(s, curFr);
+		s.singleBreaks++;
+	}
+
+	inline void OnMulti(uint32_t curFr, uint32_t numTargets, uint32_t dirtyCount, const uint32_t* dirtyFmts)
+	{
+		Stats& s = St();
+		MaybeFlush(s, curFr);
+		s.multiCalls++;
+		s.multiTargets += numTargets;
+		s.multiDirty += dirtyCount;
+		s.multiClean += (numTargets >= dirtyCount) ? (numTargets - dirtyCount) : 0;
+		if (numTargets > s.maxTargets) s.maxTargets = numTargets;
+		if (dirtyCount == 0)
+		{
+			s.multiReuse++;
+			return;
+		}
+		s.multiBreaks++;
+		s.hist[dirtyCount < 9 ? dirtyCount : 8]++;
+		s.preCmds += dirtyCount;
+		s.postCmds += dirtyCount;
+		s.preBars += 2 * dirtyCount;
+		s.postBars += 2 * dirtyCount;
+		for (uint32_t k = 0; k < dirtyCount && dirtyFmts; ++k)
+			s.fmtDirty[dirtyFmts[k]]++;
+	}
+
+	// Pending uniform dump metadata filled at snapshot copy time and flushed after the
+	// draw's PS uniform values are updated (s_vkUniformDataPS holds the current draw values there).
+	struct PendingDump
+	{
+		bool valid = false;
+		uint32_t fmtCount = 0;
+		uint32_t fmts[8] = {};
+	};
+	inline PendingDump& Pending()
+	{
+		static PendingDump p;
+		return p;
+	}
+	inline void NotePendingFmt(uint32_t fmt)
+	{
+		PendingDump& p = Pending();
+		for (uint32_t i = 0; i < p.fmtCount; ++i)
+			if (p.fmts[i] == fmt) return;
+		if (p.fmtCount < 8)
+		{
+			p.fmts[p.fmtCount++] = fmt;
+			p.valid = true;
+		}
+	}
+
+	struct SpvEntry
+	{
+		uint64_t hits = 0;
+		uint32_t words = 0;
+		uint32_t uniBytes = 0;
+		std::string file;
+	};
+	inline std::map<std::pair<uint64_t, uint32_t>, SpvEntry>& SpvMap()
+	{
+		static std::map<std::pair<uint64_t, uint32_t>, SpvEntry> m;
+		return m;
+	}
+	inline uint32_t& SpvDumpedCount()
+	{
+		static uint32_t c = 0;
+		return c;
+	}
+	inline uint32_t& SpvLastLogFr()
+	{
+		static uint32_t f = 0;
+		return f;
+	}
+
+	inline void MaybeDumpSpv(uint64_t psHash, uint32_t fmt, const std::vector<uint32>& spv, const uint8_t* uni, uint32_t uniBytes, uint32_t curFr)
+	{
+		auto& mp = SpvMap();
+		auto key = std::make_pair(psHash, fmt);
+		auto& e = mp[key];
+		e.hits++;
+		if (e.file.empty() && !spv.empty() && e.hits >= 1024 && SpvDumpedCount() < 24)
+		{
+			std::error_code ec;
+			const char* dir = "/sdcard/Android/data/dev.andwellu.emulator.debug/files/s1k_spv";
+			std::filesystem::create_directories(dir, ec);
+			char stem[96]{};
+			std::snprintf(stem, sizeof(stem), "s1k_ps_%016llx_f%u", (unsigned long long)psHash, fmt);
+			const std::string spvPath = std::string(dir) + "/" + stem + ".spv";
+			const std::string uniPath = std::string(dir) + "/" + stem + "_uniform.bin";
+			std::ofstream ofs(spvPath, std::ios::binary | std::ios::trunc);
+			if (ofs.is_open())
+			{
+				ofs.write(reinterpret_cast<const char*>(spv.data()), (std::streamsize)(spv.size() * sizeof(uint32_t)));
+				ofs.close();
+				if (uni && uniBytes > 0)
+				{
+					std::ofstream ufs(uniPath, std::ios::binary | std::ios::trunc);
+					if (ufs.is_open())
+					{
+						ufs.write(reinterpret_cast<const char*>(uni), (std::streamsize)uniBytes);
+						ufs.close();
+					}
+				}
+				e.words = (uint32_t)spv.size();
+				e.uniBytes = (uni ? uniBytes : 0);
+				e.file = stem;
+				SpvDumpedCount()++;
+				cemuLog_log(LogType::Force, "[S1K] dump psHash={:016x} fmt={} hits={} words={} uniBytes={} file={}.spv",
+					psHash, fmt, e.hits, e.words, e.uniBytes, e.file);
+			}
+		}
+		uint32_t& last = SpvLastLogFr();
+		if (last == 0)
+		{
+			last = curFr;
+			return;
+		}
+		if (curFr < last + 300)
+			return;
+		last = curFr;
+		std::vector<std::pair<std::pair<uint64_t, uint32_t>, SpvEntry>> list(mp.begin(), mp.end());
+		std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.second.hits > b.second.hits; });
+		for (size_t i = 0; i < list.size() && i < 5; ++i)
+		{
+			const auto& kv = list[i];
+			cemuLog_log(LogType::Force, "[S1K] spvStat fr={} rank={} psHash={:016x} fmt={} hits={} words={} uniBytes={} file={}",
+				curFr, (uint32_t)(i + 1), kv.first.first, kv.first.second, kv.second.hits, kv.second.words, kv.second.uniBytes, kv.second.file);
+		}
+	}
+
+	inline void FlushPending(PipelineInfo* pi, LatteDecompilerShader* ps, const float* uni, uint32_t uniCap, uint32_t curFr)
+	{
+		PendingDump& p = Pending();
+		if (!p.valid)
+			return;
+		const uint64_t psHash = (ps && pi && pi->pixelShader) ? pi->pixelShader->baseHash : 0ULL;
+		const uint32_t uniBytes = (ps) ? std::min<uint32_t>((uint32_t)ps->uniform.uniformRangeSize, uniCap) : 0u;
+		if (pi && pi->pixelShaderVk)
+		{
+			const auto& spv = pi->pixelShaderVk->GetWySubpassSpv();
+			for (uint32_t i = 0; i < p.fmtCount; ++i)
+				MaybeDumpSpv(psHash, p.fmts[i], spv, reinterpret_cast<const uint8_t*>(uni), uniBytes, curFr);
+		}
+		p.valid = false;
+		p.fmtCount = 0;
+	}
+}
+
 uint32 VulkanRenderer::uniformData_uploadUniformDataBufferGetOffset(std::span<uint8> data)
 {
 	const uint32 bufferAlignmentM1 = m_featureControl.limits.calcUniformBufferAlignmentM1;
@@ -4272,6 +4513,20 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 	bool anyDirty = false;
 	for (uint32 k = 0; k < numTargets; ++k)
 		if (!isClean[k]) { anyDirty = true; break; }
+	if (WyR17Probes::S1kEnabled())
+	{
+		uint32 l_dirtyCount = 0;
+		uint32 l_dirtyFmts[8]{};
+		for (uint32 k = 0; k < numTargets && k < 8; ++k)
+		{
+			if (!isClean[k])
+			{
+				l_dirtyFmts[l_dirtyCount++] = (uint32)targetFmts[k];
+				AndWellUS1k::NotePendingFmt((uint32)targetFmts[k]);
+			}
+		}
+		AndWellUS1k::OnMulti(LatteGPUState.frameCounter, numTargets, l_dirtyCount, l_dirtyFmts);
+	}
 	if (!anyDirty)
 		return pixelDS->wyShadowDS;
 
@@ -4861,6 +5116,8 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			snap->cleanFlushWrite == targetTex->m_vkFlushIndex_write);
 		if (l_nonFboClean && (l_sameOpenFboNoSync || snap->cleanWriteGen == targetTex->m_wyColorWriteGen))
 		{
+			if (WyR17Probes::S1kEnabled())
+				AndWellUS1k::OnSingleReuse(LatteGPUState.frameCounter);
 			if (l_sameOpenFboNoSync)
 				AndWellUSelfFeedback::R17RecordShortcut(targetTex, snap->cleanWriteGen, snap->cleanWriteGen != targetTex->m_wyColorWriteGen, 2);
 			return pixelDS->wyShadowDS;
@@ -4910,6 +5167,11 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 
 	// (depth targets are handled by wy_getDepth720SnapshotDS above)
 	// GPU copy of the current attachment content into the snapshot image (must be outside a renderpass)
+	if (WyR17Probes::S1kEnabled())
+	{
+		AndWellUS1k::OnSingleBreak(LatteGPUState.frameCounter);
+		AndWellUS1k::NotePendingFmt((uint32)targetTex->GetFormat());
+	}
 	WyPerf_AccountSelfSnap(targetW, targetH); // OE365
 	draw_endRenderPass(WyFboBrkSelfSnap); // OE381v
 	VKRObjectTexture* srcImageObj = targetTex->GetImageObj();
@@ -12506,6 +12768,8 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 		uniformData_updateUniformVarsIncremental(VulkanRendererConst::SHADER_STAGE_INDEX_FRAGMENT, pixelShader, stageUniformModifiedMask, s_vkUniformDataPS, drawcallContext.aluConstPSDirty, drawcallContext.psUniformBufferDirtyMask);
 	if (geometryShader)
 		uniformData_updateUniformVarsIncremental(VulkanRendererConst::SHADER_STAGE_INDEX_GEOMETRY, geometryShader, stageUniformModifiedMask, s_vkUniformDataGS, false, drawcallContext.gsUniformBufferDirtyMask);
+	if (WyR17Probes::S1kEnabled())
+		AndWellUS1k::FlushPending(m_state.activePipelineInfo, pixelShader, s_vkUniformDataPS, (uint32)sizeof(s_vkUniformDataPS), LatteGPUState.frameCounter);
 	// store where the read pointer should go after command buffer execution
 	m_cmdBufferUniformRingbufIndices[m_commandBufferIndex] = m_uniformVarBufferWriteIndex;
 	uint64 l_wyDpT1 = l_wyDp ? PPCTimer_getRawTsc() : 0;

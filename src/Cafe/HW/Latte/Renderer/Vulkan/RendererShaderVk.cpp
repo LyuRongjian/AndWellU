@@ -1434,7 +1434,8 @@ void RendererShaderVk::CreateVkShaderModule(std::span<uint32> spirvBuffer)
 		m_fragFullWriteMask = m_isPureColorOutputOnly ? WySpirvAnalyzeFragFullWriteMask(spvSpan) : 0u;
 		m_hasNoMemSideEffects = m_isPureColorOutputOnly || WySpirvModuleHasNoMemorySideEffects(spvSpan, true);
 		if ((WySubpassPp::Enabled() && m_isPureColorOutputOnly && spirvBuffer.size() <= 2048u) ||
-			(WyR17Probes::SpvDumpEnabled() && spirvBuffer.size() <= 65536u))
+			(WyR17Probes::SpvDumpEnabled() && spirvBuffer.size() <= 65536u) ||
+			(WyR17Probes::S1kEnabled() && spirvBuffer.size() <= 524288u))
 			m_wySubpassSpv.assign(spirvBuffer.begin(), spirvBuffer.end());
 	}
 	else if (m_type == ShaderType::kVertex)

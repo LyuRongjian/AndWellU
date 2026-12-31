@@ -196,3 +196,36 @@
   - 同意 S1i 提交；post 成本是“copy 后两图布局翻转+同步”的整块代价（单目标内 snap/target 对半），覆盖单目标 187/f + 多目标 323/f 两条路径，总 post≈8.5–9.4ms/f。
   - 提醒1（Qoder/AG）：`tgtPre=5` 说明快照发生在断 pass 之后（附件已回 finalLayout），8.5–9.4ms 里可能混入 pass resolve/store 等待；S1j 前需用现有戳核算 `brkExcl + post` 重叠，避免把同一笔 tile flush 重复计价。
   - 提醒2：真正消除路径候选是让快照图作为本 pass 额外 color attachment，在 pass 内 tile→tile 写快照（替代 `vkCmdCopyImage` + pre/post 两次翻转；快照是另一张 image 不违反 AFL=0）。S1j 预研先不改码，核对三件事：(a) 设备 `maxColorAttachments` 与现有 MRT 槽余量（快照≈510/f、目标≈5 可能超限）；(b) 源/快照格式不同（RG8 vs RGBA8 等）需逐槽校验并给快照槽 blend=disabled + full mask；(c) tile 内 `gl_FragCoord` 取源 texel 中心必须与源视口 Y 翻转一致（否则整幅上下镜像）。AG 另建议核对 Mali-G925 `maxColorAttachments`/写放大与更轻量的 `GENERAL` 布局免翻转（是否保留 AFBC）。
+
+## 13. S1j 预研结论 + S1k 纯诊断实测（三方会诊：S1k 可提交；S1j 存档不编码）
+
+### 13.1 S1j 预研（未改渲染代码）
+- 设备真值（`[S1K] device`）：`maxColorAttachments=8`、`maxImageDimension2D=16384`、`maxFramebufferLayers=256`、Vulkan API `1.3.278`。现有 S1C2 观测同帧 MRT `max=5`，附件槽数组固定 8 槽；槽位数量不是限制。
+- 自快照触发点在 `VulkanRendererCore.cpp` draw 提交前 `CheckForSelfDependency`：当前 FBO color 附件被采样时，先 `draw_endRenderPass(WyFboBrkSelfSnap)`，再走 `wy_getSelfFeedbackSnapshotDS*`。调用时当前 pass 已直接录入了前面 draw 到 command buffer，没有 draw list 可重放；且 snapshot 作为 attachment 又在同一 subpass 被采样仍违反 `AFL=0`，必然还要断 pass。
+- 因此“pass 内额外 color attachment 做 tile→tile 快照”两条实现路线都不可小改：(a) pass 开头预声明额外附件并给所有早期 draw 增加 duplicate output，要改 SPIR-V MRT 输出/管线且仍不省断 pass；(b) 检测到 self-dep 后重放整个 pass，需要 draw 录制/重放或 render graph 重构。Qoder 同时确认原 P0“写时改读时 lazy snapshot”前提不成立：copy 只在描述符解析/读时发出，且 `cleanWriteGen` 已有同写不重拷保护，`skippedWrites` 按构造恒 0，已撤回 P0。
+- `GENERAL` 布局 A/B（复用现成 `debug.andwellu.g2b_optlayout=0`，仅实测不改码，720p featx=0 s1h=2 r17ts=1）：默认 `optlayout=1` 时 `[S1I]` 全布局=5（SHADER_READ_ONLY），copyMs/f≈14.44/14.47，postBar≈4.53/4.90（后 4.77），totalGpu≈55.93/55.87；`optlayout=0` 时全布局=1（GENERAL），copyMs/f≈19.32–19.38，postBar≈4.46–4.79（snapPost 2.37–2.55，tgtPost 1.66–1.74），totalGpu≈55.69–57.33；两者画面均正常。结论：GENERAL 免布局翻转对 postBar 总耗时无收益，copy 均值反而偏高（可能丢 AFBC），保持默认 `optlayout=1`，不做 GENERAL 路线。
+- S1j 存档：不编码“额外附件 tile→tile 快照”；替代方向需先理解 Top-5 快照 shader 的采样/资源形态，并与下一步低风险通用优化一起评估。
+
+### 13.2 S1k 纯诊断实现（`debug.andwellu.s1k=1`，默认关，零渲染行为改动）
+- 设备限制打印：`[S1K] device maxColorAttachments=... maxImageDimension2D=... maxFramebufferLayers=... apiVersion=...`。
+- Pass Top-10 普查（自动启用 pass 元数据采集，不改变 pass/绘制命令）：按 `(fbo, size, fmt, psHash, colorCnt, load/storeMask, reason)` 聚合 300 帧窗口有效 GPU 时间戳，输出 `[S1K] passTop`（passMs/f、passCnt/f、uniq、selfBrkMs/f、selfBrkCnt/f）与 Top-10 非自快照 pass（cnt/f、ms/f、us/pass、size、fmt、psHash、draws/f、dr/pass、color、ldKB/f、stKB/f、load/storeMask、rsn、selfBrk）；`rsn=WyFboBrkSelfSnap(9)` 的 pass 单独汇总为 `selfBrk`，避免 Top-10 被自快照断 pass 淹没。
+- 快照 per-break 分布：`[S1K] snap` 统计 singleReuse/singleBreak/multiCall/multiReuse/multiBreak/targets/dirty/clean/maxT/preCmd/postCmd/preBars/postBars；`[S1K] snapPerBreak` 统计多目标每次 break 拷贝张数分布（n1/n2/n3/n4/n5+）；`[S1K] snapFmt` 统计各格式拷贝/f。只作计数，无新 barrier/命令改动。
+- Top-5 精确 SPIR-V + uniform 抓取：S1k 打开时保留 ≤524288 words 的 PS SPIR-V；在快照拷贝点记录目标格式，draw 的 PS uniform 更新完成后把 `GetWySubpassSpv()` 与 `s_vkUniformDataPS`（按 `pixelShader->uniform.uniformRangeSize` 截断，≤8192B）写入 `/sdcard/Android/data/dev.andwellu.emulator.debug/files/s1k_spv/s1k_ps_<psHash>_f<fmt>.spv` 和 `_uniform.bin`；同一 `(psHash,fmt)` 首 1024 次命中后落盘，最多 24 组，防菜单期小 shader 占满。无 push constant 图形管线（游戏渲染器 `pushConstantRangeCount=0`）。
+
+### 13.3 S1k 实测（kpad 25079RPDCC，720p，featx=0，s1h=0，r17ts=1，s1k=1，fr3001→3601 稳态）
+- 主指标（第二版 S1k，dump 阈值修正后）：`R17TS bucket=10/11` copyMs/f=17.18/17.20，copyCnt/f=507.6/508.0，breakMs/f=25.54/25.78，brkExclMs/f=8.36/8.57，passMs/f=25.49/24.82，totalGpuMs/f=51.03/50.60；后续 bucket12–14 totalGpu≈50.75–52.77。截图 `s1k_steady2` 画面正常（19.72FPS），无崩溃。与 S1i 的 55ms 级差值在已知热/频漂移噪声内，S1k 为 opt-in 诊断不改画面。
+- 快照 per-break（bucket7）：singleReuse/f=0.0，singleBreak/f=185.0；multiCall/f=128.8，multiReuse/f=0.0，multiBreak/f=128.8，targets/f=318.6，dirty/f=318.6，clean/f=0.0，maxT=3；preCmd/f=318.6，postCmd/f=318.6，preBars/f=637.1，postBars/f=637.1，故总 copy=185.0+318.6=503.6/f（约等于 copyCnt 508，差异来自 bucket 窗口）。每 break 拷贝数：n2=67.8/f（52.6%）、n3=61.0/f（47.4%）、n1/n4/n5+=0；拷贝格式：fmt37=128.8/f、fmt43=128.8/f、fmt100=61.0/f（即 2 目标 break 恒为 fmt37+fmt43，3 目标 break 额外加 fmt100）。结论：多目标快照全部 100% dirty、2 或 3 张；`clean=0` 与 `reuse=0` 再次证实每个自反馈 draw 都触发重拷；**多目标每 break 的 2N 个 pre/post barrier 命令组可合并为 1 个 pre + 1 个 post 组**（barrier 结构体数量不变），multi barrier 调用次数 2×318.6=637.1/f → 2×128.8=257.6/f（少约 379 次/f），列为下一阶段低风险 opt-in A/B 候选 `S1l`。
+- Pass 普查（bucket10，passTop 与 R17TS 有约 1–2ms 的 meta 有效子集差异）：passMs/f=23.40，passCnt/f=501.4，uniq=533；其中 `selfBrkMs/f=13.35`、`selfBrkCnt/f=316.6`（约占 passMs 57%，平均 42µs/自快照断 pass；与 single 185+multi 128.8≈314 次 break 对应），Top-10 非自快照 pass 合计约 4.26ms/f（42.3 pass/f），剩余尾部约 5.8ms/f 摊在约 142 个/f 小 pass（约 40µs/pass）。
+  - Top-5 非自快照 pass（bucket10）：#1 cnt/f=14.5、ms/f=1.14、size=1280x720、fmt16/0、ps=350554b8d6e01ce5、draws/f=14.8、dr/p=1.0、color=1、ldKB/f=26154、stKB/f=26154、rsn=4；#2 cnt/f=12.9、ms/f=1.11、1280x720、fmt16/126、ps=7c30471f9e581d31、draws/f=12.9、dr/p=1.0、color=4、ld/stKB/f≈208170、rsn=2；#3 cnt/f=5.8、ms/f=0.44、1280x720、fmt16/0、ps=350554b8d6e01ce5、draws/f=11.4、dr/p=1.9、color=1、ld/stKB/f=10500、rsn=7；#4 cnt/f=1.0、ms/f=0.34、768x720、fmt0/124、ps=0324c2382183e6e5、draws/f=434.3、dr/p=440.2、color=0、ld/stKB/f=1065.6、rsn=4（depth-only 大 draw pass）；#5 cnt/f=0.5、ms/f=0.25、1280x720、fmt122/124、ps=8d24f32f18e6de47、draws/f=4.5、dr/p=9.0、color=1、ld/stKB/f=2700、rsn=2。结论：非自快照 pass 没有单一 >1.2ms/f 的大头，passMs 的第一大块其实是“自快照断 pass 之前的正常渲染”13.35ms/f，其次是几百个/f 小 pass 的尾部；后续要么减少自快照断 pass 数量/附带成本，要么针对高频小 pass 的固定开销做通用合并。
+- Top-5 快照 PS 反汇编/资源摘要（`spirv-dis` 离线解析，dump 文件已存设备 `files/s1k_spv/`）：
+  - #1 `e57a8ad2ff5cb0bc`（fmt16 RG8/R8G8，185/f）：13 个 `OpImageSampleImplicitLod`，0 gather/fetch；SPV words=14124（56.5KB），bindings=9，1 个 uniform struct，`uniBytes=320` 已 dump；EarlyFragmentTests/OriginUpperLeft。
+  - #2 `fb2d0efc923bf516`（fmt100/43/37，144/f）：12 个 `OpImageSampleImplicitLod`，0 gather/fetch；words=16822（67.3KB），bindings=13，6 个 uniform struct，`uniBytes=0`（direct-access UBO 模式，不经过 `s_vkUniformDataPS`，本版未抓，需下一版从 direct UBO 补值）。
+  - #3 `583ea8604da62310`（fmt37/43/100，39/f）：12 个 `OpImageSampleImplicitLod`，0 gather/fetch；words=16268（65.1KB），bindings=12，5 个 uniform struct，`uniBytes=0`（同上 direct UBO）。
+  - #4 `e2eba64000c5f10b`（fmt37/43，48/f）：4 个 `OpImageSampleImplicitLod`，words=4542，bindings=5，1 个 uniform struct，`uniBytes=16` 已 dump。
+  - #5 `8f62e5774820d175`（fmt37/43，46/f）：3 个 `OpImageSampleImplicitLod`，words=3063，bindings=4，1 个 uniform struct，`uniBytes=16` 已 dump。
+  - 共同点：全部仅普通隐式 LOD 采样、无 gather/fetch、无 push constant、无 input attachment；Top-5 占快照 91%，每 shader 多纹理（3–13 次采样），不是单 texel 恒等读模式。
+
+### 13.4 三方结论与下一阶段
+- S1k 范围、顺序（3→2→1）、Qoder 两项追加（SPV 同时抓 uniform/PC 值、输出每 break 快照数分布）均经 Qoder/AG 确认；S1k 为纯诊断默认关闭，可提交；提交前再经三方会诊。
+- S1j 预研归档：GENERAL 实测无收益；额外 color attachment tile→tile 需 render graph/重放，不在本轮小改落地。
+- 下一阶段首选候选（待三方确认后实现）：`S1l` 多目标快照 pre/post barrier 合批（多目标每 break 2–3 目标，2N 个 barrier 命令组合 1+1，默认 opt-in、交替 A/B 看 postBar/copyMs/totalGpu 符号一致）；并行离线分析 Top-5 SPV + direct UBO 值，判断快照消除（ROAA/tile_image/跨 draw 复用）是否还有通用可行路径；目标仍 1080p45/2K28 不变。
