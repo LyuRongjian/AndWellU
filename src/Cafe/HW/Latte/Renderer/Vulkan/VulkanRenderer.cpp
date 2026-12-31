@@ -1023,6 +1023,102 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		dynRenderingFeature.dynamicRendering = VK_TRUE;
 	}
 
+	// S1e featx: opt-in enable of advertised ROAA / separateDepthStencilLayouts / shader_tile_image.
+	// Default off; only chain structs whose extension is advertised and whose feature bits are reported supported.
+	bool l_featx = false;
+#ifdef __ANDROID__
+	{
+		char l_fx[8] = {};
+		l_featx = __system_property_get("debug.andwellu.featx", l_fx) > 0 && l_fx[0] == '1';
+	}
+#endif
+	bool l_hasRoaExt = false, l_hasRoaArm = false, l_hasTile = false, l_hasSepExt = false;
+	bool l_fxRoaC = false, l_fxRoaD = false, l_fxRoaS = false;
+	bool l_fxTileC = false, l_fxTileD = false, l_fxTileS = false;
+	bool l_fxSep = false;
+	VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT l_fxRoa{};
+	VkPhysicalDeviceShaderTileImageFeaturesEXT l_fxTile{};
+	VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures l_fxSepFeat{};
+	if (l_featx)
+	{
+		uint32_t l_ec = 0;
+		vkEnumerateDeviceExtensionProperties(m_physicalDevice, nullptr, &l_ec, nullptr);
+		std::vector<VkExtensionProperties> l_ep(l_ec);
+		if (l_ec > 0)
+			vkEnumerateDeviceExtensionProperties(m_physicalDevice, nullptr, &l_ec, l_ep.data());
+		for (const auto& e : l_ep)
+		{
+			if (!strcmp(e.extensionName, "VK_EXT_rasterization_order_attachment_access")) l_hasRoaExt = true;
+			else if (!strcmp(e.extensionName, "VK_ARM_rasterization_order_attachment_access")) l_hasRoaArm = true;
+			else if (!strcmp(e.extensionName, "VK_EXT_shader_tile_image")) l_hasTile = true;
+			else if (!strcmp(e.extensionName, "VK_KHR_separate_depth_stencil_layouts")) l_hasSepExt = true;
+		}
+		VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT l_qRoa{};
+		l_qRoa.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT;
+		VkPhysicalDeviceShaderTileImageFeaturesEXT l_qTile{};
+		l_qTile.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT;
+		VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures l_qSep{};
+		l_qSep.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
+		void* l_qnext = nullptr;
+		if (l_hasSepExt) { l_qSep.pNext = l_qnext; l_qnext = &l_qSep; }
+		if (l_hasRoaExt || l_hasRoaArm) { l_qRoa.pNext = l_qnext; l_qnext = &l_qRoa; }
+		if (l_hasTile) { l_qTile.pNext = l_qnext; l_qnext = &l_qTile; }
+		VkPhysicalDeviceFeatures2 l_f2{};
+		l_f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+		l_f2.pNext = l_qnext;
+		vkGetPhysicalDeviceFeatures2(m_physicalDevice, &l_f2);
+		if (l_hasRoaExt || l_hasRoaArm)
+		{
+			l_fxRoaC = l_qRoa.rasterizationOrderColorAttachmentAccess != 0;
+			l_fxRoaD = l_qRoa.rasterizationOrderDepthAttachmentAccess != 0;
+			l_fxRoaS = l_qRoa.rasterizationOrderStencilAttachmentAccess != 0;
+		}
+		if (l_hasTile)
+		{
+			l_fxTileC = l_qTile.shaderTileImageColorReadAccess != 0;
+			l_fxTileD = l_qTile.shaderTileImageDepthReadAccess != 0;
+			l_fxTileS = l_qTile.shaderTileImageStencilReadAccess != 0;
+		}
+		if (l_hasSepExt)
+			l_fxSep = l_qSep.separateDepthStencilLayouts != 0;
+		if (l_fxRoaC || l_fxRoaD || l_fxRoaS)
+		{
+			l_fxRoa.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT;
+			l_fxRoa.pNext = deviceExtensionFeatures;
+			deviceExtensionFeatures = &l_fxRoa;
+			l_fxRoa.rasterizationOrderColorAttachmentAccess = l_fxRoaC ? VK_TRUE : VK_FALSE;
+			l_fxRoa.rasterizationOrderDepthAttachmentAccess = l_fxRoaD ? VK_TRUE : VK_FALSE;
+			l_fxRoa.rasterizationOrderStencilAttachmentAccess = l_fxRoaS ? VK_TRUE : VK_FALSE;
+			if (l_hasRoaExt)
+				m_featureControl.deviceExtensions.wy_featx_roaa_ext = true;
+			else if (l_hasRoaArm)
+				m_featureControl.deviceExtensions.wy_featx_roaa_arm = true;
+		}
+		if (l_fxTileC || l_fxTileD || l_fxTileS)
+		{
+			l_fxTile.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT;
+			l_fxTile.pNext = deviceExtensionFeatures;
+			deviceExtensionFeatures = &l_fxTile;
+			l_fxTile.shaderTileImageColorReadAccess = l_fxTileC ? VK_TRUE : VK_FALSE;
+			l_fxTile.shaderTileImageDepthReadAccess = l_fxTileD ? VK_TRUE : VK_FALSE;
+			l_fxTile.shaderTileImageStencilReadAccess = l_fxTileS ? VK_TRUE : VK_FALSE;
+			m_featureControl.deviceExtensions.wy_featx_tile_image = true;
+		}
+		if (l_fxSep)
+		{
+			l_fxSepFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
+			l_fxSepFeat.pNext = deviceExtensionFeatures;
+			deviceExtensionFeatures = &l_fxSepFeat;
+			l_fxSepFeat.separateDepthStencilLayouts = VK_TRUE;
+			m_featureControl.deviceExtensions.wy_featx_sep_ds = true;
+		}
+	}
+	cemuLog_log(LogType::Force, "[S1E] featx={} adv(roaaExt={} roaaArm={} tile={} sepDS={}) sup(roaaC={} roaaD={} roaaS={} tileC={} tileD={} tileS={} sepDS={}) req(roaaExt={} roaaArm={} tile={} sepDS={})",
+		l_featx ? 1 : 0, l_hasRoaExt ? 1 : 0, l_hasRoaArm ? 1 : 0, l_hasTile ? 1 : 0, l_hasSepExt ? 1 : 0,
+		l_fxRoaC ? 1 : 0, l_fxRoaD ? 1 : 0, l_fxRoaS ? 1 : 0, l_fxTileC ? 1 : 0, l_fxTileD ? 1 : 0, l_fxTileS ? 1 : 0, l_fxSep ? 1 : 0,
+		m_featureControl.deviceExtensions.wy_featx_roaa_ext ? 1 : 0, m_featureControl.deviceExtensions.wy_featx_roaa_arm ? 1 : 0,
+		m_featureControl.deviceExtensions.wy_featx_tile_image ? 1 : 0, m_featureControl.deviceExtensions.wy_featx_sep_ds ? 1 : 0);
+
 	std::vector<const char*> used_extensions;
 	VkDeviceCreateInfo createInfo = CreateDeviceCreateInfo(queueCreateInfos, deviceFeatures, deviceExtensionFeatures, used_extensions);
 
@@ -1657,6 +1753,15 @@ VkDeviceCreateInfo VulkanRenderer::CreateDeviceCreateInfo(const std::vector<VkDe
 		used_extensions.emplace_back("VK_KHR_load_store_op_none");
 	else if (m_featureControl.deviceExtensions.load_store_op_none_ext)
 		used_extensions.emplace_back(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+	// S1e featx: only present when the opt-in feature chain requested them
+	if (m_featureControl.deviceExtensions.wy_featx_roaa_ext)
+		used_extensions.emplace_back("VK_EXT_rasterization_order_attachment_access");
+	if (m_featureControl.deviceExtensions.wy_featx_roaa_arm)
+		used_extensions.emplace_back("VK_ARM_rasterization_order_attachment_access");
+	if (m_featureControl.deviceExtensions.wy_featx_tile_image)
+		used_extensions.emplace_back("VK_EXT_shader_tile_image");
+	if (m_featureControl.deviceExtensions.wy_featx_sep_ds)
+		used_extensions.emplace_back("VK_KHR_separate_depth_stencil_layouts");
 	if (UseAttachmentFeedbackLoop())
 	{
 		used_extensions.emplace_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);

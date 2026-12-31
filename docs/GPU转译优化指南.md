@@ -124,3 +124,22 @@
   - **`fcUv=0`（0/152432）**：严格判据（`FragCoord±const`、无缩放、无显式 Lod）下 `VK_EXT_shader_tile_image` 同像素读为 0，**暂缓 tile_image 同像素路线**。仅否定严格判据结论，不否定「uniform 常量 + 全屏 scale/bias」等放宽判据后的同像素读；将来放宽需重新计数。
   - **S1d 提交**：两方同意以当前代码提交 S1d 普查诊断（默认关、纯诊断）；Qoder 附加条件：查清 `storeOpNone=0` 矛盾并打印结构体名——已修正探针并实机复测 `khr=1 ext=1 use=1`，条件满足。
 - 下一轮待办（三方）：① union 式真实忙碌时间 + copy 独立时间戳；② ROAA/跨 subpass 单 spike（带 validation 或逐像素/邻域画面核对）；③ MRT 附件活性/单附件读触发整组 3~5 RT pass 打断的原因与消除；④ `STORE_OP_NONE/DONT_CARE` 实际生效面审计；⑤ `probeOverheadMs` 与 layout transition 计数；⑥ 720/900/1080 三点缩放实测；⑦ R3d 已由 Qoder 撤回（主控核对 bpp 后确认不成立）；遗留待核子问：核对 `GetBPP` 对 RG8/R32F 返回是否分别为 2/4 字节、快照 src 与 dst 是否同格式（若源窄格式而拷贝走宽格式才是可省点），本轮不改、仅记录。
+
+## 8. S1e 特性挂链与 MRT 附件写活性实测（三方确认可提交，默认关）
+
+- 诊断/开关（默认关、纯诊断；`s1cprobe=1` 开 `[S1E]`，`featx=1` 才挂特性，默认 0 零行为变化）：
+  - `VulkanRenderer.cpp`：设备创建 pNext 可选挂 `VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT`（color/depth/stencil）、`VkPhysicalDeviceShaderTileImageFeaturesEXT`（color/depth/stencil）、`VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures`；严格按“扩展已广告 + `vkGetPhysicalDeviceFeatures2` 上报支持”守卫，仅对实际请求的扩展名入 `used_extensions`（`roaaExt` 优先、否则 `roaaArm`；sepDS 需广告 `VK_KHR_separate_depth_stencil_layouts`）。启动打印 `[S1E] featx= adv(...) sup(...) req(...)`。
+  - `VulkanRendererCore.cpp`：普通 renderpass（`vkCmdBeginRenderPass(...INLINE)`）打开时记录各颜色附件 `m_wyColorWriteGen` 与 `l_wyClearMask`，关闭时统计 attached/written/unwrittenLoad/unwrittenDc 的 popcount、MRT>1 的 att/written 均值与 unwrittenLoadIsSnapSrc（按 physAddress 匹配本 pass 最后一个快照源），每 300 帧输出一行 `[S1E]`；快照图创建时打印 `[S1E] snapimg#`（fmt/尺寸/layers/mips/usage/flags/inputAtt/mutable）。
+- 实测（小米 kpad 25079RPDCC / 天玑9400+ / Mali-G925 MC12，系统驱动，BOTW v208+DLC，720p，读 23:07 初始台地自动存档到实机稳态）：
+  - `[S1E] featx=1 adv(roaaExt=1 roaaArm=1 tile=1 sepDS=1) sup(roaaC=1 roaaD=1 roaaS=1 tileC=1 tileD=1 tileS=1 sepDS=1) req(roaaExt=1 roaaArm=0 tile=1 sepDS=1)`：`vkCreateDevice` 成功、无崩溃；干净重启复测营地场景画面正常（一次“地下视角”系旧进程未杀+触摸误触，已排除）。
+  - 同构建同走 720p A/B：`featx=0`：`totalGpuMs/f=54.59/54.26`、`wallMs/f=54.86/54.53`、`copyMs/f=19.85/19.86`、`breakMs/f=27.57/27.44`、`brkExclMs/f=7.72/7.58`、`passMs/f=27.02/26.82`、overlay 18.41FPS/53.99ms；`featx=1` 干净复测：`totalGpuMs/f=52.11/52.00`、`wallMs/f=56.42/52.09`、`copyMs/f=19.15/19.23`、`breakMs/f=25.91/25.98`、`brkExclMs/f=6.76/6.74`、`passMs/f=26.20/26.02`、overlay 19.00FPS/52.39ms。另一次 `featx=1`（旧构建日志未降频）出现 `totalGpuMs/f=47.79~48.10`、`copyMs/f=14.86~15.15`、wall≈48.36，表明跑间热/频噪声可达 ~4ms；2.3ms 差值低于 1.5×噪声且非 0→1→0→1 交替多轮，**不可归因为收益**。featx 保持默认 0，仅作后续 spike 开关。
+  - `[S1E]` 稳态（累计值按 300 帧窗口差分）：`fr3600→3900`：`passes/f=473.1`、`mrtPasses/f=341.4`、累计 `attAvg=2.50→2.55`、`mrtAttAvg=3.85→3.83`；`fr3900→4200`：`passes/f=507.3`、`mrtPasses/f=342.1`、`mrtAttAvg=3.82`；所有窗口 `writtenAvg==attAvg`、`mrtWrittenAvg==mrtAttAvg`，`unwrittenPasses=0`，`unwrittenAtt/Load/Dc/IsSnapSrc` 全 0。口径：`written=openGen 变化 | loadOp=CLEAR`；`m_wyColorWriteGen` 在 `draw_setRenderPass` 中按 `CB_TARGET_MASK & CB_SHADER_MASK` 槽位非零调用 `RecordColorAttachmentWrite` 递增，不校验逐槽 shader output/像素覆盖；`unwrittenLoadIsSnapSrc` 是 `unwrittenLoad` 的子集，`unwrittenLoad=0` 时恒 0（非取数时机错位）。
+  - `[S1E] snapimg#0..3`：`fmt=122(640x360 layers=2)`、`fmt=37(512x512 layers=8)`、`fmt=70(1024x1024 layers=8 mips=4)`、`fmt=37(64x64 layers=8)`，全部 `usage=0x6(TRANSFER_DST|SAMPLED)`、`flags=0x0`、`inputAtt=0`、`mutable=0`。
+- 三方裁决（Qoder + AG + 主控）：
+  - **AG「MRT 未写附件 STORE_OP_NONE」关闭**：实测“已绑定但未写”颜色附件 ≈0（`writtenAvg==attAvg`、`unwrittenPasses=0`），可回收池≈0；AG 接受关闭，仅注记未覆盖“已写但后续死覆盖”（`STORE_OP_DONT_CARE`）与逐槽 shader output 校验；Qoder 认可并强调口径是“已绑定但未写≈0”，不等于“写了但没人读≈0”。
+  - **ROAA 方案范围更正（Qoder 撤回低估值）**：同 image 同 subpass 既作 color 又作 input 仍是反馈环（AFL=0 时规范不允许）；唯一无需 AFL 的形态是把“快照目标”直接当该 subpass 的 color attachment 附着（另 image，走 `pp-alt/alias-parity` 机制，仓库 :5750/6711/6940/11402），不是开 feature 就能做；快照图当前无 `INPUT_ATTACHMENT` usage，需改 usage/renderpass/描述符。
+  - **snapimg 干净**：`mutable=0` 排除 `MUTABLE_FORMAT` 破坏 AFBC 的猜测；`inputAtt=0` 印证 ROAA 输入附件路线需新增 usage。
+  - **S1d/S1e 提交**：两方同意提交 S1e 纯诊断（默认 `featx=0`），指南补 §8；方法论：跑间噪声 ~4ms，低于 1.5×噪声的差值不作收益判据，需 0→1→0→1 交替 ≥3 轮看符号一致性（纳入 §8 口径）。
+- 下一步 S1f 独立建议（待三方再闭环）：
+  - Qoder：① 最高优先“死快照普查”（零新 API）：采样路径记 `lastSampledFrame`，统计“自上次写入以来从未被采样”的快照比例，≥20% 可直接删即得纯收益；② 补 layout transition 次数/f（快照 SR↔CA 翻转）；③ 再议“快照目标即 attachment”的 pp-alt 扩展 spike。
+  - AG：① 先抓 `s0/s1` top-3 自采样 `psHash` 做真 SPIR-V 离线拆解，决定是否投 ROAA/tile_image 单点 spike；② 并行低风险 A/B：`snap->image` 改 4 槽环缓冲（消 `spf=130~186` 同图像 WAW 气泡）+ `vkCmdCopyImage` vs 全屏 blit pass 在 Mali-G925 实测耗时对比。

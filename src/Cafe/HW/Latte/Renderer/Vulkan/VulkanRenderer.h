@@ -714,6 +714,11 @@ private:
 			bool load_store_op_none = false; // VK_KHR_load_store_op_none / VK_EXT_load_store_op_none
 			bool load_store_op_none_khr = false;
 			bool load_store_op_none_ext = false;
+			// S1e featx (opt-in debug.andwellu.featx=1): extensions actually requested in the feature chain
+			bool wy_featx_roaa_ext = false;
+			bool wy_featx_roaa_arm = false;
+			bool wy_featx_tile_image = false;
+			bool wy_featx_sep_ds = false;
 		}deviceExtensions;
 
 		struct

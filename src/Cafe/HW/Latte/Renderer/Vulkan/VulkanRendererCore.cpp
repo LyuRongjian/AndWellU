@@ -43,6 +43,140 @@ namespace AndWellUSelfFeedback
 	static thread_local uint32 s_lastEndedMrtCount = 0;
 }
 
+// S1e diagnostic: per-renderpass attached-vs-written color attachment census (observation only).
+struct WyS1ePassDiagState
+{
+	bool open{ false };
+	uint32 clearMask{ 0 };
+	uint32 attachedMask{ 0 };
+	uint64 openGen[8]{};
+	uint64 snapSrcPhys{ 0 };
+	uint64 passes{ 0 };
+	uint64 mrtPasses{ 0 };
+	uint64 attSum{ 0 };
+	uint64 writtenSum{ 0 };
+	uint64 mrtAttSum{ 0 };
+	uint64 mrtWrittenSum{ 0 };
+	uint64 lastLogFrame{ ~0ull };
+	uint64 unwrittenPasses{ 0 };
+	uint64 unwrittenAtt{ 0 };
+	uint64 unwrittenLoad{ 0 };
+	uint64 unwrittenLoadSnapSrc{ 0 };
+	uint64 unwrittenDc{ 0 };
+};
+static WyS1ePassDiagState g_wys1eDiag;
+static std::atomic<uint32> g_wys1eSnapImgLogs{ 0 };
+
+static inline uint32 WyS1ePop8(uint32 v)
+{
+	uint32 c = 0;
+	while (v)
+	{
+		c += v & 1u;
+		v >>= 1;
+	}
+	return c;
+}
+
+static void WyS1eLogSnapImg(const VkImageCreateInfo& ii, const char* tag)
+{
+	const uint32 n = g_wys1eSnapImgLogs.fetch_add(1, std::memory_order_relaxed);
+	if (n >= 4)
+		return;
+	cemuLog_log(LogType::Force, "[S1E] snapimg#{} {} fmt={} {}x{} layers={} mips={} usage=0x{:x} flags=0x{:x} inputAtt={} mutable={}",
+		n, tag ? tag : "?", (int)ii.format, ii.extent.width, ii.extent.height, ii.arrayLayers, ii.mipLevels,
+		(uint32)ii.usage, (uint32)ii.flags,
+		(ii.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) ? 1 : 0, (ii.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ? 1 : 0);
+}
+
+static void WyS1ePassOpen(CachedFBOVk* fboVk, uint32 clearMask)
+{
+	auto& d = g_wys1eDiag;
+	d.open = true;
+	d.clearMask = clearMask;
+	d.attachedMask = 0;
+	d.snapSrcPhys = 0;
+	for (uint32 i = 0; i < 8; ++i)
+	{
+		auto* v = fboVk ? fboVk->colorBuffer[i].texture : nullptr;
+		if (!v)
+		{
+			d.openGen[i] = 0;
+			continue;
+		}
+		d.attachedMask |= (1u << i);
+		auto* b = static_cast<LatteTextureVk*>(v->baseTexture);
+		d.openGen[i] = b ? b->m_wyColorWriteGen : 0;
+	}
+}
+
+static void WyS1ePassEnd(CachedFBOVk* fboVk)
+{
+	auto& d = g_wys1eDiag;
+	if (!d.open)
+		return;
+	d.open = false;
+	const uint32 att = d.attachedMask;
+	uint32 written = 0;
+	for (uint32 i = 0; i < 8; ++i)
+	{
+		if (!(att & (1u << i)))
+			continue;
+		auto* v = fboVk ? fboVk->colorBuffer[i].texture : nullptr;
+		auto* b = v ? static_cast<LatteTextureVk*>(v->baseTexture) : nullptr;
+		const uint64 cur = b ? b->m_wyColorWriteGen : 0;
+		if (cur != d.openGen[i])
+			written |= (1u << i);
+	}
+	const uint32 loadClear = d.clearMask & 0xFFu;
+	const uint32 dontCare = (d.clearMask >> 16) & 0xFFu;
+	const uint32 init = (written | loadClear) & att;
+	const uint32 unwrittenLoad = att & ~init & ~dontCare;
+	const uint32 unwrittenDc = att & ~init & dontCare;
+	const uint32 unwrittenAll = att & ~init;
+	d.passes++;
+	const uint32 ac = WyS1ePop8(att);
+	const uint32 wc = WyS1ePop8(written);
+	if (ac > 1)
+	{
+		d.mrtPasses++;
+		d.mrtAttSum += ac;
+		d.mrtWrittenSum += wc;
+	}
+	d.attSum += ac;
+	d.writtenSum += wc;
+	if (unwrittenAll)
+		d.unwrittenPasses++;
+	d.unwrittenAtt += WyS1ePop8(unwrittenAll);
+	d.unwrittenLoad += WyS1ePop8(unwrittenLoad);
+	d.unwrittenDc += WyS1ePop8(unwrittenDc);
+	if (d.snapSrcPhys && unwrittenLoad && fboVk)
+	{
+		for (uint32 i = 0; i < 8; ++i)
+		{
+			if (!(unwrittenLoad & (1u << i)))
+				continue;
+			auto* v = fboVk->colorBuffer[i].texture;
+			if (v && v->baseTexture && (uint64)v->baseTexture->physAddress == d.snapSrcPhys)
+				d.unwrittenLoadSnapSrc++;
+		}
+	}
+	if (WyS1cProbe::Enabled())
+	{
+		const uint64 fr = LatteGPUState.frameCounter;
+		if (fr != d.lastLogFrame && (fr % 300) == 0)
+		{
+			d.lastLogFrame = fr;
+			const double inv = 1.0 / (double)d.passes;
+			const double invM = 1.0 / (double)std::max<uint64>(1, d.mrtPasses);
+			cemuLog_log(LogType::Force, "[S1E] fr={} passes={} mrtPasses={} attAvg={:.2f} writtenAvg={:.2f} mrtAttAvg={:.2f} mrtWrittenAvg={:.2f} unwrittenPasses={} unwrittenAttAvg={:.4f} unwrittenLoadAvg={:.4f} unwrittenDcAvg={:.4f} unwrittenLoadIsSnapSrc={}",
+				fr, d.passes, d.mrtPasses, (double)d.attSum * inv, (double)d.writtenSum * inv,
+				(double)d.mrtAttSum * invM, (double)d.mrtWrittenSum * invM, d.unwrittenPasses,
+				(double)d.unwrittenAtt * inv, (double)d.unwrittenLoad * inv, (double)d.unwrittenDc * inv, d.unwrittenLoadSnapSrc);
+		}
+	}
+}
+
 // AndWellU fix15i-diag: observation-only actual draw reference stamp (never touches lastAccessTick or eviction predicates)
 std::atomic<uint32> g_wySubpassPpMergeTotal{ 0 };
 
@@ -3269,6 +3403,7 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 		imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 		imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 		imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		WyS1eLogSnapImg(imageInfo, "depth720");
 		if (vkCreateImage(m_logicalDevice, &imageInfo, nullptr, &res->image) != VK_SUCCESS)
 		{
 			cemuLog_log(LogType::Force, "AndWellU: depth720 shadow image creation failed ({}x{} fmt={})", targetW, targetH, (int)targetFormat);
@@ -3493,6 +3628,7 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 			wyGpuProbeMarkBreak(l_r17CpyTsDepth);
 		vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, res->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 		if (l_r17CpyTsDepth >= 0) wyGpuProbeEnd(l_r17CpyTsDepth);
+		g_wys1eDiag.snapSrcPhys = (uint64)targetTex->physAddress;
 		WyS1cNoteSnapshot(pixelDS, targetTex, 2, (uint64)targetW * (uint64)targetH * 4ull, AndWellUSelfFeedback::s_lastEndedMrtCount);
 	const VkImageLayout l_d720RestLayout = targetTex->GetSampledLayout();
 	barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::TRANSFER_READ>(res->image, snapRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, l_d720RestLayout);
@@ -3660,6 +3796,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 			imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 			imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 			imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			WyS1eLogSnapImg(imageInfo, "multi");
 			if (vkCreateImage(m_logicalDevice, &imageInfo, nullptr, &snap->image) != VK_SUCCESS)
 			{
 				delete snap;
@@ -3936,6 +4073,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 			wyGpuProbeMarkBreak(l_r17CpyTs1);
 		vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 		if (l_r17CpyTs1 >= 0) wyGpuProbeEnd(l_r17CpyTs1);
+		g_wys1eDiag.snapSrcPhys = (uint64)t->physAddress;
 		WyS1cNoteSnapshot(pixelDS, t, 0, (uint64)targetWs[k] * (uint64)targetHs[k] * (uint64)std::max<uint32_t>(t->GetBPP() / 8u, 1u), numTargets);
 		WyS1bProbe::OnSnapshot(0, (uintptr_t)t->physAddress, targetWs[k], targetHs[k], (uint32_t)t->format, (uintptr_t)snap->image, LatteGPUState.frameCounter);
 
@@ -4167,6 +4305,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 		imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 		imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		WyS1eLogSnapImg(imageInfo, "snap");
 		if (vkCreateImage(m_logicalDevice, &imageInfo, nullptr, &snap->image) != VK_SUCCESS)
 		{
 			cemuLog_log(LogType::Force, "AndWellU: self-feedback snapshot image creation failed ({}x{}x{} mips={} fmt={})", targetW, targetH, targetLayers, targetMips, (int)targetFormat);
@@ -4634,6 +4773,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			wyGpuProbeMarkBreak(l_r17CpyTs2);
 		vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32)regions.size(), regions.data());
 		if (l_r17CpyTs2 >= 0) wyGpuProbeEnd(l_r17CpyTs2);
+		g_wys1eDiag.snapSrcPhys = (uint64)targetTex->physAddress;
 		WyS1cNoteSnapshot(pixelDS, targetTex, 1, l_arrayCopyBytes, AndWellUSelfFeedback::s_lastEndedMrtCount);
 		WyS1bProbe::OnSnapshot(1, (uintptr_t)targetTex->physAddress, targetW, targetH, (uint32_t)targetTex->format, (uintptr_t)snap->image, LatteGPUState.frameCounter);
 	wyGpuProbeEnd(l_wySnapProbe);
@@ -9798,6 +9938,7 @@ void VulkanRenderer::draw_setRenderPass()
 			}
 			WyS1cProbe::OnRenderPassBegin();
 			vkCmdBeginRenderPass(m_state.currentCommandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+			WyS1ePassOpen(fboVk, l_wyClearMask);
 			{
 				// G-2C.3 op-model estimated attachment bytes for the legacy variant (actual ops).
 				const uint64 l_area = (uint64)extend.width * (uint64)extend.height;
@@ -10280,6 +10421,7 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 		}
 		if (m_state.wySubpassPpActive && m_state.wySubpassPpStage == 0)
 			wySubpassPpFallbackCopy();
+		WyS1ePassEnd(m_state.activeRenderpassFBO);
 		occlusionQuery_notifyBeforeEndRenderPass();
 		vkCmdEndRenderPass(m_state.currentCommandBuffer);
 	}
