@@ -227,6 +227,60 @@ static void WyS1fNoteSnapshot(const VkDescriptorSetInfo* pixelDS, const LatteTex
 	}
 }
 
+static std::unordered_map<uint64, uint32> g_wys1gNext;
+static uint64 g_wys1gAllocBytes = 0;
+static uint64 g_wys1gExtraSlots = 0;
+static uint64 g_wys1gUseCount = 0;
+static uint64 g_wys1gFallbackCount = 0;
+static uint64 g_wys1gLastLogFrame = ~0ull;
+static const uint64 kWyS1gMemCapDefault = 64ull * 1024 * 1024;
+
+static uint64 WyS1gMemCap()
+{
+#ifdef __ANDROID__
+	static uint64 s_cap = []() -> uint64 {
+		char buf[16] = {};
+		uint32 v = 0;
+		if (__system_property_get("debug.andwellu.snapringmb", buf) > 0)
+			v = (uint32)atoi(buf);
+		if (v < 16) v = 64;
+		if (v > 512) v = 512;
+		return (uint64)v * 1024ull * 1024ull;
+	}();
+	return s_cap;
+#else
+	return kWyS1gMemCapDefault;
+#endif
+}
+
+static uint32 WyS1gDepth()
+{
+#ifdef __ANDROID__
+	static uint32 s_depth = []() -> uint32 {
+		char buf[16] = {};
+		uint32 v = 0;
+		if (__system_property_get("debug.andwellu.snapring", buf) > 0)
+			v = (uint32)atoi(buf);
+		return (v == 2 || v == 4) ? v : 0;
+	}();
+	return s_depth;
+#else
+	return 0;
+#endif
+}
+
+static void WyS1gLog(uint32 depth, bool force)
+{
+	const uint64 fr = LatteGPUState.frameCounter;
+	if (!force && fr == g_wys1gLastLogFrame)
+		return;
+	if (!force && (fr % 300) != 0)
+		return;
+	g_wys1gLastLogFrame = fr;
+	cemuLog_log(LogType::Force, "[S1G] snapring={} extraSlots={} bytes={} cap={} uses={} fallback={}",
+		depth, g_wys1gExtraSlots, g_wys1gAllocBytes, WyS1gMemCap(), g_wys1gUseCount, g_wys1gFallbackCount);
+}
+
 static void WyS1eLogSnapImg(const VkImageCreateInfo& ii, const char* tag)
 {
 	const uint32 n = g_wys1eSnapImgLogs.fetch_add(1, std::memory_order_relaxed);
@@ -4434,6 +4488,30 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		snapKey ^= ((uint64)(uint32)m_commandBufferIndex * 0xbf58476d1ce4e5b9ULL);
 		snapKey ^= ((uint64)l_depthSwizzle << 31);
 	}
+	const uint32 l_ringDepth = WyS1gDepth();
+	uint32 l_ringSlot = 0;
+	if (l_ringDepth >= 2)
+	{
+		const uint64 l_baseKey = snapKey;
+		uint32& l_next = g_wys1gNext[l_baseKey];
+		l_ringSlot = l_next % l_ringDepth;
+		l_next++;
+		if (l_ringSlot > 0)
+		{
+			const uint64 l_estBytes = (uint64)targetW * (uint64)targetH * 4ull * (uint64)targetLayers;
+			if (g_wys1gAllocBytes + l_estBytes > WyS1gMemCap())
+			{
+				l_ringSlot = 0;
+				g_wys1gFallbackCount++;
+			}
+			else
+			{
+				snapKey ^= ((uint64)l_ringSlot * 0x9e3779b97f4a7c15ULL) ^ 0x5A5A5A5A5A5A5A5AULL;
+			}
+		}
+		g_wys1gUseCount++;
+		WyS1gLog(l_ringDepth, g_wys1gUseCount == 1);
+	}
 	SnapshotImage* snap = nullptr;
 	auto snapIt = s_snapshots.find(snapKey);
 	if (snapIt != s_snapshots.end())
@@ -4485,6 +4563,12 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			return VK_NULL_HANDLE;
 		}
 		vkBindImageMemory(m_logicalDevice, snap->image, snap->memory, 0);
+		if (l_ringSlot > 0)
+		{
+			g_wys1gAllocBytes += memRequirements.size;
+			g_wys1gExtraSlots++;
+			cemuLog_log(LogType::Force, "[S1G] alloc slot={} size={} total={} extraSlots={}", l_ringSlot, (uint64)memRequirements.size, g_wys1gAllocBytes, g_wys1gExtraSlots);
+		}
 		VkImageViewCreateInfo viewInfo{};
 		viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 		viewInfo.image = snap->image;

@@ -156,3 +156,18 @@
   - **下一步优先：opt-in `debug.andwellu.snapring=2/4`**（默认 0=现状）验证 WAW 距离=1 draw 下的 copy 气泡收益；Qoder 必加：补测 `snap→read` draw 距离分布（环深安全条件）并声明环内存代价（按槽数与最大快照尺寸估算），防少数长距离读 stale。
   - **并行评估 #1**：按精确 `psHash` dump `e57a8ad2ff5cb0bc`（及 #2）SPIR-V，解析 UV 仿射 + 采样器；仅当 `scale==1/extent`、`bias==0.5texel`、`min/mag=NEAREST`、`levelCount==1` 同时成立才允许走别名/直接附着/pp-alt 消拷贝，否则是邻域读，别名会改画面；同时核对 fmt16 实际尺寸真值（1280×720 还是 640×360，决定 326MB/f 是否成立）。
   - ARM/Mali 视角（用户提示）：上游 Cemu 面向 x86/桌面 GPU（带宽充裕、立即模式、大缓存）的“整面快照 copy + 断 pass”对 Mali TBDR 是双重惩罚（先 STORE 回写 DRAM，再整面读回）；后续优化优先 tile-local/别名/环槽解耦方向，而非照搬桌面做法。
+
+## 10. S1g 通用 opt-in snapshot ring 实测（负结果 / 三方确认可提交）
+
+- 实现（`VulkanRendererCore.cpp`，默认关）：`debug.andwellu.snapring=0|2|4`（默认 0，非 2/4 视为 0）；`debug.andwellu.snapringmb` 设额外槽内存硬上限（默认 64MB，16–512 可调）。仅对单目标自快照路径 `wy_getSelfFeedbackSnapshotDS`（含 `reuseIfClean` 单目标入口）按 base `snapKey` 轮转 N 个独立 `SnapshotImage` 槽（各自 image/memory/view/clean 状态）；shadow DS 缓存 key 含 slot/快照 key 自动重建释放旧 DS；不改现有 barrier/布局语义。`[S1G]` 每 300 帧打印 `snapring/extraSlots/bytes/cap/uses/fallback`，每次槽分配打印 slot/size/total。任何游戏名、psHash 白名单均无；纯通用机制。
+- 假设与目标：快照 shadow DS 在同一 draw 立即使用，`snap→read` draw 距离按构造为 0；barrier 语义不动时，环槽只能消除“同 image WAW 别名/缓存冲突”，不能消除全局 `vkCmdPipelineBarrier` 串行，因此本轮收益上界仅限 WAW 气泡。
+- 实测（kpad 25079RPDCC，720p，featx=0，s1cprobe+r17ts=1，fr3001→3900 稳态 300f 桶）：
+  - `snapring=0` 基线：`copyMs/f=15.04/15.12/15.19`、`breakMs/f=22.28/21.74/21.83`、`brkExcl=7.23/6.62/6.63`、`totalGpuMs/f=48.26/47.22/47.61`、`passMs/f=25.98/25.48/25.79`、`copyCnt/f=508.7/510/510`。
+  - `snapring=4`（默认 cap=64MB）：`[S1G] extraSlots=12 bytes≈65.6MB cap=64MB uses=361204 fallback=270815`（约 75% 因上限回退槽 0，仅 ~25% 拷贝走环槽；**A/B 有效性打折，不能据此全面否证**）；`copyMs/f=14.96/15.00/14.98`、`breakMs/f=21.72/21.85/21.64`、`brkExcl=6.76/6.85/6.66`、`totalGpuMs/f=47.96/47.97/47.69`、`passMs/f=26.24/26.12/25.79`、copyCnt/f≈510。
+  - `snapring=4`（`snapringmb=256` 补测，覆盖全部槽）：`[S1G] extraSlots=18 bytes≈119.7MB cap=256MB uses=309113 fallback=0`；当轮 `copyMs/f=19.97/19.91`、`breakMs/f=26.72/26.61`、`brkExcl=6.75/6.71`、`totalGpuMs/f=52.84/52.04`、`passMs/f=26.12/25.43`；紧接其后同条件 `snapring=0` 复测 `copyMs/f=19.03/18.96`、`breakMs/f=28.42/27.92`、`totalGpuMs/f=55.26/54.17`（差 ~1–2ms，低于跑间热/频噪声）。
+  - 跑间噪声复核：同一 APK 先后出现 `r0 copyMs/f≈18.4/totalGpu≈55` 与 `r0 copyMs/f≈15.1/totalGpu≈47.5` 两个平台，说明 720p 整机状态/热/频可造成 7–8ms 漂移；必须同轮相邻交替且 ≥1.5×噪声才认收益。
+  - 画面：r4（cap64）与 r0 截图营地/角色/UI 正常，无崩溃；默认 0 不改基线。
+- 三方裁决（Qoder + AG + 主控）：
+  - 同意 S1g 以“负结果 + 诊断”提交（默认 0）；§10 必须写明 cap64 的 fallback=75% 局限，不得写成全面否证。
+  - 结论：在保留全局 barrier 语义下，仅隔离 image WAW 槽位无显著稳定收益；瓶颈指向全局 barrier/断 pass 串行（与 S1e/S1f 判断一致）。
+  - 下一步 **S1h（单独立项，opt-in 默认 0）**：把快照 copy 前全局 `VkMemoryBarrier` 收窄为逐目标 `VkImageMemoryBarrier`：`srcAccessMask=COLOR_ATTACHMENT_WRITE|TRANSFER_WRITE`、`dstAccessMask=TRANSFER_READ`，**只换 barrier 项与内存范围、不缩 stage**（srcStage 保持 `COLOR_ATTACHMENT_OUTPUT|FRAGMENT_SHADER|TRANSFER`，dstStage=TRANSFER）；`srcImageLayout` 取该图当前真实布局（与 renderpass 末布局一致），错则更糟。另加“copy 前 barrier 单独打戳”的耗时占比，确认 15–20ms 中多少是 barrier 串行、多少是拷贝本身，再决定后续。A/B 跑两组：`单独 S1h` 与 `S1h+snapring=2`（按 AG 建议仅给高频小槽位）。
