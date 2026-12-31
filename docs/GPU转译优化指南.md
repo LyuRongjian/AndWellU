@@ -171,3 +171,16 @@
   - 同意 S1g 以“负结果 + 诊断”提交（默认 0）；§10 必须写明 cap64 的 fallback=75% 局限，不得写成全面否证。
   - 结论：在保留全局 barrier 语义下，仅隔离 image WAW 槽位无显著稳定收益；瓶颈指向全局 barrier/断 pass 串行（与 S1e/S1f 判断一致）。
   - 下一步 **S1h（单独立项，opt-in 默认 0）**：把快照 copy 前全局 `VkMemoryBarrier` 收窄为逐目标 `VkImageMemoryBarrier`：`srcAccessMask=COLOR_ATTACHMENT_WRITE|TRANSFER_WRITE`、`dstAccessMask=TRANSFER_READ`，**只换 barrier 项与内存范围、不缩 stage**（srcStage 保持 `COLOR_ATTACHMENT_OUTPUT|FRAGMENT_SHADER|TRANSFER`，dstStage=TRANSFER）；`srcImageLayout` 取该图当前真实布局（与 renderpass 末布局一致），错则更糟。另加“copy 前 barrier 单独打戳”的耗时占比，确认 15–20ms 中多少是 barrier 串行、多少是拷贝本身，再决定后续。A/B 跑两组：`单独 S1h` 与 `S1h+snapring=2`（按 AG 建议仅给高频小槽位）。
+
+## 11. S1h 纯诊断实测（pre/copy/post 拆分 + 候选 dry-run；零行为改动）
+
+- 开工前代码事实修正（三方确认）：快照单目标/多目标路径 pre/post 已经是逐图 `VkImageMemoryBarrier`（target 图 + snap 图），不是全局 `VkMemoryBarrier`；唯一 ALL_COMMANDS 全局 barrier 在 `VulkanRendererCore.cpp`（默认已被 `WyG2BNarrowBarrierEnabled()` 跳过）。因此原“换逐图 barrier”不成立，按 Qoder 折中改为纯诊断：`debug.andwellu.s1h=1`（默认 0）+ `r17ts=1`，仅增加 GPU 时间戳探针（id 0xFE000030 pre barrier、0xFE000031 post barrier）与候选计数，**不修改任何 barrier/stage/layout 语义**。候选 dry-run 判据：target 在快照前 oldLayout 为附件布局（COLOR/DEPTH/STENCIL_ATTACHMENT_OPTIMAL）。
+- 实测（kpad 25079RPDCC，720p，featx=0，snapring=0，r17ts=1，s1cprobe=1，fr3001→3600 稳态 300f 桶）：
+  - `R17TS bucket=10/11`：`copyMs/f=18.53/17.18`、`copyCnt/f=508.0/465.3`、`brkExclMs/f=13.96/12.93`、`totalGpuMs/f=59.33/58.94`、ident=OK。
+  - `[S1H]`：`preBarMs/f=0.25/0.24`（465–508 次/帧，约 0.5µs/次）、`copyMs/f=18.53/17.18`、`postBarMs/f=8.56/8.00`、`barrierShare=32.2%/32.4%`、`candLayoutPct=0.0%`（累计 snaps≈62.3 万，`candLayout=0`）。
+  - 注：时间戳使用 `BOTTOM_OF_PIPE`，自身可能引入串行扰动，数值作归因证据而非绝对收益承诺；totalGpu 需同步观察。
+- 三方结论：
+  1) `candLayout=0%`：快照前 target 从未处于 attachment 布局，原定“oldLayout==ATTACHMENT 时裁剪 pre.srcStage”方案候选恒为 0，**s1htrim 直接作废**，不再编码；pre barrier 0.25ms/f 也可忽略。
+  2) 真正大头是 **copy 18ms/f + post barrier 8.0–8.6ms/f**（快照 copy 后 post 同步与布局转回），合计约 26ms/f，占当前总帧近一半。
+  3) `candLayout=0` 同时说明“读附件”本身就必须离开 tile；Qoder 指出真正消除路径可能是**让快照图作为本 pass 的额外交付附件（或 tile-local 路径），在 pass 内做 tile→tile 拷贝**，替代 `vkCmdCopyImage` + pre/post 两次布局翻转；快照是另一张 image，不违反 `AFL=0`。需在 S1i 记录两图 pre/post 布局以验证可行性。
+- 下一步 **S1i（三方已确认，纯诊断 opt-in）**：`s1h=2` 将 post barrier 拆为 snap-only 与 target-only 两个独立 `vkCmdPipelineBarrier` 分别打戳（新 id 0xFE000032/0xFE000033），并记录每次快照两图 pre/post 布局（转移前/后）及次数；先定性 8ms 是 snap→SHADER_READ 还是 target→default 布局转回，同时评估 tile→tile 附加快照替代整块 copy+post 的可行性。
