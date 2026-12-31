@@ -1005,6 +1005,8 @@ private:
 	// OE367b: 非 render pass 操作（独立 clear / copyImage）的 GPU 时间探针，结果显示在 [Q]
 	sint32 wyGpuProbeBegin(uint32 id);
 	void wyGpuProbeEnd(sint32 slot);
+	void wyGpuProbeMarkBreak(sint32 slot); // S1d: tag a probe slot as nested inside a self-snap break TS
+	void wyS1cFeatureCensusOnce();         // S1d: one-shot [CENSUS] feature/extension capability table
 
 	// buffer to cache uniform vars
 	VkBuffer m_uniformVarBuffer = VK_NULL_HANDLE;

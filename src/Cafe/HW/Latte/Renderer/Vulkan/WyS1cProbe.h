@@ -88,9 +88,18 @@ namespace WyS1cProbe
 			}
 		};
 
+		struct FmtAgg { uint32_t cnt{ 0 }; uint64_t bytes{ 0 }; };
+
 		struct Agg
 		{
-			uint64_t snap{ 0 }, snapBytes{ 0 }, s0{ 0 }, s1{ 0 };
+			uint64_t snap{ 0 }, snapBytes{ 0 }, s0{ 0 }, s1{ 0 }, s2{ 0 };
+			uint64_t s0Bytes{ 0 }, s1Bytes{ 0 }, s2Bytes{ 0 };
+			uint64_t bytesMax{ 0 };
+			uint64_t depthCnt{ 0 }, depthBytes{ 0 };
+			uint64_t mrtGt1{ 0 }, mrtSum{ 0 }, mrtMax{ 0 };
+			uint64_t arrayCnt{ 0 };
+			uint64_t copyInBrk{ 0 }, copyOutBrk{ 0 };
+			uint64_t fcUv{ 0 };
 			Hist dirty, overlap, cpb, spf;
 			uint64_t distinctLastFrame{ 0 }, distinctCur{ 0 };
 			std::vector<uint32_t> distinctSamples;
@@ -98,6 +107,7 @@ namespace WyS1cProbe
 			uint64_t bindTot{ 0 }, bLin{ 0 }, bAniso{ 0 }, bLod{ 0 }, bMip{ 0 };
 			uint64_t cls[5]{};
 			std::unordered_map<std::string, uint32_t> rej;
+			std::unordered_map<uint32_t, FmtAgg> fmt;
 		};
 
 		inline Entry s_ent[kSlots];
@@ -199,6 +209,29 @@ namespace WyS1cProbe
 				avgDistinct, a.ppAltT, a.ppAltO,
 				a.snapLin, a.snap, a.bLin, a.bAniso, a.bLod, a.bMip,
 				a.cls[0], a.cls[1], a.cls[2], a.cls[3], a.cls[4], rej);
+			// S1d census v1: mutually exclusive bandwidth/shape breakdown
+			std::vector<std::pair<uint64_t, uint32_t>> l_fv;
+			l_fv.reserve(a.fmt.size());
+			for (const auto& kv : a.fmt) l_fv.push_back({ kv.second.bytes, kv.first });
+			std::sort(l_fv.begin(), l_fv.end(), [](const std::pair<uint64_t, uint32_t>& x, const std::pair<uint64_t, uint32_t>& y) { return x.first > y.first; });
+			std::string l_fmtStr;
+			for (size_t i = 0; i < l_fv.size() && i < 10; ++i)
+			{
+				const auto itf = a.fmt.find(l_fv[i].second);
+				if (!l_fmtStr.empty()) l_fmtStr += " ";
+				l_fmtStr += "f" + std::to_string(l_fv[i].second) + "=" + std::to_string(itf->second.cnt) + "/" + std::to_string((uint32_t)((double)l_fv[i].first / (1048576.0 * dFr) + 0.5)) + "MB";
+			}
+			const double l_depthMbF = (double)a.depthBytes / (1048576.0 * dFr);
+			const double l_meanBpc = a.snap ? (double)a.snapBytes / (double)a.snap : 0.0;
+			cemuLog_log(LogType::Force,
+				"[S1C2] fr={} frames={} sMB(s0={:.1f} s1={:.1f} s2={:.1f}) depth(n/f={:.1f} MB/f={:.1f}) mrt(gt1/f={:.1f} avg={:.2f} max={}) array/f={:.1f} bpc(mean={:.0f} max={}) brk(in={}/{} out={}/{} inBp={}) fcUv={}/{} fmt[{}]",
+				curFr, dFr,
+				(double)a.s0Bytes / (1048576.0 * dFr), (double)a.s1Bytes / (1048576.0 * dFr), (double)a.s2Bytes / (1048576.0 * dFr), // sMB/f
+				(double)a.depthCnt / dFr, l_depthMbF,
+				(double)a.mrtGt1 / dFr, a.snap ? (double)a.mrtSum / (double)a.snap : 0.0, a.mrtMax,
+				(double)a.arrayCnt / dFr, l_meanBpc, a.bytesMax,
+				a.copyInBrk, a.snap, a.copyOutBrk, a.snap, (uint32_t)((double)(a.copyInBrk + a.copyOutBrk) > 0 ? (10000.0 * (double)a.copyInBrk / (double)(a.copyInBrk + a.copyOutBrk)) : 0.0),
+				a.fcUv, a.snap, l_fmtStr);
 			ResetBucket();
 		}
 	}
@@ -252,7 +285,8 @@ namespace WyS1cProbe
 	inline void OnSnapshot(uint32_t site, const void* tex, uint32_t w, uint32_t h, uint32_t mipLevels, uint32_t layers, uint64_t bytes,
 		uint32_t ppAltTarget, uint32_t ppAltOther, uint32_t bindCount,
 		uint32_t anyLin, uint32_t anyAniso, uint32_t anyLod, uint32_t anyMip,
-		int sampleCls, const char* rejReason)
+		int sampleCls, const char* rejReason,
+		uint32_t vkFmt, uint32_t mrtCount, uint32_t isDepth, uint32_t isArray, uint32_t inBreak, uint32_t fcUv)
 	{
 		if (!Enabled() || !tex)
 			return;
@@ -261,7 +295,22 @@ namespace WyS1cProbe
 		Agg& a = s_agg;
 		a.snap++;
 		a.snapBytes += bytes;
-		if (site == 0) a.s0++; else a.s1++;
+		if (bytes > a.bytesMax) a.bytesMax = bytes;
+		if (site == 0) { a.s0++; a.s0Bytes += bytes; }
+		else if (site == 1) { a.s1++; a.s1Bytes += bytes; }
+		else { a.s2++; a.s2Bytes += bytes; }
+		if (isDepth) { a.depthCnt++; a.depthBytes += bytes; }
+		a.mrtSum += mrtCount;
+		if (mrtCount > 1) a.mrtGt1++;
+		if (mrtCount > a.mrtMax) a.mrtMax = mrtCount;
+		if (isArray) a.arrayCnt++;
+		if (inBreak) a.copyInBrk++; else a.copyOutBrk++;
+		if (fcUv) a.fcUv++;
+		{
+			FmtAgg& fa = a.fmt[vkFmt];
+			fa.cnt++;
+			fa.bytes += bytes;
+		}
 		a.ppAltT += ppAltTarget ? 1 : 0;
 		a.ppAltO += ppAltOther ? 1 : 0;
 		a.snapLin += anyLin ? 1 : 0;

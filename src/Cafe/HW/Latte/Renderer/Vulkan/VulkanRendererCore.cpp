@@ -35,6 +35,14 @@
 
 extern bool hasValidFramebufferAttached;
 
+// S1d: per-recording-thread self-snap break TS slot (visible to S1c probe helpers above the main namespace block)
+namespace AndWellUSelfFeedback
+{
+	static thread_local sint32 s_r17BreakTsSlot = -1;
+	static thread_local uint64 s_r17BreakTsCbId = 0;
+	static thread_local uint32 s_lastEndedMrtCount = 0;
+}
+
 // AndWellU fix15i-diag: observation-only actual draw reference stamp (never touches lastAccessTick or eviction predicates)
 std::atomic<uint32> g_wySubpassPpMergeTotal{ 0 };
 
@@ -492,10 +500,93 @@ static void WyS1cNoteDraw(CachedFBOVk* fbo, const VkRect2D& sc)
 	}
 }
 
-static int WyS1cClassifySample(const VkDescriptorSetInfo* pixelDS, const PipelineInfo* pi, const LatteTextureVk* targetTex, std::string& reasonOut)
+// S1d census heuristic: does this pixel shader sample with a coordinate that is
+// directly FragCoord(+/-const) with no scaling (conservative upper bound for
+// same-pixel tile-read candidates; explicit-LOD shaders are excluded).
+static bool WyS1cFragCoordDirectSample(const std::vector<uint32_t>& spv)
+{
+	if (spv.size() < 5)
+		return false;
+	const uint32_t* w = spv.data();
+	const size_t n = spv.size();
+	if (w[0] != 0x07230203u)
+		return false;
+	std::vector<uint32_t> fcVars, consts, loaded;
+	bool hasExplicitLod = false;
+	size_t i = 5;
+	while (i < n)
+	{
+		const uint32_t wc = w[i] >> 16;
+		const uint32_t op = w[i] & 0xFFFFu;
+		if (wc == 0 || i + wc > n) break;
+		const uint32_t* o = w + i;
+		if (op == 71 && wc >= 3 && o[2] == 11 && wc >= 4 && o[3] == 15) // OpDecorate BuiltIn FragCoord
+			fcVars.push_back(o[1]);
+		else if (op == 88 || op == 90 || op == 92 || op == 94) // explicit LOD sample variants
+			hasExplicitLod = true;
+		i += wc;
+	}
+	if (fcVars.empty() || hasExplicitLod)
+		return false;
+	i = 5;
+	while (i < n)
+	{
+		const uint32_t wc = w[i] >> 16;
+		const uint32_t op = w[i] & 0xFFFFu;
+		if (wc == 0 || i + wc > n) break;
+		const uint32_t* o = w + i;
+		if (op == 61 && wc >= 4) // OpLoad type result ptr
+		{
+			for (uint32_t v : fcVars) if (v == o[3]) { loaded.push_back(o[2]); break; }
+		}
+		else if (op == 81 && wc >= 4) // OpCompositeExtract
+		{
+			for (uint32_t v : loaded) if (v == o[3]) { loaded.push_back(o[2]); break; }
+		}
+		else if (op == 79 && wc >= 5) // OpVectorShuffle
+		{
+			bool d = false;
+			for (uint32_t v : loaded) if (v == o[3] || v == o[4]) { d = true; break; }
+			if (d) loaded.push_back(o[2]);
+		}
+		else if (op == 80 && wc >= 5) // OpCompositeConstruct
+		{
+			bool d = false;
+			for (uint32_t j = 3; j < wc && !d; ++j)
+				for (uint32_t v : loaded) if (o[j] == v) { d = true; break; }
+			if (d) loaded.push_back(o[2]);
+		}
+		else if (op == 83 && wc >= 4) // OpCopyObject
+		{
+			for (uint32_t v : loaded) if (v == o[3]) { loaded.push_back(o[2]); break; }
+		}
+		else if (op == 43 && wc >= 4) consts.push_back(o[2]); // OpConstant
+		else if (op == 44 && wc >= 4) consts.push_back(o[2]); // OpConstantComposite
+		else if ((op == 129 || op == 131) && wc >= 5) // OpFAdd / OpFSub with constant
+		{
+			bool d1 = false, d2 = false, c1 = false, c2 = false;
+			for (uint32_t v : loaded) { if (v == o[3]) d1 = true; if (v == o[4]) d2 = true; }
+			for (uint32_t v : consts) { if (v == o[3]) c1 = true; if (v == o[4]) c2 = true; }
+			if ((d1 && c2) || (d2 && c1)) loaded.push_back(o[2]);
+		}
+		else if (op == 87 && wc >= 5) // OpImageSampleImplicitLod: [3]=image [4]=coord
+		{
+			for (uint32_t v : loaded) if (v == o[4]) return true;
+		}
+		else if (op == 89 && wc >= 6) // OpImageSampleDrefImplicitLod: [3]=image [4]=dref [5]=coord
+		{
+			for (uint32_t v : loaded) if (v == o[5]) return true;
+		}
+		i += wc;
+	}
+	return false;
+}
+
+static int WyS1cClassifySample(const VkDescriptorSetInfo* pixelDS, const PipelineInfo* pi, const LatteTextureVk* targetTex, std::string& reasonOut, bool* fcUvOut = nullptr)
 {
 	// 0=ok(simple direct), 1=side_eff, 2=other uv, 3=empty spv, 4=no binding/pipeline
 	reasonOut = "no_bind";
+	if (fcUvOut) *fcUvOut = false;
 	if (!pixelDS)
 		return 4;
 	uint32 l_bind = 0xFFFFFFFFu;
@@ -510,22 +601,26 @@ static int WyS1cClassifySample(const VkDescriptorSetInfo* pixelDS, const Pipelin
 	}
 	const uint64 l_psHash = pi->pixelShader ? pi->pixelShader->baseHash : 0ULL;
 	const uint64 l_key = l_psHash ^ ((uint64)l_bind * 0x9e3779b97f4a7c15ULL);
-	static std::unordered_map<uint64, std::pair<int, std::string>> s_cache;
+	struct CacheVal { int cls; std::string reason; bool fcUv; };
+	static std::unordered_map<uint64, CacheVal> s_cache;
 	auto it = s_cache.find(l_key);
 	if (it != s_cache.end())
 	{
-		reasonOut = it->second.second;
-		return it->second.first;
+		reasonOut = it->second.reason;
+		if (fcUvOut) *fcUvOut = it->second.fcUv;
+		return it->second.cls;
 	}
 	const auto& spv = pi->pixelShaderVk->GetWySubpassSpv();
 	int cls = 3;
 	std::string reason = "empty_spv";
+	bool l_fcUv = false;
 	if (spv.empty())
 	{
 		cls = 3; reason = "empty_spv";
 	}
 	else
 	{
+		l_fcUv = WyS1cFragCoordDirectSample(spv);
 		uint32 l_uvLoc = 0;
 		const char* rr = nullptr;
 		if (WySubpassPp::AnalyzeFragSimpleSample(spv, l_bind, l_uvLoc, &rr))
@@ -541,12 +636,13 @@ static int WyS1cClassifySample(const VkDescriptorSetInfo* pixelDS, const Pipelin
 			cls = 2; reason = rr ? rr : "other";
 		}
 	}
-	s_cache[l_key] = { cls, reason };
+	s_cache[l_key] = { cls, reason, l_fcUv };
 	reasonOut = reason;
+	if (fcUvOut) *fcUvOut = l_fcUv;
 	return cls;
 }
 
-static void WyS1cNoteSnapshot(const VkDescriptorSetInfo* pixelDS, const LatteTextureVk* targetTex, uint32 site, uint64 bytes)
+static void WyS1cNoteSnapshot(const VkDescriptorSetInfo* pixelDS, const LatteTextureVk* targetTex, uint32 site, uint64 bytes, uint32 mrtCount)
 {
 	if (!WyS1cProbe::Enabled() || !targetTex)
 		return;
@@ -568,13 +664,20 @@ static void WyS1cNoteSnapshot(const VkDescriptorSetInfo* pixelDS, const LatteTex
 			l_otherPp++;
 	}
 	std::string l_reason;
-	const int l_cls = WyS1cClassifySample(pixelDS, pixelDS ? pixelDS->pipeline_info : nullptr, targetTex, l_reason);
+	bool l_fcUv = false;
+	const int l_cls = WyS1cClassifySample(pixelDS, pixelDS ? pixelDS->pipeline_info : nullptr, targetTex, l_reason, &l_fcUv);
 	const uint32 l_w = (uint32)std::max<int32_t>(1, targetTex->width);
 	const uint32 l_h = (uint32)std::max<int32_t>(1, targetTex->height);
 	const uint32 l_mips = (uint32)std::max<int32_t>(1, targetTex->mipLevels);
 	const uint32 l_layers = (uint32)std::max<int32_t>(1, targetTex->depth);
+	const uint32 l_fmt = (uint32)targetTex->GetFormat();
+	const uint32 l_isDepth = targetTex->isDepth ? 1u : 0u;
+	const uint32 l_isArray = (targetTex->dim == Latte::E_DIM::DIM_2D_ARRAY && l_layers > 1) ? 1u : 0u;
+	const uint32 l_inBreak = (AndWellUSelfFeedback::s_r17BreakTsSlot >= 0) ? 1u : 0u;
+	const uint32 l_fcUvOk = (l_fcUv && l_anyMip == 0) ? 1u : 0u;
 	WyS1cProbe::OnSnapshot(site, (const void*)targetTex, l_w, l_h, l_mips, l_layers, bytes,
-		targetTex->WyIsPpAltActive() ? 1u : 0u, l_otherPp, l_bindCount, l_anyLin, l_anyAniso, l_anyLod, l_anyMip, l_cls, l_reason.c_str());
+		targetTex->WyIsPpAltActive() ? 1u : 0u, l_otherPp, l_bindCount, l_anyLin, l_anyAniso, l_anyLod, l_anyMip, l_cls, l_reason.c_str(),
+		l_fmt, mrtCount, l_isDepth, l_isArray, l_inBreak, l_fcUvOk);
 }
 
 // OE371: 记录一次成功提交的 draw 到当前 pass 统计
@@ -2410,8 +2513,7 @@ namespace AndWellUSelfFeedback
 
 	static uint64 s_r17TrimSnapLogCount = 0;
 	static uint32 s_r17LastSummaryFrame = 0;
-	static sint32 s_r17BreakTsSlot = -1;
-	static uint64 s_r17BreakTsCbId = 0;
+	// s_r17BreakTsSlot / s_r17BreakTsCbId are defined near the top of this file (S1d: visible to S1c probe helpers)
 
 	// R17 Step 2 (Round 130): zero-behavior-change writeGen breakdown profiler (debug.andwellu.r17wgprof=1)
 	static bool IsR17WgProfEnabled()
@@ -3386,7 +3488,12 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 	G2B::Copy((uint64_t)(uintptr_t)srcImageObj->m_image, (uint64_t)(uintptr_t)res->image,
 		(uint32_t)srcImageObj->m_format, (uint32_t)srcImageObj->m_format, targetW, targetH, targetW, targetH,
 		0, 0, 0, 0, targetW, targetH, 0, 0, 0, 0, "SelfSnapD720");
+		const sint32 l_r17CpyTsDepth = WyR17Probes::TsEnabled() ? wyGpuProbeBegin(0xFE000020u) : -1;
+		if (l_r17CpyTsDepth >= 0 && AndWellUSelfFeedback::s_r17BreakTsSlot >= 0)
+			wyGpuProbeMarkBreak(l_r17CpyTsDepth);
 		vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, res->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+		if (l_r17CpyTsDepth >= 0) wyGpuProbeEnd(l_r17CpyTsDepth);
+		WyS1cNoteSnapshot(pixelDS, targetTex, 2, (uint64)targetW * (uint64)targetH * 4ull, AndWellUSelfFeedback::s_lastEndedMrtCount);
 	const VkImageLayout l_d720RestLayout = targetTex->GetSampledLayout();
 	barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::TRANSFER_READ>(res->image, snapRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, l_d720RestLayout);
 	res->layout = l_d720RestLayout;
@@ -3825,9 +3932,11 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 		if (WyR17Probes::M3Mode() == 1)
 			WyR17Probes::M3Tracker::Inst().OnCopy(t->physAddress, LatteGPUState.frameCounter);
 		const sint32 l_r17CpyTs1 = WyR17Probes::TsEnabled() ? wyGpuProbeBegin(0xFE000020u) : -1;
+		if (l_r17CpyTs1 >= 0 && AndWellUSelfFeedback::s_r17BreakTsSlot >= 0)
+			wyGpuProbeMarkBreak(l_r17CpyTs1);
 		vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 		if (l_r17CpyTs1 >= 0) wyGpuProbeEnd(l_r17CpyTs1);
-		WyS1cNoteSnapshot(pixelDS, t, 0, (uint64)targetWs[k] * (uint64)targetHs[k] * 4ull);
+		WyS1cNoteSnapshot(pixelDS, t, 0, (uint64)targetWs[k] * (uint64)targetHs[k] * (uint64)std::max<uint32_t>(t->GetBPP() / 8u, 1u), numTargets);
 		WyS1bProbe::OnSnapshot(0, (uintptr_t)t->physAddress, targetWs[k], targetHs[k], (uint32_t)t->format, (uintptr_t)snap->image, LatteGPUState.frameCounter);
 
 		VkImageMemoryBarrier post[2]{};
@@ -4521,9 +4630,11 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		if (WyR17Probes::M3Mode() == 1)
 			WyR17Probes::M3Tracker::Inst().OnCopy(targetTex->physAddress, LatteGPUState.frameCounter);
 		const sint32 l_r17CpyTs2 = WyR17Probes::TsEnabled() ? wyGpuProbeBegin(0xFE000020u) : -1;
+		if (l_r17CpyTs2 >= 0 && AndWellUSelfFeedback::s_r17BreakTsSlot >= 0)
+			wyGpuProbeMarkBreak(l_r17CpyTs2);
 		vkCmdCopyImage(cmdBuf, srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32)regions.size(), regions.data());
 		if (l_r17CpyTs2 >= 0) wyGpuProbeEnd(l_r17CpyTs2);
-		WyS1cNoteSnapshot(pixelDS, targetTex, 1, l_arrayCopyBytes);
+		WyS1cNoteSnapshot(pixelDS, targetTex, 1, l_arrayCopyBytes, AndWellUSelfFeedback::s_lastEndedMrtCount);
 		WyS1bProbe::OnSnapshot(1, (uintptr_t)targetTex->physAddress, targetW, targetH, (uint32_t)targetTex->format, (uintptr_t)snap->image, LatteGPUState.frameCounter);
 	wyGpuProbeEnd(l_wySnapProbe);
 	{
@@ -9959,6 +10070,16 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 	wyEndSwapchainPassIfOpen();
 	if (wyReason == WyFboBrkSelfSnap && m_state.activeRenderpassFBO)
 	{
+		{
+			auto* f = static_cast<CachedFBOVk*>(m_state.activeRenderpassFBO);
+			uint32_t l_colCnt = 0;
+			for (uint32 i = 0; i < 8; ++i)
+				if (f->colorBuffer[i].texture)
+					l_colCnt++;
+			AndWellUSelfFeedback::s_lastEndedMrtCount = l_colCnt;
+		}
+		if (WyS1cProbe::Enabled())
+			wyS1cFeatureCensusOnce();
 		if (WyR17Probes::SlotStatEnabled())
 		{
 			auto* f = static_cast<CachedFBOVk*>(m_state.activeRenderpassFBO);

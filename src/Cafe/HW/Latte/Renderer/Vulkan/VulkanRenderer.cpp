@@ -2955,13 +2955,20 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 					{
 						static uint64 s_r17CopyNs = 0, s_r17BreakNs = 0, s_r17PrevGpuNs = 0;
 						static uint64 s_r17CopyCnt = 0, s_r17BreakCnt = 0;
+						static uint64 s_r17CopyInNs = 0, s_r17CopyOutNs = 0, s_r17CopyInCnt = 0, s_r17CopyOutCnt = 0;
 						static uint32 s_r17TsBucket = 0, s_r17TsLastFr = 0;
 						for (uint32 i = 0; i < l_n; ++i)
 						{
 							if (ts[i * 2 + 1] <= ts[i * 2])
 								continue;
 							const uint64 l_ns = (uint64)((double)(ts[i * 2 + 1] - ts[i * 2]) * l_period + 0.5);
-							if (l_key[i] == 0xFE000020u) { s_r17CopyNs += l_ns; s_r17CopyCnt++; }
+							if (l_key[i] == 0xFE000020u)
+							{
+								s_r17CopyNs += l_ns; s_r17CopyCnt++;
+								// bit63 is tagged at record time by wyGpuProbeMarkBreak (nested inside break TS)
+								if (l_aux[i] & (1ULL << 63)) { s_r17CopyInNs += l_ns; s_r17CopyInCnt++; }
+								else { s_r17CopyOutNs += l_ns; s_r17CopyOutCnt++; }
+							}
 							else if (l_key[i] == 0xFE000021u) { s_r17BreakNs += l_ns; s_r17BreakCnt++; }
 						}
 						const uint32 curFr = LatteGPUState.frameCounter;
@@ -2977,13 +2984,26 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 							const double breakMs = (double)s_r17BreakNs / (1e6 * dFr);
 							const double totMs = (double)totNs / (1e6 * dFr);
 							const double drawMs = std::max(0.0, totMs - copyMs - breakMs);
+							// S1d mutually-exclusive decomposition (Qoder/AG agreed):
+							// raw sum double-counts copies nested inside break; only subtract copyInBreak.
+							const double copyInMs = (double)s_r17CopyInNs / (1e6 * dFr);
+							const double copyOutMs = (double)s_r17CopyOutNs / (1e6 * dFr);
+							const double brkExclMs = std::max(0.0, breakMs - copyInMs);
+							const double totExclMs = std::max(0.0, totMs - copyInMs);
+							const double passMs = std::max(0.0, totExclMs - brkExclMs - copyOutMs);
+							const bool l_copyPart = ((s_r17CopyInCnt + s_r17CopyOutCnt) == s_r17CopyCnt);
+							const bool l_sumOk = (totExclMs + 0.05 >= brkExclMs + copyOutMs);
+							const char* l_ident = (l_copyPart && l_sumOk) ? "OK" : "MISMATCH";
 							const uint64 dC = g_r17TsDropCopy.exchange(0, std::memory_order_relaxed);
 							const uint64 dB = g_r17TsDropBreak.exchange(0, std::memory_order_relaxed);
 							const uint64 dO = g_r17TsDropOther.exchange(0, std::memory_order_relaxed);
 							const uint64 dAll = dC + dB + dO;
-							cemuLog_log(LogType::Force, "R17TS bucket={} fr={} frames={} copyMs/f={:.2f} copyCnt/f={:.1f} breakMs/f={:.2f} breakCnt/f={:.1f} drawMs/f={:.2f} totalGpuMs/f={:.2f} dropCnt/f={:.1f}(c={} b={} o={})",
-								s_r17TsBucket++, curFr, dFr, copyMs, (double)s_r17CopyCnt / dFr, breakMs, (double)s_r17BreakCnt / dFr, drawMs, totMs, (double)dAll / dFr, dC, dB, dO);
+							cemuLog_log(LogType::Force, "R17TS bucket={} fr={} frames={} copyMs/f={:.2f} copyCnt/f={:.1f} breakMs/f={:.2f} breakCnt/f={:.1f} drawMs/f={:.2f} totalGpuMs/f={:.2f} dropCnt/f={:.1f}(c={} b={} o={}) copyInMs/f={:.2f} copyOutMs/f={:.2f} copyInCnt/f={:.1f} copyOutCnt/f={:.1f} brkInclMs/f={:.2f} brkExclMs/f={:.2f} totExclMs/f={:.2f} passMs/f={:.2f} ident={}",
+								s_r17TsBucket++, curFr, dFr, copyMs, (double)s_r17CopyCnt / dFr, breakMs, (double)s_r17BreakCnt / dFr, drawMs, totMs, (double)dAll / dFr, dC, dB, dO,
+								copyInMs, copyOutMs, (double)s_r17CopyInCnt / dFr, (double)s_r17CopyOutCnt / dFr,
+								breakMs, brkExclMs, totExclMs, passMs, l_ident);
 							s_r17CopyNs = 0; s_r17BreakNs = 0; s_r17CopyCnt = 0; s_r17BreakCnt = 0;
+							s_r17CopyInNs = 0; s_r17CopyOutNs = 0; s_r17CopyInCnt = 0; s_r17CopyOutCnt = 0;
 						}
 					}
 					if (!WyR17Probes::TsEnabled() && !m_wyGpuProbeAlways && !m_wyGpuProbeOneShotDone && l_n > 0)
@@ -4934,6 +4954,68 @@ void VulkanRenderer::wyGpuProbeEnd(sint32 slot)
 		return;
 	const uint32 l_buf = m_commandBufferIndex;
 	vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_gpuPassTsPool, (l_buf * kWyGpuPassTsMax + (uint32)slot) * 2 + 1);
+}
+
+void VulkanRenderer::wyGpuProbeMarkBreak(sint32 slot)
+{
+	if (slot < 0 || !m_gpuPassTsPool || !m_gpuPassTsActive || !m_gpuPassTsActive[m_commandBufferIndex])
+		return;
+	if ((uint32)slot >= kWyGpuPassTsMax)
+		return;
+	m_gpuPassTsAux[(uint32)m_commandBufferIndex * kWyGpuPassTsMax + (uint32)slot] |= (1ULL << 63);
+}
+
+// S1d census: one-shot capability table, distinguishing driver-advertised vs
+// actually enabled at vkCreateDevice. Currently none of these three features
+// are chained into deviceExtensionFeatures (see Init()), so reported=true
+// does NOT mean usable; they are printed for the follow-up spike planning.
+void VulkanRenderer::wyS1cFeatureCensusOnce()
+{
+	static std::atomic<bool> s_done{ false };
+	if (s_done.exchange(true, std::memory_order_relaxed))
+		return;
+	uint32_t l_extCount = 0;
+	vkEnumerateDeviceExtensionProperties(m_physicalDevice, nullptr, &l_extCount, nullptr);
+	std::vector<VkExtensionProperties> l_exts(l_extCount);
+	if (l_extCount > 0)
+		vkEnumerateDeviceExtensionProperties(m_physicalDevice, nullptr, &l_extCount, l_exts.data());
+	bool l_hasTile = false, l_hasRoaaArm = false, l_hasRoaaExt = false, l_hasSepDs = false, l_hasAfl = false;
+	bool l_hasStoreNoneKhr = false, l_hasStoreNoneExt = false;
+	for (const auto& e : l_exts)
+	{
+		if (!strcmp(e.extensionName, "VK_EXT_shader_tile_image")) l_hasTile = true;
+		else if (!strcmp(e.extensionName, "VK_ARM_rasterization_order_attachment_access")) l_hasRoaaArm = true;
+		else if (!strcmp(e.extensionName, "VK_EXT_rasterization_order_attachment_access")) l_hasRoaaExt = true;
+		else if (!strcmp(e.extensionName, "VK_KHR_separate_depth_stencil_layouts")) l_hasSepDs = true;
+		else if (!strcmp(e.extensionName, "VK_EXT_attachment_feedback_loop_layout")) l_hasAfl = true;
+		else if (!strcmp(e.extensionName, "VK_KHR_load_store_op_none")) l_hasStoreNoneKhr = true;
+		else if (!strcmp(e.extensionName, "VK_EXT_load_store_op_none")) l_hasStoreNoneExt = true;
+	}
+	l_hasStoreNoneKhr = l_hasStoreNoneKhr || m_featureControl.deviceExtensions.load_store_op_none_khr;
+	l_hasStoreNoneExt = l_hasStoreNoneExt || m_featureControl.deviceExtensions.load_store_op_none_ext;
+	struct WyTileFeat { VkStructureType sType; void* pNext; VkBool32 color; VkBool32 depth; VkBool32 stencil; };
+	struct WyRoaaFeat { VkStructureType sType; void* pNext; VkBool32 color; VkBool32 depth; VkBool32 stencil; };
+	struct WySepDsFeat { VkStructureType sType; void* pNext; VkBool32 separate; };
+	WyTileFeat l_tile{ (VkStructureType)1000395000, nullptr, 0, 0, 0 };
+	WyRoaaFeat l_roaa{ (VkStructureType)1000342000, nullptr, 0, 0, 0 };
+	WySepDsFeat l_sep{ (VkStructureType)1000241000, nullptr, 0 };
+	void* l_chain = nullptr;
+	if (l_hasSepDs) { l_sep.pNext = l_chain; l_chain = &l_sep; }
+	if (l_hasRoaaArm || l_hasRoaaExt) { l_roaa.pNext = l_chain; l_chain = &l_roaa; }
+	if (l_hasTile) { l_tile.pNext = l_chain; l_chain = &l_tile; }
+	VkPhysicalDeviceFeatures2 l_f2{};
+	l_f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+	l_f2.pNext = l_chain;
+	vkGetPhysicalDeviceFeatures2(m_physicalDevice, &l_f2);
+	cemuLog_log(LogType::Force, "[CENSUS] feat exts(total={}) tileImage(EXT_shader_tile_image)={} roaa(ARM={} EXT={}) sepDS={} afl={} storeOpNone(khr={} ext={} use={})",
+		l_extCount, l_hasTile ? 1 : 0, l_hasRoaaArm ? 1 : 0, l_hasRoaaExt ? 1 : 0, l_hasSepDs ? 1 : 0, l_hasAfl ? 1 : 0,
+		l_hasStoreNoneKhr ? 1 : 0, l_hasStoreNoneExt ? 1 : 0, m_featureControl.deviceExtensions.load_store_op_none ? 1 : 0);
+	cemuLog_log(LogType::Force, "[CENSUS] reported_only VkPhysicalDeviceShaderTileImageFeaturesEXT(sType=1000395000) c={} d={} s={}",
+		l_tile.color ? 1 : 0, l_tile.depth ? 1 : 0, l_tile.stencil ? 1 : 0);
+	cemuLog_log(LogType::Force, "[CENSUS] reported_only VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT(sType=1000342000) c={} d={} s={}",
+		l_roaa.color ? 1 : 0, l_roaa.depth ? 1 : 0, l_roaa.stencil ? 1 : 0);
+	cemuLog_log(LogType::Force, "[CENSUS] reported_only VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures(sType=1000241000) sep={} enabled=0",
+		l_sep.separate ? 1 : 0);
 }
 
 // ClearColorImage must decide whether vkCmdClearColorImage is legal from the
