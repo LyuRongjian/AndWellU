@@ -1950,9 +1950,12 @@ namespace AndWellUSelfFeedback
 		VkImage image{ VK_NULL_HANDLE };
 		VkDeviceMemory memory{ VK_NULL_HANDLE };
 		VkImageView view{ VK_NULL_HANDLE };
-		std::unordered_map<uint32, VkImageView> swizzleViews;
+		std::unordered_map<uint64, VkImageView> swizzleViews;
 		uint32 width{};
 		uint32 height{};
+		uint32 mipLevels{ 1 };
+		uint32 arrayLayers{ 1 };
+		bool isArray{ false };
 		VkFormat format{ VK_FORMAT_UNDEFINED };
 		VkImageLayout layout{ VK_IMAGE_LAYOUT_UNDEFINED };
 		LatteTextureVk* cleanTex{ nullptr };
@@ -1975,20 +1978,37 @@ namespace AndWellUSelfFeedback
 		if (!srcView)
 			return snap->view;
 		const uint32 swzKey = samplerSwizzle & 0x0FFF0000u;
-		auto it = snap->swizzleViews.find(swzKey);
+		const VkImageViewType viewType = (snap->isArray && srcView->dim == Latte::E_DIM::DIM_2D_ARRAY)
+			? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+			: VK_IMAGE_VIEW_TYPE_2D;
+		const uint32 baseMip = std::min<uint32>(snap->mipLevels - 1u, (uint32)std::max<sint32>(0, srcView->firstMip));
+		const uint32 maxMips = snap->mipLevels - baseMip;
+		const uint32 reqMips = (uint32)std::max<sint32>(1, srcView->numMip);
+		const uint32 levelCount = std::min<uint32>(maxMips, reqMips);
+		const uint32 baseLayer = std::min<uint32>(snap->arrayLayers - 1u, (uint32)std::max<sint32>(0, srcView->firstSlice));
+		const uint32 maxLayers = snap->arrayLayers - baseLayer;
+		const uint32 reqLayers = (viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY) ? (uint32)std::max<sint32>(1, srcView->numSlice) : 1u;
+		const uint32 layerCount = std::min<uint32>(maxLayers, reqLayers);
+		const uint64 cacheKey = (uint64)swzKey
+			| ((uint64)(viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY ? 1u : 0u) << 32)
+			| ((uint64)(baseMip & 0x3Fu) << 33)
+			| ((uint64)(levelCount & 0x3Fu) << 39)
+			| ((uint64)(baseLayer & 0x1FFu) << 45)
+			| ((uint64)(layerCount & 0x1FFu) << 54);
+		auto it = snap->swizzleViews.find(cacheKey);
 		if (it != snap->swizzleViews.end())
 			return it->second;
 		VkImageViewCreateInfo viewInfo{};
 		viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 		viewInfo.image = snap->image;
-		viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		viewInfo.viewType = viewType;
 		viewInfo.format = snap->format;
-		viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, baseMip, levelCount, baseLayer, layerCount };
 		viewInfo.components = srcView->wyGetSamplerComponentMapping(swzKey);
 		VkImageView v = VK_NULL_HANDLE;
 		if (vkCreateImageView(device, &viewInfo, nullptr, &v) != VK_SUCCESS)
 			return VK_NULL_HANDLE;
-		snap->swizzleViews[swzKey] = v;
+		snap->swizzleViews[cacheKey] = v;
 		return v;
 	}
 
@@ -2925,6 +2945,7 @@ VkDescriptorSet VulkanRenderer::wy_resolveColorReadOnlyShadow(VkDescriptorSetInf
 	LatteTextureVk* l_cols[8]{};
 	uint32 l_numCols = 0;
 	bool l_allValid = true;
+	bool l_hasArrayTarget = false;
 	for (const auto& tb : pixelDS->wyTexBindings)
 	{
 		if (!tb.baseTexture)
@@ -3343,12 +3364,11 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			{
 				if (c == 0) { anyDirty = true; break; }
 			}
-			if (!anyDirty)
+			// R16-b: fail-closed — if writeGen changed but subClean shows no dirty subresource, force full recapture.
+			if (anyDirty)
 			{
-				snap->cleanWriteGen = targetTex->m_wyColorWriteGen;
-				return pixelDS->wyShadowDS;
+				l_incrementalArrayCopy = true;
 			}
-			l_incrementalArrayCopy = true;
 		}
 	}
 	if (isArrayTex && !l_incrementalArrayCopy)
@@ -4566,6 +4586,9 @@ void VulkanRenderer::wyPpMaterialize(LatteTextureVk* tex)
 	region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 	region.extent = { tex->m_wyImageExtentW, tex->m_wyImageExtentH, 1 };
 	vkCmdCopyImage(cmdBuf, ppObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, baseObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	// R16-c: PP writeback mutates base texture content; invalidate any self-feedback snapshot referencing it.
+	tex->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq;
+	AndWellUSelfFeedback::InvalidateTexture(tex);
 
 	VkImageMemoryBarrier post[2]{};
 	post[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
