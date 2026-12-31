@@ -249,3 +249,18 @@
   - 画面：s1l=1/0 截图均正常，无崩溃、无上下镜像/花屏；默认为 0，仅 opt-in 验证。
 - 提交前会诊：Qoder 同意提交并 push（默认 0），要求按上条口径表述；AG 同意提交并 push（默认 0）。S1l 语义等价、低风险、barrier 调用数减半（509→317 次/f），postBar 等待子项降约 2.6–3.0ms/f；默认关闭合入。
 - 下一阶段独立提案（待交叉评审与三方确认，尚未改码）：AG 首选针对 copyMs 15–19ms/f + postBar ~4ms/f，做 opt-in“全屏 Fragment Blit Pass 替代 `vkCmdCopyImage`”A/B（先从单目标 RG8 185/f 切入）；Qoder 首选先测读方是否半/四分之一分辨率采样或仅子矩形，若是则用降分辨率/子区域快照直接砍字节（现有 linSnap 12%、mip/aniso=0 提示多为精确采样，须先测）。目标 1080p45/2K28 仍远，继续攻 pass/copy 大头。
+
+## 15. S1m 单目标 RG8 自快照 `vkCmdBlitImage(NEAREST)` 零新 pass 前哨（负结果，代码已回退，仅保留记录）
+
+- 背景与目标：S1l 后三方评估 copyMs 15–19ms/f + postBar ~4ms/f。AG 提全屏 Fragment Blit Pass 替代 `vkCmdCopyImage`；Qoder 指出全屏 fragment blit 会新增 ~185/f pass 边界（本机 pass 边界最贵），且 blit 源仍需 SHADER_READ_ONLY、pre/post barrier 未必省，建议先做零新 pass 的 `vkCmdBlitImage(NEAREST)` 前哨：若 blit 与 copy 同速即否掉 Fragment Blit 接续。路线收敛为“本轮只做 B”，Qoder 要求加“blit 源/目标 extent 必须全等，否则可能退化滤波破坏像素等值”的运行时 guard；AG 同意以单目标 RG8 185/f 切入。
+- 实现（已按提交前会诊回退，不留在主线）：`debug.andwellu.s1m=1`（默认 0）时，单目标路径仅当 `!isArrayTex && targetMips==1 && targetLayers==1 && targetAspect==COLOR && snap->format==VK_FORMAT_R8G8_UNORM && snap->width==targetW && snap->height==targetH` 且设备 `optimalTilingFeatures` 同时含 `BLIT_SRC|BLIT_DST`，才把 `vkCmdCopyImage` 换成同布局/同 barrier/同时间戳包裹的 `vkCmdBlitImage(NEAREST)`（`TRANSFER_SRC_OPTIMAL→TRANSFER_DST_OPTIMAL`）；任一条件不满足回退 copy 并打日志；`s1m=0` 与其余路径不变。
+- 设备结果（kpad 25079RPDCC，720p，`featx=0 r17ts=1 s1h=0 s1k=0 s1l=0`，交替 `s1m=0→1→0→1`，稳态 bucket10）：
+  - 设备日志：`[S1M] blitImage enabled fmt=16 optimalFeatures=0x107dd83 1280x720`；`[S1M] bucket=10 ... blitCnt/f≈186.0 fmt=16 1280x720 filter=NEAREST`（约等于单目标 RG8 185/f）；`copyCnt/f` 仍 508–510/f。
+  - 轮1 `s1m=0`：`copyMs/f=19.08`、`breakMs/f=25.63`、`passMs/f=25.63`、`drawMs/f=6.55`、`totalGpuMs/f=51.27`、`copyCnt/f=508.1`（bucket9 total 51.67 / copy 19.07）。
+  - 轮2 `s1m=1`：`copyMs/f=14.24`、`breakMs/f=22.40`、`passMs/f=25.97`、`drawMs/f=11.73`、`totalGpuMs/f=48.37`、`copyCnt/f=510.0`（bucket9 total 44.64 / copy 11.56 为稳态过渡）。
+  - 轮3 `s1m=0`：`copyMs/f=15.28`、`breakMs/f=23.76`、`passMs/f=26.42`、`drawMs/f=11.14`、`totalGpuMs/f=50.18`、`copyCnt/f=509.8`。
+  - 轮4 `s1m=1`：`copyMs/f=16.51`、`breakMs/f=25.28`、`passMs/f=26.65`、`drawMs/f=10.14`、`totalGpuMs/f=51.93`、`copyCnt/f=509.2`。
+  - 均值/收敛：`s1m=1` total 50.15 vs `s1m=0` 50.73（Δ−0.58ms，在 3–4ms 热/频漂移噪声内）；copy 均值 15.38 vs 17.18，但相邻对比符号翻转（19.08→14.24 降、15.28→16.51 反升），drawMs 分量同步漂移，无稳定收益。
+  - 画面：`s1m_on2` 截图正常（初始台地营地，HUD 19.39FPS/51.29ms，与 baseline 一致）；`s1m_on` 一帧视角偏低疑为瞬态，无花屏/崩溃/镜像。
+- 结论与三方会诊：blit 与 copy 在单目标 RG8 路径为同量级、无稳定收益；按 Qoder 门控不接续全屏 Fragment Blit Pass（新增 185/f pass 边界在无 copy 净收益前提下只会更差）。Qoder 与 AG 均同意 **revert S1m 代码，仅在本节记录负结果**（无收益默认关闭分支属死代码；日志与设备特性检查方式已写入本节可复现），不保留 `s1m` 开关。
+- 下一阶段独立提案与交叉评审（进行中/已收敛方向）：S1m 失败后，Qoder 首选“补抓 direct-UBO 常量离线判定 `shader_tile_image` 恒等坐标”——若成立可免 copy 15–19ms，是免 copy 的最后未关门；否则带宽路线收尾，转内部分辨率（先修 renderscale 剪影），因 passMs 中 57% 是快照 break 前正常渲染。AG 首选 ①已实证 −2.6~3.0ms/f 的 S1l 升默认 ON（留 `=0` 逃生）；②dead-store elision（对“已写但后续全覆盖/清屏前无人读”的附件设 `STORE_OP_DONT_CARE` 砍 Mali DRAM 写回）。AG 已回复赞同 Qoder 的 direct-UBO 离线侦察（零风险），S1l 默认 ON 独立提交，侦察若否掉恒等坐标再同时推进 dead-store 与修 renderscale 剪影。目标 1080p45/2K28 不变。
