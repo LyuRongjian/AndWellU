@@ -4530,6 +4530,178 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 	if (!anyDirty)
 		return pixelDS->wyShadowDS;
 
+	if (WyR17Probes::S1lEnabled())
+	{
+		uint32 l_dirtyIdx[8]{};
+		uint32 l_dirtyCnt = 0;
+		for (uint32 k = 0; k < numTargets && k < 8; ++k)
+			if (!isClean[k])
+				l_dirtyIdx[l_dirtyCnt++] = k;
+		if (l_dirtyCnt >= 2)
+		{
+			struct S1lDirty
+			{
+				VKRObjectTexture* srcImageObj = nullptr;
+				SnapshotImage* snap = nullptr;
+				VkImageSubresourceRange range{};
+				VkImageLayout snapRest = VK_IMAGE_LAYOUT_UNDEFINED;
+				VkImageLayout tgtDef = VK_IMAGE_LAYOUT_UNDEFINED;
+				uint32 w = 0, h = 0;
+			};
+			S1lDirty l_d[8]{};
+			VkImageMemoryBarrier l_pre[16]{};
+			uint32 l_preCnt = 0;
+			for (uint32 i = 0; i < l_dirtyCnt; ++i)
+			{
+				const uint32 k = l_dirtyIdx[i];
+				LatteTextureVk* t = targets[k];
+				SnapshotImage* snap = snaps[k];
+				VKRObjectTexture* srcImageObj = t->GetImageObj();
+				srcImageObj->flagForCurrentCommandBuffer();
+				VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+				const VkImageLayout l_snapRest = t->GetSampledLayout();
+				const VkImageLayout l_tgtCur = t->GetImageLayout(range);				const VkImageLayout l_tgtDef = t->GetDefaultLayout();
+				if (WyS1hEnabled())
+				{
+					g_wys1hSnaps++;
+					if (WyS1hIsAttachmentLayout(l_tgtCur))
+						g_wys1hCandLayout++;
+				}
+				VkImageMemoryBarrier& preSrc = l_pre[l_preCnt++];
+				preSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				preSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				preSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				preSrc.image = srcImageObj->m_image;
+				preSrc.subresourceRange = range;
+				preSrc.oldLayout = l_tgtCur;
+				preSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+				preSrc.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+				preSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+				VkImageMemoryBarrier& preDst = l_pre[l_preCnt++];
+				preDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				preDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				preDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				preDst.image = snap->image;
+				preDst.subresourceRange = range;
+				preDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+				preDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+				preDst.srcAccessMask = 0;
+				preDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				l_d[i].srcImageObj = srcImageObj;
+				l_d[i].snap = snap;
+				l_d[i].range = range;
+				l_d[i].snapRest = l_snapRest;
+				l_d[i].tgtDef = l_tgtDef;
+				l_d[i].w = targetWs[k];
+				l_d[i].h = targetHs[k];
+			}
+			draw_endRenderPass(WyFboBrkSelfSnap);
+			VkCommandBuffer cmdBuf = m_state.currentCommandBuffer;
+			const sint32 l_s1hPre = WyS1hEnabled() ? wyGpuProbeBegin(0xFE000030u) : -1;
+			vkCmdPipelineBarrier(cmdBuf,
+				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, l_preCnt, l_pre);
+			if (l_s1hPre >= 0) wyGpuProbeEnd(l_s1hPre);
+			uint64 l_groupBytes = 0;
+			for (uint32 i = 0; i < l_dirtyCnt; ++i)
+			{
+				const uint32 k = l_dirtyIdx[i];
+				LatteTextureVk* t = targets[k];
+				S1lDirty& d = l_d[i];
+				WyPerf_AccountSelfSnap(targetWs[k], targetHs[k]);
+				t->SetImageLayout(d.range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+				VkImageCopy region{};
+				region.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+				region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+				region.extent = { targetWs[k], targetHs[k], 1 };
+				if (WyR17Probes::M3Mode() == 2)
+					AndWellUSelfFeedback::R17M3L2PreCopyDiff(this, cmdBuf, m_logicalDevice, m_physicalDevice, d.srcImageObj->m_image, d.snap->image, d.snap->cleanValid, targetWs[k], targetHs[k], t->physAddress, LatteGPUState.frameCounter);
+				if (WyR17Probes::M3Mode() == 1)
+					WyR17Probes::M3Tracker::Inst().OnCopy(t->physAddress, LatteGPUState.frameCounter);
+				const sint32 l_r17CpyTs1 = WyR17Probes::TsEnabled() ? wyGpuProbeBegin(0xFE000020u) : -1;
+				if (l_r17CpyTs1 >= 0 && AndWellUSelfFeedback::s_r17BreakTsSlot >= 0)
+					wyGpuProbeMarkBreak(l_r17CpyTs1);
+				vkCmdCopyImage(cmdBuf, d.srcImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.snap->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+				if (l_r17CpyTs1 >= 0) wyGpuProbeEnd(l_r17CpyTs1);
+				const uint64 l_copyBytes = (uint64)targetWs[k] * (uint64)targetHs[k] * (uint64)std::max<uint32_t>(t->GetBPP() / 8u, 1u);
+				l_groupBytes += l_copyBytes;
+				g_wys1eDiag.snapSrcPhys = (uint64)t->physAddress;
+				WyS1cNoteSnapshot(pixelDS, t, 0, l_copyBytes, numTargets);
+				WyS1bProbe::OnSnapshot(0, (uintptr_t)t->physAddress, targetWs[k], targetHs[k], (uint32_t)t->format, (uintptr_t)d.snap->image, LatteGPUState.frameCounter);
+			}
+			VkImageMemoryBarrier l_post[16]{};
+			uint32 l_postCnt = 0;
+			for (uint32 i = 0; i < l_dirtyCnt; ++i)
+			{
+				const S1lDirty& d = l_d[i];
+				VkImageMemoryBarrier& postDst = l_post[l_postCnt++];
+				postDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				postDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				postDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				postDst.image = d.snap->image;
+				postDst.subresourceRange = d.range;
+				postDst.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+				postDst.newLayout = d.snapRest;
+				postDst.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				postDst.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+				VkImageMemoryBarrier& postSrc = l_post[l_postCnt++];
+				postSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				postSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				postSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				postSrc.image = d.srcImageObj->m_image;
+				postSrc.subresourceRange = d.range;
+				postSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+				postSrc.newLayout = d.tgtDef;
+				postSrc.srcAccessMask = 0;
+				postSrc.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+			}
+			const sint32 l_s1hPost = WyS1hEnabled() ? wyGpuProbeBegin(0xFE000031u) : -1;
+			vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+				0, 0, nullptr, 0, nullptr, l_postCnt, l_post);
+			if (l_s1hPost >= 0) wyGpuProbeEnd(l_s1hPost);
+			for (uint32 i = 0; i < l_dirtyCnt; ++i)
+			{
+				const uint32 k = l_dirtyIdx[i];
+				LatteTextureVk* t = targets[k];
+				SnapshotImage* snap = snaps[k];
+				S1lDirty& d = l_d[i];
+				snap->layout = d.snapRest;
+				t->SetImageLayout(d.range, d.tgtDef);
+				snap->cleanTex = t;
+				snap->cleanFbo = m_state.activeFBO;
+				snap->cleanSyncEpoch = m_wyColorSyncEpoch;
+				snap->cleanWriteGen = t->m_wyColorWriteGen;
+				snap->cleanUpdateEvent = t->lastUpdateEventCounter;
+				snap->cleanFlushWrite = t->m_vkFlushIndex_write;
+				snap->cleanTransferSeq = t->m_wyTransferWriteSeq;
+				snap->cleanOverlapSum = curOverlapSums[k];
+				snap->cleanCmdBufId = l_curCbId;
+				snap->cleanValid = true;
+			}
+			{
+				static uint32 s_s1lBucket = 0, s_s1lLastFr = 0;
+				static uint64 s_s1lGroups = 0, s_s1lCopies = 0, s_s1lBytes = 0;
+				s_s1lGroups++;
+				s_s1lCopies += l_dirtyCnt;
+				s_s1lBytes += l_groupBytes;
+				const uint32 l_fr = LatteGPUState.frameCounter;
+				if (s_s1lLastFr == 0)
+					s_s1lLastFr = l_fr;
+				else if (l_fr >= s_s1lLastFr + 300)
+				{
+					const uint32 l_dFr = std::max<uint32>(1, l_fr - s_s1lLastFr);
+					cemuLog_log(LogType::Force, "[S1L] bucket={} fr={} frames={} groups/f={:.1f} copies/f={:.1f} avgCopies/group={:.2f} bytesMB/f={:.2f}",
+						s_s1lBucket++, l_fr, l_dFr, (double)s_s1lGroups / l_dFr, (double)s_s1lCopies / l_dFr,
+						s_s1lCopies ? (double)s_s1lCopies / (double)s_s1lGroups : 0.0, (double)s_s1lBytes / (1048576.0 * l_dFr));
+					s_s1lLastFr = l_fr;
+					s_s1lGroups = s_s1lCopies = s_s1lBytes = 0;
+				}
+			}
+			return pixelDS->wyShadowDS;
+		}
+	}
+
 	draw_endRenderPass(WyFboBrkSelfSnap);
 	VkCommandBuffer cmdBuf = m_state.currentCommandBuffer;
 	for (uint32 k = 0; k < numTargets; ++k)

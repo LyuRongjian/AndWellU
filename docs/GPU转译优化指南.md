@@ -229,3 +229,23 @@
 - S1k 范围、顺序（3→2→1）、Qoder 两项追加（SPV 同时抓 uniform/PC 值、输出每 break 快照数分布）均经 Qoder/AG 确认；S1k 为纯诊断默认关闭，可提交；提交前再经三方会诊。
 - S1j 预研归档：GENERAL 实测无收益；额外 color attachment tile→tile 需 render graph/重放，不在本轮小改落地。
 - 下一阶段首选候选（待三方确认后实现）：`S1l` 多目标快照 pre/post barrier 合批（多目标每 break 2–3 目标，2N 个 barrier 命令组合 1+1，默认 opt-in、交替 A/B 看 postBar/copyMs/totalGpu 符号一致）；并行离线分析 Top-5 SPV + direct UBO 值，判断快照消除（ROAA/tile_image/跨 draw 复用）是否还有通用可行路径；目标仍 1080p45/2K28 不变。
+
+## 14. S1l 多目标自快照 pre/post barrier 合批实测（opt-in 默认关，三方确认可提交）
+
+- 三方开工前确认：Qoder 同意范围并追加“合批后 postBar 是组级时长，记组级 barrier 时长 + 组内 copy 数/字节，勿与 S1h per-copy 纵向对比”；AG 同意范围并提示 srcStage/dstStage 按全部 dirty target 取并集（现有各 target 的 stage/access 常量完全相同，实际即沿用同组掩码）。
+- 实现（`debug.andwellu.s1l=1`，默认 0，未开时与原路径逐字节一致）：
+  - `WyR17DiagProbes.h` 新增 `S1lEnabled()`（`debug.andwellu.s1l`）。
+  - `VulkanRendererCore.cpp::wy_getSelfFeedbackSnapshotDSMulti`：当 `S1lEnabled()` 且 dirty target ≥2 时：①收集全部 dirty target 的 pre barrier 到 `VkImageMemoryBarrier l_pre[16]`（每 target 2 项：源图 当前布局→`TRANSFER_SRC_OPTIMAL`，`srcAccess=COLOR_ATTACHMENT_WRITE|TRANSFER_WRITE`，`dstAccess=TRANSFER_READ`；snap 图 `UNDEFINED→TRANSFER_DST_OPTIMAL`，`dstAccess=TRANSFER_WRITE`），所有图互不重叠，合并为 1 次 `vkCmdPipelineBarrier`（srcStage 保持 `COLOR_ATTACHMENT_OUTPUT|FRAGMENT_SHADER|TRANSFER`，dstStage=`TRANSFER`）；②对每个 dirty target 保持原有 `WyPerf_AccountSelfSnap`、`SetImageLayout`、M3 L1/L2、copy GPU 时间戳 `0xFE000020`、`vkCmdCopyImage`、`g_wys1eDiag`、`WyS1cNoteSnapshot`、`WyS1bProbe::OnSnapshot` 调用顺序和参数不变；③收集全部 post barrier 到 `l_post[16]`（snap `TRANSFER_DST→l_snapRest`，`srcAccess=TRANSFER_WRITE`，`dstAccess=SHADER_READ|TRANSFER_READ`；源图 `TRANSFER_SRC→l_tgtDef`，`srcAccess=0`，`dstAccess=COLOR_ATTACHMENT_READ|COLOR_ATTACHMENT_WRITE|SHADER_READ|TRANSFER_READ|TRANSFER_WRITE`），合并为 1 次 `vkCmdPipelineBarrier`（srcStage=`TRANSFER`，dstStage 同组合）；④逐 target 更新 layout/clean 字段；⑤`draw_endRenderPass(WyFboBrkSelfSnap)` 仍在 barrier 前调用。单目标路径、`s1l=0` 路径完全未改。
+  - 组级归因：`WyS1hEnabled()` 时 pre/post GPU 探针 `0xFE000030/0xFE000031` 在合批路径每 group 各包 1 次（R17TS 的 `[S1H] preBarCnt/postBarCnt` 即 group 调用数，时长即组级 barrier 时长）；新增 `[S1L]` 每 300 帧打印 `groups/f copies/f avgCopies/group bytesMB/f`（copy 字节按 `W*H*max(GetBPP()/8,1)` 估算）。
+- 实机 A/B（kpad 25079RPDCC，720p，`featx=0 snapring=0 g2b_optlayout=1 s1h=1 r17ts=1 s1l=0/1` 交替 0→1→0→1，稳态初始台地营地）：
+  - 轮1 `s1l=0`（bucket11–14）：totalGpuMs/f=57.02/57.03/57.16/58.16，copyMs/f=18.50/18.53/18.67/19.39，copyCnt/f=508.0–508.1，postBarMs/f=7.54/7.74/7.52/7.78（postBarCnt/f=508.0），preBarMs/f=0.25–0.26（preBarCnt/f=508.0），ident=OK。
+  - 轮2 `s1l=1`（bucket10–11）：totalGpuMs/f=50.32/50.28，copyMs/f=15.22/15.23，copyCnt/f=510.0，postBarMs/f=4.42/4.44（postBarCnt/f=318.0），preBarMs/f=0.16（preBarCnt/f=318.0），ident=OK；`[S1L]` bucket5–6：groups/f=130.2–131.0，copies/f=321.4–323.0，avgCopies/group=2.47，bytesMB/f=1129.88–1135.55。截图 `s1l_on.png` 画面正常（HUD 19.69FPS/50.42ms，无花屏/镜像/崩溃）。
+  - 轮3 `s1l=0`（bucket10–11）：totalGpuMs/f=53.49/53.28，copyMs/f=15.33/15.23，copyCnt/f=509.7，postBarMs/f=7.17/6.87（postBarCnt/f=509.7），preBarMs/f=0.25–0.26（preBarCnt/f=509.7），ident=OK。
+  - 轮4 `s1l=1`（bucket10–11）：totalGpuMs/f=53.03/52.91，copyMs/f=18.76/18.82，copyCnt/f=508.0–508.1，postBarMs/f=4.21/3.77（postBarCnt/f=317.1），preBarMs/f=0.16（preBarCnt/f=317.1），ident=OK；`[S1L]` bucket6–7：groups/f=130.0–130.1，copies/f=321.0–321.2，avgCopies/group=2.47，bytesMB/f=1128.66–1129.17。截图 `s1l_on2.png` 画面正常。
+- 收敛与收益口径：
+  - copyCnt/f 两路径一致（508–510/f，轮2略高因场景帧差异），说明合批未改变拷贝数；pre/post barrier 调用数 508–510/f→317–318/f（少 190/f，正好等于多目标 copies−groups：≈321−130=191），barrierShare 29–33%→17–23%。
+  - 组级 `postBarMs/f` 稳定从 6.87–7.74 降到 3.77–4.44（省约 2.6–3.0ms/f），`preBarMs/f` 从 0.25–0.26 降到 0.16（省约 0.09ms/f）；两轮 s1l=1 与两轮 s1l=0 方向一致，counter 减少与时间下降自洽（单次 group barrier 均摊仍约 13–14µs，节省来自调用次数减半）。
+  - 表述口径（Qoder 提交前会诊要求）：GPU 满载下合批减少的是 barrier 提交/等待侧开销，postBar/preBar 子项等待显著下降；totalGpu 差异落在已知 3–4ms 热/频漂移噪声内，**不得宣称帧时间收益**。`[S1L]` 组内搬运量约 1.12–1.13GB/f（与 S1k 拷贝估算量级一致）。
+  - 画面：s1l=1/0 截图均正常，无崩溃、无上下镜像/花屏；默认为 0，仅 opt-in 验证。
+- 提交前会诊：Qoder 同意提交并 push（默认 0），要求按上条口径表述；AG 同意提交并 push（默认 0）。S1l 语义等价、低风险、barrier 调用数减半（509→317 次/f），postBar 等待子项降约 2.6–3.0ms/f；默认关闭合入。
+- 下一阶段独立提案（待交叉评审与三方确认，尚未改码）：AG 首选针对 copyMs 15–19ms/f + postBar ~4ms/f，做 opt-in“全屏 Fragment Blit Pass 替代 `vkCmdCopyImage`”A/B（先从单目标 RG8 185/f 切入）；Qoder 首选先测读方是否半/四分之一分辨率采样或仅子矩形，若是则用降分辨率/子区域快照直接砍字节（现有 linSnap 12%、mip/aniso=0 提示多为精确采样，须先测）。目标 1080p45/2K28 仍远，继续攻 pass/copy 大头。

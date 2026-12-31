@@ -66,6 +66,13 @@ namespace WyR17Probes
 		return s_en;
 	}
 
+	// S1l: multi-target self-feedback snapshot pre/post barrier batching (debug.andwellu.s1l=1, default off)
+	inline bool S1lEnabled()
+	{
+		static const bool s_en = ReadPropEq1("debug.andwellu.s1l");
+		return s_en;
+	}
+
 	// M6: debug.andwellu.r17slotstat=1
 	inline bool SlotStatEnabled()
 	{
