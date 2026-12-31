@@ -73,6 +73,8 @@
 
 ## 4. 当前状态与下一步
 
-- 已完成：S0（频/热/BC 现状）、S1（break/copy 归因基线）、S2（bc2astc=1 证伪，无收益，保持 0）。
-- 进行中：Stage 0 扩展探测 + Stage 1 S1b 探针实现（改码中，未合并且未 commit）。
+- 已完成：S0（频/热/BC 现状）、S1（break/copy 归因基线）、S2（bc2astc=1 证伪，无收益，保持 0）；Stage 0 设备扩展探测；Stage 1 S1b 探针（commit `93dc3dd0`，≥三方确认）。
+- Stage 1 结论更正：`[S1BSELF-SPLIT]` atSplit=0；S1 直方图 `self`/伪桶 `0xFE000021` 均为 `WyFboBrkSelfSnap`（自快照断 pass），不是 self-dep 判定。
+- Stage 2′ 已三方重新排序：① 自快照同帧去重【已实测证伪，撤销：`[S1BSNAPWHY]` wrGen=495994/496000、`R17WgProf` trueWr=2606207/2606207 无假写 → 每次拷贝前确有真实颜色写】→ ② ROAA / `shader_tile_image` 取代自反馈快照（先按像素局部/空间邻域/跨 pass 三类分桶，检查自采样 UV 是否同像素）→ ③ `load_store_op_none` load 降级 → ④ 共用读写分析层、dead-store。
+- 台账：S1b 探针（s1bprobe=1）成本 renderCpu +0.7~0.8ms（GPU 饱和下不影响吞吐），默认关闭。
 - 工作区另有未提交改动：`GamePackageImporter.kt`（sdcafiine 布局兼容，已实测，待三方确认后一并提交）。

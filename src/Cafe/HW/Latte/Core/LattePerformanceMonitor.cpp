@@ -2571,7 +2571,7 @@ void WyPerf_CopyShadowPrintAndResetInterval(FILE* f, const char* tbuf)
 		"tail[ao=%d,so=%d,pd=%d,ca=%llu,cs=%llu,ab=%llu,iv=%d] "
 		"err[proto=%llu,unk=%llu,invEv=%llu,abort=%llu] "
 		"fl[res=%llu,bar=%llu,end=%llu,fbo=%llu,copy=%llu,clr=%llu,qry=%llu,sub=%llu,del=%llu,a2=%llu,noop=%llu,unk=%llu] "
-		"ev=%llu,evN=%llu,ownBar=%llu nr[z=%llu,o=%llu,s=%llu] nf[o=%llu,ss=%llu,sw=%llu,clr=%llu,cpy=%llu,rb=%llu,qry=%llu,vv=%llu,vu=%llu,self=%llu,sub=%llu]\n",
+		"ev=%llu,evN=%llu,ownBar=%llu nr[z=%llu,o=%llu,s=%llu] nf[o=%llu,ss=%llu,sw=%llu,clr=%llu,cpy=%llu,rb=%llu,qry=%llu,vv=%llu,vu=%llu,snapBrk=%llu,sub=%llu]\n",
 		tbuf,
 		(unsigned long long)c.actualBegins, (unsigned long long)c.actualEnds,
 		(unsigned long long)c.shadowBegins, (unsigned long long)c.shadowOpens, (unsigned long long)c.shadowCloses,
@@ -7281,7 +7281,7 @@ static void FPSTrace_RecordSecond(double fps, uint32 dcFrame, uint32 rlps, uint3
 				performanceMonitor.wyFboBrkCatE[i][10]);
 			if (kbPos >= (int)sizeof(kbBuf) - 1) break;
 		}
-		WyTracePrintf(f, "[N] %s tot=%u ovf=%u cat[oth,same,sw,clr,cpy,rb,qry,vtxv,vtxu,self,sub]=%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u top=%s\n",
+		WyTracePrintf(f, "[N] %s tot=%u ovf=%u cat[oth,same,sw,clr,cpy,rb,qry,vtxv,vtxu,snapBrk,sub]=%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u top=%s\n",
 			tbuf, performanceMonitor.wyFboBrkTot, performanceMonitor.wyFboBrkOverflow,
 			performanceMonitor.wyFboBrkCat[0], performanceMonitor.wyFboBrkCat[1],
 			performanceMonitor.wyFboBrkCat[2], performanceMonitor.wyFboBrkCat[3],

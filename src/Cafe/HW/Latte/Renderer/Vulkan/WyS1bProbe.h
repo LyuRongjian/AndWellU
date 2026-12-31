@@ -128,4 +128,34 @@ namespace WyS1bProbe
 				si, (uint64_t)tex, (uint64_t)dst, w, h, fmt, frame);
 		}
 	}
+
+	// P2b: why did a self-snapshot reach the GPU copy instead of reusing the clean cache?
+	// mask bits: 1=reuseIfClean off, 2=neverValid, 4=diffTex, 8=cmdBufId, 16=transferSeq,
+	//            32=overlapSum, 64=updateEvent, 128=flushWrite, 256=writeGen, 512=notSameOpenFbo
+	inline void OnSelfSnapMiss(uint32_t mask)
+	{
+		if (!Enabled())
+			return;
+		static std::atomic<uint64_t> s_tot{ 0 };
+		static std::atomic<uint64_t> s_bits[10];
+		static std::atomic<uint64_t> s_wgMiss{ 0 };
+		static std::atomic<uint64_t> s_bookMiss{ 0 };
+		s_tot.fetch_add(1, std::memory_order_relaxed);
+		for (uint32_t b = 0; b < 10; b++)
+			if (mask & (1u << b))
+				s_bits[b].fetch_add(1, std::memory_order_relaxed);
+		if (mask & 256u)
+			s_wgMiss.fetch_add(1, std::memory_order_relaxed);
+		else if ((mask & 6u) == 0 && mask != 0)
+			s_bookMiss.fetch_add(1, std::memory_order_relaxed);
+		const uint64_t t = s_tot.load(std::memory_order_relaxed);
+		if (t == 1 || (t % 4000ull) == 0)
+		{
+			cemuLog_log(LogType::Force, "[S1BSNAPWHY] tot={} noReuse={} neverValid={} diffTex={} cmdBuf={} xferSeq={} overlap={} updEv={} flushWr={} wrGen={} notSameFbo={} | wgMiss={} bookMiss={} lastMask={:#x}",
+				t, s_bits[0].load(std::memory_order_relaxed), s_bits[1].load(std::memory_order_relaxed), s_bits[2].load(std::memory_order_relaxed),
+				s_bits[3].load(std::memory_order_relaxed), s_bits[4].load(std::memory_order_relaxed), s_bits[5].load(std::memory_order_relaxed),
+				s_bits[6].load(std::memory_order_relaxed), s_bits[7].load(std::memory_order_relaxed), s_bits[8].load(std::memory_order_relaxed),
+				s_bits[9].load(std::memory_order_relaxed), s_wgMiss.load(std::memory_order_relaxed), s_bookMiss.load(std::memory_order_relaxed), mask);
+		}
+	}
 }

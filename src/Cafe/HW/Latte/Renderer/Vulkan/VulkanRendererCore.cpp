@@ -4211,6 +4211,29 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 	{
 		snap->subClean.assign((size_t)targetMips * (size_t)targetLayers, (uint8)0);
 	}
+	if (WyS1bProbe::Enabled())
+	{
+		uint32_t l_missMask = 0;
+		if (!reuseIfClean)
+			l_missMask |= 1u;
+		if (!snap->cleanValid)
+			l_missMask |= 2u;
+		else
+		{
+			if (snap->cleanTex != targetTex) l_missMask |= 4u;
+			if (snap->cleanCmdBufId != GetCurrentCommandBufferId()) l_missMask |= 8u;
+			if (snap->cleanTransferSeq != targetTex->m_wyTransferWriteSeq) l_missMask |= 16u;
+			if (snap->cleanOverlapSum != l_curOverlapSum) l_missMask |= 32u;
+			if (snap->cleanUpdateEvent != targetTex->lastUpdateEventCounter) l_missMask |= 64u;
+			if (snap->cleanFlushWrite != targetTex->m_vkFlushIndex_write) l_missMask |= 128u;
+			if (snap->cleanWriteGen != targetTex->m_wyColorWriteGen) l_missMask |= 256u;
+		}
+		if (!(m_state.activeRenderpassFBO != nullptr && m_state.activeRenderpassFBO == m_state.activeFBO &&
+			!m_state.colorBufferSyncPending && snap->cleanFbo == m_state.activeFBO &&
+			snap->cleanSyncEpoch == m_wyColorSyncEpoch))
+			l_missMask |= 512u;
+		WyS1bProbe::OnSelfSnapMiss(l_missMask);
+	}
 
 	// (depth targets are handled by wy_getDepth720SnapshotDS above)
 	// GPU copy of the current attachment content into the snapshot image (must be outside a renderpass)
@@ -9815,6 +9838,7 @@ void VulkanRenderer::draw_endRenderPass(uint8 wyReason, const WyCopyBreakAttr* w
 		}
 		if (WyR17Probes::TsEnabled())
 		{
+			// pseudo-bucket 0xFE000021 attributes GPU time to WyFboBrkSelfSnap (self-snapshot pass break); it is NOT the self-dependency decision
 			AndWellUSelfFeedback::s_r17BreakTsSlot = wyGpuProbeBegin(0xFE000021u);
 			AndWellUSelfFeedback::s_r17BreakTsCbId = GetCurrentCommandBufferId();
 		}
