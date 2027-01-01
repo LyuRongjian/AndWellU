@@ -1334,8 +1334,14 @@ private:
 		cemu_assert_debug(rangeEnd > rangeBegin);
 		cemu_assert_debug(m_hasCacheAlloc);
 
+		extern bool WyCpProfIsActive();
+		extern void WyCpProfAddSyncRam(uint64 totalTsc, uint64 chkTsc, uint64 bytes);
+		const bool l_wyProfOn = WyCpProfIsActive();
+		const uint64 l_srT0 = l_wyProfOn ? PPCTimer_getRawTsc() : 0;
+
 		// reset write tracking
 		checkAndSyncModifications(rangeBegin, rangeEnd, false);
+		const uint64 l_srT1 = l_wyProfOn ? PPCTimer_getRawTsc() : 0;
 
 performanceMonitor.wyUpSite[0]++; performanceMonitor.wyCurSite = 0; // OE349o65
 		LatteBufferCache_WyInvalidateGpuSnapshotWrites(getBufferOffset(rangeBegin), rangeEnd - rangeBegin, MPTR_NULL);
@@ -1344,6 +1350,11 @@ performanceMonitor.wyUpSite[0]++; performanceMonitor.wyCurSite = 0; // OE349o65
 		sint32 numPages = getPageCountFromRangeAligned(rangeBegin, rangeEnd);
 		for (sint32 i = 0; i < numPages; ++i)
 			clearSnapshotDirty(&m_pageInfo[firstPage + i]);
+		if (l_wyProfOn)
+		{
+			const uint64 l_srT2 = PPCTimer_getRawTsc();
+			WyCpProfAddSyncRam(l_srT2 >= l_srT0 ? (l_srT2 - l_srT0) : 0, l_srT1 >= l_srT0 ? (l_srT1 - l_srT0) : 0, (uint64)(rangeEnd - rangeBegin));
+		}
 	}
 
 	void syncFromNode(BufferCacheNode* srcNode)

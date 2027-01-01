@@ -463,3 +463,23 @@
     - 第二圈复用视角（`19:17:07–19:17:28`，22s）：**20/22 秒为 `29.4–30.2 FPS`**（`gpu=656–747 ms/s`），仅 `19:17:20–21` 瞬时 `26.9/27.1 FPS`。
   - **CPU**（`ag_p8_top.txt`，8 核 = 800%）：整机 **`56.3%–58.5%`**（<90%），`AndWellU` **`315%–346%`（`39.4%–43.3%`，<90%）**。
   - **`m_bchost` 安全**：全程 `bcZ=0 bcY=0`。
+
+## 25. `WYCPPROF` 首次旋转真实热点定位 + `wyFlushClearsIfSampled` 描述符集缓存
+
+- **剖析工具说明**：kpad 未 root，SELinux 拒绝 `simpleperf`（`perf_event_open: Permission denied`）。改用已有 `WYCPPROF`（opt-in `debug.andwellu.cpprof=1`，默认关），跳过标题画面（`dcPerF>=2000`）每 30 帧输出并新增 `syncFromRAM` 细粒度计时 `sr[chk, n, KB]`。
+- **`ag_p9` 真实热点归因**（注：`cpprof=1` 本身约引入 `+7.8–9.4 ms/f` `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` 额外开销，仅用于相对占比）：
+  - **`syncFromRAM`（`upS[0]`）绝非热点**：稳态 `0.00 ms/f`，首次旋转峰值仅 **`0.04–0.10 ms/f`（<0.3%）**。
+  - 稳态 `#20`（`dc=4166`）：`beg=2.70`、`cont=4.23`、`setRP=3.17`、`vkDrw=2.18`、`buf=1.90`、`desc=1.40`、`other=5.98 ms/f`；
+  - 首次旋转 `#26`（`dc=5261`）：**`beg` 由 `2.70` 跃升至 `6.85 ms/f`（`+4.15 ms/f`）**，`cont` `4.23→6.00 ms/f`（`+1.77 ms/f`），`other` `5.98→7.64 ms/f`；
+  - 缓存后高 `dc` 视角 `#40`（`dc=5345`）：单线程 `LatteThread` 各类 draw 提交开销随 `dc` 线性放大（`cont=5.85`、`setRP=3.85`、`vkDrw=2.81`、`other=7.82`）。
+- **通用优化**（`src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp`）：
+  - 为 `s_wyG2BPendingClears` 维护变更代际 `s_wyG2BPendingClearsGen`；在每 draw 必经的 `wyFlushClearsIfSampled()` 中，若 `(gen, activeVertexDS, activeGeometryDS, activePixelDS)` 未变且上次无命中，直接跳过 `O(views × pendingClears)` 描述符视图遍历（顶点/索引重叠区间改为懒填充）。无游戏/地址/`psHash` 白名单，100% 语义等价。
+- **实测验证**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动）：
+  - **`ag_p10` 画面**：测量窗口外独立拍摄 6 角度 360°（`ag_p10_rot_0..5.png`）**6/6 全部干净正常**；`cpprof=1` 稳态 `setRP` `3.19→3.11 ms/f`（小幅降低，其余在 `cpprof` 自身开销噪声内）。
+  - **`ag_p11` 无 `cpprof` 真实性能**（`cpprof=0`）：
+    - **稳态**（`19:37:43–19:37:58`，16s）：**`29.5–30.1 FPS`**，`gpu=603–647 ms/s`，`R17M5 wallMs/f=33.38 ms/f`，`R17TS totalGpuMs/f=20.73 ms/f`，`fenceWait=0.00`；
+    - **首次未缓存 360° 旋转**（`19:37:59–19:38:06`）：最低由 `ag_p8` 的 `25.4 FPS` 升至 **`26.4–29.9 FPS`**（`gpu=630–701 ms/s`）；
+    - **第二圈复用视角**（`19:38:07–19:38:23`，17s）：**17/17 连续秒全部 `29.0–30.1 FPS`**（10/17 秒 `29.8–30.1 FPS`）；
+    - **纹理缓存**：全程 `lowMem=0`、`over=0`、`trimDel=0`（`AndWellUTexTrim` 0 次）；
+    - **CPU**（`ag_p11_top.txt`，8 核 = 800%）：整机 **`54.5%–56.8%`**（<90%），`AndWellU` **`297%–313%`（`37.1%–39.1%`，<90%）**；
+    - **截图** `ag_p11_final.png`：**`FPS: 29.86` / GPU `61.6%`（`20.64 ms/f`）**，画面正确；全程 `bcZ=0 bcY=0`。

@@ -6538,6 +6538,7 @@ struct WyG2BPendingClear
 	bool clearStencil;
 };
 static std::vector<WyG2BPendingClear> s_wyG2BPendingClears;
+static uint64 s_wyG2BPendingClearsGen = 1;
 static uint64 s_wyG2BNextClearId = 1;
 static bool s_wyG2BFlushingClears = false;
 static constexpr uint32 kWyG2BPendingMax = 128;
@@ -6647,6 +6648,7 @@ void VulkanRenderer::wyDropG2BPendingClearsCoveredByCopy(LatteTextureVk* srcVk, 
 					cemuLog_log(LogType::Force, "WYCLRDROP #{}: f={} phys={:08x} {}x{} m{} s{} kind={}",
 						idx, LatteGPUState.frameCounter, dstVk->physAddress, dstMipW, dstMipH, dstMip, pc.slice, (uint32)pc.kind);
 				s_wyG2BPendingClears.erase(s_wyG2BPendingClears.begin() + i);
+				s_wyG2BPendingClearsGen++;
 				continue;
 			}
 		}
@@ -6754,6 +6756,7 @@ void VulkanRenderer::wyFlushG2BPendingClears(uint8 reason)
 	s_wyFlushingClears = true;
 	std::vector<WyG2BPendingClear> local;
 	local.swap(s_wyG2BPendingClears);
+	s_wyG2BPendingClearsGen++;
 	// G-2B Round 38 (G27): Batch >=2 pending color clears into 1 pre + 1 post vkCmdPipelineBarrier
 	// (and deduplicate identical (VkImage, mip, slice) color clears keeping the latest value).
 	if (local.size() >= 2 && WyG2BNarrowBarrierEnabled() && !WyPerf_CopyShadowEnabled() && !WyPerf_ClrBreakProfEnabled())
@@ -6878,6 +6881,7 @@ void VulkanRenderer::wyFlushG2BConflictingClearsForRange(uint32 rangeStart, uint
 		{
 			toFlush.push_back(s_wyG2BPendingClears[i]);
 			s_wyG2BPendingClears.erase(s_wyG2BPendingClears.begin() + i);
+			s_wyG2BPendingClearsGen++;
 		}
 		else
 		{
@@ -6934,6 +6938,7 @@ void VulkanRenderer::wyFlushG2BConflictingClearsForTexture(LatteTexture* tex, ui
 		{
 			toFlush.push_back(l_pc);
 			s_wyG2BPendingClears.erase(s_wyG2BPendingClears.begin() + i);
+			s_wyG2BPendingClearsGen++;
 		}
 		else
 		{
@@ -7520,6 +7525,7 @@ bool VulkanRenderer::wyTryDeferG2BNonCurrentClear(LatteTextureVk* vkTexture, sin
 	if (l_replaceIdx >= 0)
 	{
 		auto& l_pc = s_wyG2BPendingClears[l_replaceIdx];
+		s_wyG2BPendingClearsGen++;
 		if (kind == 0)
 			l_pc.color = color ? *color : VkClearColorValue{};
 		else
@@ -7607,6 +7613,7 @@ bool VulkanRenderer::wyTryDeferG2BNonCurrentClear(LatteTextureVk* vkTexture, sin
 		pc.clearStencil = clearStencil && vkTexture->hasStencil;
 	}
 	s_wyG2BPendingClears.push_back(pc);
+	s_wyG2BPendingClearsGen++;
 	performanceMonitor.wyClrDef++;
 	static std::atomic<uint32> s_defLog{ 0 };
 	const uint32 l_idx = s_defLog.fetch_add(1);
@@ -7850,6 +7857,7 @@ bool VulkanRenderer::wyG2BCommitConsumed(uint64 token, uint64 bytes)
 				l_tex->SetImageLayout(l_sr, l_tex->GetDefaultLayout());
 			}
 			s_wyG2BPendingClears.erase(s_wyG2BPendingClears.begin() + i);
+			s_wyG2BPendingClearsGen++;
 			performanceMonitor.wyClrDefHit++;
 			performanceMonitor.wyClrDefHitBytes += bytes;
 			s_wyG2BClrDefHitTotal.fetch_add(1, std::memory_order_relaxed);
@@ -8069,26 +8077,56 @@ bool VulkanRenderer::wyFlushClearsIfSampled()
 		const uint32 l_pcCount = std::min<uint32>((uint32)s_wyG2BPendingClears.size(), kWyG2BPendingMax);
 		uint32 l_pendMin = UINT32_MAX;
 		uint32 l_pendMax = 0;
-		for (uint32 k = 0; k < l_pcCount; ++k)
+		static uint64 s_cachedClearsGen = 0;
+		static const VkDescriptorSetInfo* s_cachedVds = nullptr;
+		static const VkDescriptorSetInfo* s_cachedGds = nullptr;
+		static const VkDescriptorSetInfo* s_cachedPds = nullptr;
+		static uint32 s_cachedPendMin = UINT32_MAX;
+		static uint32 s_cachedPendMax = 0;
+		const bool l_dsCacheHit = (s_cachedClearsGen == s_wyG2BPendingClearsGen &&
+			s_cachedVds == m_state.activeVertexDS &&
+			s_cachedGds == m_state.activeGeometryDS &&
+			s_cachedPds == m_state.activePixelDS);
+		bool l_rangesFilled = false;
+		auto ensureRanges = [&]() {
+			if (l_rangesFilled)
+				return true;
+			l_pendMin = UINT32_MAX;
+			l_pendMax = 0;
+			for (uint32 k = 0; k < l_pcCount; ++k)
+			{
+				if (!WyG2BPendingEntryRange(s_wyG2BPendingClears[k], l_pcStarts[k], l_pcEnds[k]))
+					return false;
+				if (l_pcStarts[k] < l_pendMin) l_pendMin = l_pcStarts[k];
+				if (l_pcEnds[k] > l_pendMax) l_pendMax = l_pcEnds[k];
+			}
+			l_rangesFilled = true;
+			return true;
+		};
+		if (l_dsCacheHit)
 		{
-			if (!WyG2BPendingEntryRange(s_wyG2BPendingClears[k], l_pcStarts[k], l_pcEnds[k]))
+			l_pendMin = s_cachedPendMin;
+			l_pendMax = s_cachedPendMax;
+		}
+		else
+		{
+			if (!ensureRanges())
 			{
 				g2bFlushAll = true;
 				g2bWhy = "draw-unknown";
-				break;
 			}
-			if (l_pcStarts[k] < l_pendMin) l_pendMin = l_pcStarts[k];
-			if (l_pcEnds[k] > l_pendMax) l_pendMax = l_pcEnds[k];
-		}
-		if (!g2bFlushAll && s_wyG2BPendingClears.size() > kWyG2BPendingMax)
-		{
-			g2bFlushAll = true;
-			g2bWhy = "draw-overflow";
+			else if (s_wyG2BPendingClears.size() > kWyG2BPendingMax)
+			{
+				g2bFlushAll = true;
+				g2bWhy = "draw-overflow";
+			}
 		}
 		// Sampled shader textures only read their own VkImage; match exact VkImage (distinct MEM1-aliased
 		// VkImages synchronize via image-copy/sync guards) and selectively flush only conflicting clears.
 		if (!g2bFlushAll)
 		{
+			if (!l_dsCacheHit)
+			{
 			const VkDescriptorSetInfo* l_dsList[3] = { m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS };
 			for (const VkDescriptorSetInfo* l_ds : l_dsList)
 			{
@@ -8145,6 +8183,16 @@ bool VulkanRenderer::wyFlushClearsIfSampled()
 				markTex(l_ds->wyShadowTarget, "draw-shadow");
 				markTex(l_ds->wyShadowMirrorTarget, "draw-shadow");
 			}
+			if (!l_anyPcHit)
+			{
+				s_cachedClearsGen = s_wyG2BPendingClearsGen;
+				s_cachedVds = m_state.activeVertexDS;
+				s_cachedGds = m_state.activeGeometryDS;
+				s_cachedPds = m_state.activePixelDS;
+				s_cachedPendMin = l_pendMin;
+				s_cachedPendMax = l_pendMax;
+			}
+			}
 			// Bound vertex/index buffer guest ranges must be disjoint from pending targets.
 			for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_VERTEX_BUFFERS; ++i)
 			{
@@ -8157,6 +8205,12 @@ bool VulkanRenderer::wyFlushClearsIfSampled()
 				const uint64 aEnd = (uint64)a + sz;
 				if (aEnd <= (uint64)l_pendMin || a >= l_pendMax)
 					continue;
+				if (!ensureRanges())
+				{
+					g2bFlushAll = true;
+					g2bWhy = "draw-unknown";
+					break;
+				}
 				for (uint32 k = 0; k < l_pcCount; ++k)
 				{
 					if (!l_pcHit[k] && a < l_pcEnds[k] && (uint64)l_pcStarts[k] < aEnd)
@@ -8167,20 +8221,28 @@ bool VulkanRenderer::wyFlushClearsIfSampled()
 					}
 				}
 			}
-			if (m_state.wyIndexBindValid && m_state.wyIndexBoundGuestSize != 0)
+			if (!g2bFlushAll && m_state.wyIndexBindValid && m_state.wyIndexBoundGuestSize != 0)
 			{
 				const uint32 a = m_state.wyIndexBoundGuestAddr;
 				const uint32 sz = m_state.wyIndexBoundGuestSize;
 				const uint64 aEnd = (uint64)a + sz;
 				if (!(aEnd <= (uint64)l_pendMin || a >= l_pendMax))
 				{
-					for (uint32 k = 0; k < l_pcCount; ++k)
+					if (!ensureRanges())
 					{
-						if (!l_pcHit[k] && a < l_pcEnds[k] && (uint64)l_pcStarts[k] < aEnd)
+						g2bFlushAll = true;
+						g2bWhy = "draw-unknown";
+					}
+					else
+					{
+						for (uint32 k = 0; k < l_pcCount; ++k)
 						{
-							l_pcHit[k] = true;
-							l_anyPcHit = true;
-							if (!g2bWhy) g2bWhy = "draw-ibuffer";
+							if (!l_pcHit[k] && a < l_pcEnds[k] && (uint64)l_pcStarts[k] < aEnd)
+							{
+								l_pcHit[k] = true;
+								l_anyPcHit = true;
+								if (!g2bWhy) g2bWhy = "draw-ibuffer";
+							}
 						}
 					}
 				}
@@ -8213,6 +8275,7 @@ bool VulkanRenderer::wyFlushClearsIfSampled()
 						remaining.push_back(s_wyG2BPendingClears[k]);
 				}
 				s_wyG2BPendingClears.swap(remaining);
+				s_wyG2BPendingClearsGen++;
 				if (!toFlush.empty())
 				{
 					if (m_state.activeRenderpassFBO)

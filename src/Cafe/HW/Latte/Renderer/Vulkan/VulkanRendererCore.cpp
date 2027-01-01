@@ -12454,7 +12454,22 @@ namespace WyCpProf
 	static uint64 s_prevCpyFl = 0;
 	static uint64 s_prevCpyGd = 0;
 	static uint64 s_prevClrHit = 0;
-	static inline bool Active() { return s_linesPrinted < 16; }
+	static uint64 s_nsSyncRam = 0;
+	static uint64 s_syncRamCnt = 0;
+	static uint64 s_syncRamBytes = 0;
+	static uint64 s_nsSyncRamChk = 0;
+	static inline bool Active()
+	{
+#ifdef __ANDROID__
+		static const bool s_propOn = [] {
+			char p[PROP_VALUE_MAX] = {};
+			return __system_property_get("debug.andwellu.cpprof", p) > 0 && p[0] == '1';
+		}();
+		return s_propOn ? (s_linesPrinted < 64) : (s_linesPrinted < 16);
+#else
+		return s_linesPrinted < 16;
+#endif
+	}
 	struct ScopedAcc
 	{
 		uint64& dst;
@@ -12471,7 +12486,7 @@ namespace WyCpProf
 	};
 	static void MaybeReport()
 	{
-		if (s_linesPrinted >= 16)
+		if (!Active())
 			return;
 		const uint32 curF = LatteGPUState.frameCounter;
 		if (curF == s_lastFrame)
@@ -12483,16 +12498,30 @@ namespace WyCpProf
 			WyG2BGetCopyDeferStats(s_prevCpyDef, s_prevCpyFl, s_prevCpyGd);
 			s_prevClrHit = WyG2BGetClrDefHitTotal();
 		}
+#ifdef __ANDROID__
+		static const uint32 s_reportEvery = [] {
+			char p[PROP_VALUE_MAX] = {};
+			return (__system_property_get("debug.andwellu.cpprof", p) > 0 && p[0] == '1') ? 30u : 60u;
+		}();
+		if (++s_framesAccum < s_reportEvery)
+			return;
+#else
 		if (++s_framesAccum < 60)
 			return;
+#endif
 		const uint64 nowNs = WyPerf_GetThreadCpuNs();
 		uint64 cDef = 0, cFl = 0, cGd = 0;
 		WyG2BGetCopyDeferStats(cDef, cFl, cGd);
 		const uint64 curClrHit = WyG2BGetClrDefHitTotal();
 		const double invF = 1.0 / (double)s_framesAccum;
 		const double dcPerF = (double)(s_firstCnt + s_contCnt) * invF;
-		// Only consume the 16-line budget once in-game (>=200 draws/f) so boot/menu never starves anchor logs.
-		if (dcPerF >= 200.0)
+		// Only consume the line budget once in-game so boot/menu never starves anchor logs.
+		const double l_minDc =
+#ifdef __ANDROID__
+			([] { char p[PROP_VALUE_MAX] = {}; return (__system_property_get("debug.andwellu.cpprof", p) > 0 && p[0] == '1'); }()) ? 2000.0 :
+#endif
+			200.0;
+		if (dcPerF >= l_minDc)
 		{
 			const double totMs = (nowNs != kWyCpuNsInvalid && s_startCpThrNs != kWyCpuNsInvalid && nowNs >= s_startCpThrNs)
 				? (double)(nowNs - s_startCpThrNs) * 1e-6 * invF : 0.0;
@@ -12518,13 +12547,16 @@ namespace WyCpProf
 			const double trCmMs = (double)PPCTimer_tscToMicroseconds(s_trCmpTsc) * 1e-3 * invF;
 			const double bVbMs = (double)PPCTimer_tscToMicroseconds(s_nsBindVb) * 1e-3 * invF;
 			const double bUpMs = (double)PPCTimer_tscToMicroseconds(s_nsUploadParts) * 1e-3 * invF;
+			const double sRamMs = (double)PPCTimer_tscToMicroseconds(s_nsSyncRam) * 1e-3 * invF;
+			const double sRamChkMs = (double)PPCTimer_tscToMicroseconds(s_nsSyncRamChk) * 1e-3 * invF;
 			// Note: endSeq/setRP may call SubmitCommandBuffer internally; report sub separately and clamp other >= 0.
 			const double sumMs = begMs + unifMs + idxMs + bufMs + pipeMs + descMs + rpMs + drwMs + contMs + endMs + cpyMs;
 			const double othMs = totMs > sumMs ? (totMs - sumMs) : 0.0;
 			cemuLog_log(LogType::Force,
-				"WYCPPROF #{}: f={} dc1={:.0f} dcC={:.0f} tot={:.2f}ms/f | beg={:.2f} unif={:.2f} idx={:.2f} buf={:.2f}(vb={:.2f},up={:.2f}) pipe={:.2f} desc={:.2f} setRP={:.2f} vkDrw={:.2f} cont={:.2f} endSeq={:.2f} sub={:.2f} cpy={:.2f} other={:.2f}(surf={:.2f},reg={:.2f},ind={:.2f},drwO={:.2f},tryRec={:.2f}[dr={:.2f},lk={:.2f},cm={:.2f},miss={:.0f},c={:.0f},m={:.0f},x={:.0f},KB={:.0f}]) | dCpyDef={} dCpyFl={} dCpyGd={} dClrHit={}",
+				"WYCPPROF #{}: f={} dc1={:.0f} dcC={:.0f} tot={:.2f}ms/f | beg={:.2f} unif={:.2f} idx={:.2f} buf={:.2f}(vb={:.2f},up={:.2f},sr={:.2f}[chk={:.2f},n={:.1f},KB={:.0f}]) pipe={:.2f} desc={:.2f} setRP={:.2f} vkDrw={:.2f} cont={:.2f} endSeq={:.2f} sub={:.2f} cpy={:.2f} other={:.2f}(surf={:.2f},reg={:.2f},ind={:.2f},drwO={:.2f},tryRec={:.2f}[dr={:.2f},lk={:.2f},cm={:.2f},miss={:.0f},c={:.0f},m={:.0f},x={:.0f},KB={:.0f}]) | dCpyDef={} dCpyFl={} dCpyGd={} dClrHit={}",
 				s_linesPrinted, curF, (double)s_firstCnt * invF, (double)s_contCnt * invF, totMs,
-				begMs, unifMs, idxMs, bufMs, bVbMs, bUpMs, pipeMs, descMs, rpMs, drwMs, contMs, endMs, subMs, cpyMs, othMs, surfMs, cpRegMs, cpIndMs, cpDrwMs, tryRecMs,
+				begMs, unifMs, idxMs, bufMs, bVbMs, bUpMs, sRamMs, sRamChkMs, (double)s_syncRamCnt * invF, (double)s_syncRamBytes / 1024.0 * invF,
+				pipeMs, descMs, rpMs, drwMs, contMs, endMs, subMs, cpyMs, othMs, surfMs, cpRegMs, cpIndMs, cpDrwMs, tryRecMs,
 				trDrMs, trLkMs, trCmMs, (double)s_trL1Miss * invF,
 				(double)s_trClean * invF, (double)s_trMatch * invF, (double)s_trMis * invF, (double)s_trCmpBytes / 1024.0 * invF,
 				(unsigned long long)(cDef >= s_prevCpyDef ? (cDef - s_prevCpyDef) : 0ull),
@@ -12542,6 +12574,7 @@ namespace WyCpProf
 		s_firstCnt = s_contCnt = 0;
 		s_nsBeg = s_nsUnif = s_nsIdx = s_nsBuf = s_nsPipe = s_nsDesc = s_nsSetRP = s_nsVkDraw = s_nsCont = s_nsEndSeq = s_nsSubmit = s_nsCopyClr = 0;
 		s_nsSurfSync = s_nsTryRec = s_nsBindVb = s_nsUploadParts = 0;
+		s_nsSyncRam = s_syncRamCnt = s_syncRamBytes = s_nsSyncRamChk = 0;
 		s_nsCpReg = s_nsCpInd = s_nsCpDrw = 0;
 		s_trClean = s_trMatch = s_trMis = s_trMisFast = s_trCmpBytes = 0;
 		s_trDrainTsc = s_trLockTsc = s_trCmpTsc = s_trL1Miss = 0;
@@ -12634,6 +12667,17 @@ void WyCpProfAddUploadPartsNs(uint64 ns)
 {
 	if (WyCpProf::Active())
 		WyCpProf::s_nsUploadParts += ns;
+}
+
+void WyCpProfAddSyncRam(uint64 totalTsc, uint64 chkTsc, uint64 bytes)
+{
+	if (WyCpProf::Active())
+	{
+		WyCpProf::s_nsSyncRam += totalTsc;
+		WyCpProf::s_nsSyncRamChk += chkTsc;
+		WyCpProf::s_syncRamCnt++;
+		WyCpProf::s_syncRamBytes += bytes;
+	}
 }
 
 void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext)
