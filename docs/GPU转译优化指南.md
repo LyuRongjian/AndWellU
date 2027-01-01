@@ -580,3 +580,29 @@
   - **帧率**：稳态 **20/20s `29.8–30.2 FPS`**（`wallMs/f=33.32 ms/f`、`totalGpuMs/f=20.76 ms/f`、`fenceWait=0.00`）；第二圈 **8/8s `29.5–30.2 FPS`**；首次未缓存 360° 旋转显著抬升至 **`28.5–29.6 FPS`**（仅剩 2 秒因冷区域集中涌入出现 `26.3–26.4 FPS`，其中 `up=11.2–12.9 ms`）。
   - **CPU / GPU / 画面 / 安全**：进程 CPU **`292% / 800%`（`36.5%`，<90%）**，整机 **`55.5%`（<90%）**，GPU **`58.7%–68.5%`（<90%）**；`ag_p20_rot_0..5.png` **6/6 全部干净正常**；`lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。
 - **下一步**：在 `LatteTexture_ReloadData()` 内对单张纹理的多 mip/slice 做批量上传（合并 `draw_endRenderPass` + `barrier_image` + `FlushReservation` + `vkCmdCopyBufferToImage`），直接砍掉 `up=11.2–12.9 ms`。
+
+## 32. 单纹理多 mip/slice 批量上传（`texture_beginBatchUpload` / `wyFlushBatchUpload`）
+
+- **通用优化**（`src/Cafe/HW/Latte/Renderer/Renderer.h`、`LatteTextureLegacy.cpp`、`VulkanRenderer.h`、`VulkanRenderer.cpp`）：
+  - 在 `LatteTexture_ReloadData()` 循环外层包裹 `texture_beginBatchUpload(tex)` / `texture_endBatchUpload(tex)`（Metal/OpenGL 默认空实现）。
+  - Vulkan 端在同一张纹理的连续 slice/mip 上传期间：
+    - 仅在首个 `texture_loadSlice()` 执行一次 `wyG2BPendingCopiesOverlapTexture` / `wyG2BAnyPendingOverlapsTexture` / `wyFlushAttachClears` / `draw_endRenderPass()`；
+    - 仅缓存 `VkBufferImageCopy` 区域列表，在 `texture_endBatchUpload()`（或 staging 预算即将回绕 / `vkBuffer` 或 `aspect` 切换时）由 `wyFlushBatchUpload()` 一次性发出：
+      - 当区域覆盖完整矩形且共享相同 `oldLayout` 时：**1 次** `barrier_image(→TRANSFER_DST_OPTIMAL)` + **1 次** `vkCmdCopyBufferToImage(全部 mip/slice)` + **1 次** `barrier_image(→defaultLayout)`（否则回退逐区域 barrier，布局跟踪 100% 精确）。
+    - `WyBc2Astc::Enabled()` 及 `DEPTH|STENCIL` 双 aspect 保留原逐 slice 路径。
+- **`ag_p21` 实测验证**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动）：
+  - **`up` 耗时骤降 -74%**：
+    - `f=3630`（85 tex / 712 sl）：`up` **`12.93 → 3.38 ms`（-74%）**，`map` **`61.81 → 29.56 ms`（-52%）**；
+    - `f=3720`（96 tex / 684 sl）：`up` **`7.13 → 1.86 ms`（-74%）**，`map` **`46.13 → 12.77 ms`（-72%）**；
+    - `f=3150`（14 tex / 115 sl）：`up` **`0.40 → 0.14 ms`（-65%）**。
+  - **累计冷加载 `map` 改善（`f=3630`/`f=3810` ~85 tex / ~712–759 sl 同量级对比）**：
+    - `ag_p16` 基线：`116.81 ms`（`dec=76.35`, `up=8.46`）
+    - `ag_p17`（整数 BCn）：`78.65 ms`（`dec=40.45`, `up=9.66`）
+    - `ag_p20`（+32MB 块 + `tm04` 8×8）：`61.81 ms`（`dec=24.30`, `up=12.93`）
+    - **`ag_p21`（+批量上传）：`29.56 ms`（`dec=14.60`, `up=3.38`）—— 累计 -75% / 4.0× 提速！**
+  - **帧率 / 资源 / 画面**：
+    - 稳态：**20/20s `29.5–30.1 FPS`**（`wallMs/f=33.28 ms/f`、`totalGpuMs/f=20.83–20.85 ms/f`、`fenceWait=0.00`）；
+    - 第二圈复用视角 360°：**8/8s `29.2–30.1 FPS`**（末 6 秒 `29.7–30.1 FPS`）；
+    - 首次未缓存 360°：**`26.1–29.2 FPS`**（仅在 1 秒涌入 125 张新纹理 / 1042 slices 的最冷瞬态短时触及 `26.1`/`26.8`）；
+    - CPU：进程 **`296% / 800%`（`37.0%`，<90%）**，整机 **`60.6%`（<90%）**，GPU **`56.6%–66.3%`（<90%）**；
+    - 画面：`ag_p21_rot_0..5.png` **6/6 全部干净正常**；`lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。

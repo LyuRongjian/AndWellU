@@ -129,6 +129,8 @@ bool LatteTexture_ReloadData(LatteTexture* tex)
 		case LatteTextureUploadResult::Error: l_countError++; allSlicesUploaded = false; break;
 		}
 	};
+	if (g_renderer)
+		g_renderer->texture_beginBatchUpload(tex);
 	for(sint32 mip=0; mip<tex->mipLevels; mip++)
 	{
 		if(tex->dim == Latte::E_DIM::DIM_2D_ARRAY ||
@@ -159,6 +161,8 @@ bool LatteTexture_ReloadData(LatteTexture* tex)
 			l_loadSlice(0, mip);
 		}
 	}
+	if (g_renderer)
+		g_renderer->texture_endBatchUpload(tex);
 	if (!l_wasDataDefined && l_countSkipped > 0 && g_renderer)
 	{
 		// A brand-new texture whose some slices failed source validation would otherwise stay in

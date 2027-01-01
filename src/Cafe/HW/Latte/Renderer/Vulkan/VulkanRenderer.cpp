@@ -8917,33 +8917,154 @@ void VulkanRenderer::debug_noteDepthClearFrame(uint32 physAddress)
 	AndWellUDepthClearTrace::s_depthClearFrameMap[physAddress] = LatteGPUState.frameCounter;
 }
 
+void VulkanRenderer::texture_beginBatchUpload(LatteTexture* hostTexture)
+{
+	if (!hostTexture || WyBc2Astc::Enabled())
+		return;
+	if (m_wyBatchUploadTex != nullptr && m_wyBatchUploadTex != (LatteTextureVk*)hostTexture)
+		wyFlushBatchUpload();
+	m_wyBatchUploadTex = (LatteTextureVk*)hostTexture;
+	m_wyBatchUploadPrepped = false;
+	m_wyBatchUploadBuf = VK_NULL_HANDLE;
+	m_wyBatchUploadAspect = 0;
+	m_wyBatchUploadRegions.clear();
+}
+
+void VulkanRenderer::texture_endBatchUpload(LatteTexture* hostTexture)
+{
+	if (m_wyBatchUploadTex == (LatteTextureVk*)hostTexture)
+	{
+		wyFlushBatchUpload();
+		m_wyBatchUploadTex = nullptr;
+		m_wyBatchUploadPrepped = false;
+	}
+}
+
+void VulkanRenderer::wyFlushBatchUpload()
+{
+	if (!m_wyBatchUploadTex || m_wyBatchUploadRegions.empty())
+	{
+		m_wyBatchUploadRegions.clear();
+		m_wyBatchUploadBuf = VK_NULL_HANDLE;
+		return;
+	}
+	LatteTextureVk* vkTexture = m_wyBatchUploadTex;
+	auto vkImageObj = vkTexture->GetImageObj();
+	const VkImageAspectFlags aspect = m_wyBatchUploadAspect;
+	uint32 minMip = 0xFFFFFFFFu, maxMip = 0;
+	uint32 minLayer = 0xFFFFFFFFu, maxLayer = 0;
+	bool is3DTexture = vkTexture->Is3DTexture();
+	for (const auto& r : m_wyBatchUploadRegions)
+	{
+		minMip = std::min(minMip, r.imageSubresource.mipLevel);
+		maxMip = std::max(maxMip, r.imageSubresource.mipLevel);
+		minLayer = std::min(minLayer, r.imageSubresource.baseArrayLayer);
+		maxLayer = std::max(maxLayer, r.imageSubresource.baseArrayLayer);
+	}
+	const uint32 mipCount = maxMip - minMip + 1;
+	const uint32 layerCount = maxLayer - minLayer + 1;
+	const bool contiguousRect = !is3DTexture && (m_wyBatchUploadRegions.size() == (size_t)mipCount * (size_t)layerCount);
+	bool singleOldLayout = false;
+	VkImageLayout commonOldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (contiguousRect)
+	{
+		singleOldLayout = true;
+		for (uint32 m = minMip; m <= maxMip && singleOldLayout; ++m)
+		{
+			for (uint32 l = minLayer; l <= maxLayer; ++l)
+			{
+				VkImageSubresourceRange one{ aspect, m, 1, l, 1 };
+				const VkImageLayout lay = vkTexture->GetImageLayout(one);
+				if (m == minMip && l == minLayer)
+					commonOldLayout = lay;
+				else if (lay != commonOldLayout)
+				{
+					singleOldLayout = false;
+					break;
+				}
+			}
+		}
+	}
+
+	if (contiguousRect && singleOldLayout)
+	{
+		VkImageSubresourceRange fullRange{ aspect, minMip, mipCount, minLayer, layerCount };
+		barrier_image<ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE | HOST_WRITE, ANY_TRANSFER>(vkImageObj->m_image, fullRange, commonOldLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		vkTexture->SetImageLayout(fullRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		vkCmdCopyBufferToImage(m_state.currentCommandBuffer, m_wyBatchUploadBuf, vkImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32)m_wyBatchUploadRegions.size(), m_wyBatchUploadRegions.data());
+		barrier_image<ANY_TRANSFER, ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE>(vkImageObj->m_image, fullRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vkTexture->GetDefaultLayout());
+		vkTexture->SetImageLayout(fullRange, vkTexture->GetDefaultLayout());
+	}
+	else
+	{
+		for (const auto& r : m_wyBatchUploadRegions)
+		{
+			VkImageSubresourceLayers bsr = r.imageSubresource;
+			barrier_image<ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE | HOST_WRITE, ANY_TRANSFER>(vkTexture, bsr, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		}
+		vkCmdCopyBufferToImage(m_state.currentCommandBuffer, m_wyBatchUploadBuf, vkImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32)m_wyBatchUploadRegions.size(), m_wyBatchUploadRegions.data());
+		for (const auto& r : m_wyBatchUploadRegions)
+		{
+			VkImageSubresourceLayers bsr = r.imageSubresource;
+			barrier_image<ANY_TRANSFER, ANY_TRANSFER | IMAGE_READ | IMAGE_WRITE>(vkTexture, bsr, vkTexture->GetDefaultLayout());
+		}
+	}
+	vkTexture->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq;
+	m_wyBatchUploadRegions.clear();
+	m_wyBatchUploadBuf = VK_NULL_HANDLE;
+}
+
 bool VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize)
 {
-	if (!s_wyG2BPendingCopies.empty())
-		wyG2BPendingCopiesOverlapTexture(hostTexture, true, true, "texture-upload");
-	wyG2BAnyPendingOverlapsTexture(hostTexture, "texture-upload");
-	wyFlushAttachClears(3, hostTexture);
+	auto vkTexture = (LatteTextureVk*)hostTexture;
+	const bool l_batchActive = (m_wyBatchUploadTex == vkTexture) && !WyBc2Astc::Enabled();
+	if (l_batchActive && !m_wyBatchUploadPrepped)
+	{
+		if (!s_wyG2BPendingCopies.empty())
+			wyG2BPendingCopiesOverlapTexture(hostTexture, true, true, "texture-upload");
+		wyG2BAnyPendingOverlapsTexture(hostTexture, "texture-upload");
+		wyFlushAttachClears(3, hostTexture);
+		if (vkTexture->WyIsAstcSwapped())
+		{
+			vkTexture->WyRevertFromAstcToRgba8();
+			WyBc2Astc::NotifyTextureInvalidated(vkTexture->wyD720TextureId);
+		}
+		if (vkTexture->WyIsPpAltActive())
+			wyPpMaterialize(vkTexture);
+		draw_endRenderPass();
+		m_wyBatchUploadPrepped = true;
+	}
+	else if (!l_batchActive)
+	{
+		if (!s_wyG2BPendingCopies.empty())
+			wyG2BPendingCopiesOverlapTexture(hostTexture, true, true, "texture-upload");
+		wyG2BAnyPendingOverlapsTexture(hostTexture, "texture-upload");
+		wyFlushAttachClears(3, hostTexture);
+	}
 	if (WyPerf_ClrBreakProfEnabled())
 		WyPerf_ClrProfTouchTexture(hostTexture, sliceIndex, mipIndex, WYCLR_EV_UPLOAD, GetCurrentCommandBufferId());
 	if (WyPerf_CopyShadowEnabled())
 		WyPerf_CopyShadowTouchExternalTexture(hostTexture, sliceIndex, mipIndex, false, WyCopyShadowExtResource, GetCurrentCommandBufferId());
-	auto vkTexture = (LatteTextureVk*)hostTexture;
-	if (vkTexture->WyIsAstcSwapped())
+	if (!l_batchActive)
 	{
-		// R2 re-upload invalidation: guest is re-uploading RGBA8 data into a previously
-		// ASTC-swapped texture; revert cleanly to RGBA8 before copying and re-transcode.
-		vkTexture->WyRevertFromAstcToRgba8();
-		WyBc2Astc::NotifyTextureInvalidated(vkTexture->wyD720TextureId);
-	}
-	if (vkTexture->WyIsPpAltActive())
-	{
-		// CPU upload writes the base image; materialize the current pp mirror first so
-		// earlier rendered content is preserved and the base image becomes authoritative.
-		wyPpMaterialize(vkTexture);
+		if (vkTexture->WyIsAstcSwapped())
+		{
+			// R2 re-upload invalidation: guest is re-uploading RGBA8 data into a previously
+			// ASTC-swapped texture; revert cleanly to RGBA8 before copying and re-transcode.
+			vkTexture->WyRevertFromAstcToRgba8();
+			WyBc2Astc::NotifyTextureInvalidated(vkTexture->wyD720TextureId);
+		}
+		if (vkTexture->WyIsPpAltActive())
+		{
+			// CPU upload writes the base image; materialize the current pp mirror first so
+			// earlier rendered content is preserved and the base image becomes authoritative.
+			wyPpMaterialize(vkTexture);
+		}
 	}
 	auto vkImageObj = vkTexture->GetImageObj();
 
-	draw_endRenderPass();
+	if (!l_batchActive)
+		draw_endRenderPass();
 
 	uint32 uploadSize = compressedImageSize;
 	// Per Vulkan spec, VkBufferImageCopy::bufferOffset only requires alignment to the texel block size
@@ -8953,6 +9074,8 @@ bool VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 	constexpr uint32 uploadAlignment = 64u;
 
 	VKRSynchronizedRingAllocator& vkMemAllocator = memoryManager->getStagingAllocator();
+	if (l_batchActive && !m_wyBatchUploadRegions.empty() && !vkMemAllocator.CanAllocateWithinBudget(uploadSize, uploadAlignment))
+		wyFlushBatchUpload();
 	// Safe boundary: rotation may submit the current command buffer, so every object
 	// reference for the copy below must be registered on the new command buffer afterwards.
 	if (!WyEnsureStagingCapacity(uploadSize, uploadAlignment))
@@ -8968,6 +9091,37 @@ bool VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 	GetTextureFormatInfoVK(hostTexture->format, hostTexture->isDepth, hostTexture->dim, 0, 0, &texFormatInfo);
 
 	bool is3DTexture = hostTexture->Is3DTexture();
+
+	if (l_batchActive && (texFormatInfo.vkImageAspect == VK_IMAGE_ASPECT_COLOR_BIT || texFormatInfo.vkImageAspect == VK_IMAGE_ASPECT_DEPTH_BIT))
+	{
+		if (!m_wyBatchUploadRegions.empty() && (m_wyBatchUploadBuf != uploadResv.vkBuffer || m_wyBatchUploadAspect != texFormatInfo.vkImageAspect))
+			wyFlushBatchUpload();
+		m_wyBatchUploadBuf = uploadResv.vkBuffer;
+		m_wyBatchUploadAspect = texFormatInfo.vkImageAspect;
+
+		VkBufferImageCopy region{};
+		region.bufferOffset = uploadResv.bufferOffset;
+		region.imageExtent.width = width;
+		region.imageExtent.height = height;
+		region.imageExtent.depth = 1;
+		region.imageOffset.z = is3DTexture ? sliceIndex : 0;
+		region.imageSubresource.mipLevel = mipIndex;
+		region.imageSubresource.aspectMask = texFormatInfo.vkImageAspect;
+		region.imageSubresource.baseArrayLayer = is3DTexture ? 0 : sliceIndex;
+		region.imageSubresource.layerCount = 1;
+		m_wyBatchUploadRegions.push_back(region);
+
+		if (WyPerf_Depth720TrackEnabled() && hostTexture->isDepth && hostTexture->width == 1280 && hostTexture->height == 720)
+		{
+			if (!vkTexture->wyD720Tracked)
+				vkTexture->wyD720InitTracking();
+			vkTexture->wyD720MarkWrite(mipIndex, 1, sliceIndex, 1);
+			performanceMonitor.wyD720WrLoad++;
+		}
+		return true;
+	}
+	if (l_batchActive && !m_wyBatchUploadRegions.empty())
+		wyFlushBatchUpload();
 
 	VkImageSubresourceLayers barrierSubresourceRange{};
 	barrierSubresourceRange.aspectMask = texFormatInfo.vkImageAspect;

@@ -409,6 +409,8 @@ public:
 	void texture_clearColorSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex, float r, float g, float b, float a) override;
 	void texture_clearDepthSlice(LatteTexture* hostTexture, uint32 sliceIndex, sint32 mipIndex, bool clearDepth, bool clearStencil, float depthValue, uint32 stencilValue) override;
 
+	void texture_beginBatchUpload(LatteTexture* hostTexture) override;
+	void texture_endBatchUpload(LatteTexture* hostTexture) override;
 	bool texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize) override;
 
 	LatteTexture* texture_createTextureEx(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels, uint32 swizzle, Latte::E_HWTILEMODE tileMode, bool isDepth) override;
@@ -1788,6 +1790,14 @@ private:
 
 	// debug
 	void debug_genericBarrier();
+
+	// Batched mip/slice upload state (single-texture reload inside LatteTexture_ReloadData)
+	void wyFlushBatchUpload();
+	LatteTextureVk* m_wyBatchUploadTex{};
+	bool m_wyBatchUploadPrepped{};
+	VkBuffer m_wyBatchUploadBuf{ VK_NULL_HANDLE };
+	VkImageAspectFlags m_wyBatchUploadAspect{};
+	std::vector<VkBufferImageCopy> m_wyBatchUploadRegions;
 
 	// shaders
 	struct
