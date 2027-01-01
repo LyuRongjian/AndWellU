@@ -2,6 +2,7 @@
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
 #include "Cafe/HW/MMU/MMU.h"
+#include "Cafe/HW/Espresso/PPCState.h"
 #include "config/ActiveSettings.h"
 #include "Cafe/CafeSystem.h"
 #include <atomic>
@@ -973,9 +974,15 @@ LatteTextureUploadResult LatteTextureLoader_UpdateTextureSliceData(LatteTexture*
 	LARGE_INTEGER benchmark_freq;
 	QueryPerformanceCounter(&benchmark_begin);
 #endif
+	extern bool WyB1ProfEnabled();
+	extern void WyB1ProfAddDecodeUpload(uint64 decTsc, uint64 upTsc);
+	const bool l_b1p = WyB1ProfEnabled();
+	uint64 l_b1DecTsc = 0;
 	if (tex->overwriteInfo.hasFormatOverwrite == false)
 	{
+		const uint64 l_d0 = l_b1p ? PPCTimer_getRawTsc() : 0;
 		texDecoder->decode(&textureLoader, pixelData);
+		if (l_b1p) l_b1DecTsc = PPCTimer_getRawTsc() - l_d0;
 	}
 	textureLoader.wyDiagTrackReads = false;
 	if (out)
@@ -1020,7 +1027,7 @@ LatteTextureUploadResult LatteTextureLoader_UpdateTextureSliceData(LatteTexture*
 
 	// update texture data offsets and hashes
 	// this has to be done before the texture data is decoded & uploaded to prevent a race condition where updates during upload are missed
-	if (mipIndex == 0 || (tex->texDataPtrLow == 0 && tex->texDataPtrHigh == 0))
+	if ((mipIndex == 0 && sliceIndex == 0) || (tex->texDataPtrLow == 0 && tex->texDataPtrHigh == 0))
 	{
 		tex->texDataPtrLow = physImagePtr + textureLoader.minOffsetOutdated; // always zero
 		tex->texDataPtrHigh = physImagePtr + textureLoader.maxOffsetOutdated; // currently set to surface size
@@ -1028,7 +1035,9 @@ LatteTextureUploadResult LatteTextureLoader_UpdateTextureSliceData(LatteTexture*
 	}
 	// load slice
 	//debug_printf("[Load Slice] Addr: %08x MIP: %02d Slice: %02d Res %04x/%04x Texel Res %04x/%04x Fmt %04x Tm %d\n", textureLoader.physAddress, mipIndex, sliceIndex, textureLoader.width, textureLoader.height, textureLoader.texelCountX, textureLoader.texelCountY, (int)format, tileMode);
+	const uint64 l_u0 = l_b1p ? PPCTimer_getRawTsc() : 0;
 	const LatteTextureUploadResult l_loadResult = LatteTextureLoader_loadTextureDataIntoSlice(tex, textureLoader.width, textureLoader.height, depth, mipLevels, pixelData, sliceIndex, mipIndex, imageSize, texDecoder->getBytesPerTexel(&textureLoader), out);
+	if (l_b1p) WyB1ProfAddDecodeUpload(l_b1DecTsc, PPCTimer_getRawTsc() - l_u0);
 	if (out)
 	{
 		out->uploadResult = l_loadResult == LatteTextureUploadResult::Uploaded ? 1 : (l_loadResult == LatteTextureUploadResult::Cleared ? 2 : (l_loadResult == LatteTextureUploadResult::Skipped ? 3 : 4));

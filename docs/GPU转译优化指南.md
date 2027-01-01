@@ -530,3 +530,23 @@
   - **第二圈复用视角 360° 旋转**（`20:28:27–20:28:41`，15s）：**15/15 连续秒全部 `29.2–30.2 FPS`**（均值 **`29.74 FPS`**，`gpu=611–722 ms/s`）。
   - **CPU & 安全性**：`ag_p15_top.txt` 进程 CPU **`314%–330% / 800%`（`39.3%–41.3%`，<90%）**，整机 **`59.1%–65.9%`（<90%）**；全程 `bcZ=0 bcY=0`。
 - **结论**：去除无意义的 64KB 对齐与每 slice `vkGetImageMemoryRequirements()`，在大纹理冷加载窗口观察到约 -20ms 改善；但首次旋转 `map=102–172ms/30f` 主体仍是反平铺解码与每 mip 独立上传/`memcpy`/barrier 开销，下一步直接切入 `LatteTexture_ReloadData` / `texture_loadSlice` 零拷贝直写、多 mip 批处理与多核并行解码。
+
+## 29. `b1prof` 子拆解 + 零浮点整数 BCn 解码快路径 + 单次 `ResetTextureChangeTracker`
+
+- **`ag_p16` `b1prof` 子拆解**（`cr`/`rel`/`dec`/`up`/`sl`，零系统调用）：
+  - `cr`（`vkCreateImage` + alloc + view）：仅 **`0.76–1.09 ms`**（~1%）；
+  - `up`（`texture_loadSlice`）：**`3.0–8.5 ms`**（~7–11%）；
+  - **`dec`（`texDecoder->decode`）：`25.6–76.4 ms`（65%–83%！）** —— Mali 无硬件 BCn，原 `TextureDecoder_BC*_To_*` 逐 4×4 块做浮点除法/乘法并经 `float[64]` 栈数组回写 `uint8`；
+  - `rel - dec - up`：尖峰窗口仍高达 `22–29 ms`（多 slice `mip=0` 每 slice 重复调用 `LatteTC_ResetTextureChangeTracker(tex, true)`）。
+- **通用优化**（`src/Cafe/HW/Latte/Core/LatteTextureLoader.h`、`LatteTextureLoader.cpp`）：
+  - 为 Android 上使用的全部 6 个软解器（`BC1_To_RGBA8`、`BC2_To_RGBA8`、`BC3_To_RGBA8`、`BC4_To_R8`、`BC4_SNORM_To_R8`、`BC5_UNORM/SNORM_To_RG8`）实现纯整数快路径（RGB565 位扩展、`uint32`/`uint16`/`uint8` 直写，消除全部浮点除乘与临时缓冲）。
+  - `LatteTextureLoader_UpdateTextureSliceData()` 将 `LatteTC_ResetTextureChangeTracker(tex, true)` 收敛到 `(mipIndex == 0 && sliceIndex == 0) || (texDataPtrLow == 0 && texDataPtrHigh == 0)`。
+- **`ag_p17` 实测验证**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动）：
+  - **解码加速（同路径/同 slice 量级对比 `ag_p16`）**：
+    - ~750 sl（85–87 tex）：`dec` **`76.35 → 40.45 ms`（-47%）**，`map` **`116.81 → 78.65 ms`（-33%）**；
+    - ~700 sl（91–93 tex）：`dec` **`24.90 → 14.53 ms`（-42%）**，`map` **`54.72 → 44.33 ms`（-19%）**；
+    - ~700 sl（72–85 tex）：`dec` **`62.45 → 33.87 ms`（-46%）**，`map` **`75.05 → 49.41 ms`（-34%）**。
+  - **画面**：`ag_p17_rot_0..5.png` **6/6 全部干净正常**（BC1–BC5 法线/地形/岩石/人物/远处城堡均无异常）。
+  - **稳态 & 第二圈**：稳态 **`29.5–30.2 FPS`**（19/19 秒），第二圈 **`29.4–30.1 FPS`**（8/8 秒）；`R17M5 wallMs/f=33.44–33.57 ms/f`、`renderCpuMs/f=18.02–18.05 ms/f`、`R17TS totalGpuMs/f=20.67–20.93 ms/f`。
+  - **CPU & 安全**：进程 CPU **`303% / 800%`（`37.9%`，<90%）**，整机 **`58.4%`（<90%）**；全程 `lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。
+- **下一步**：① 排查 `rel - dec - up` 中仍存在的 `22–25 ms` 尖峰（`AllocateOnHost` vs `ResetTextureChangeTracker`）；② 对大纹理 `BC*_To_*::decode()` 做多核行条带并行（利用 kpad 空闲 5 核）进一步消除首次冷旋转掉帧。

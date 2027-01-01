@@ -263,9 +263,35 @@ bool LatteTexture_ReloadData(LatteTexture* tex)
 	return allSlicesUploaded;
 }
 
+bool WyB1ProfEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_b1Prof = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.b1prof", p) > 0 && p[0] == '1';
+	}();
+	return s_b1Prof;
+#else
+	return false;
+#endif
+}
+
+static uint64 s_b1SubCr = 0, s_b1SubRel = 0, s_b1SubDec = 0, s_b1SubUp = 0;
+static uint32 s_b1SubTexN = 0, s_b1SubSliceN = 0;
+
+void WyB1ProfAddDecodeUpload(uint64 decTsc, uint64 upTsc)
+{
+	s_b1SubDec += decTsc;
+	s_b1SubUp += upTsc;
+	s_b1SubSliceN++;
+}
+
 LatteTextureView* LatteTexture_CreateTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels, uint32 swizzle, Latte::E_HWTILEMODE tileMode, bool isDepth)
 {
+	const bool l_b1p = WyB1ProfEnabled();
+	const uint64 l_cr0 = l_b1p ? PPCTimer_getRawTsc() : 0;
 	const auto tex = g_renderer->texture_createTextureEx(dim, physAddress, physMipAddress, format, width, height, depth, pitch, mipLevels, swizzle, tileMode, isDepth);
+	if (l_b1p) { s_b1SubCr += PPCTimer_getRawTsc() - l_cr0; s_b1SubTexN++; }
 
 	// init slice/mip info array
 	LatteTexture_InitSliceAndMipInfo(tex);
@@ -273,7 +299,9 @@ LatteTextureView* LatteTexture_CreateTexture(Latte::E_DIM dim, MPTR physAddress,
 	cemu_assert_debug(mipLevels != 0);
 
 	LatteTexture_WyDiagOnCreateBegin(tex);
+	const uint64 l_rel0 = l_b1p ? PPCTimer_getRawTsc() : 0;
 	LatteTexture_ReloadData(tex);
+	if (l_b1p) { s_b1SubRel += PPCTimer_getRawTsc() - l_rel0; }
 	LatteTexture_WyDiagOnCreate(tex);
 	LatteTC_MarkTextureStillInUse(tex);
 	LatteTC_RegisterTexture(tex);
@@ -581,11 +609,17 @@ void WyB1ProfAdd(uint64 mapTsc, uint64 reloadTsc, uint64 dynTsc, uint64 chgTsc, 
 	const double chgMs = (double)PPCTimer_tscToMicroseconds(s_chg) * 1e-3;
 	if (cf >= 3000 && (mapMs + relMs + dynMs + chgMs >= 5.0))
 	{
-		cemuLog_log(LogType::Force, "[B1PROF] f={} map={:.2f}ms({}) reload={:.2f}ms({}) dyn={:.2f}ms chg={:.2f}ms l1Miss={}",
-			cf, mapMs, s_mapN, relMs, s_reloadN, dynMs, chgMs, s_l1MissN);
+		const double crMs = (double)PPCTimer_tscToMicroseconds(s_b1SubCr) * 1e-3;
+		const double relSubMs = (double)PPCTimer_tscToMicroseconds(s_b1SubRel) * 1e-3;
+		const double decMs = (double)PPCTimer_tscToMicroseconds(s_b1SubDec) * 1e-3;
+		const double upMs = (double)PPCTimer_tscToMicroseconds(s_b1SubUp) * 1e-3;
+		cemuLog_log(LogType::Force, "[B1PROF] f={} map={:.2f}ms({}) [cr={:.2f}ms({}) rel={:.2f}ms dec={:.2f}ms up={:.2f}ms sl={}] reload={:.2f}ms({}) dyn={:.2f}ms chg={:.2f}ms l1Miss={}",
+			cf, mapMs, s_mapN, crMs, s_b1SubTexN, relSubMs, decMs, upMs, s_b1SubSliceN, relMs, s_reloadN, dynMs, chgMs, s_l1MissN);
 	}
 	s_map = s_reload = s_dyn = s_chg = 0;
 	s_mapN = s_reloadN = s_l1MissN = s_fAccum = 0;
+	s_b1SubCr = s_b1SubRel = s_b1SubDec = s_b1SubUp = 0;
+	s_b1SubTexN = s_b1SubSliceN = 0;
 }
 
 // initialize textures used by the current drawcall
