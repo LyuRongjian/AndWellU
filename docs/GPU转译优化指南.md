@@ -892,3 +892,15 @@
   - **冷 1 圈 360°**：`R17M5` `bucket 15/16/17` 为 `37.97 / 37.57 / 36.09 ms/f`（均值 `37.21 ms/f`），`4200..5099` 为 `27.21 / 27.12 / 25.97 FPS`（本期 `media.module=88.8%` 与 `sys=137%` 较 `ag_p41` 更忙）。
   - **GPU / 内存 / 画面**：GPU `20.36–21.12 ms/f`（`58.9%–63.9% < 90%`）、`ident=OK`、`fenceWait=0.00`；`AndWellUTexCache` `fr=3900→5400` `texUsed=2150→2847MB / budget 3310–3345MB`、`ded=1224MB` 恒定、`lowMem=0`、`aggressive=0`、`over=0`、`trimDel=0`、`pendingRb=0`、`texrb=0`；`ag_p45_rot_0..5.png` **6/6 干净正常**（`rot_3` 再次确认系老人灯笼近距遮挡）。
 - **诚实未达标项**：冷 1 圈 360° 与缓存圈偶发 `3f/117–136 ms` 短抖动仍未完全归零，全场景严格 `≤100 ms / ≥28 FPS` 尚未达标。
+
+## 51. `WyRecShard` 无锁 `minKey/maxKey` 淘汰 + 默认路径跳过 `snapshot.watch` 拷贝（`ag_p46`）
+
+- **通用优化**（[WyAttribSnapshotCache.inl](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/WyAttribSnapshotCache.inl)）：
+  - 在 `LatteBufferCache_WyTryRecordedSnapshot()` 进入 `shard.lock` 前，复用已有原子 `minKey`/`maxKey`（`syncBoundsLocked()` 改 `memory_order_release`，查询改 `memory_order_acquire`）无锁淘汰越界/空分片 `miss`（占 `tryRec` ~69%）。
+  - 锁内先核验元数据再拷贝字段；`vtxlazyrec=0` 默认路径跳过 `snapshot.watch` 的 `std::shared_ptr` 拷贝与原子引用计数。
+- **`ag_p46` 实测（vs `ag_p45`，纯默认路径 `rsfilter=0, renderscale=1.0, vtxlazyrec=0`，运行期 `media.module=85.1%` 仍活跃）**：
+  - **稳态**：`3600..4199` **`29.91 / 30.06 FPS`，`0 / 0` 段 `>100 ms`**（`max=44–50 ms`）；`R17M5` `renderCpuMs/f=17.93–18.07 ms/f`。
+  - **冷 1 圈 360°**：`4200..4499` **`28.05 FPS`（`35.66 ms/f`，`8` 段 `>100 ms`）**（较 `ag_p45` `27.21 FPS / 14 段` 提升 **`+0.84 FPS`**）；`R17M5` `bucket 15/16/17` 为 `36.60 / 38.22 / 35.94 ms/f`（均值 **`36.92 ms/f`**，优于 `ag_p45` `37.21 ms/f`）。
+  - **缓存第 2 圈**：`5100..5399` **`29.97 FPS`**（`1` 段 `3f/118 ms`），`5400..5699` `29.78 FPS`（`2` 段 `3f/119–128 ms`）。
+  - **GPU / CPU / 内存 / 画面**：GPU `20.29–21.25 ms/f`（`57.1%–64.4% < 90%`）、`ident=OK`、`fenceWait=0.00`；进程 CPU `411%/800%`（`51.4% < 90%`）、整机 `71.8% < 90%`；`AndWellUTexCache` `fr=3900→5400` `texUsed=2156→2823MB / budget 3274–3324MB`、`ded=1224MB` 恒定、`lowMem=0`、`aggressive=0`、`over=0`、`trimDel=0`；`ag_p46_rot_0..5.png` **6/6 全部干净正常**。
+- **诚实未达标项与剩余差距**：冷 1 圈 360° 中后段（`4500..5099`）仍为 `26.28–26.77 FPS` 且存在 `>100 ms` 突发，缓存第 2 圈仍偶发 `3f/118–128 ms` 短抖动；全场景严格 `≤100 ms / ≥28 FPS` 口径尚未达成。

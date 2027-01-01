@@ -163,13 +163,13 @@ struct alignas(64) WyRecShard
 	{
 		if (sortedKeys.empty())
 		{
-			minKey.store(UINTPTR_MAX, std::memory_order_relaxed);
-			maxKey.store(0, std::memory_order_relaxed);
+			minKey.store(UINTPTR_MAX, std::memory_order_release);
+			maxKey.store(0, std::memory_order_release);
 		}
 		else
 		{
-			minKey.store(sortedKeys.begin()->first, std::memory_order_relaxed);
-			maxKey.store(sortedKeys.rbegin()->first, std::memory_order_relaxed);
+			minKey.store(sortedKeys.begin()->first, std::memory_order_release);
+			maxKey.store(sortedKeys.rbegin()->first, std::memory_order_release);
 		}
 	}
 
@@ -1134,14 +1134,24 @@ void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, M
 			performanceMonitor.wySnapCmpNoSnap++;
 		return;
 	}
-	// G-2B Round 13/15 (G8/G10): direct O(1) lookup in 64-sharded flat hash map with cached
-	// accessibleValid and zero-shared_ptr-copy fast return when the slot is already bound & watch-clean.
-	const uint64 l_lkT0 = l_wyProfOn ? PPCTimer_getRawTsc() : 0;
+	// G-2B Round 13/15 (G8/G10) + ag_p46: lock-free minKey/maxKey shard bounds reject before spinlock,
+	// and skip copying snapshot.watch when vtxlazyrec is off (default).
 	const uintptr_t l_cmdKey = (uintptr_t)command;
+	WyRecShard& shard = s_wyRecShards[WyRecShardIndex(l_cmdKey)];
+	const uintptr_t l_minK = shard.minKey.load(std::memory_order_acquire);
+	const uintptr_t l_maxK = shard.maxKey.load(std::memory_order_acquire);
+	if (l_cmdKey < l_minK || l_cmdKey > l_maxK)
+	{
+		if (l_wyProfOn)
+			WyCpProfAddTryRecPhases(0, 0, 0, 1u);
+		if (l_wyDiag)
+			performanceMonitor.wySnapCmpNoSnap++;
+		return;
+	}
+	const uint64 l_lkT0 = l_wyProfOn ? PPCTimer_getRawTsc() : 0;
 	WyPendingAttribSnapshot snapshot{};
 	uint8 l_accValid = 0;
 	{
-		WyRecShard& shard = s_wyRecShards[WyRecShardIndex(l_cmdKey)];
 		shard.lock.lock();
 		if (WyRecFlatSlot* sl = shard.find(l_cmdKey))
 		{
@@ -1175,7 +1185,26 @@ void LatteBufferCache_WyTryRecordedSnapshot(uint32 index, const void* command, M
 				}
 			}
 #endif
-			snapshot = sl->val;
+			if (sl->val.data && sl->val.index == index && sl->val.address == address &&
+				sl->val.data->size == size && sl->val.stride == stride)
+			{
+				snapshot.address = sl->val.address;
+				snapshot.data = sl->val.data;
+				snapshot.index = sl->val.index;
+				snapshot.stride = sl->val.stride;
+				snapshot.command = sl->val.command;
+				snapshot.epoch = sl->val.epoch;
+				if (WyPerf_VtxLazyRecEnabled())
+					snapshot.watch = sl->val.watch;
+			}
+			else if (sl->val.data)
+			{
+				// Preserve metadata mismatch logging path below
+				snapshot.address = sl->val.address;
+				snapshot.data = sl->val.data;
+				snapshot.index = sl->val.index;
+				snapshot.stride = sl->val.stride;
+			}
 		}
 		shard.lock.unlock();
 	}
