@@ -498,3 +498,22 @@
   - **归因结论**：消除全部新增 `vkAllocateMemory()` 后，首次旋转 `b1` 仍为 **`82.7–145.0 ms/s`**（`19:57:17` 单次 `232.4 ms/s`），证实 `vkAllocateMemory` 并非 `b1` 尖峰主因；剩余热点集中在 `LatteTexture_updateTextures()` 内的软件反平铺/解码上传（`LatteTextureLoader`）与 `vkCreateImage`/view 创建。
   - **资源占用**：`lowMem=0`、`over=0`、`trimDel=0`（`AndWellUTexTrim` 0 次）；`ag_p13_top.txt` 进程 CPU **`330%–376% / 800%`（`41.3%–47.0%`，<90%）**，整机 **`59.0%–66.9%`（<90%）**；全程 `bcZ=0 bcY=0`。
   - 注：`drawprof=1` 会给 `R17M5 renderCpuMs/f` 增加约 `+6 ms/f`（`24.3–27.2 ms/f` vs `ag_p11` 无 `drawprof` 的 `18.0 ms/f`），后续正式 FPS 验收务必关闭 `drawprof`。
+
+## 27. `b1prof` 精确拆解 `LatteTexture_updateTextures` 首次旋转尖峰
+
+- **诊断探针**（`src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp`，opt-in `debug.andwellu.b1prof=1`，默认关，零系统调用 `PPCTimer_getRawTsc()`）：
+  - 将 `b1` 细分为 `map`（`LatteTexture_CreateMapping` 含建图/反平铺/上传）、`reload`、`dyn`（`LatteTexture_UpdateCacheFromDynamicTextures`）、`chg`（`LatteTC_HasTextureChanged` RAM 哈希）与 `l1Miss`。
+- **`ag_p14` 实测结果**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动，`drawprof=0`）：
+  - **首次未缓存 360° 旋转**（`20:14:33–20:14:39`，`26.4–29.6 FPS`）：
+    - `f=3900`: `map=46.56ms(87)` `reload=0.18ms(8)` `dyn=9.46ms` `chg=17.27ms` → `fps=29.6`；
+    - `f=3930`: **`map=102.72ms(82)`** `reload=0.07ms(3)` `dyn=9.03ms` `chg=17.87ms` → `fps=28.4`；
+    - `f=3960`: `map=40.71ms(114)` `reload=0.05ms(2)` `dyn=10.37ms` `chg=18.98ms` → `fps=28.7`；
+    - `f=4020`: **`map=127.50ms(157)`** `reload=0.36ms(20)` `dyn=9.05ms` `chg=19.19ms` → **`fps=26.4`**；
+    - `f=4560`（后续新区域）: **`map=191.54ms(76)`**（`2.52ms`/张）→ **`fps=27.4`**。
+    - 结论：**首次旋转 26.4–28.4 FPS 尖峰 100% 由一次性新纹理创建/反平铺上传（`map`）造成**；另每帧固定支出 `dyn≈9–12ms/s` + `chg≈17–22ms/s`（约 `1.0ms/f`）。
+  - **稳态**（`20:14:19–20:14:32`，14s）：**`29.3–30.1 FPS`**，`gpu=616–649 ms/s`。
+  - **第二圈复用视角 360° 旋转**（`20:14:40–20:14:55`，16s）：**16/16 连续秒全部 `29.4–30.0 FPS`**（均值 **`29.74 FPS`**，`gpu=646–729 ms/s`）。
+  - **纹理缓存 & `m_bchost`**：全程 `lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。
+  - **CPU & GPU & 画面**：`ag_p14_top.txt` 进程 CPU **`288%–328% / 800%`（`36.0%–41.0%`，<90%）**，整机 **`56.8%–59.5%`（<90%）**；`ag_p14_final.png` **`GPU 60.9% (22.41 ms/f)`**，画面正确。
+- **后续方向（如需进一步压平首次冷加载尖峰）**：
+  - 将 `LatteTexture_CreateMapping()` 内只读 RAM 纹理的软件反平铺/解码移至后台线程池预解，主线程仅做 `vkCreateImage`/上传绑定；或对 `dyn≈10ms/s` 做脏标记门控以再省 ~0.3ms/f。

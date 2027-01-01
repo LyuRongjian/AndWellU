@@ -6,6 +6,9 @@
 #include "Cafe/HW/Latte/Core/LatteTextureLoader.h"
 
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #ifdef ENABLE_OPENGL
 #include "Cafe/HW/Latte/Renderer/OpenGL/OpenGLRenderer.h"
@@ -300,6 +303,18 @@ Latte::E_GX2SURFFMT LatteTexture_ReconstructGX2Format(const Latte::LATTE_SQ_TEX_
 
 void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, uint32 glBackendBaseTexUnit, _LatteRegisterSetTextureUnit* texRegBase)
 {
+#ifdef __ANDROID__
+	static const bool s_b1Prof = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.b1prof", p) > 0 && p[0] == '1';
+	}();
+#else
+	static const bool s_b1Prof = false;
+#endif
+	extern void WyB1ProfAdd(uint64 mapTsc, uint64 reloadTsc, uint64 dynTsc, uint64 chgTsc, uint32 mapN, uint32 reloadN, uint32 l1MissN);
+	uint64 bpMap = 0, bpReload = 0, bpDyn = 0, bpChg = 0;
+	uint32 bpMapN = 0, bpReloadN = 0, bpL1MissN = 0;
+
 	// G-2B Round 6: per-host-unit L1 register-to-view cache (invalidated whenever LatteTextureViewLookupCache changes)
 	struct WyTexUnitL1
 	{
@@ -417,13 +432,16 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
 			if (!textureView)
 			{
 				// view not found, create a new mapping which will also create a new texture if necessary
+				const uint64 t0 = s_b1Prof ? PPCTimer_getRawTsc() : 0;
 				textureView = LatteTexture_CreateMapping(physAddr, physMipAddr, width, height, depth, pitch, tileMode, swizzle, viewFirstMip, viewNumMips, viewFirstSlice, viewNumSlices, format, dim, dim, isDepthSampler);
+				if (s_b1Prof) { bpMap += PPCTimer_getRawTsc() - t0; bpMapN++; }
 				if (textureView == nullptr)
 					continue;
 				LatteGPUState.repeatTextureInitialization = true;
 			}
 			else if (hostUnit < LATTE_NUM_MAX_TEX_UNITS)
 			{
+				if (s_b1Prof) bpL1MissN++;
 				WyTexUnitL1& l1 = s_texUnitL1[hostUnit];
 				l1.lookupGen = l_lookupGen;
 				l1.words[0] = rawWords[0];
@@ -492,7 +510,9 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
 		// check for changes
 		// AndWellU: unified guard decision (honors debug.andwellu.guard=0 just like LatteTexture.cpp)
 		LatteTexture* l_baseTexture = textureView->baseTexture;
+		const uint64 bpC0 = s_b1Prof ? PPCTimer_getRawTsc() : 0;
 		const bool l_textureChanged = LatteTC_HasTextureChanged(l_baseTexture);
+		if (s_b1Prof) bpChg += PPCTimer_getRawTsc() - bpC0;
 		const bool l_guardBlocks = l_textureChanged && LatteTexture_GuardBlocksRamReload("legacy", l_baseTexture);
 		if ((l_textureChanged && !l_guardBlocks) || swizzleChanged)
 		{
@@ -507,12 +527,16 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
 				}
 			}
 			debug_printf("Reload reason: Data-change when bound as texture (new hash 0x%08x)\n", l_baseTexture->texDataHash2);
+			const uint64 bpR0 = s_b1Prof ? PPCTimer_getRawTsc() : 0;
 			LatteTexture_ReloadData(l_baseTexture);
+			if (s_b1Prof) { bpReload += PPCTimer_getRawTsc() - bpR0; bpReloadN++; }
 		}
 		LatteTexture* baseTexture = textureView->baseTexture;
 		if (baseTexture->reloadFromDynamicTextures)
 		{
+			const uint64 bpD0 = s_b1Prof ? PPCTimer_getRawTsc() : 0;
 			LatteTexture_UpdateCacheFromDynamicTextures(baseTexture);
+			if (s_b1Prof) bpDyn += PPCTimer_getRawTsc() - bpD0;
 			baseTexture->reloadFromDynamicTextures = false;
 		}
 		LatteTC_MarkTextureStillInUse(baseTexture);
@@ -537,6 +561,31 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
 		}
 		LatteTexture_setEffectiveTextureScale(shaderContext->shaderType, textureIndex, texScaleU, texScaleV);
 	}
+	if (s_b1Prof)
+		WyB1ProfAdd(bpMap, bpReload, bpDyn, bpChg, bpMapN, bpReloadN, bpL1MissN);
+}
+
+void WyB1ProfAdd(uint64 mapTsc, uint64 reloadTsc, uint64 dynTsc, uint64 chgTsc, uint32 mapN, uint32 reloadN, uint32 l1MissN)
+{
+	static uint64 s_map = 0, s_reload = 0, s_dyn = 0, s_chg = 0;
+	static uint32 s_mapN = 0, s_reloadN = 0, s_l1MissN = 0, s_lastF = 0, s_fAccum = 0;
+	s_map += mapTsc; s_reload += reloadTsc; s_dyn += dynTsc; s_chg += chgTsc;
+	s_mapN += mapN; s_reloadN += reloadN; s_l1MissN += l1MissN;
+	const uint32 cf = LatteGPUState.frameCounter;
+	if (cf == s_lastF) return;
+	s_lastF = cf;
+	if (++s_fAccum < 30) return;
+	const double mapMs = (double)PPCTimer_tscToMicroseconds(s_map) * 1e-3;
+	const double relMs = (double)PPCTimer_tscToMicroseconds(s_reload) * 1e-3;
+	const double dynMs = (double)PPCTimer_tscToMicroseconds(s_dyn) * 1e-3;
+	const double chgMs = (double)PPCTimer_tscToMicroseconds(s_chg) * 1e-3;
+	if (cf >= 3000 && (mapMs + relMs + dynMs + chgMs >= 5.0))
+	{
+		cemuLog_log(LogType::Force, "[B1PROF] f={} map={:.2f}ms({}) reload={:.2f}ms({}) dyn={:.2f}ms chg={:.2f}ms l1Miss={}",
+			cf, mapMs, s_mapN, relMs, s_reloadN, dynMs, chgMs, s_l1MissN);
+	}
+	s_map = s_reload = s_dyn = s_chg = 0;
+	s_mapN = s_reloadN = s_l1MissN = s_fAccum = 0;
 }
 
 // initialize textures used by the current drawcall
