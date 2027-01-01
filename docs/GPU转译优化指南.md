@@ -694,3 +694,25 @@
   - **背景进程确认**：即使 `fpstrace=0`，`ag_p26_top.txt` 中 `com.android.providers.media.module` 仍占 **`88.8%`** 单核（独立于 `fps_trace.txt` 的系统后台任务）。
   - **CPU / 画面 / 安全**：进程 CPU **`292% / 800%`（`36.5%`，<90%）**，整机 **`56.0%`（<90%）**；`ag_p26_rot_0..5.png` **6/6 全部干净正常**；`lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。
   - **备注**：`dumpsys gfxinfo` 仅统计 Android View/Compose 层（50th=6ms），不含 Vulkan `SurfaceView` swapchain 帧。
+
+## 38. 生命周期加固（`WySpareChunkPool` 可 join 收尾 / batch upload 清理）+ 长时耐久验证（`ag_p27`）
+
+- **通用安全加固**：
+  1. [VKRMemoryManager.cpp](file:///C:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.cpp)：将 `WySpareChunkPool` 改为可 `join()` 的后台线程并增加 `stop` 标志与 `shutdown(VkDevice)`（在 `~VkTextureChunkedHeap()` 中调用），销毁或切换 `(device, memType, chunkSize)` 时安全收尾并释放全部备用 `VkDeviceMemory`；在途过期分配返回后立即 `vkFreeMemory`，消除 `VkDevice` 销毁后 UAF 与泄漏风险。
+  2. [VulkanRenderer.cpp](file:///C:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp)：`wyFlushBatchUpload()` 入口防御性清理 `m_wyZeroCopyActive`/`m_wyZeroCopyTex`；`texture_clearSlice()` 在清理当前 batch 目标纹理前先刷出/清空 pending 状态，避免 clear 越序。
+- **`ag_p27` 长时耐久实测**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动；15s 稳态 → 首圈 360° → 二圈 360° → 30s 稳态保持 → 三圈 360°，共 `5170` 帧 / `1870` 审计帧）：
+  - **纹理内存与回收验证（健康收敛，无抖动回收）**：
+    - `fr=3000`: `2118 / 3396 MB`（`1485 tex`, `ded=1224`）
+    - `fr=3900`（首圈后）: `2528 / 3386 MB`（`2075 tex`, `ded=1224`）
+    - `fr=4200`（二圈后）: `2706 / 3336 MB`（`2183 tex`, `ded=1224`）
+    - `fr=4500`（稳态 +10s）: `2728 / 3334 MB`（`2202 tex`, `ded=1224`）
+    - `fr=4800`（稳态 +20s）: `2765 / 3344 MB`（`2224 tex`, `ded=1224`）
+    - `fr=5100`（三圈后）: `2868 / 3372 MB`（`2390 tex`, `ded=1224`）—— 距 `budget` 仍有 **504 MB** 余量，`ded` 全程恒定 `1224 MB`，全程 **`low=0`、`over=0`、`trim=0`、`[CHUNKALLOC]=0`**。
+  - **`R17M5` / `R17TS`（连续 5 个 300 帧桶）**：
+    - bucket 13（首圈）：`wallMs/f=34.86 ms/f`（`28.69 FPS`）、`totalGpu=22.24 ms/f`、`fenceWait=0.00`；
+    - bucket 14（二圈）：`wallMs/f=33.70 ms/f`（`29.67 FPS`）、`totalGpu=21.38 ms/f`、`fenceWait=0.04`；
+    - bucket 15（稳态保持）：`wallMs/f=33.93 ms/f`（`29.47 FPS`）、`totalGpu=20.94 ms/f`、`fenceWait=0.00`；
+    - bucket 16（稳态保持）：**`wallMs/f=33.38 ms/f`（`29.96 FPS`）**、`totalGpu=20.77 ms/f`、`fenceWait=0.00`；
+    - bucket 17（三圈）：`wallMs/f=34.72 ms/f`（`28.80 FPS`）、`totalGpu=22.34 ms/f`、`fenceWait=0.00`。
+  - **CPU / GPU / 画面 / 安全**：进程 CPU **`285% / 800%`（`35.6%`，<90%）**，整机 **`56.0%`（<90%）**，GPU **`61.2%–71.0%`（<90%）**；`ag_p27_rot_0..5.png` **6/6 全部干净正常**（overlay `27.28–29.71 FPS`）；`bcZ=0`、`bcY=0`。
+  - **严格 `≤100ms / ≥28 FPS` 逐帧审计**：1870 帧内仍有 `16` 段 >100ms 突发（首圈冷载 `120–292 ms`；另在稳态 `fr=4467` 与三圈 `fr=5058` 出现 `735 ms` / `1102 ms` 下降，同期 `top` 显示 `Mem free=146MB`、`[kdamond.0]` 与 `com.android.providers.media.module=81.4%` 后台活动活跃，非本模拟器缓存裁剪或块分配引发）。严格口径尚未完全通过。

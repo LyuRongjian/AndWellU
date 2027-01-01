@@ -8512,6 +8512,12 @@ struct WyClrProfCallScope
 
 void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex)
 {
+	if (m_wyBatchUploadTex == (LatteTextureVk*)hostTexture)
+	{
+		m_wyZeroCopyActive = false;
+		m_wyZeroCopyTex = nullptr;
+		wyFlushBatchUpload();
+	}
 	if (hostTexture && !hostTexture->enableReadback && LatteTexture_IsDrcTrackable(hostTexture))
 	{
 		uint32 l_clrStart = 0, l_clrSize = 0;
@@ -8997,6 +9003,8 @@ void* VulkanRenderer::texture_beginZeroCopyUpload(LatteTexture* hostTexture, uin
 
 void VulkanRenderer::wyFlushBatchUpload()
 {
+	m_wyZeroCopyActive = false;
+	m_wyZeroCopyTex = nullptr;
 	if (!m_wyBatchUploadTex || m_wyBatchUploadRegions.empty())
 	{
 		m_wyBatchUploadRegions.clear();

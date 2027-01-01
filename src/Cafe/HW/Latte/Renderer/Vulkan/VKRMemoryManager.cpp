@@ -378,17 +378,6 @@ void VKRSynchronizedHeapAllocator::GetStats(uint32& numBuffers, size_t& totalBuf
 	m_chunkedHeap.GetStats(numBuffers, totalBufferSize, freeBufferSize);
 }
 
-/* VkTextureChunkedHeap */
-
-VkTextureChunkedHeap::~VkTextureChunkedHeap()
-{
-	VkDevice device = VulkanRenderer::GetInstance()->GetLogicalDevice();
-	for (auto& i : m_list_chunkInfo)
-	{
-		vkFreeMemory(device, i.mem, nullptr);
-	}
-}
-
 #ifdef __ANDROID__
 namespace
 {
@@ -399,6 +388,7 @@ struct WySpareChunkPool
 	std::condition_variable cv;
 	std::thread worker;
 	bool started = false;
+	bool stop = false;
 	VkDevice device = VK_NULL_HANDLE;
 	uint32 memType = 0;
 	uint32 chunkSize = 0;
@@ -407,6 +397,7 @@ struct WySpareChunkPool
 	void ensureStartedLocked()
 	{
 		if (started) return;
+		stop = false;
 		started = true;
 		worker = std::thread([this]() {
 			for (;;)
@@ -416,7 +407,9 @@ struct WySpareChunkPool
 				uint32 sz;
 				{
 					std::unique_lock<std::mutex> lk(mtx);
-					cv.wait(lk, [&]() { return device != VK_NULL_HANDLE && chunkSize > 0 && ready.size() < kTargetSpare; });
+					cv.wait(lk, [&]() { return stop || (device != VK_NULL_HANDLE && chunkSize > 0 && ready.size() < kTargetSpare); });
+					if (stop)
+						return;
 					dev = device;
 					mt = memType;
 					sz = chunkSize;
@@ -429,43 +422,91 @@ struct WySpareChunkPool
 				VkResult r = vkAllocateMemory(dev, &allocInfo, nullptr, &mem);
 				if (r != VK_SUCCESS || mem == VK_NULL_HANDLE)
 				{
-					std::this_thread::sleep_for(std::chrono::milliseconds(50));
+					std::unique_lock<std::mutex> lk(mtx);
+					cv.wait_for(lk, std::chrono::milliseconds(50), [&]() { return stop; });
+					if (stop)
+						return;
 					continue;
 				}
 				std::lock_guard<std::mutex> lk(mtx);
-				if (device == dev && memType == mt && chunkSize == sz && ready.size() < kTargetSpare)
+				if (!stop && device == dev && memType == mt && chunkSize == sz && ready.size() < kTargetSpare)
 					ready.push_back(mem);
 				else
 					vkFreeMemory(dev, mem, nullptr);
 			}
 		});
-		worker.detach();
+	}
+
+	void shutdown(VkDevice dev)
+	{
+		std::thread toJoin;
+		{
+			std::lock_guard<std::mutex> lk(mtx);
+			if (dev != VK_NULL_HANDLE && device != dev)
+				return;
+			stop = true;
+			if (worker.joinable())
+				toJoin = std::move(worker);
+			cv.notify_all();
+		}
+		if (toJoin.joinable())
+			toJoin.join();
+		std::lock_guard<std::mutex> lk(mtx);
+		started = false;
+		stop = false;
+		while (!ready.empty())
+		{
+			if (device != VK_NULL_HANDLE)
+				vkFreeMemory(device, ready.front(), nullptr);
+			ready.pop_front();
+		}
+		device = VK_NULL_HANDLE;
+		memType = 0;
+		chunkSize = 0;
 	}
 
 	VkDeviceMemory tryPop(VkDevice dev, uint32 mt, uint32 sz)
 	{
-		std::lock_guard<std::mutex> lk(mtx);
-		if (device != dev)
+		if (dev == VK_NULL_HANDLE || sz == 0)
+			return VK_NULL_HANDLE;
 		{
-			while (!ready.empty())
+			std::lock_guard<std::mutex> lk(mtx);
+			if (device != VK_NULL_HANDLE && device != dev)
 			{
-				vkFreeMemory(device, ready.front(), nullptr);
-				ready.pop_front();
+				// Release lock to cleanly join worker bound to old device.
 			}
-			device = dev;
-			memType = mt;
-			chunkSize = sz;
+			else
+			{
+				if (memType != mt || chunkSize != sz)
+				{
+					while (!ready.empty())
+					{
+						if (device != VK_NULL_HANDLE)
+							vkFreeMemory(device, ready.front(), nullptr);
+						ready.pop_front();
+					}
+					memType = mt;
+					chunkSize = sz;
+				}
+				device = dev;
+				ensureStartedLocked();
+				if (!ready.empty())
+				{
+					VkDeviceMemory m = ready.front();
+					ready.pop_front();
+					cv.notify_one();
+					return m;
+				}
+				cv.notify_one();
+				return VK_NULL_HANDLE;
+			}
 		}
-		ensureStartedLocked();
-		if (memType == mt && chunkSize == sz && !ready.empty())
-		{
-			VkDeviceMemory m = ready.front();
-			ready.pop_front();
-			cv.notify_one();
-			return m;
-		}
+		shutdown(VK_NULL_HANDLE);
+		std::lock_guard<std::mutex> lk(mtx);
+		device = dev;
 		memType = mt;
 		chunkSize = sz;
+		ensureStartedLocked();
 		cv.notify_one();
 		return VK_NULL_HANDLE;
 	}
@@ -473,6 +514,20 @@ struct WySpareChunkPool
 static WySpareChunkPool s_wySpareChunkPool;
 } // namespace
 #endif
+
+/* VkTextureChunkedHeap */
+
+VkTextureChunkedHeap::~VkTextureChunkedHeap()
+{
+	VkDevice device = VulkanRenderer::GetInstance()->GetLogicalDevice();
+#ifdef __ANDROID__
+	s_wySpareChunkPool.shutdown(device);
+#endif
+	for (auto& i : m_list_chunkInfo)
+	{
+		vkFreeMemory(device, i.mem, nullptr);
+	}
+}
 
 uint32 VkTextureChunkedHeap::allocateNewChunk(uint32 chunkIndex, uint32 minimumAllocationSize)
 {
