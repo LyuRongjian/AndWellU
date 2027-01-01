@@ -444,3 +444,22 @@
     - **首次扫过未缓存新区域**（`18:59:50–18:59:56`）：**`28.3–29.4 FPS`**（较修复前 `23.4–27.6 FPS` 大幅收窄），对应首次 `upS[0]=153–465`、2 次 `streamout` 同步编译与 7 次 `pl ASYNC`（`17.8–132.6ms`）；
     - 截图 `ag_p4_final.png` / `ag_p5_after.png` / `ag_p6_after.png` 画面全部干净正确；全程 `bcZ=0 bcY=0`。
   - **遗留观察（低优先）**：`WyTextureCacheLowMemory()` 中 `rssHigh`（`RES > 40%`）在 16GB 机上因 `RES=5.8–6.2GB`（含 `SHR=3.5GB`）触发 `lowMem=1`，每 ~2 秒零星 trim 1–8 张纹理；未引起显著掉帧，后续可评估按可用内存/匿名页比例判定。
+
+## 24. `rssHigh` 改用私有 RSS 消除零星 `lowMem=1` trim + 缓冲缓存间隙上传负结果回退
+
+- **通用修复**（`src/Cafe/HW/Latte/Core/LatteTextureCache.cpp::WyTextureCacheLowMemory()`）：
+  - `/proc/self/statm` 实测（kpad PID 32119）：`resident=5606MB (35.3%)`、`shared=3286MB`、**私有 RSS `resident-shared=2320MB (14.6%)`**、`MemAvailable=5675MB (35.7%)`。
+  - 原 `rssHigh` 误把 `SHR=3.3–4.0GB` 共享映射计入堆压力，导致 `lowMem=1` 误触发并每 ~2s 零星驱逐 1–8 张纹理。改为读取 `residentPages - sharedPages` 私有页（`availLow` / `swapLow` 保持有效）。
+- **负结果记录（已立即回退，禁止重做）**：
+  - `ag_p7` 曾尝试在 `LatteBufferCache.cpp::BufferCacheNode::Create()` 中仅对未被 `overlappingObjects` 覆盖的间隙子区间调用 `syncFromRAM()`；虽然未崩溃，但 **`ag_p7_final.png` 出现大面积绿色拉伸几何**（第一优先画面正确性受损），已立刻 `git checkout` 回退 `LatteBufferCache.cpp`。
+- **同步编译核对**：
+  - `VulkanRendererCore.cpp:1546` 的 `mmVGT_STRMOUT_EN != 0` 强制同步编译是保护持久化 streamout 缓冲的正确性守卫，不放开为异步；`ag_p6` 逐帧时间戳确认 `45–58ms` 尖峰对应高 `dc`（`5032–5560`）/首次 `upS[0]`/`FSOpenFile` 资源加载，而非 `fr=6669/6696` 这两次 streamout 编译。
+- **`ag_p8` 纯默认路径验证**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动，冷启动）：
+  - **纹理缓存**：全程 `lowMem=0`、`over=0`、`trimDel=0`（**`AndWellUTexTrim` 0 次**），`budgetBytes=3357–3778MB`，`texUsed=2736MB`。
+  - **画面**（`ag_p8_rot_0..5.png`，测量窗口外独立拍摄 6 角度 360°）：**6/6 全部干净正常**，无拉伸几何/色块。
+  - **稳态**（`19:16:43–19:16:58`，16s 无 `screencap`）：**`29.7–30.2 FPS`**，`gpu=607–662 ms/s`、`R17M5 wallMs/f=33.31 ms/f`、`R17TS totalGpuMs/f=20.79 ms/f`、`fenceWait=0.00`。
+  - **360° 旋转**（无 `screencap`）：
+    - 首次未缓存区域（`19:17:00–19:17:06`）：`25.4–29.0 FPS`（`upS[0]=97–455`，`gpu=613–690 ms/s`，CPU 流式加载受限而非 GPU 受限）；
+    - 第二圈复用视角（`19:17:07–19:17:28`，22s）：**20/22 秒为 `29.4–30.2 FPS`**（`gpu=656–747 ms/s`），仅 `19:17:20–21` 瞬时 `26.9/27.1 FPS`。
+  - **CPU**（`ag_p8_top.txt`，8 核 = 800%）：整机 **`56.3%–58.5%`**（<90%），`AndWellU` **`315%–346%`（`39.4%–43.3%`，<90%）**。
+  - **`m_bchost` 安全**：全程 `bcZ=0 bcY=0`。

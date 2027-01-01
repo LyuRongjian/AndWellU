@@ -639,17 +639,20 @@ static bool WyTextureCacheLowMemory(uint64* outTotalKB = nullptr, uint64* outAva
 				s_totalKB = memTotal;
 				s_availKB = memAvail;
 			}
-			// Own resident memory (generic pressure signal, independent of how MemAvailable fluctuates)
+			// Own private resident memory (resident - shared): generic pressure signal that avoids
+			// counting shared memfd / driver mappings (often >3GB) as unshareable heap pressure.
 			uint64 rssKb = 0;
 			FILE* sf = fopen("/proc/self/statm", "r");
 			if (sf)
 			{
-				uint64 sizePages = 0, residentPages = 0;
-				if (fscanf(sf, "%llu %llu", &sizePages, &residentPages) == 2)
+				uint64 sizePages = 0, residentPages = 0, sharedPages = 0;
+				const int scanned = fscanf(sf, "%llu %llu %llu", &sizePages, &residentPages, &sharedPages);
+				if (scanned >= 2)
 				{
 					const long l_pageSize = sysconf(_SC_PAGESIZE);
 					const uint64 l_pageKb = (l_pageSize > 0) ? std::max<uint64>(1, (uint64)l_pageSize / 1024) : 4;
-					rssKb = residentPages * l_pageKb; // real OS page size returns KB
+					const uint64 privatePages = (scanned >= 3 && residentPages > sharedPages) ? (residentPages - sharedPages) : residentPages;
+					rssKb = privatePages * l_pageKb; // real OS page size returns KB
 				}
 				fclose(sf);
 			}
