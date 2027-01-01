@@ -1950,10 +1950,10 @@ struct WyBcParPool
 		activeWorkers = ActiveWorkers();
 		const bool l_pin = PinLittle();
 		__android_log_print(ANDROID_LOG_INFO, "AndWellU",
-			"bcpar enabled=1 workers=%d minBlks=8192 minBlkH=32 pinLittle=%d",
+			"bcpar enabled=1 workers=%d minBlks=32768 minBlkH=128 pinLittle=%d",
 			activeWorkers, l_pin ? 1 : 0);
 		cemuLog_log(LogType::Force,
-			"AndWellU: bcpar enabled=1 workers={} minBlks=8192 minBlkH=32 pinLittle={}",
+			"AndWellU: bcpar enabled=1 workers={} minBlks=32768 minBlkH=128 pinLittle={}",
 			activeWorkers, l_pin ? 1 : 0);
 		for (int i = 0; i < activeWorkers; ++i)
 		{
@@ -2063,7 +2063,7 @@ static inline void wyForEachBCBlock(LatteTextureLoaderCtx* tl, BlockFn&& fn)
 				}
 			};
 #if defined(__ANDROID__)
-			if (WyBcParPool::IsEnabled() && (sint64)blkW * (sint64)blkH >= 8192 && blkH >= 32)
+			if (WyBcParPool::IsEnabled() && (sint64)blkW * (sint64)blkH >= 32768 && blkH >= 128)
 			{
 				std::atomic<sint32> nextYt{ 0 };
 				GetWyBcParPool().Run([&]() {

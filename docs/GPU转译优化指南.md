@@ -1185,3 +1185,27 @@
   2. **关键新线索**：即便在 **`bcpar=0`**（完全无线程池等待）下，启动尖峰 #1 仍有 **`totW - totC = 424.85 - 268.21 = 156.64ms`** 的非 CPU 等待，说明 `LatteTexture_updateTextures()` 内部仍存在同步阻塞等待（待查 `WyEnsureStagingCapacity` / `WyReclaimStagingBudget` fence 等待或 `LatteThread` 抢占）。
   3. **冷 1 圈（`54.42` vs `64.67ms`）**：`bcpar=0` 墙钟反快 `10.25ms`，提示 `minBlks=8192` 下中等纹理的唤醒/尾等待抵消了并行收益；下一轮可测试提高 `minBlks`（保留大纹理 `-35～-81ms` 收益、去除中等纹理 `10ms` 唤醒税）。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p64_a1_{fpstrace,log}.txt`、`ag_p65_unpin_{fpstrace,log}.txt`、`ag_p66_nopar_{fpstrace,log}.txt`。
+
+## 69. 提高 `bcpar` 门槛（`32768/128`）+ `[STAGINGWAIT]` 实锤 `286.24ms` fence 等待 + `fpstrace 16MB`（`ag_p67_long`）
+
+- **改动**（默认路径，无游戏/psHash 白名单）：
+  1. [LatteTextureLoader.h](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLoader.h)：`WyBcParPool` 门槛由 `8192/32 → 32768/128`（仅对 `≥1024×512` 级大纹理唤醒并行池，去掉中等纹理 `10.25ms` 唤醒/尾等待税）。
+  2. [VulkanRenderer.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp)：`WyEnsureStagingCapacity()` 增加仅在等待 `≥2.0ms` 时打印 `[STAGINGWAIT]` 日志。
+  3. [LattePerformanceMonitor.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LattePerformanceMonitor.cpp)：`kWyFpsTraceMaxBytes` 由 `8MB → 16MB`，彻底消除 `fr≈8100` 截断。
+- **`[STAGINGWAIT]` 实锤 §68 的 `156.64ms` 非 CPU 等待（合计 `286.24ms`）**：
+  - `f=825`: `35.00ms` (3 次)；`f=828`: `56.61ms` (5 次)；**`f=2851`: `113.22ms` (7 次，占 `totW-totC` 的 72%)**；`f=2852`: `22.88ms` (3 次)；`f=2925`: `40.78ms` (4 次)；`f=2926`: `17.75ms` (3 次)。
+  - 证实启动簇非 CPU 等待主体为 `128MB` staging 环打满后的同步 `SubmitCommandBuffer() + WyReclaimStagingBudget()` fence 等待。
+- **`ag_p67_long` 纯默认路径实测（`fr=0..8262`，`fpstrace` `8,391,884 B` 未截断；统一口径 `dt>35ms, sum>100ms` 共 `44 段`）**：
+  - `0..299` `28.94` (3 段: `150/122/332ms`)；`300..599` `30.06` (0)；`600..899` `28.18` (2 段: `472/356ms`)；`900..1799` `30.06` (0/0/0)；`1800..2099` `29.66` (1 段: `170ms`)；`2100..2699` `30.06` (0/0)。
+  - **`2700..2999`**: **`23.09 FPS`** (vs `p60 22.08`, **`+1.01 FPS`**; 9 段, worst `3590/1020ms`)；`3000..3299` `28.99` (0 段)。
+  - **`3300..3599`**: **`29.96 FPS` (0 段)**；`3600..3899` `29.99` (1 段 `113ms`)。
+  - **冷 1 圈显著改善**：`3900..4199` **`29.63 FPS`** (worst **`136ms` vs `p60 609ms`**)；`4200..4499` **`29.37 FPS`** (vs `p60 28.09`, **`+1.28 FPS`**, `7→2` 段)；**`4500..4799` `29.96 FPS` (0 段)**。
+  - **缓存/长稳态**：**`4800..5699` `30.00 / 29.91 / 29.95 FPS`（连续 900 帧 `0/0/0` 段）**；`5700..6599` `30.01/29.86/29.92` (`1/1/2` 段)。
+  - **回收期**：`6600..6899` `29.74` (3 段)；`6900..7199` `29.54` (5 段)；`7200..7499` `29.64` (1 段 `103ms`)；`7500..7799` `29.55` (4 段)；`7800..8099` `29.61` (3 段)；`8100..8262` `29.51` (1 段 `170ms`)。
+- **GPU / CPU / 内存 / 画面**：
+  - `R17TS` (`b15..26`)：`20.97–21.52 ms/f`（`58.4%–63.2%`，`ident=OK, dropCnt=0`）。
+  - `R17M5` (`b16..27`)：`renderCpuMs/f=18.03–21.81 ms/f`。
+  - CPU 与内存：`top` 进程 `325%/800%`（整机忙 `493/800=61.6%`, used `14117M`, free `1403M`, Swap `1097M`）；`top_after` 进程 `259%/800%`（整机忙 `393/800=49.1%`, used `15201M`, free `320M`, Swap `1097M`）；`texUsed 3080→2171MB`（`ded=688MB`, `lowMem=0, over=0, trimDel=0`）。
+  - 画面：7/7 截图干净（`ag_p67_long_rot_0..5.png` + `final.png`，HUD `28.77–29.92 FPS`）；`logcat_sel`（`--pid` 抓取 `MMUD`/`RenderInspector`/`MIUIInput` 等进程日志）。
+- **下一步**：基于 `[STAGINGWAIT]` 实锤，评估 `kStagingBudgetBytes=256MB` 配套 `l_keepBuffers=8`（或分块流式上传异步回收），消除 `f=825..2926` 共 **`286.24ms`** 的同步 fence 等待。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p67_long_{fpstrace,log,logcat_sel,top,top_after}.txt`、`ag_p67_long_rot_0..5.png`、`ag_p67_long_final.png`。

@@ -3504,6 +3504,7 @@ bool VulkanRenderer::WyEnsureStagingCapacity(uint32 size, uint32 alignment)
 		return false;
 	}
 	m_wyStagingBudgetFlush = true;
+	const auto l_stWaitT0 = std::chrono::steady_clock::now();
 	bool l_ok = false;
 	uint32 l_submits = 0;
 	for (uint32 l_attempt = 0; l_attempt < 6 && !l_ok; ++l_attempt)
@@ -3537,6 +3538,15 @@ bool VulkanRenderer::WyEnsureStagingCapacity(uint32 size, uint32 alignment)
 			break;
 	}
 	m_wyStagingBudgetFlush = false;
+	const double l_stWaitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_stWaitT0).count();
+	if (l_stWaitMs >= 2.0)
+	{
+		static std::atomic<uint32> s_stWaitLog{ 0 };
+		const uint32 l_wn = s_stWaitLog.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (l_wn <= 48 || (l_wn % 64) == 0)
+			cemuLog_log(LogType::Force, "[STAGINGWAIT] #{} f={} reqKB={} submits={} ok={} took={:.2f}ms",
+				l_wn, LatteGPUState.frameCounter, (size + 1023u) / 1024u, l_submits, l_ok ? 1 : 0, l_stWaitMs);
+	}
 	if (!l_ok)
 	{
 		static std::atomic<uint32> s_rotateFailLog{ 0 };

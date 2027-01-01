@@ -5520,7 +5520,7 @@ bool WyPerf_FPSTraceSleepEnabled()
 #endif
 }
 
-static constexpr uint64 kWyFpsTraceMaxBytes = 8ull * 1024ull * 1024ull;
+static constexpr uint64 kWyFpsTraceMaxBytes = 16ull * 1024ull * 1024ull;
 static constexpr size_t kWyFpsTracePendingLimit = 64 * 1024;
 
 using WyFpsTraceState = wy_trace::State;
