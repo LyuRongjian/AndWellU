@@ -1138,14 +1138,30 @@
   - CPU 与内存：`top` 进程 `337%/800%`（整机忙 **`489/800=61.1%`**, used `13768M`, free `1753M`）；`top_after` 进程 `292%/800%`（整机忙 **`401/800=50.1%`**, used `14741M`, free `779M`, Swap `1099M`）；`texUsed 3053→2005MB`（`ded=688MB`），`lowMem=0, over=0, trimDel=0`；7/7 截图干净（`rot_0..5` + `final`）。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p61_2w_{fpstrace,log,logcat_sel,top,top_after}.txt`、`ag_p61_2w_rot_0..5.png`、`ag_p61_2w_final.png`。
 
-## 66. `WySnap` 清表前日志实锤 `count_cap` + `kStagingBudgetBytes=256MB` 负结果回退（`ag_p62_long`）
+## 66. `WySnap` 清表前日志实锤 `count_cap` + `kStagingBudgetBytes=256MB` 负结果回退（`ag_p62_long`，非默认实验构建）
 
+- **说明**：`ag_p62_long` 为 `kStagingBudgetBytes=256MB` 实验构建（已回退为 `128MB`），非纯默认路径基线；`bf9e15f1` 之后需重新跑纯默认路径整轮验证。
 - **`WySnap` 实证（清表前打印）**：
-  - `[05:59:36.174] WySnap: recorded snapshot limit reached (count_cap, preCount=16384 preBytes=197720300 size=5424)` — 实测触发 **`count_cap`**（`16384` 条，`188.6MB`），而非 `256MB` 字节上限。
+  - `[05:59:36.174] WySnap: recorded snapshot limit reached (count_cap, preCount=16384 preBytes=197720300 size=5424)` — 实测触发 **`count_cap`**（`16384` 条，`188.6MB`），而非 `256MB` 字节上限；该时刻早于启动簇首段 `fr=2842`（`05:59:38.543`）约 `2.4s`，不重合。
   - `[05:58:02.606] AndWellU: bcpar enabled=1 workers=3 minBlks=8192 minBlkH=32 pinLittle=1`（`log.txt` 稳定留痕）。
-- **`kStagingBudgetBytes 128→256MB`（保持 `l_keepBuffers=4`）A/B 实测（`ag_p62_long`, `fr=0..8140`）**：
-  - 副作用：空闲 60 帧回收 `idx=4..7` 后在流式峰值反复重分配 32MB 块（`05:58:30` `idx=1..7` `34.7ms`、`05:59:38` `idx=4..7` `16.41ms`、`05:59:43` `idx=7` `5.82ms`、`06:00:30` `idx=4..5` `9.42ms`）。
-  - 统一口径（`dt>35ms, sum>100ms`）突发总数 **`49 段`**（高于 `128MB` 基线 `ag_p60_long` 的 `40 段`）；`2700..2999` `21.91` (6 段)，`6900..7499` 回落至 `28.54/28.36`（`5/7 段`）；仅 `3900..4199` `30.07` (0) 与 `4200..4499` `29.67` (3) 表现更佳。
+- **`kStagingBudgetBytes 128→256MB`（保持 `l_keepBuffers=4`）A/B 实测（`ag_p62_long`, `fpstrace` 覆盖 `fr=0..8140`）**：
+  - `fpstrace` 截断说明：`[06:02:41.182] [FPSTrace] capped at 8388606 bytes (limit 8388608)`，而 `log.txt` 当轮真实运行至 `06:02:51.192`（**`fr≥8438`**）。
+  - `logcat_sel` 说明：`-s AndWellU:I *:E -t 200` 输出 149 行均为系统 `E` 错误（`AndWellU` 行数 = 0），**以 `log.txt` 为准**。
+  - 副作用：空闲 60 帧回收 `idx=4..7` 后在流式峰值反复重分配 32MB 块（`05:58:30` `idx=1..7` `34.71ms`、`05:59:38` `idx=4..7` `16.41ms`、`05:59:43` `idx=7` `5.82ms`、`06:00:30` `idx=4..5` `9.42ms`），均与突发精确重合。
+  - 统一口径（`dt>35ms, sum>100ms`，窗口 `FPS=(b-a)/(t_b-t_a)`）突发总数 **`49 段`**（高于 `128MB` 基线 `ag_p60_long` 的 `40 段`）；`2700..2999` `21.89` (6 段)，`4200..4499` `29.68` (3 段)，`6900..7199` `28.58` (5 段)，`7200..7499` `28.36` (7 段)；仅 `3900..4199` `30.07` (0) 与 `4200..4499` `29.68` (3) 表现更佳。
   - **决定**：**已回退 `kStagingBudgetBytes=128MB`**；仅保留 `WySnap` 清表前 `preCount/preBytes/branch` 诊断日志与 §65 文档修正。
-- **GPU / CPU / 内存 / 画面**：`R17TS` (`b16..27`) `20.71–21.93 ms/f`（`ident=OK, dropCnt=0`）；`top` 进程 `337%/800%`（整机忙 `507/800=63.4%`, used `14062M`, free `1459M`, Swap `1099M`）；`top_after` 进程 `255%/800%`（整机忙 `359/800=44.9%`, used `14861M`, free `660M`, Swap `1099M`）；`texUsed 3128→2153MB`（`ded=688MB`），`lowMem=0, over=0, trimDel=0`；7/7 截图干净（HUD `28.84–30.08 FPS`）。
+- **实验构建指标参考（非默认）**：`R17TS` (`b11..27`) `20.71–21.93 ms/f`（`ident=OK, dropCnt=0`）；`top` 进程 `337%/800%`（整机忙 `507/800=63.4%`, used `14062M`, free `1459M`, Swap `1099M`）；`top_after` 进程 `255%/800%`（整机忙 `359/800=44.9%`, used `14861M`, free `660M`, Swap `1099M`）；`texUsed 3128→2153MB`（`ded=688MB`），`lowMem=0, over=0, trimDel=0`；7/7 截图干净（HUD `28.84–30.08 FPS`）。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p62_long_{fpstrace,log,logcat_sel,top,top_after}.txt`、`ag_p62_long_rot_0..5.png`、`ag_p62_long_final.png`。
+
+## 67. 默认 `128MB/3w` 启动簇剖析（`ag_p63_prof`）与回退 `WySnap` 计数上限（`16384 → 4096`）
+
+- **`ag_p63_prof`（默认 `128MB` staging / `3 workers` + `b1prof=1, wallprof=1, cpprof=1, fpstrace=1`，覆盖至 `fr=5371`）关键实证**：
+  - **启动簇主因锁定 `draw_beginSequence()`（`beg`）**：`WYCPPROF #0..#4`（`f=2850..2970`）：
+    - `f=2850`: `tot=27.41ms/f`, `beg=2.83ms/f`
+    - `f=2880`: `tot=27.48ms/f`, `beg=2.81ms/f`
+    - **`f=2910`: `tot=39.08ms/f`, `beg=12.64ms/f`（`+9.83ms/f × 30f ≈ 295ms`，占整桶 `+12.4ms/f` 增幅的 79%）**，对应 `draw_beginSequence()` 内的 `LatteTexture_updateTextures()` 同步纹理解码/上传突发（与 `ag_p56_diag` `B1PROF` `map=336.72ms / zc=128.05ms / dec=406.24ms / reload=241.75ms` 吻合）。
+    - `f=2940`: `tot=31.00ms/f`, `beg=3.16ms/f`；`f=3000+`: 回到 `tot=26.33–26.99ms/f`, `beg=2.73–2.79ms/f`。
+  - **`STAGINGALLOC` 仅在早期分配 4 块**：`idx=0` `1.03ms`（`06:20:32`）、`idx=1..3` `6.20/5.16/5.15ms`（`06:21:00`），启动簇 `fr=2800..3000` 内零重分配。
+  - **发现 `WySnap` 计数上限翻 4 倍的稳态副作用**：对比 `ag_p56_diag`（`4096`），`ag_p63_prof`（`16384`）下每帧 `tryRec` 从 `0.74–0.89 ms/f`（`cm=0.55–0.62`, `KB=2819–3127`）抬升至 **`1.18–1.45 ms/f`（`cm=0.86–1.05`, `KB=4257–4543`）**，即每帧多出 **`+0.45ms/f`** 的 `memcmp` 开销，且未能消除启动簇。
+- **改动**（[WyAttribSnapshotCache.inl](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/WyAttribSnapshotCache.inl)）：将已录制快照上限回退为 **`4096`**、`s_wyAttribSnapshots` 回退为 **`512`**（保留清表前 `preCount/preBytes/branch` 诊断日志）。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p63_prof_{fpstrace,log}.txt`。
