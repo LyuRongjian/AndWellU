@@ -267,10 +267,10 @@ void VKRSynchronizedRingAllocator::CleanupBuffer(uint64 latestFinishedCommandBuf
 			itr.cleanupCounter++;
 	}
 
-	// Release idle trailing buffers promptly while keeping 2 STAGING buffers (64 MB) warm
-	// so bursts of streamed textures after brief steady intervals do not repeatedly unmap,
-	// re-allocate, and soft-fault the same 32 MB host-visible ring buffer.
-	const size_t l_keepBuffers = (m_bufferType == VKR_BUFFER_TYPE::STAGING) ? 2 : 1;
+	// Release idle trailing buffers promptly while keeping up to 4 STAGING buffers (128 MB,
+	// matching kStagingBudgetBytes) warm so bursts of streamed textures after brief steady
+	// intervals do not repeatedly unmap, re-allocate, and soft-fault 32 MB ring chunks.
+	const size_t l_keepBuffers = (m_bufferType == VKR_BUFFER_TYPE::STAGING) ? 4 : 1;
 	while (m_buffers.size() > l_keepBuffers)
 	{
 		auto& lastBuffer = m_buffers.back();
