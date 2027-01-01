@@ -681,3 +681,16 @@
 - **结论**：
   - 1 秒窗口口径（`≥ 28 FPS`）、缓存第二圈严格 `≤ 100 ms` 口径、360° 画面正确性、稳态 CPU/GPU `< 90%` **均已达标**；
   - 仅剩首次未缓存冷 360° 在严格逐帧 `≤ 100 ms` 连续突发口径上仍有 `116–206 ms` 短突发（未放宽口径，需在后续轮次继续压低冷帧 `dt` 波动）。
+
+## 37. `fpstrace=0` 纯默认对照（`ag_p26`）
+
+- **目的**：核实 `fps_trace.txt` `/sdcard` 写入与 `com.android.providers.media.module` 是否为稳态/旋转抖动主因。
+- **`ag_p26` 实测结果**（`eb946786`，`fpstrace=0`, `b1prof=0`, `rsfilter=0`, `renderscale=1.0`, 系统 Mali 驱动）：
+  - **`R17M5`（零 `fps_trace.txt` 300 帧均值）**：
+    - bucket 11（稳态）：**`wallMs/f=33.26 ms/f`（`30.07 FPS`）**、`renderCpuMs/f=17.92 ms/f`、`fenceWaitMs/f=0.00`；
+    - bucket 12（稳态→首圈）：**`wallMs/f=33.39 ms/f`（`29.95 FPS`）**、`renderCpuMs/f=17.93 ms/f`、`fenceWaitMs/f=0.00`；
+    - bucket 13（首圈冷 360°→二圈）：**`wallMs/f=34.71 ms/f`（`28.81 FPS`）**、`renderCpuMs/f=18.83 ms/f`、`fenceWaitMs/f=0.00`。
+  - **`R17TS`**：稳态 `totalGpuMs/f=20.72–21.00 ms/f`（`62.2%–63.0%`），旋转期 `21.72 ms/f`（`65.2%`）；`[CHUNKALLOC]` **`0` 次**。
+  - **背景进程确认**：即使 `fpstrace=0`，`ag_p26_top.txt` 中 `com.android.providers.media.module` 仍占 **`88.8%`** 单核（独立于 `fps_trace.txt` 的系统后台任务）。
+  - **CPU / 画面 / 安全**：进程 CPU **`292% / 800%`（`36.5%`，<90%）**，整机 **`56.0%`（<90%）**；`ag_p26_rot_0..5.png` **6/6 全部干净正常**；`lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。
+  - **备注**：`dumpsys gfxinfo` 仅统计 Android View/Compose 层（50th=6ms），不含 Vulkan `SurfaceView` swapchain 帧。
