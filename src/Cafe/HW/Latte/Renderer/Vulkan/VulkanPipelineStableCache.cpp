@@ -289,7 +289,7 @@ void VulkanPipelineStableCache::LoadPipelineFromCache(std::span<uint8> fileData)
 			s_spinlockSharedInternal.unlock();
 			return;
 		}
-		rebuildOK = pipelineCompiler.Compile(true, true, false) && pipelineCompiler.m_compileSucceeded;
+		rebuildOK = pipelineCompiler.Compile(true, false, false) && pipelineCompiler.m_compileSucceeded;
 	}
 	if (!rebuildOK)
 	{

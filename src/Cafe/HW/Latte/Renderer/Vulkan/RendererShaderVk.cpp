@@ -19,6 +19,8 @@
 #include <cmath>
 #include <cstring>
 #if defined(__ANDROID__)
+#include <cerrno>
+#include <sys/resource.h>
 #include <sys/system_properties.h>
 #endif
 
@@ -1309,7 +1311,7 @@ public:
 		// create thread pool
 		const uint32 threadCount = 2;
 		for (uint32 i = 0; i < threadCount; ++i)
-			s_threads.emplace_back(&_ShaderVkThreadPool::CompilerThreadFunc, this);
+			s_threads.emplace_back(&_ShaderVkThreadPool::CompilerThreadFunc, this, i);
 	}
 
 	void StopThreads()
@@ -1328,9 +1330,21 @@ public:
 		StopThreads();
 	}
 
-	void CompilerThreadFunc()
+	void CompilerThreadFunc(uint32 threadIndex)
 	{
 		SetThreadName("vkShaderComp");
+#if defined(__ANDROID__)
+		static const bool s_lowerPrio = []() -> bool {
+			char p[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.compprio", p) > 0 && p[0] == '0')
+				return false;
+			return true;
+		}();
+		if (s_lowerPrio && threadIndex != 0 && setpriority(PRIO_PROCESS, 0, 10) != 0)
+			cemuLog_log(LogType::Force, "Failed to lower vkShaderComp priority: errno={}", errno);
+#else
+		(void)threadIndex;
+#endif
 		while (m_threadsActive.load(std::memory_order::relaxed))
 		{
 			s_compilationQueueCount.decrementWithWait();
@@ -1762,15 +1776,45 @@ void RendererShaderVk::PreponeCompilation(bool isRenderThread)
 	ShaderVkThreadPool.s_compilationQueueMutex.unlock();
 	if (!isStillQueued)
 	{
+		const auto t0 = std::chrono::steady_clock::now();
 		m_compilationState.waitUntilValue(COMPILATION_STATE::DONE);
+		const auto dtUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
 		--g_compiled_shaders_async; // compilation caused a stall so we don't consider this one async
+		if (isRenderThread)
+		{
+			static const bool s_compProf = []() -> bool {
+#ifdef __ANDROID__
+				char p[PROP_VALUE_MAX] = { 0 };
+				return __system_property_get("debug.andwellu.compprof", p) > 0 && p[0] == '1';
+#else
+				return false;
+#endif
+			}();
+			if (s_compProf)
+				cemuLog_log(LogType::Force, "[COMPPROF] sh WAIT durMs={:.2f} fr={}", dtUs / 1000.0, LatteGPUState.frameCounter);
+		}
 		return;
 	}
 	else
 	{
+		const auto t0 = std::chrono::steady_clock::now();
 		// compile synchronously
 		CompileInternal(isRenderThread);
 		m_compilationState.setValue(COMPILATION_STATE::DONE);
+		if (isRenderThread)
+		{
+			const auto dtUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+			static const bool s_compProf = []() -> bool {
+#ifdef __ANDROID__
+				char p[PROP_VALUE_MAX] = { 0 };
+				return __system_property_get("debug.andwellu.compprof", p) > 0 && p[0] == '1';
+#else
+				return false;
+#endif
+			}();
+			if (s_compProf)
+				cemuLog_log(LogType::Force, "[COMPPROF] sh SYNC durMs={:.2f} fr={}", dtUs / 1000.0, LatteGPUState.frameCounter);
+		}
 	}
 }
 

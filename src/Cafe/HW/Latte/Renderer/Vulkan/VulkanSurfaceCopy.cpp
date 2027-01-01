@@ -227,6 +227,15 @@ RendererShaderVk* _vkGenSurfaceCopyShader_ps_depthToColor()
 	return vkShader;
 }
 
+void VulkanRenderer::copySurface_initShaders()
+{
+	if (defaultShaders.copySurface_vs != nullptr)
+		return;
+	defaultShaders.copySurface_vs = _vkGenSurfaceCopyShader_vs();
+	defaultShaders.copySurface_psColor2Depth = _vkGenSurfaceCopyShader_ps_colorToDepth();
+	defaultShaders.copySurface_psDepth2Color = _vkGenSurfaceCopyShader_ps_depthToColor();
+}
+
 VKRObjectRenderPass* VulkanRenderer::copySurface_createRenderpass(VkCopySurfaceState_t& state)
 {
 	VKRObjectRenderPass::AttachmentInfo_t attachmentInfo{};
@@ -255,13 +264,7 @@ CopySurfacePipelineInfo* VulkanRenderer::copySurface_getOrCreateGraphicsPipeline
 	if (cache_object != nullptr)
 		return cache_object;
 
-	if (defaultShaders.copySurface_vs == nullptr)
-	{
-		// on first call generate shaders
-		defaultShaders.copySurface_vs = _vkGenSurfaceCopyShader_vs();
-		defaultShaders.copySurface_psColor2Depth = _vkGenSurfaceCopyShader_ps_colorToDepth(); 
-		defaultShaders.copySurface_psDepth2Color = _vkGenSurfaceCopyShader_ps_depthToColor();
-	}
+	copySurface_initShaders();
 
 	RendererShaderVk* vertexShader = defaultShaders.copySurface_vs;
 	RendererShaderVk* pixelShader = nullptr;

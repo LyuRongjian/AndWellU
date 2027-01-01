@@ -37,6 +37,39 @@
 
 extern bool hasValidFramebufferAttached;
 
+static bool WyNoSyncSnapReuseEnabled(bool multi)
+{
+#ifdef __ANDROID__
+	static const bool live = [] {
+		char p[PROP_VALUE_MAX] = {};
+		return __system_property_get("debug.andwellu.livesnap", p) > 0 && p[0] == '1';
+	}();
+	static const int startup = [] {
+		char p[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.andwellu.nosyncsnap", p) > 0 && p[0] >= '0' && p[0] <= '3')
+			return p[0] - '0';
+		return 1;
+	}();
+	if (!live)
+		return startup == 1 || (startup == 2 && !multi) || (startup == 3 && multi);
+	static uint32 lastFrame = ~0u;
+	static int mode = startup;
+	if (lastFrame != LatteGPUState.frameCounter)
+	{
+		lastFrame = LatteGPUState.frameCounter;
+		char p[PROP_VALUE_MAX] = {};
+		const int current = (__system_property_get("debug.andwellu.nosyncsnap", p) > 0 && p[0] >= '0' && p[0] <= '3') ? p[0] - '0' : 1;
+		if (current != mode)
+			cemuLog_log(LogType::Force, "[LIVESNAP] fr={} mode={}", lastFrame, current);
+		mode = current;
+	}
+	return mode == 1 || (mode == 2 && !multi) || (mode == 3 && multi);
+#else
+	(void)multi;
+	return true;
+#endif
+}
+
 // S1d: per-recording-thread self-snap break TS slot (visible to S1c probe helpers above the main namespace block)
 namespace AndWellUSelfFeedback
 {
@@ -1510,11 +1543,24 @@ bool VulkanRenderer::IsAsyncPipelineAllowed(uint32 numIndices)
 		return false;
 	CachedFBOVk* currentFBO = m_state.activeFBO;
 
+	if (LatteGPUState.contextRegister[mmVGT_STRMOUT_EN] != 0)
+	{
+#ifdef __ANDROID__
+		static const bool logStreamout = [] {
+			char p[PROP_VALUE_MAX] = {};
+			return __system_property_get("debug.andwellu.compprof", p) > 0 && p[0] == '1';
+		}();
+		static uint32 logCount = 0;
+		if (logStreamout && logCount++ < 16)
+			cemuLog_log(LogType::Force, "[COMPPROF] streamout pipeline requires synchronous compilation fr={} count={} depth={}",
+				LatteGPUState.frameCounter, numIndices, currentFBO->hasDepthBuffer() ? 1 : 0);
+#endif
+		return false;
+	}
+
 	if (CafeSystem::GetForegroundTitleCompatibility() == CafeSystem::TitleCompatibility::TekkenTagTournament2)
 	{
-		// stricter rules for Tekken Tag Tournament 2 which uses on-GPU texture compression and streamout for persistent vertex data
-		if (LatteGPUState.contextRegister[mmVGT_STRMOUT_EN] != 0)
-			return false;
+		// stricter rules for Tekken Tag Tournament 2 which uses on-GPU texture compression
 		if (numIndices <= 6 && currentFBO->hasDepthBuffer() && !LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_Z_ENABLE())
 			return false;
 	}
@@ -1573,6 +1619,14 @@ PipelineInfo* VulkanRenderer::draw_createGraphicsPipeline(uint32 indexCount)
 	bool allowAsyncCompile = false;
 	if (GetConfig().async_compile)
 		allowAsyncCompile = IsAsyncPipelineAllowed(indexCount);
+#ifdef __ANDROID__
+	static const bool disableAsyncForDiagnosis = [] {
+		char p[PROP_VALUE_MAX] = {};
+		return __system_property_get("debug.andwellu.diagsynccompile", p) > 0 && p[0] == '1';
+	}();
+	if (disableAsyncForDiagnosis)
+		allowAsyncCompile = false;
+#endif
 
 	if (allowAsyncCompile)
 	{
@@ -4573,19 +4627,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 			!m_state.colorBufferSyncPending &&
 			snap->cleanFbo == m_state.activeFBO &&
 			snap->cleanSyncEpoch == m_wyColorSyncEpoch);
-		const bool l_wyNoSyncSnapReuse = []() -> bool {
-#ifdef __ANDROID__
-			static const bool s_en = []() -> bool {
-				char p[PROP_VALUE_MAX] = { 0 };
-				if (__system_property_get("debug.andwellu.nosyncsnap", p) > 0 && p[0] == '0')
-					return false;
-				return true;
-			}();
-			return s_en;
-#else
-			return true;
-#endif
-		}();
+		const bool l_wyNoSyncSnapReuse = WyNoSyncSnapReuseEnabled(true);
 		const bool l_sameOpenFboNoSync = (l_sameOpenFboBase &&
 			(snap->cleanWriteGen == t->m_wyColorWriteGen ||
 			l_wyNoSyncSnapReuse ||
@@ -5579,19 +5621,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			!m_state.colorBufferSyncPending &&
 			snap->cleanFbo == m_state.activeFBO &&
 			snap->cleanSyncEpoch == m_wyColorSyncEpoch);
-		const bool l_wyNoSyncSnapReuse = []() -> bool {
-#ifdef __ANDROID__
-			static const bool s_en = []() -> bool {
-				char p[PROP_VALUE_MAX] = { 0 };
-				if (__system_property_get("debug.andwellu.nosyncsnap", p) > 0 && p[0] == '0')
-					return false;
-				return true;
-			}();
-			return s_en;
-#else
-			return true;
-#endif
-		}();
+		const bool l_wyNoSyncSnapReuse = WyNoSyncSnapReuseEnabled(false);
 		const bool l_sameOpenFboNoSync = (l_sameOpenFboBase &&
 			(snap->cleanWriteGen == targetTex->m_wyColorWriteGen ||
 			l_wyNoSyncSnapReuse ||

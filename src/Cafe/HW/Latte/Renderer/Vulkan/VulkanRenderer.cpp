@@ -2607,6 +2607,7 @@ void VulkanRenderer::Initialize()
 	CreatePipelineCache();
 	ImguiInit();
 	CreateNullObjects();
+	copySurface_initShaders();
 }
 
 void VulkanRenderer::Shutdown()
@@ -4701,11 +4702,13 @@ bool VulkanRenderer::WyStreamoutDeferEnabled()
 {
 	static const bool s_on = []() {
 #ifdef __ANDROID__
+		// Opt-in on Android (debug.andwellu.strmdefer=1): keep default aligned with verified
+		// spotless 360-degree rotation runs (bcring=0, strmdefer=0, nosyncsnap=1).
 		char p[PROP_VALUE_MAX] = { 0 };
-		if (__system_property_get("debug.andwellu.strmdefer", p) > 0 && p[0] == '0')
-			return false;
-#endif
+		return __system_property_get("debug.andwellu.strmdefer", p) > 0 && p[0] == '1';
+#else
 		return true;
+#endif
 	}();
 	return s_on;
 }
@@ -10249,9 +10252,10 @@ void VulkanRenderer::bufferCache_init(const sint32 bufferSize)
 void VulkanRenderer::wyRingInit(sint32 bufferSize)
 {
 	char propVal[PROP_VALUE_MAX] = { 0 };
-	// Host-visible upload ring default ON on Android (opt-out via debug.andwellu.bcring=0)
-	// to eliminate ~100/frame mid-pass bufferCache_upload render-pass breaks on TBDR GPUs.
-	if (__system_property_get("debug.andwellu.bcring", propVal) > 0 && propVal[0] == '0')
+	// Host-visible upload ring is opt-in on Android (debug.andwellu.bcring=1) until the
+	// deterministic vertex-binding corruption observed on Mali-G925 during 360-degree rotation
+	// (ag_t2..ag_t8 vs spotless ag_t1/ag_t9 with bcring=0) is root-caused and fixed.
+	if (!(__system_property_get("debug.andwellu.bcring", propVal) > 0 && propVal[0] == '1'))
 		return;
 	if (bufferSize <= 0 || m_bufferCache == VK_NULL_HANDLE)
 		return;

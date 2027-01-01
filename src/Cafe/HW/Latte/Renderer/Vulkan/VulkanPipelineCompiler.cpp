@@ -1661,6 +1661,25 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 						g_compiling_pipelines_async++;
 					g_compiling_pipelines++;
 				}
+				static const bool s_compProf = []() -> bool {
+#ifdef __ANDROID__
+					char p[PROP_VALUE_MAX] = { 0 };
+					return __system_property_get("debug.andwellu.compprof", p) > 0 && p[0] == '1';
+#else
+					return false;
+#endif
+				}();
+				if (s_compProf)
+				{
+					if (isRenderThread)
+						cemuLog_log(LogType::Force, "[COMPPROF] pl SYNC force={} durMs={:.2f} show={} fr={}",
+							forceCompile ? 1 : 0, (double)creationFeedback.duration / 1000000.0,
+							showInOverlay ? 1 : 0, LatteGPUState.frameCounter);
+					else
+						cemuLog_log(LogType::Force, "[COMPPROF] pl ASYNC force={} durMs={:.2f} show={}",
+							forceCompile ? 1 : 0, (double)creationFeedback.duration / 1000000.0,
+							showInOverlay ? 1 : 0);
+				}
 			}
 		}
 	}
@@ -1712,6 +1731,11 @@ static size_t GetPipelineCompileQueueSize()
 	return s_pipelineCompileRequests.size();
 }
 
+#if defined(__ANDROID__)
+#include <cerrno>
+#include <sys/resource.h>
+#endif
+
 static void compilePipeline_thread(sint32 threadIndex)
 {
 	SetThreadName("compilePl");
@@ -1720,6 +1744,18 @@ static void compilePipeline_thread(sint32 threadIndex)
 	// except for one thread which we always run at normal priority to prevent the opposite scenario where all compile threads are starved
 	if(threadIndex != 0)
 		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__ANDROID__)
+	// Match Windows policy: keep one compile thread at normal priority to avoid starvation,
+	// and lower the remaining async pipeline compiler workers so compile bursts do not
+	// preempt LatteThread, guest PPC threads, audio, or SurfaceFlinger.
+	static const bool s_lowerPrio = []() -> bool {
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.compprio", p) > 0 && p[0] == '0')
+			return false;
+		return true;
+	}();
+	if (s_lowerPrio && threadIndex != 0 && setpriority(PRIO_PROCESS, 0, 10) != 0)
+		cemuLog_log(LogType::Force, "Failed to lower compilePl priority: errno={}", errno);
 #endif
 	while (!s_compileThreadsShutdownSignal)
 	{
@@ -1744,6 +1780,20 @@ void PipelineCompiler::CompileThreadPool_Start()
 		numCompileThreads = 2 + (cpuCoreCount - 3); // 2 plus one additionally for every extra core above 3
 
 	numCompileThreads = std::min(numCompileThreads, 8u); // cap at 8
+#if defined(__ANDROID__)
+	// On mobile big.LITTLE SoCs, cap default async pipeline compiler workers at 4
+	// (instead of 7 on 8-core chips) to avoid oversubscribing cores during compile bursts.
+	numCompileThreads = std::min(numCompileThreads, 4u);
+	{
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.compthreads", p) > 0)
+		{
+			const int v = std::atoi(p);
+			if (v >= 1 && v <= 8)
+				numCompileThreads = (uint32)v;
+		}
+	}
+#endif
 
 	for (uint32_t i = 0; i < numCompileThreads; i++)
 	{

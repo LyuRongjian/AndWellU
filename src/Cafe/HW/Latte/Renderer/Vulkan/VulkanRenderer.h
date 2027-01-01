@@ -430,6 +430,7 @@ public:
 	void surfaceCopy_cleanup();
 
 private:
+	void copySurface_initShaders();
 	uint64 copySurface_getPipelineStateHash(struct VkCopySurfaceState_t& state);
 	struct CopySurfacePipelineInfo* copySurface_getCachedPipeline(struct VkCopySurfaceState_t& state);
 	struct CopySurfacePipelineInfo* copySurface_getOrCreateGraphicsPipeline(struct VkCopySurfaceState_t& state);

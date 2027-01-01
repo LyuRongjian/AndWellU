@@ -318,13 +318,15 @@
   - `[RSMEM2] phys=38040000 1280x720 -> 1920x1080 fmt=0001` 与 `phys=38aaa800 1280x720 -> 1920x1080 fmt=0019` 正常缩放，`38040000` `[RSMIXSAMPL]` 归零；
   - 截图 `rs15_clean_final1.png` 画面完全正确（中央 RGB `121.48 / 124.71 / 91.33`，`Diff1to2=4.29`）；当前 1080p 基线 **`10.08–11.56 FPS / 86.2–97.9 ms/f`（GPU 98.7–99.7%）**。
 
-## 19. 原生 720p30 达标：通用 `SurfaceSync` 门控自快照复用（`nosyncsnap` 默认 ON）
+## 19. 原生 720p30 实验：`SurfaceSync` 门控自快照复用（画面正确性未达标）
+
+**后续复测更正：**以下固定镜头性能数据仍可参考，但不能证明 360° 画面正确，也不能认定该复用条件足够安全；目前不满足完整目标。
 
 - 目标变更：用户拍板停止 1080p45/2K 方向，唯一目标改为 **kpad `25079RPDCC` + 原生 720p（`renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动）+ 原生 30FPS 稳态 + 画面正确 + 稳态 GPU/CPU 均 <90%**。
 - 根因定位：
   - `snapaudit3` 证实 317/f 自反馈 draw 中 `unw=0`、`blend=0`、`fboCols>=3` 占 99.7%、`dTest=100%`、`dWr=78.2%`、`fsInfo=57/f`、`fsSmall=1/f`（非全屏覆盖 pass，排除 `ppAlt` 全屏覆写作为主力）。
   - 进一步核查 `wy_getSelfFeedbackSnapshotDSMulti` 与 `wy_getSelfFeedbackSnapshotDS`：两条路径在**同一已打开 render pass FBO、期间未发生客端 `SurfaceSync(CB_ALL_DEST_BASE_ENA)`（`!colorBufferSyncPending && snap->cleanSyncEpoch == m_wyColorSyncEpoch`）、同一 cmdBuf、同一 `transferWriteSeq` 与 `overlapSum`** 时，仍因 `m_wyColorWriteGen` 递增而悲观触发全屏 `vkCmdCopyImage` + 断 pass。
-  - 在 Wii U GX2（R600/Latte）硬件语义中，CB 写缓存与 TC 纹理缓存之间在未发出 `SurfaceSync(CB_ALL_DEST_BASE_ENA)` 前并不保证同 pass 可见性；此前代码每 draw 强制全屏快照拷贝属于过度悲观同步。
+  - 当时假设 Wii U GX2（R600/Latte）的 CB 写缓存与 TC 纹理缓存在未发出 `SurfaceSync(CB_ALL_DEST_BASE_ENA)` 前允许复用旧数据；这一假设尚未证明，不能据此认定每 draw 更新快照是过度同步，见下方反例与未解决问题。
 - 通用实现（无任何地址/游戏/`psHash` 白名单，默认 ON，opt-out `debug.andwellu.nosyncsnap=0`）：
   - 在 `VulkanRendererCore.cpp` 的 `wy_getSelfFeedbackSnapshotDSMulti` 与 `wy_getSelfFeedbackSnapshotDS` 中，`l_sameOpenFboBase` 成立时直接复用已有快照（仍保留 `SurfaceSync(CB_ALL_DEST_BASE_ENA)`、FBO 切换、`cmdBuf`、`transferWriteSeq`、`overlapSum` 失效条件）。
   - 同步保留 `debug.andwellu.snapaudit=1` 纯诊断（默认关）。
@@ -335,3 +337,60 @@
     - `R17TS` 连续 13 个 300 帧稳态桶（`bucket=11..23`, `fr=3601..7201`, 3,900 帧）：`copyCnt/f=9.0`（**`0.76–0.81 ms/f`，-98.2%/-95.7%**）、`breakCnt/f=6.0`（**`brkExcl=0.16–0.18 ms/f`，-98.1%/-97.4%**）、`passMs/f=20.28–21.62 ms/f`（**-21%**）、`totalGpuMs/f=21.21–22.60 ms/f`（**-58%，2.4× 加速**）、`dropCnt/f=0.0`、`ident=OK`。
     - 稳态 CPU（`top -b -n 3 -d 2`，8 核 = 800%，`bucket=11` 同期采样）：整机 CPU **`49.1% / 57.8% / 58.1%`**（**<90%**）；`dev.andwellu.emulator.debug` 进程 **`270% / 312% / 314%`（折合整机 `33.8% / 39.0% / 39.3%`，<90%）**。
     - 画面验证：`rs10_nosyncsnap_def_final1/2/3.jpg` 天空、云层、远山、时光神殿、岩壁、藤蔓、林克、老人、草地、阴影、篝火火焰与半透明烟雾、HUD 全部清晰正常（`final2` 为实时云影飘过，`final3` 恢复阳光照射）。
+
+### 后续诊断：色块与编译卡顿尚未解决
+
+- kpad、系统 Mali、`renderscale=1`、`rsfilter=0`：冷启动全关复用的 `resume_cold_off.png` 未见大色块，截图 HUD 为 18.84 FPS、GPU 99.5% / 52.82 ms/f；同样启动流程全开复用的 `resume_cold_on_start.png` 出现大色块，HUD 为 29.80 FPS、64.0% / 21.46 ms/f。两次游戏时间与镜头不能保证逐帧一致，故这是强相关证据而非精确因果链。
+- 临时诊断版将复用拆分：只开单目标的 `resume_split_2.png` 未见同类大色块，26.11 FPS、96.2% / 36.84 ms/f；只开多目标的 `resume_split_3.png` 出现大色块，27.38 FPS、100% / 36.93 ms/f。只开单目标的旋转采样 `resume_s2rot_4/7/12.png` 未见同类大色块，但分别为 20.81 / 19.83 / 24.45 FPS，GPU 90.3–98.4%；这不是满足目标的修复或完整画面正确性证明。相关 `resume_s2rot_log.txt` 的 R17TS bucket 20 为 40.53 GPU ms/f。
+- 同一运行中将复用从开切到关后，`resume_live_off.png` 的色块仍存在；日志 `[LIVESNAP]` 确认切换。这与先前结果持久化或其他状态有关，不能据此排除复用。严格模式冷启动后开启复用的 `resume_cold_on.png` 和旋转采样未出现同类异常，说明启动时序值得进一步研究，但不构成安全门控依据。
+- 多目标路径补上单目标已有的 `lastUpdateEventCounter` 和 `m_vkFlushIndex_write` 相等检查后仍复现（`resume_multi_check.png`），该候选已撤销。强制同步 pipeline 编译、保留复用时仍复现（`resume_synccompile.png`），因此异步跳过 draw 不是这一复现的必要条件。具体受影响资源和缓存可见性机制仍待定位，不应将这些对照当成最终根因证明。
+- 补充时序对照：对 CB/TC 同步事件增加临时失效后仍有色块（`resume_syncexp3.png`）；同步读回和查询的两次固定镜头 `resume_asyncdd0/0b.png` 未见同类色块但仅约 20 FPS，分别只同步读回或查询仍复现（`resume_ddpart_1/2.png`）。将提交阈值改为 256 后，同步读回和查询仍复现；关闭全部 `nosyncsnap` 复用也仍复现（`resume_strict256.png`，13.08 FPS，HUD GPU 69.4% / 53.09 ms/f；该次末段 R17TS bucket 10 为 51.20 GPU ms/f、495.4 次 copy/f，R17M5 为 75.32 wall ms/f）。因此既不能把异步读回视作可靠修复，也不能认为复用是所有复现的必要条件。
+- 同时关闭 `g2b_cpufast` 与 `g2b_copydefer` 后仍复现（`resume_g2bboth0.png`）；关闭 `g2b_noprevsem` 和 `g2b_narrowbarrier` 后也仍复现（`resume_barrier0.png`）。这些单次截图不排除其它机制或时序交互。多目标路径即使关闭 `nosyncsnap`，同 FBO 快速分支原本仍可能绕过更新事件与 flush 写入检查；实验版重新加入这两项检查后，`resume_strict256valid.png` 仍出现遮屏（13.01 FPS），候选已撤销。
+- `strmdefer=0 bcring=0 bushadow=0`、复用全开时，固定视角 `resume_bufstrict.png` 及旋转采样 `resume_bufrot_3/6/9.png` 未见上述遮屏；旋转采样分别为 23.14 / 25.57 / 26.83 FPS、GPU 100.0% / 98.6% / 96.7%。`resume_bufrot_log.txt` 的 R17TS bucket 18 为 42.88 GPU ms/f；该组合不达性能目标，且尚未拆分三个开关或证明旋转覆盖完整 360°。这组及随后 `resume_ring1shadow0` 测试所安装的 APK **仍包含上条多目标检查实验**，不能直接归因于属性开关。
+- 同一实验 APK 下恢复 `bcring=1`、保留 `strmdefer=0 bushadow=0`，固定镜头 `resume_ring1shadow0.png` 未见遮屏，29.54 FPS、GPU 86.9% / 29.42 ms/f；随后尝试的原地长按实际未转动镜头，不能作为旋转证据。分别只关闭 `bushadow`（`resume_shadow0.png`）和只关闭 `strmdefer`（`resume_strm0.png`）均仍有色块。这些非逐帧对齐的样本提示可能存在交互，但不证明根因。
+- 撤销多目标检查后，同样关闭 `strmdefer` 和 `bushadow` 的 `resume_both0nocheck_late.png` 虽未出现遮屏（30.05 FPS、GPU 64.8% / 21.57 ms/f），但草丛缺失且角色与地形关系异常，不能认为画面正确。另试在统一缓冲和顶点重绑定前刷新重叠的延迟流输出；`resume_strmdep_log.txt` 未记录任何新增检查命中，`resume_strmdep.png` 仍有草丛缺失，该实验代码已撤销，不支持将其作为本场景根因。
+- 将三个 surface-copy 辅助 shader 的同步创建提前到 Vulkan 初始化后，`resume_prewarm_log.txt` 当前启动中三者分别在 `fr=0` 耗时 264.76、4.00、3.92 ms；此前它们曾在游戏帧合计占用 17.3 ms。此举转移了该次开销而非消除所有同步编译：启动还有 137.90 ms 同步编译和最高 10.46 ms 等待。`resume_prewarm.png` 为 30.13 FPS、GPU 65.8% / 21.83 ms/f，但仍有巨大色块；同次 R17TS bucket 13 为 21.90 GPU ms/f，整机 `top` 三次采样约 58.8%–60.8% CPU。没有可比逐帧对照，不足以判定卡顿已消除或线程调度收益。
+- 单独关闭 `bcring`，保持 `strmdefer=1` 的 `resume_ring0only.png` 几乎全屏遮挡，30.08 FPS、GPU 85.3% / 28.37 ms/f；因此关闭 ring 本身不消除色块。系统驱动未报告 `vertexPipelineStoresAndAtomics`；临时启用前 20 次 streamout 记录的 `resume_streamactivity_log.txt` 显示该场景从 frame 2918 起连续逐帧使用顶点 streamout（`gs=0 mask=3`），而当前 Vulkan 实现通过顶点阶段存储缓冲区实现 streamout。驱动能力缺失构成明确的兼容性风险，但尚无输出数据对照，不能将其认定为色块根因。
+- `resume_kpad_vkjson.txt` 的设备报告独立确认 `vertexPipelineStoresAndAtomics=0`，但同时报告 `VK_EXT_transform_feedback` 的 `transformFeedback=1`、最多 4 个缓冲区和 1 个 stream（`geometryStreams=0`）。原生 transform feedback 可能是需要研究的通用兼容路径，扩展存在不等于现有代码已支持，也不证明其可以覆盖所有 streamout 场景。
+- 临时探针对两路 streamout 目标预填 `0x7fc12345`，在 `strmdefer=0` 下通过结束 pass、提交并等待后回读：`resume_xfbprobe_log.txt` 的 frame 2738–2741 两路各 16 字节均已被不同数据覆盖，说明该次运行并非完全没有执行顶点阶段写入；这不能证明输出数值正确，也不能消除未启用 Vulkan 特性的兼容性风险。探针改变时序，`resume_xfbprobe.png` 仍有大色块，截图 HUD 为 30.03 FPS、GPU 70.7% / 23.55 ms/f；该性能不适合作正式对照。探针代码已撤销。
+- 相同新实验 APK 冷启动，改为 `bcring=0 strmdefer=0`（ring 关闭时 CPU shadow 不启用），`resume_ring0strm0.png` 未见上述遮挡且草丛、角色可见，30.05 FPS、GPU 85.7% / 28.52 ms/f；R17TS bucket 14 为 28.13 GPU ms/f，整机 `top` 三次采样约 58.4%–61.1% CPU。两次冷启动并非逐帧对齐，尚未验证完整旋转和多次复现，不能将结果归因为延迟 streamout，也不能视为修复。
+- 对 `resume_streamactivity` 默认设置冷启动后的正常画面，连续两次右摇杆缓慢 swipe，采集 `resume_streamrot_1..12.png` 和 `resume_streamrot2_1..8.png`；场景经相反方向再返回篝火朝向，覆盖至少一圈离散角度，所查看样本未见大面积色块，但不能排除采样间隙错误，也不能抵消其它冷启动已复现的色块。`resume_streamrot_5.png` 编译提示期间为 26.15 FPS / GPU 75.5%，R17TS 旋转阶段 bucket 19–21 为 26.28–28.25 GPU ms/f；旋转结束后 CPU 采样约 49.1%–49.5%，不是旋转期间峰值。该组没有逐帧尾延迟或匹配 OSD A/B，不能证明卡顿消除。
+- 未提交的诊断版中，`nosyncsnap=2` 只允许单目标复用、`nosyncsnap=3` 只允许多目标复用；启动时设置 `livesnap=1` 可逐帧切换模式并记录 `[LIVESNAP]`，`diagsynccompile=1` 强制同步创建 pipeline。均为诊断用途，不是发布方案；普通默认仍为全部复用。
+- 编译线程调度前后 `rs10_compprof_base_log.txt` 与 `rs10_compprio_def_log.txt`：启动首个同步 shader 分别为 402.31 / 405.54 ms，场景中同一帧三次同步编译合计 22.56 / 17.33 ms；单次观测不能证明调度降低了帧时间尾部。对应 R17TS 稳态约 21.1–21.4 ms/f 是 300 帧 GPU 平均，不能证明编译瞬时卡顿已消除。OSD 本身、线程调度与同步编译仍需受控 A/B 和逐帧时序。
+- 严格复用关闭的 `resume_wgprof.png` 仍有大面积遮挡，20.80 FPS、GPU 99.9% / 48.05 ms/f；该次游戏阶段 `resume_wgprof_log.txt` 每 300 帧约 95,400 次单目标和 54,900 次多目标重新捕获。覆盖到的写入诊断中 `fpNoPsOut`、`fpScissorEmpty` 和 `fpDupDraw` 均为零，不代表所有写入都已验证。
+- `resume_coalescerot_7.png`（`ringcoalesce=0`）与 `resume_passoffrot_2/6.png`（`fsovw=0 fsovwpp=0 clrdropcopy=0`）均仍可见遮挡。右摇杆有效输入坐标为 `(2502,1440)` 附近；此前 `resume_strm0rot_*` 使用错误坐标，不能作为旋转证据。
+- 关闭多目标快照屏障批处理的第二次冷启动，`resume_s1l0b.png` 固定视角为 27.38 FPS、GPU 64.7% / 23.64 ms/f；实际旋转的 `resume_s1l0brot_1/2/3/8.png` 再次出现大块遮挡，故 `s1l=0` 不是可靠修复。此前临时布局探针在 `s1l=1` 的两次运行中均未发现结束 render pass 前后目标跟踪布局不同，其中一次也出现遮挡；它不能证明所有同步和布局正确。
+- 临时 draw 范围探针通过空 scissor 抑制选定绘制的片元，保留顶点阶段执行；`resume_drawprobe_hidden.png` 与 `resume_drawprobe_restore.png` 显示开关生效，但它并不覆盖全部辅助绘制，还会改变中间资源。固定镜头下异常橙色几何自行在长条与大面积遮挡之间变化：`resume_drawmid_2750.png` 未见大片遮挡，而 `resume_drawsub_2750_1.png` 在较窄范围仍有遮挡、`resume_drawsub_2750_3.png` 又未见大片；恢复后的 `resume_drawsub_restore.png` 也未见大片。因画面时变、序号不稳定及诊断副作用，不能据此锁定 draw 或认定根因。
+- 复测 `bcring=0 strmdefer=0`，`s1l=1`、原生 720p、`rsfilter=0`：`resume_bufrepeat_start.png` 为 30.06 FPS、GPU 82.6% / 27.46 ms/f；旋转至不同角度后返回原朝向约两次，`resume_bufrepeatrot_3/6/9/12/15/18/21/24.png` 未见同类大面积色块，但离散截图无法排除中间帧和其他场景异常。旋转截图为 25.29–29.81 FPS、GPU 91.8–96.9%；`resume_bufrepeatrot_log.txt` 的 R17TS bucket 23–28 为 30.53–33.65 GPU ms/f，R17M5 为 34.08–39.41 wall ms/f。旋转前 `resume_bufrepeat_top.txt` 的 8 核整机 CPU 约 59.8%–60.3%，并非旋转峰值。该组合仍未达到性能目标，也不能证明流输出或 ring 是根因。
+- 单独保留 ring、关闭延迟流输出的冷启动旋转 `resume_ring1def0_3/6/9/12/15/18.png` 未见大面积色块，截图为 26.34–29.81 FPS、GPU 68.2–85.5%；R17TS bucket 16–19 为 26.02–29.16 GPU ms/f，R17M5 为 37.58–39.26 wall ms/f。之前只关闭 `strmdefer` 的样本出现色块，说明单次正常截图不证明此开关可靠。单独关闭片元精度修饰（`spvfp16=0`，其他缓冲路径默认）后 `resume_fp0_6/9/12/18.png` 仍有大块错误背景和异常几何；该次因 shader 缓存变更产生大量异步编译，不能将变化直接归因于精度。
+- 修复一处独立的通用正确性缺口：启用流输出的 draw 带 GPU 缓冲写入副作用，原先只对特定兼容配置禁止异步跳过，其他情况下 pipeline 未就绪可能直接返回而不执行写入；现对所有启用流输出的 draw 保守要求同步编译。诊断版 `resume_soguard_log.txt` 记录了 frame 4625 两个 `count=1 depth=1` 的流输出 pipeline；原深度附件启发式会允许它们异步，但日志未证明原始运行实际跳过过这些 draw。修复后 `resume_soguard_6/9/18.png` 仍出现异常背景，截图约 19.75–21.93 FPS；因此这个缺口不是当前画面问题的充分解释，也不是最终修复。该次 R17TS bucket 15–18 为 24.34–28.27 GPU ms/f，R17M5 为 43.50–50.69 wall ms/f；测试期间启动时序、缓存和设备状态未严格匹配，不能据此计算补丁性能差。
+- 增加临时流输出参数抽样，`resume_soidx_log.txt` 的 287 条样本均为非索引点绘制、`count=1`、`baseVertex=0`、`baseInstance=0`，实例数为 1–510；这些样本未出现由非零 base 或索引导致的流输出地址偏移风险，但不能代表未抽样 draw 或验证输出数值。`resume_soidx_3/6/9.png` 分别显示 29.53/29.70/28.88 FPS 和 GPU 74.4%/73.4%/74.0%，未见上述大面积色块；有限截图与先前复现结果不矛盾，也不是解决证据。临时参数探针已从源码移除。
+- 单独关闭改变浮点边界语义的快速数学重写 `fastmath2=0`，首次启动因 shader 冷编译耗时较长，自动确认过早而停留在标题画面，`resume_fastmath0_3..18.png` 不是游戏内旋转证据；手动继续同一进程后进行旋转，`resume_fastmath0_rot_3/6/9/12/15/18.png` 截图为 28.81–29.73 FPS、GPU 69.8%–76.0%，但 `_3`、`_15` 中树后仍有不自然的色块，不能视为修复。编译提示在 `_3/6/9` 可见，截图 FPS 不足以衡量逐帧卡顿。旋转结束后 `resume_fastmath0_scene_top.txt` 两次采样整机 CPU 约 61.6% / 59.8%，并非旋转峰值；结束后已恢复下一次启动的 `fastmath2=1`。
+- 为捕获异常帧准备了官方 RenderDoc 1.47 的本地工具，目标机安装其 Android 调试层时返回 `INSTALL_FAILED_USER_RESTRICTED`，因此尚未安装调试层，也没有捕获数据。临时源码调用已撤除，设备全局 GPU 调试设置未更改；继续此路线需要目标机允许安装并确认调试组件。
+- 默认快速数学下 `resume_osdprof_3/6/9/12/15.png` 再次出现大面积棕色遮挡、黑色背景和条带，截图 FPS 分别为 29.08/28.71/27.40/29.06/29.75，GPU 为 68.9%/71.5%/89.8%/77.8%/73.9%；该次日志没有达到探针输出的 120 个通知活跃帧，不能据此推断 OSD 开销。
+- 另一次使用非默认 `spvfp16=9` 触发冷编译的诊断中，`resume_osdprof_cold_late_log.txt` 包含一次 120 个编译通知活跃帧的采样：通知代码块 wall 平均/最大 14.97/49.54 微秒，线程 CPU 平均/最大 14.53/49.92 微秒。它包括通知状态读取与 ImGui 命令构造，不包括后续 GPU 绘制；这不是默认配置的受控 A/B、逐帧尾延迟或卡顿消除证据。`resume_osdprof_cold_title.png` 和 `resume_osdprof_cold_late.png` 分别记录标题及进入场景的状态；临时 OSD 计时探针已从源码移除，下一次启动恢复 `spvfp16=10`。
+- 隔离 `bcring=0 strmdefer=1`：第一次六张离散截图 `resume_bcring0_defer1_3/6/9/12/15/18.png` 未见先前巨大色块，但 FPS 为 27.57–29.90、GPU 为 92.2%–97.9%；滑动次数不足以证明完整旋转角度，6 次间歇 `top` 的整机 CPU 约 41.6%–57.4%，并非连续峰值。重复冷启动后 `resume_bcring0_retry_6/9.png` 明确出现巨大几何与条带，分别为 29.57/23.90 FPS、GPU 93.6%/88.9%。因此关闭上传环并不能消除错误，先前有限截图不构成正确性证明；`resume_bcring0_retry_log.txt` 的 R17TS bucket 29–32 为 30.05–33.77 GPU ms/f，R17M5 为 34.50–38.85 wall ms/f，均为 300 帧均值。
+- 隔离 `bcring=1 strmdefer=1 ringcoalesce=0`：前六张离散截图 `resume_coalesce0_3/6/9/12/15/18.png` 未见巨大色块，但继续每次滑动后取样的 `resume_coalesce0_more_1/4/13.png` 出现明显异常几何；分别为 29.80/26.33/28.98 FPS、GPU 76.5%/79.7%/73.9%。所以关闭环写回合并也不能单独修复。`resume_coalesce0_more_log.txt` 的 R17TS bucket 41–44 为 23.32–24.84 GPU ms/f、R17M5 为 35.80–36.96 wall ms/f；这些均值不代表逐帧尾延迟，也不能跨进程推断开关性能差。测试后恢复下一次启动 `bcring=1 ringcoalesce=1`。
+- 联合保守对照 `nosyncsnap=0 bcring=0 strmdefer=0 diagsynccompile=1`，原生缩放与 `rsfilter=0`：`resume_strictall_rot_1..54.png` 每次滑动后截取，按场景标志约转过两圈，未在这些离散图中观察到先前巨大几何；截图不能排除中间帧闪烁或证明各项因素的独立因果。`resume_strictall_rot_54.png` 为 13.38 FPS、GPU 98.4%，`resume_strictall_log.txt` 中 R17TS bucket 22–25 为 69.26–75.11 GPU ms/f，R17M5 bucket 23–26 为 70.67–75.83 wall ms/f；六次间歇 `top` 的整机 CPU 根据 800% 总量和 idle 约为 33.8%–46.8%，并非连续峰值。该组合远低于目标，只是用于进一步拆分的对照，不是可接受修复。
+- 在上述组合中只将 `bcring` 改为 `1` 后另启进程，`resume_strictring_scene.png` 和 `resume_strictring_rot_1.png` 在场景入口即出现异常大面积遮挡，分别为 20.21/19.44 FPS、GPU 97.4%/99.3%；`resume_strictring_rot_4.png` 已转到其他方向但顶部仍有异常。`resume_strictring_log.txt` 的 R17TS bucket 22–25 为 60.18–64.18 GPU ms/f，R17M5 bucket 23–26 为 60.95–65.87 wall ms/f；六次间歇整机 CPU 约 36.1%–54.6%。这是上传环相关的有力线索，但不同启动之间仍可能受调度和其他缺陷影响，不能据此认定环是唯一根因。
+- 证据目录：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\`。截图 GPU 百分比为应用 HUD 口径，CPU HUD 为 N/A；`resume_split2_top.txt` 为另采样的整机 CPU 信息。
+
+## 20. 360° 环顾色块/异常几何根因二分与默认路径收敛（`bcring=0`、`strmdefer=0`）
+
+- 控制变量二分（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动，每轮右摇杆 360° 旋转采样）：
+  - `ag_t1`（`bcring=0`, `nosyncsnap=1`, `strmdefer=0`, `diagsynccompile=1`）：**19/19 画面完全干净**，`R17TS` `29.91–32.66 GPU ms/f`（`copyCnt=10.3–12.7/f`、`breakCnt=4.4–5.3/f`）。证明 **`nosyncsnap=1` 本身不会导致大色块/拉丝几何**。
+  - `ag_t2`（仅改 `bcring=1, inflight=1`）：**同角度双圈确定性复现**巨大绿片/拉丝（Shots 1–6、11–15），排除帧间 in-flight 回绕覆盖。
+  - `ag_t3`（`bcring=1, vtxsnapfast=0`）：仍复现（Shot 6 周期性竖刺、Shots 7–8 天空拉伸），且跌至 14–15 FPS（`49–62 GPU ms/f`）。
+  - `ag_t4`（`bcring=1, bushadow=0, ringcoalesce=0`）：仍复现（Shots 1–8，Shot 1 仅 674 KB）。
+  - `ag_t5`（`bcring=1, c2=0, vtxsnapmirror=0, bushadow=0, ringcoalesce=0`）：仍复现（Shot 2 仅 1.09 MB）。
+  - `ag_t6`（再加 `ringunifl1=0, ringcached=0`）：仍复现（Shot 2 仅 730 KB），排除 `m_wyRingUnifResolveL1` 与 `HOST_CACHED`。
+  - `ag_t7b`（`bcring=1, ringdirectvtx=0, vtxsnapfast=0`）：**Shots 2–9 全部干净**，仅 Shot 1 草地拉丝（因 `wyRingResolve` 返回 `false` 后仍回退到 `wyRingAssembleVertexRange()` 直接绑定 `m_wyRing` 作为顶点缓冲）；但 `wyRingSpillIfNeeded` 导致 `76–78 GPU ms/f`。
+  - `ag_t8`（实验 `[RINGSTALE]` 强制重走 `wyRingAssembleVertexRange`）：**18/18 全部恶化**（`639 KB` 纯色块），形成单调剂量-反应证据：**`m_wyRing` 直接绑定顶点缓冲占比 0% → 0% 坏，~5% → 仅草地坏，~50% → Shots 1–8 坏，~95% → 全坏**。已撤销 `[RINGSTALE]` 实验。
+  - `ag_t9`（`bcring=0, nosyncsnap=1, strmdefer=0, diagsynccompile=0` 正常异步编译）：**18/18 全部干净**（两圈无色块/无拉丝/无异常几何；Shot 16 右下为相机经过老人手提灯正常遮挡）。`R17TS` `bucket=20..24`：**`30.43–33.26 GPU ms/f`**（`copyCnt=10.0–13.6/f`、`breakCnt=4.5–5.4/f`、`passMs=29.17–32.23 ms/f`、`dropCnt=0.0`、`ident=OK`）；截图 HUD `24.7–29.2 FPS`、GPU `86.4–96.5%`；同期 `top`（3 样本，8 核 = 800%）：整机 CPU **`45.1% / 48.9% / 49.8%`**，`dev.andwellu.emulator.debug` **`246% / 272% / 273%`（30.8%–34.1%）**。
+- 合计无错证据：`bcring=0, strmdefer=0` 下 `ag_t1`（19/19）+ `ag_t9`（18/18）+ `resume_strictall`（54/54）+ `resume_strmguard`（30/30）= **121/121 离散角度全部干净**。
+- 默认路径收敛（无游戏/地址/`psHash` 白名单，清理临时 `drawprobe`/`ddpart`/`strmreadguard`/`ringunifl1`/`ringcached`/`ringdirectvtx` 探针）：
+  1. `VulkanRenderer::wyRingInit`：`bcring` 在 Android 改为 opt-in（`debug.andwellu.bcring=1` 调试用），默认走无损 `m_bufferCache`。
+  2. `VulkanRenderer::WyStreamoutDeferEnabled`：`strmdefer` 在 Android 改为 opt-in（`debug.andwellu.strmdefer=1` 调试用），默认关闭。
+  3. 保留 `IsAsyncPipelineAllowed` 对启用 streamout 的 draw 强制同步编译的通用正确性修复。
+  4. 保留 Android 编译线程优先级降低（`nice +10`，对齐 `_WIN32`）与 `compilePl` 上限 4 线程（opt-out `debug.andwellu.compprio=0`）、`copySurface_initShaders()` 初始化预热及 `VulkanPipelineStableCache` 加载不刷 overlay。
+- 后续性能优化目标（优先级 2，在保证 100% 画面正确前提下）：当前默认正确性基线 `ag_t9` 在 720p 下约 **`27.8 FPS / 30.4–33.3 GPU ms/f`**（CPU `<50%`，已达标），距稳态 `30 FPS` 且 `GPU <90%` 仅差 **`~2–4 ms/f`**（主因 `bcring=0` 后 `passMs` 由 `21 ms/f` 升至 `29–32 ms/f`）。下一步应在不引入 `m_wyRing` 直接顶点绑定的前提下，优化 `bufferCache_upload` 合批 / 减少 pass 中断，或定位 `m_wyRing` 顶点直接绑定在 Mali-G925 上的具体原因后再恢复。
