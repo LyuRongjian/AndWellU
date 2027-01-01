@@ -904,3 +904,15 @@
   - **缓存第 2 圈**：`5100..5399` **`29.97 FPS`**（`1` 段 `3f/118 ms`），`5400..5699` `29.78 FPS`（`2` 段 `3f/119–128 ms`）。
   - **GPU / CPU / 内存 / 画面**：GPU `20.29–21.25 ms/f`（`57.1%–64.4% < 90%`）、`ident=OK`、`fenceWait=0.00`；进程 CPU `411%/800%`（`51.4% < 90%`）、整机 `71.8% < 90%`；`AndWellUTexCache` `fr=3900→5400` `texUsed=2156→2823MB / budget 3274–3324MB`、`ded=1224MB` 恒定、`lowMem=0`、`aggressive=0`、`over=0`、`trimDel=0`；`ag_p46_rot_0..5.png` **6/6 全部干净正常**。
 - **诚实未达标项与剩余差距**：冷 1 圈 360° 中后段（`4500..5099`）仍为 `26.28–26.77 FPS` 且存在 `>100 ms` 突发，缓存第 2 圈仍偶发 `3f/118–128 ms` 短抖动；全场景严格 `≤100 ms / ≥28 FPS` 口径尚未达成。
+
+## 52. `wyMirrorMaxRange` 缓存 + `draw_setRenderPass` `__builtin_ctz` MRT 循环（`ag_p47`）
+
+- **通用优化**（[VulkanRenderer.h](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h)、[VulkanRendererCore.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRendererCore.cpp)）：
+  - 在 `VkDescriptorSetInfo` 预缓存 `wyMirrorMaxRange`，消除 `draw_prepareDynamicOffsetsForDescriptorSet()` 每次 VS/PS 调用对 `wyMirrorUniformBindings` 的重复线性扫描。
+  - 将 `draw_setRenderPass()` 快速路径中的 8 槽 MRT 写记录循环改为基于 `__builtin_ctz` 的活跃位迭代，仅访问实际写入的附件槽。
+- **`ag_p47` 实测（vs `ag_p46`，纯默认路径 `rsfilter=0, renderscale=1.0, vtxlazyrec=0`，`media.module=79.3%` 活跃）**：
+  - **稳态 `renderCpuMs/f`**：**`17.78 / 17.72 ms/f`（历史最低）**；`3300..3899` 为 **`30.01 / 30.01 FPS`**（`1/0` 段 `>100 ms`）。
+  - **冷 1 圈 360°**：`R17M5` `bucket 15/16/17` 为 **`35.41 / 37.50 / 34.70 ms/f`**（均值 **`35.87 ms/f` / `27.88 FPS`**，较 `ag_p46` `36.92 ms/f` 降 **`-1.05 ms/f`**）；`4200..4499` **`28.22 FPS`**；`4800..5099` **`29.25 FPS`（仅 `1` 段 `>100 ms`，历史最佳）**；`4500..4799` 仍为 `26.32 FPS`（`12` 段 `>100 ms`）。
+  - **缓存第 2 圈**：`5100..5399` **`29.91 FPS`**（`1` 段 `4f/161 ms`），`5400..5699` `29.19 FPS`（`2` 段 `3f/117–139 ms`）。
+  - **GPU / CPU / 内存 / 画面**：GPU `20.31–21.31 ms/f`（`59.3%–63.1% < 90%`）、`ident=OK`、`fenceWait=0.00`；进程 CPU **`358%/800%`（`44.8% < 90%`）**（较 `ag_p46` `411%` 下降），整机 `62.0% < 90%`；`AndWellUTexCache` `fr=3900→5400` `texUsed=2155→2888MB / budget 3229–3273MB`、`lowMem=0`、`aggressive=0`、`over=0`、`trimDel=0`；`ag_p47_rot_0..5.png` **6/6 全部干净正常且实时 OSD 全部 `≥28.06 FPS`（`28.06–30.03 FPS`，含 `4–35 async` 异步编译时段）**。
+- **诚实未达标项与剩余差距**：冷 1 圈 360° 峰值窗口（`4500..4799`）仍为 `26.32 FPS` 且存在 `>100 ms` 突发，缓存第 2 圈仍偶发 `3f–4f/117–161 ms` 短抖动；全场景严格 `≤100 ms / ≥28 FPS` 口径尚未达成。

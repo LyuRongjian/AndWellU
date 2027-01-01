@@ -89,6 +89,7 @@ struct VkDescriptorSetInfo
 	// authoritative m_bufferCache mirror. Used only when the ring cannot provide a slot.
 	struct WyMirrorUniformBinding { uint32 binding; VkDeviceSize range; };
 	std::vector<WyMirrorUniformBinding> wyMirrorUniformBindings;
+	uint64 wyMirrorMaxRange{ 0 };
 	VkDescriptorSet wyMirrorDS{ VK_NULL_HANDLE };
 	VkDescriptorSet wyShadowMirrorDS{ VK_NULL_HANDLE };
 	LatteTextureVk* wyShadowMirrorTarget{};

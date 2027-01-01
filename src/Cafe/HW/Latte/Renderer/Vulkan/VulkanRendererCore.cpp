@@ -2302,10 +2302,7 @@ bool VulkanRenderer::draw_prepareDynamicOffsetsForDescriptorSet(uint32 shaderSta
 				bool l_alignOk = true;
 				bool l_rangeOk = true;
 				bool l_recHit = false;
-				uint64 l_maxRange = 0;
-				for (const auto& l_mb : dsInfo->wyMirrorUniformBindings)
-					if (l_mb.range != VK_WHOLE_SIZE && l_mb.range > l_maxRange)
-						l_maxRange = l_mb.range;
+				const uint64 l_maxRange = dsInfo->wyMirrorMaxRange;
 				for (auto& l_ubIdx : l_ubList)
 				{
 					const uint32 l_raw = dynamicOffsetInfo.shaderUB[shaderStageIndex].uniformBufferOffset[l_ubIdx];
@@ -3032,6 +3029,7 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 	}
 
 	dsInfo->wyMirrorUniformBindings.clear();
+	dsInfo->wyMirrorMaxRange = 0;
 	for (sint32 i = 0; i < LATTE_NUM_MAX_UNIFORM_BUFFERS; i++)
 	{
 		if (shader->resourceMapping.uniformBuffersBindingPoint[i] >= 0)
@@ -3046,6 +3044,8 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 			write_descriptor.pBufferInfo = &uniformBufferInfo;
 			descriptorWrites.emplace_back(write_descriptor);
 			dsInfo->wyMirrorUniformBindings.push_back({ (uint32)shader->resourceMapping.uniformBuffersBindingPoint[i], uniformBufferInfo.range });
+			if (uniformBufferInfo.range != VK_WHOLE_SIZE && uniformBufferInfo.range > dsInfo->wyMirrorMaxRange)
+				dsInfo->wyMirrorMaxRange = uniformBufferInfo.range;
 			performanceMonitor.vk.numDescriptorDynUniformBuffers.increment();
 			dsInfo->statsNumDynUniformBuffers++;
 		}
@@ -9739,9 +9739,14 @@ void VulkanRenderer::draw_setRenderPass()
 				const bool l_wyM3 = (WyR17Probes::M3Mode() == 1);
 				if (!l_wyWg && !l_wyRec && !l_wyM3) [[likely]]
 				{
-					for (int i = 0; i < 8; ++i)
-						if (((l_wyTmask >> (i * 4)) & 0xFu) != 0 && fboVk->colorBuffer[i].texture)
+					uint32 l_rem = l_wyTmask;
+					while (l_rem)
+					{
+						const int i = (int)(__builtin_ctz(l_rem) >> 2);
+						l_rem &= ~(0xFu << (i * 4));
+						if (fboVk->colorBuffer[i].texture)
 							AndWellUSelfFeedback::RecordColorAttachmentWrite(fboVk->colorBuffer[i].texture);
+					}
 				}
 				else
 				{
