@@ -483,3 +483,18 @@
     - **纹理缓存**：全程 `lowMem=0`、`over=0`、`trimDel=0`（`AndWellUTexTrim` 0 次）；
     - **CPU**（`ag_p11_top.txt`，8 核 = 800%）：整机 **`54.5%–56.8%`**（<90%），`AndWellU` **`297%–313%`（`37.1%–39.1%`，<90%）**；
     - **截图** `ag_p11_final.png`：**`FPS: 29.86` / GPU `61.6%`（`20.64 ms/f`）**，画面正确；全程 `bcZ=0 bcY=0`。
+
+## 26. `drawprof` 定位 `b1`/`f3` 首次旋转尖峰 + 纹理专用分配阈值 `1MB→16MB`
+
+- **`ag_p12` `drawprof=1` 精确细分**（零系统调用 `PPCTimer_getRawTsc()`，`b0=shader update`, `b1=FBO+texture update`, `b2=MRT apply`, `b3=viewport+scissor`）：
+  - 稳态（`19:51:15–22`，`30.0–30.1 FPS`）：`b1=51.8–58.0 ms/s`、`f3=3.7–4.1 ms/s`、`miss=0–14/s`。
+  - 首次未缓存 360° 旋转（`19:51:31–36`，`22.7–28.5 FPS`）：**`b1` 飙升至 `86.5–142.5 ms/s`（`+32–88 ms/s`）**、**`f3` 飙升至 `18.6–23.2 ms/s`**、`miss` 飙升至 `164–329/s`（`19:51:50` 单次 `f3=277.66 ms`）。
+  - 同时发现 `ag_p12` 中 **`ded=2114MB` vs `heap=178MB`**（92% 纹理走独立 `vkAllocateMemory()`）。
+- **通用优化**（`src/Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.cpp`）：
+  - Android 下将 `imageMemoryAllocate()` 的专用分配阈值由 `1MB` 提升至 **`16MB`**（可通过 `debug.andwellu.dedtexmb` 覆盖），让常规 `1–15.9MB` 流式纹理全部从既有 `VkTextureChunkedHeap` 子分配，避免每张新纹理触发内核 `vkAllocateMemory()` ioctl。无游戏/地址/`psHash` 白名单。
+- **`ag_p13` 实测验证**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动）：
+  - **分配分布**：`frame=3300→4500` 新增 **932 张纹理（`1262→2194`）**，`ded` 全程恒定 **`1224MB`（+0MB，零新增 `vkAllocateMemory`！）**，`heap` `845→1488MB`；overlay 进程内存 `6325–6487MB`（较 `ag_p10` 的 `6405–6575MB` 略降 ~80MB）。
+  - **360° 画面**（`ag_p13_rot_0..5.png`，测量窗口外独立拍摄）：**6/6 全部干净正常**。
+  - **归因结论**：消除全部新增 `vkAllocateMemory()` 后，首次旋转 `b1` 仍为 **`82.7–145.0 ms/s`**（`19:57:17` 单次 `232.4 ms/s`），证实 `vkAllocateMemory` 并非 `b1` 尖峰主因；剩余热点集中在 `LatteTexture_updateTextures()` 内的软件反平铺/解码上传（`LatteTextureLoader`）与 `vkCreateImage`/view 创建。
+  - **资源占用**：`lowMem=0`、`over=0`、`trimDel=0`（`AndWellUTexTrim` 0 次）；`ag_p13_top.txt` 进程 CPU **`330%–376% / 800%`（`41.3%–47.0%`，<90%）**，整机 **`59.0%–66.9%`（<90%）**；全程 `bcZ=0 bcY=0`。
+  - 注：`drawprof=1` 会给 `R17M5 renderCpuMs/f` 增加约 `+6 ms/f`（`24.3–27.2 ms/f` vs `ag_p11` 无 `drawprof` 的 `18.0 ms/f`），后续正式 FPS 验收务必关闭 `drawprof`。

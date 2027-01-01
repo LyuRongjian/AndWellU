@@ -722,9 +722,24 @@ VkImageMemAllocation* VKRMemoryManager::imageMemoryAllocate(VkImage image)
 
 	// Large textures use dedicated allocations so their memory is returned to the driver
 	// immediately on eviction instead of staying resident in long-lived chunk heaps.
-	// Keep the threshold at 1MB: making every small texture dedicated inflates GL memory on Mali
-	// because each vkAllocateMemory carries per-allocation driver overhead.
-	if (allocationSize >= 1024 * 1024)
+	// On Android/Mali, each vkAllocateMemory carries heavy per-allocation kernel/driver overhead
+	// that spikes texture creation during streaming rotation, so default to 16MB (opt-in override
+	// via debug.andwellu.dedtexmb).
+	static const uint64 s_dedTexThreshold = []() -> uint64 {
+#ifdef __ANDROID__
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.dedtexmb", p) > 0)
+		{
+			const int mb = atoi(p);
+			if (mb > 0)
+				return (uint64)mb * 1024ULL * 1024ULL;
+		}
+		return 16ULL * 1024ULL * 1024ULL;
+#else
+		return 1024ULL * 1024ULL;
+#endif
+	}();
+	if (allocationSize >= s_dedTexThreshold)
 	{
 		VkDeviceMemory dedicatedMem = VK_NULL_HANDLE;
 		if (imageMemoryAllocateDedicated(image, dedicatedMem))
