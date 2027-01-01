@@ -302,3 +302,18 @@
   - `renderscale=1.5` 默认 props：HUD `12.00FPS / 83.62ms/f`、GPU 100%；截图 `rs15_camp_small.jpg` 相比 1.0 正常基线 `s1l_default_on_small2.jpg`（17.46FPS/56.74ms）出现岩壁与角色大片死黑暗部、草地色偏，无崩溃。
   - 再设 `fsovw=0 fsovwpp=0 clrdropcopy=0 subpasspp=0`（`syncclip` prop 不存在）：反而更差，HUD `15.35FPS / 65.04ms/f`，出现巨型棕色色块遮屏（`rs15_alloff_small.jpg`）。说明问题不只来自这些 pass 优化，renderscale 自身几何/缩放路径在非整数缩放或通用缩放上存在未写/错位。
 - 下一步三方一致：先跑 `renderscale=2.0` 整数对照（Qoder 要求同轮带中文补丁 off 对照，以排除 2018 pack 干扰；AG 同意先测 2.0 定“分数取整 bug”还是“通用缩放 bug”），同时排查逐 RT 的 `dstOffset/effective/extent` 缩放一致性与 shadow/snap extent；若 2.0 干净则修分数缩放取整，否则修通用缩放几何。备选主优化：AG 提的“非自快照 switch 断 pass 合并”（约 104/f，估 1–2ms/f），优先级排在 renderscale 定位之后。目标 1080p45/2K28 不变。
+
+## 18. renderscale=1.5（1080p）画面偏暗/烟雾黑块根因闭环与通用修复
+
+- 定位（kpad `25079RPDCC`，`rs_harness.ps1` 确定性机位）：
+  - `rs10_det`（1.0× 基线）：`21.80 FPS / 45.60 ms/f`（GPU 99.4%），中央 RGB `89.1 / 94.3 / 60.3`，画面正常。
+  - `rs15_f6_det`（1.5×，`rsfilter=6`，仅消除了 `64×64` probe 混合 `[RSMIX]`）：远景/蓝天/草地/火焰正常锐利（`11.55 FPS / 86.03 ms/f`），但背光岩壁、悬垂藤蔓、林克背部与篝火烟雾仍明显死黑（烟雾呈黑块）；`[RSMIXSAMPL]` 仍命中 `S=f4713800/f462d000:1280x720>1920x1080` + `U=38040000:f0001:1280x720`。
+  - `rs15_f6_mem2rt`（1.5× + `debug.andwellu.rsmem2rt=1`，仅允许缩放作为 FBO 颜色附件创建的 MEM2 全屏 RT，排除 CPU 上传的采样纹理如 `238f9800`）：篝火烟雾/岩壁/藤蔓/林克光照完全恢复正常，无绿条纹（T1 `rsmem2full=1` 绿条纹系误缩放 CPU 上传采样纹理所致）。
+- 通用修复收敛（默认 ON，无尺寸/地址/游戏硬编码）：
+  1. `WyRsDiag::ScopedFboColorCreate` + `WyRs_Mem2Rt()`（默认 ON，opt-out `debug.andwellu.rsmem2rt=0`）：仅缩放 MEM1 以及作为 FBO 颜色附件创建的全屏（`>=1280×720`）MEM2 RT。
+  2. `LatteRenderTarget.cpp` `[RSMIXFIX]`：depth-only pass 维持原策略（避免误伤主场景 Z-prepass）；一旦某已缩放 depth 与同 guest 尺寸的未缩放 color RT 同绑，按 `(phys,w,h)` 记录 `DenyDepthScale` 并即时重建一次为 guest 尺寸。
+  3. 保留 `GET_TEXTURE_RESINFO` 还原 guest 尺寸（A1）及 `rsstat`/`[RSMIX]`/`[RSMIXSAMPL]` opt-in 诊断。
+- 干净默认验证（`rs15_clean`，`renderscale=1.5 rsfilter=0`，不传 `rsfilter=6` 与 `rsmem2rt`）：
+  - `[RSMIXFIX] unscale depth phys=f4240800 64x64 fmt=080e` 触发 1 次，64×64 `[RSMIX]` 归零；
+  - `[RSMEM2] phys=38040000 1280x720 -> 1920x1080 fmt=0001` 与 `phys=38aaa800 1280x720 -> 1920x1080 fmt=0019` 正常缩放，`38040000` `[RSMIXSAMPL]` 归零；
+  - 截图 `rs15_clean_final1.png` 画面完全正确（中央 RGB `121.48 / 124.71 / 91.33`，`Diff1to2=4.29`）；当前 1080p 基线 **`10.08–11.56 FPS / 86.2–97.9 ms/f`（GPU 98.7–99.7%）**。

@@ -343,6 +343,8 @@ void LatteDecompiler_analyzeTEXClause(LatteDecompilerShaderContext* shaderContex
 			if( texInstruction.textureFetch.samplerIndex != 0 )
 				debugBreakpoint(); // sampler is ignored and should be 0
 			shaderContext->output->textureUnitMask[texInstruction.textureFetch.textureIndex] = true;
+			if (texInstruction.opcode == GPU7_TEX_INST_GET_TEXTURE_RESINFO)
+				shaderContext->analyzer.texUnitUsesTexelCoordinates.set(texInstruction.textureFetch.textureIndex);
 		}
 		else if( texInstruction.opcode == GPU7_TEX_INST_SET_CUBEMAP_INDEX )
 		{

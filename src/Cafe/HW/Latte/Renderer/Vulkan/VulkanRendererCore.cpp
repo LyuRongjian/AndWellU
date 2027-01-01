@@ -33,6 +33,7 @@
 #endif
 
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
+#include "Cafe/HW/Latte/Core/WyRenderScaleDiag.h"
 
 extern bool hasValidFramebufferAttached;
 
@@ -442,7 +443,46 @@ static void WyDiagMarkDrawDS(VkDescriptorSetInfo* ds)
 	for (LatteTextureView* v : ds->list_referencedViews)
 	{
 		if (v && v->baseTexture)
+		{
 			LatteTexture_WyDiagOnDrawTexture(v->baseTexture);
+			WyRsDiag::NoteUse(v->baseTexture, WyRsDiag::ROLE_SAMPLE);
+		}
+	}
+	if (!WyRsDiag::StatEnabled())
+		return;
+	// Generic mixed-scale sampling diagnostic (opt-in rsstat=1): a single descriptor set that
+	// samples both a scaled and an unscaled texture of the same guest dimensions can indicate
+	// an unscaled fullscreen helper target (e.g. R8 mask) paired with a scaled colour target.
+	std::vector<LatteTexture*> scaledTex, unscaledTex;
+	for (LatteTextureView* v : ds->list_referencedViews)
+	{
+		if (!v || !v->baseTexture)
+			continue;
+		LatteTexture* t = v->baseTexture;
+		if (t->width < 64 || t->height < 64)
+			continue;
+		(t->overwriteInfo.hasResolutionOverwrite ? scaledTex : unscaledTex).push_back(t);
+	}
+	if (scaledTex.empty() || unscaledTex.empty())
+		return;
+	static std::mutex s_wyMixSamplMutex;
+	static std::unordered_set<uint64_t> s_wyMixSamplSeen;
+	for (LatteTexture* s : scaledTex)
+	{
+		for (LatteTexture* u : unscaledTex)
+		{
+			if (s->width != u->width || s->height != u->height)
+				continue;
+			const uint64_t key = ((uint64_t)(uintptr_t)s * 11400714819323198485ull) ^ (uint64_t)(uintptr_t)u;
+			std::lock_guard<std::mutex> lock(s_wyMixSamplMutex);
+			if (s_wyMixSamplSeen.size() >= 64 || !s_wyMixSamplSeen.insert(key).second)
+				continue;
+			sint32 sew = 0, seh = 0;
+			s->GetEffectiveSize(sew, seh, 0);
+			cemuLog_log(LogType::Force, "[RSMIXSAMPL] fr={} S={:08x}:f{:04x}:{}x{}>{}x{} U={:08x}:f{:04x}:{}x{}",
+				LatteGPUState.frameCounter, s->physAddress, (uint32)s->format, s->width, s->height, sew, seh,
+				u->physAddress, (uint32)u->format, u->width, u->height);
+		}
 	}
 }
 

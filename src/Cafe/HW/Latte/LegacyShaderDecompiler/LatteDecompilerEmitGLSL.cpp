@@ -2714,14 +2714,23 @@ void _emitTEXGetTextureResInfoCode(LatteDecompilerShaderContext* shaderContext, 
 	src->add("int mip = clamp(");
 	_emitTEXSampleCoordInputComponent(shaderContext, texInstruction, 3, LATTE_DECOMPILER_DTYPE_SIGNED_INT);
 	src->add(", 0, levels - 1);" _CRLF);
+	// AndWellU render-scale fix (A1): GET_TEXTURE_RESINFO must report the guest resolution,
+	// not the host (scaled) texture size. uf_texNScale = effectiveSize / guestSize.
+	static std::atomic<uint32> s_wyResInfoLogN{ 0 };
+	const uint32 l_wyResInfoN = s_wyResInfoLogN.fetch_add(1, std::memory_order_relaxed);
+	if (l_wyResInfoN < 16)
+		cemuLog_log(LogType::Force, "[RSINFO] shaderType={} tex={} dim={}", (int)shaderContext->shader->shaderType, texInstruction->textureFetch.textureIndex, (int)dim);
+	src->addFmt("ivec2 l_wyGuestBase = ivec2(vec2(textureSize({}, 0)) / uf_tex{}Scale);" _CRLF, texture, texInstruction->textureFetch.textureIndex);
+	src->add("int l_wyMipW = max(1, l_wyGuestBase.x >> mip);" _CRLF);
+	src->add("int l_wyMipH = max(1, l_wyGuestBase.y >> mip);" _CRLF);
 	if (dim == Latte::E_DIM::DIM_1D)
-		src->addFmt("ivec4 info = ivec4(textureSize({}, mip), 0, 0, levels);" _CRLF, texture);
-	else if (dim == Latte::E_DIM::DIM_1D_ARRAY || dim == Latte::E_DIM::DIM_2D || dim == Latte::E_DIM::DIM_2D_MSAA)
-		src->addFmt("ivec4 info = ivec4(textureSize({}, mip), 0, levels);" _CRLF, texture);
-	else if (dim == Latte::E_DIM::DIM_CUBEMAP)
-		src->addFmt("ivec4 info = ivec4(textureSize({}, mip).xy, 0, levels);" _CRLF, texture);
+		src->add("ivec4 info = ivec4(l_wyMipW, 0, 0, levels);" _CRLF);
+	else if (dim == Latte::E_DIM::DIM_1D_ARRAY)
+		src->addFmt("ivec4 info = ivec4(l_wyMipW, textureSize({}, mip).y, 0, levels);" _CRLF, texture);
+	else if (dim == Latte::E_DIM::DIM_2D || dim == Latte::E_DIM::DIM_2D_MSAA || dim == Latte::E_DIM::DIM_CUBEMAP)
+		src->add("ivec4 info = ivec4(l_wyMipW, l_wyMipH, 0, levels);" _CRLF);
 	else
-		src->addFmt("ivec4 info = ivec4(textureSize({}, mip), levels);" _CRLF, texture);
+		src->addFmt("ivec4 info = ivec4(l_wyMipW, l_wyMipH, textureSize({}, mip).z, levels);" _CRLF, texture);
 
 	for (sint32 i = 0; i < 4; ++i)
 	{

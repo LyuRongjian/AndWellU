@@ -1,4 +1,5 @@
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
+#include <cstdio>
 
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteDraw.h"
@@ -6,6 +7,7 @@
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
+#include "Cafe/HW/Latte/Core/WyRenderScaleDiag.h"
 #include "Cafe/HW/Latte/Core/LatteCachedFBO.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
@@ -704,8 +706,14 @@ bool LatteMRT::UpdateCurrentFBO()
 			SetColorAttachment(i, nullptr);
 			continue;
 		}
-		LatteTextureView* colorAttachmentView = GetColorAttachmentTexture(i, true, true);
+		LatteTextureView* colorAttachmentView = nullptr;
+		{
+			WyRsDiag::ScopedFboColorCreate l_fboColorScope(true);
+			colorAttachmentView = GetColorAttachmentTexture(i, true, true);
+		}
 		SetColorAttachment(i, colorAttachmentView);
+		if (colorAttachmentView)
+			WyRsDiag::NoteUse(colorAttachmentView->baseTexture, WyRsDiag::ROLE_COLOR);
 		// after the drawcall mark the texture as updated
 		sLatteRenderTargetState.rtUpdateList[sLatteRenderTargetState.rtUpdateListCount] = colorAttachmentView;
 		sLatteRenderTargetState.rtUpdateListCount++;
@@ -817,11 +825,48 @@ bool LatteMRT::UpdateCurrentFBO()
 
 			if (depthBufferPhysMem != MPTR_NULL)
 			{
+				bool hasUnscaledColorSameSize = false;
+				if (colorBufferMask != 0)
+				{
+					for (uint32 ci = 0; ci < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; ++ci)
+					{
+						if ((colorBufferMask & (1u << ci)) == 0)
+							continue;
+						LatteTextureView* cv = sLatteCurrentRendertargets.colorBuffer[ci].view;
+						if (!cv || !cv->baseTexture)
+							continue;
+						if (!cv->baseTexture->overwriteInfo.hasResolutionOverwrite &&
+							cv->baseTexture->width == (sint32)depthBufferWidth &&
+							cv->baseTexture->height == (sint32)depthBufferHeight)
+						{
+							hasUnscaledColorSameSize = true;
+							break;
+						}
+					}
+				}
+				const bool allowDepthScale = !hasUnscaledColorSameSize;
 				LatteTextureView* depthBufferView = LatteTextureViewLookupCache::lookupSliceEx(depthBufferPhysMem, depthBufferWidth, depthBufferHeight, depthBufferPitch, 0, depthBufferViewFirstSlice, depthBufferFormat, true);
+				if (depthBufferView && hasUnscaledColorSameSize && depthBufferView->baseTexture &&
+					depthBufferView->baseTexture->overwriteInfo.hasResolutionOverwrite)
+				{
+					// Depth was previously created as scaled (e.g. by a depth-only pre-pass) but is now
+					// paired with an unscaled color attachment of the same guest size. Pin this (phys,w,h)
+					// depth key to guest resolution and recreate once so both attachments match cleanly.
+					cemuLog_log(LogType::Force, "[RSMIXFIX] unscale depth phys={:08x} {}x{} fmt={:04x}",
+						depthBufferPhysMem, depthBufferWidth, depthBufferHeight, (uint32)depthBufferFormat);
+					WyRsDiag::DenyDepthScale(depthBufferPhysMem, depthBufferWidth, depthBufferHeight);
+					LatteTexture_Delete(depthBufferView->baseTexture, "rsmix_unscale");
+					depthBufferView = nullptr;
+				}
 				if (!depthBufferView)
 				{
-					// create new depth buffer view and if it doesn't exist then also create the texture
-					depthBufferView = LatteTexture_CreateMapping(depthBufferPhysMem, 0, depthBufferWidth, depthBufferHeight, depthBufferViewFirstSlice+1, depthBufferPitch, depthBufferTileMode, depthBufferSwizzle, 0, 1, depthBufferViewFirstSlice, 1, depthBufferFormat, depthBufferViewFirstSlice > 0 ? Latte::E_DIM::DIM_2D_ARRAY : Latte::E_DIM::DIM_2D, Latte::E_DIM::DIM_2D, true, true);
+					// FBO-level scale policy: depth auto-scaling is disallowed when this FBO has
+					// at least one unscaled colour attachment of the same guest size.
+					// Depth-only passes keep the original policy so a main-scene Z-prepass is not
+					// pinned to guest size; any later mixed bind triggers the lazy recreate above.
+					{ WyRsDiag::ScopedDepthScalePolicy l_depthScalePolicy(allowDepthScale);
+						depthBufferView = LatteTexture_CreateMapping(depthBufferPhysMem, 0, depthBufferWidth, depthBufferHeight, depthBufferViewFirstSlice+1, depthBufferPitch, depthBufferTileMode, depthBufferSwizzle, 0, 1, depthBufferViewFirstSlice, 1, depthBufferFormat, depthBufferViewFirstSlice > 0 ? Latte::E_DIM::DIM_2D_ARRAY : Latte::E_DIM::DIM_2D, Latte::E_DIM::DIM_2D, true, true);
+					}
 					LatteGPUState.repeatTextureInitialization = true;
 				}
 				else
@@ -850,6 +895,7 @@ bool LatteMRT::UpdateCurrentFBO()
 				sLatteRenderTargetState.rtUpdateList[sLatteRenderTargetState.rtUpdateListCount] = depthBufferView;
 				sLatteRenderTargetState.rtUpdateListCount++;
 				SetDepthAndStencilAttachment(depthBufferView, depthBufferView->baseTexture->hasStencil);
+				WyRsDiag::NoteUse(depthBufferView->baseTexture, WyRsDiag::ROLE_DEPTH);
 			}
 		}
 		else
@@ -860,6 +906,106 @@ bool LatteMRT::UpdateCurrentFBO()
 	else
 	{
 		SetDepthAndStencilAttachment(nullptr, false);
+	}
+	if (WyRsDiag::StatEnabled())
+	{
+		// RSFBO diagnostic: dump each unique FBO attachment combination with guest/effective sizes and scaled flags
+		static std::mutex s_rsFboMutex;
+		static std::unordered_set<uint64_t> s_rsFboSeen;
+		uint64_t key = 1469598103934665603ull;
+		auto mixKey = [&](uint64_t v) { key ^= v; key *= 1099511628211ull; };
+		mixKey(colorBufferMask); mixKey(depthBufferMask);
+		mixKey((uint64_t)rtRealSize->width); mixKey((uint64_t)rtRealSize->height);
+		mixKey((uint64_t)rtEffectiveSize->width); mixKey((uint64_t)rtEffectiveSize->height);
+		for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; i++)
+			mixKey((uintptr_t)sLatteCurrentRendertargets.colorBuffer[i].view);
+		mixKey((uintptr_t)sLatteCurrentRendertargets.depthBuffer.view);
+		std::lock_guard<std::mutex> lock(s_rsFboMutex);
+		if (s_rsFboSeen.size() < 400 && s_rsFboSeen.insert(key).second)
+		{
+			std::string desc;
+			desc.reserve(512);
+			char tmp[192];
+			auto app = [&](const char* fmt, auto... args) {
+				int n = snprintf(tmp, sizeof(tmp), fmt, args...);
+				if (n > 0) desc.append(tmp, (size_t)(n < (int)sizeof(tmp) ? n : (int)sizeof(tmp) - 1));
+			};
+			app("real=%dx%d eff=%dx%d", rtRealSize->width, rtRealSize->height, rtEffectiveSize->width, rtEffectiveSize->height);
+			for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; i++)
+			{
+				LatteTextureView* v = sLatteCurrentRendertargets.colorBuffer[i].view;
+				if (!v) continue;
+				LatteTexture* b = v->baseTexture;
+				sint32 ew = 0, eh = 0;
+				b->GetEffectiveSize(ew, eh, 0);
+				app(" c%d=%08x:%dx%d>%dx%d:f%04x:%s", (int)i, b->physAddress, b->width, b->height, ew, eh, (uint32)b->format,
+					b->overwriteInfo.hasResolutionOverwrite ? "S" : "U");
+			}
+			LatteTextureView* dv = sLatteCurrentRendertargets.depthBuffer.view;
+			if (dv)
+			{
+				LatteTexture* b = dv->baseTexture;
+				sint32 ew = 0, eh = 0;
+				b->GetEffectiveSize(ew, eh, 0);
+				app(" d=%08x:%dx%d>%dx%d:f%04x:%s", b->physAddress, b->width, b->height, ew, eh, (uint32)b->format,
+					b->overwriteInfo.hasResolutionOverwrite ? "S" : "U");
+			}
+			cemuLog_log(LogType::Force, "[RSFBO] {}", desc);
+			// Invariant check (Qoder): every FBO attachment's effective size must equal the
+			// framebuffer extent (min effective size across colour+depth, same formula as
+			// LatteCachedFBO::calculateEffectiveRenderAreaSize). Mismatch means mixed scaling.
+			sint32 minEffW = 0x7fffffff, minEffH = 0x7fffffff;
+			bool anyAtt = false;
+			auto noteExt = [&](LatteTexture* b) {
+				sint32 ew = 0, eh = 0;
+				b->GetEffectiveSize(ew, eh, 0);
+				if (!anyAtt) { minEffW = ew; minEffH = eh; anyAtt = true; }
+				else { minEffW = std::min(minEffW, ew); minEffH = std::min(minEffH, eh); }
+			};
+			for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; i++)
+				if (auto* v = sLatteCurrentRendertargets.colorBuffer[i].view; v && v->baseTexture)
+					noteExt(v->baseTexture);
+			if (auto* dv = sLatteCurrentRendertargets.depthBuffer.view; dv && dv->baseTexture)
+				noteExt(dv->baseTexture);
+			if (anyAtt)
+			{
+				std::string mixDesc;
+				char mtmp[160];
+				auto appMix = [&](const char* fmt, auto... args) {
+					int n = snprintf(mtmp, sizeof(mtmp), fmt, args...);
+					if (n > 0) mixDesc.append(mtmp, (size_t)(n < (int)sizeof(mtmp) ? n : (int)sizeof(mtmp) - 1));
+				};
+				bool mixed = false;
+				for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; i++)
+				{
+					LatteTextureView* v = sLatteCurrentRendertargets.colorBuffer[i].view;
+					if (!v || !v->baseTexture) continue;
+					LatteTexture* b = v->baseTexture;
+					sint32 ew = 0, eh = 0;
+					b->GetEffectiveSize(ew, eh, 0);
+					if (ew != minEffW || eh != minEffH)
+					{
+						mixed = true;
+						appMix(" c%d=%08x:%dx%d>%dx%d:%s", (int)i, b->physAddress, b->width, b->height, ew, eh,
+							b->overwriteInfo.hasResolutionOverwrite ? "S" : "U");
+					}
+				}
+				if (auto* dv = sLatteCurrentRendertargets.depthBuffer.view; dv && dv->baseTexture)
+				{
+					LatteTexture* b = dv->baseTexture;
+					sint32 ew = 0, eh = 0;
+					b->GetEffectiveSize(ew, eh, 0);
+					if (ew != minEffW || eh != minEffH)
+					{
+						mixed = true;
+						appMix(" d=%08x:%dx%d>%dx%d:%s", b->physAddress, b->width, b->height, ew, eh,
+							b->overwriteInfo.hasResolutionOverwrite ? "S" : "U");
+					}
+				}
+				if (mixed)
+					cemuLog_log(LogType::Force, "[RSMIX] m_extend={}x{} mismatched attachments:{}", minEffW, minEffH, mixDesc);
+			}
+		}
 	}
 	catchOpenGLError();
 	if (colorBufferMask || depthBufferMask)

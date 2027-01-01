@@ -10,10 +10,85 @@
 #include "Cafe/GraphicPack/GraphicPack2.h"
 
 #include <mutex>
+#include <unordered_map>
+#include <cstring>
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
+#include "Cafe/HW/Latte/Core/WyRenderScaleDiag.h"
 #endif
 
+
+#ifdef __ANDROID__
+// Render-scale A0 diagnostic (opt-in debug.andwellu.rsstat=1, default OFF).
+// Records every unique scaled/filtered texture bucket at creation.
+// debug.andwellu.rsfilter: 0=all (default), 1=only 1280x720, 2=exclude R8G8B8A8 formats,
+// 3=only 1280x720 R11G11B10F/D32F, 4=negative control exclude all depth,
+// 5=B1 diagnostic: exclude depth targets smaller than 1280x720 (shadow cascades), keep full-screen depth.
+// 6=T2 diagnostic: leave 64x64 cubemap/probe targets unscaled so paired MEM2 color (unscaled) + MEM1 depth stay consistent.
+static int WyRs_FilterMode()
+{
+	static const int s_mode = []() -> int {
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.rsfilter", p) <= 0 || p[0] == '\0')
+			return 0;
+		const int v = atoi(p);
+		return (v >= 0 && v <= 6) ? v : 0;
+	}();
+	return s_mode;
+}
+
+// debug.andwellu.rsmem2full=1 diagnostic: also permit scaling full-screen (>=1280x720) 2D textures outside MEM1.
+static bool WyRs_Mem2Full()
+{
+	static const bool s_en = []() -> bool {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.rsmem2full", p) > 0 && p[0] == '1';
+	}();
+	return s_en;
+}
+
+// debug.andwellu.rsmem2rt: default ON (opt-out via =0). Permits scaling full-screen (>=1280x720)
+// MEM2 textures ONLY when created as an FBO color attachment (excludes CPU-uploaded sampled textures).
+static bool WyRs_Mem2Rt()
+{
+	static const bool s_en = []() -> bool {
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.rsmem2rt", p) > 0 && p[0] == '0')
+			return false;
+		return true;
+	}();
+	return s_en;
+}
+
+static void WyRs_StatLog(const char* outcome, uint32_t physAddress, uint32_t format, bool isDepth,
+	uint32_t width, uint32_t height, uint32_t newW, uint32_t newH, uint32_t tileMode, uint32_t mipLevels)
+{
+	if (!WyRsDiag::StatEnabled())
+		return;
+	uint32_t outCode = 0;
+	if (strcmp(outcome, "filtered") == 0) outCode = 1;
+	else if (strcmp(outcome, "skip_mip") == 0) outCode = 2;
+	const uint64_t key = ((uint64_t)(uint16_t)format << 48) | ((uint64_t)(isDepth ? 1 : 0) << 47) |
+		((uint64_t)(uint16_t)width << 31) | ((uint64_t)(uint16_t)height << 15) |
+		((uint64_t)(outCode & 0xF) << 11) | ((uint64_t)(tileMode & 0xF) << 7) | ((uint64_t)(mipLevels & 0x1F));
+	static std::mutex s_mutex;
+	static std::unordered_map<uint64_t, uint32_t> s_counts;
+	std::lock_guard<std::mutex> lock(s_mutex);
+	auto it = s_counts.find(key);
+	if (it == s_counts.end())
+	{
+		if (s_counts.size() >= 400)
+			return;
+		s_counts.emplace(key, 1);
+		cemuLog_log(LogType::Force, "[RSSTAT] outcome={} phys={:08x} fmt={:04x} dep={} {}x{} -> {}x{} tm={} m={}",
+			outcome, physAddress, format, isDepth ? 1 : 0, width, height, newW, newH, tileMode, mipLevels);
+	}
+	else
+	{
+		it->second++;
+	}
+}
+#endif
 
 struct TexMemOccupancyEntry
 {
@@ -2036,7 +2111,10 @@ LatteTexture::LatteTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddre
 	// Applies uniformly to uncompressed non-readback 2D/2D_ARRAY textures in MEM1 (Wii U eDRAM RT pool)
 	// unless already overridden by a graphic pack rule. Preserves integer floor ratio for mip halving.
 	if (!this->overwriteInfo.hasResolutionOverwrite && !this->enableReadback &&
-		mmuRange_MEM1.containsAddress(this->physAddress) &&
+		(!isDepth || (WyRsDiag::DepthScaleAllowed() && !WyRsDiag::IsDepthScaleDenied(this->physAddress, width, height))) &&
+		(mmuRange_MEM1.containsAddress(this->physAddress) ||
+			(WyRs_Mem2Full() && width >= 1280 && height >= 720 && mmuRange_MEM2.containsAddress(this->physAddress)) ||
+			(WyRs_Mem2Rt() && WyRsDiag::InFboColorCreate() && width >= 1280 && height >= 720 && mmuRange_MEM2.containsAddress(this->physAddress))) &&
 		!Latte::IsCompressedFormat(format) &&
 		(dim == Latte::E_DIM::DIM_2D || dim == Latte::E_DIM::DIM_2D_ARRAY) &&
 		tileMode != Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED &&
@@ -2050,41 +2128,76 @@ LatteTexture::LatteTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddre
 			const float v = std::strtof(p, &end);
 			if (end == p || v < 0.5f || v > 4.0f || std::abs(v - 1.0f) < 1e-3f)
 				return 1.0f;
-			cemuLog_log(LogType::Force, "WyRenderScale: enabled scale={:.3f}", v);
+			cemuLog_log(LogType::Force, "WyRenderScale: enabled scale={:.3f} rsfilter={}", v, WyRs_FilterMode());
 			return v;
 		}();
 		if (s_wyRenderScale != 1.0f)
 		{
 			const sint32 newW = std::max(1, (sint32)std::floor((double)width * (double)s_wyRenderScale + 1e-4));
 			const sint32 newH = std::max(1, (sint32)std::floor((double)height * (double)s_wyRenderScale + 1e-4));
-			// A scaled-down image must still be able to hold the original mip chain
-			// (e.g. 16x16 with 5 mips cannot shrink to 8x8: that image only supports 4 mips).
-			int maxMipLevels = 1;
-			sint32 minDim = std::min(newW, newH);
-			while (minDim > 1)
+			const int filterMode = WyRs_FilterMode();
+			bool passFilter = true;
+			if (filterMode == 1)
+				passFilter = (width == 1280 && height == 720);
+			else if (filterMode == 2)
+				passFilter = (((uint32)format & 0xFF) != 0x1A);
+			else if (filterMode == 3)
+				passFilter = (width == 1280 && height == 720 &&
+					((uint32)format == (uint32)Latte::E_GX2SURFFMT::R11_G11_B10_FLOAT || (uint32)format == (uint32)Latte::E_GX2SURFFMT::D32_FLOAT));
+			else if (filterMode == 4)
+				passFilter = !isDepth;
+			else if (filterMode == 5)
+				// B1 diagnostic: keep full-screen main depth scaled, leave smaller depth targets
+				// (shadow cascades such as 640x360/320x180/160x90/96x45) at guest resolution.
+				passFilter = !isDepth || (width >= 1280 && height >= 720);
+			else if (filterMode == 6)
+				// T2 diagnostic: keep 64x64 cubemap/probe faces at guest resolution on both sides
+				// (their color counterpart lives in MEM2 and is unscaled by the MEM1 rule).
+				passFilter = !(width == 64 && height == 64);
+			if (!passFilter)
 			{
-				minDim >>= 1;
-				maxMipLevels++;
-			}
-			if ((uint32)maxMipLevels >= mipLevels)
-			{
-				this->overwriteInfo.hasResolutionOverwrite = true;
-				this->overwriteInfo.width = newW;
-				this->overwriteInfo.height = newH;
-				this->overwriteInfo.depth = depth;
-				static std::atomic<uint32> s_rsLogN{ 0 };
-				const uint32 li = s_rsLogN.fetch_add(1, std::memory_order_relaxed);
-				if (li < 48)
-					cemuLog_log(LogType::Force, "WyRenderScale #{}: phys={:08x} {}x{} -> {}x{} fmt={:04x} dep={} tm={} dim={} d={} m={}",
-						li, physAddress, width, height, newW, newH, (uint32)format, isDepth ? 1 : 0, (int)tileMode, (int)dim, depth, mipLevels);
+				WyRs_StatLog("filtered", physAddress, (uint32)format, isDepth, width, height, width, height, (uint32)tileMode, mipLevels);
 			}
 			else
 			{
-				static std::atomic<uint32> s_rsSkipLogN{ 0 };
-				const uint32 li = s_rsSkipLogN.fetch_add(1, std::memory_order_relaxed);
-				if (li < 16)
-					cemuLog_log(LogType::Force, "WyRenderScale skip mip-chain: phys={:08x} {}x{} scale={:.3f} m={} maxMips={}",
-						physAddress, width, height, s_wyRenderScale, mipLevels, (uint32)maxMipLevels);
+				// A scaled-down image must still be able to hold the original mip chain
+				// (e.g. 16x16 with 5 mips cannot shrink to 8x8: that image only supports 4 mips).
+				int maxMipLevels = 1;
+				sint32 minDim = std::min(newW, newH);
+				while (minDim > 1)
+				{
+					minDim >>= 1;
+					maxMipLevels++;
+				}
+				if ((uint32)maxMipLevels >= mipLevels)
+				{
+					this->overwriteInfo.hasResolutionOverwrite = true;
+					this->overwriteInfo.width = newW;
+					this->overwriteInfo.height = newH;
+					this->overwriteInfo.depth = depth;
+					WyRs_StatLog("scaled", physAddress, (uint32)format, isDepth, width, height, newW, newH, (uint32)tileMode, mipLevels);
+					if (!mmuRange_MEM1.containsAddress(this->physAddress))
+					{
+						static std::atomic<uint32> s_wyMem2LogN{ 0 };
+						if (s_wyMem2LogN.fetch_add(1, std::memory_order_relaxed) < 48)
+							cemuLog_log(LogType::Force, "[RSMEM2] phys={:08x} {}x{} -> {}x{} fmt={:04x} dep={} tm={} dim={} m={}",
+								physAddress, width, height, newW, newH, (uint32)format, isDepth ? 1 : 0, (int)tileMode, (int)dim, mipLevels);
+					}
+					static std::atomic<uint32> s_rsLogN{ 0 };
+					const uint32 li = s_rsLogN.fetch_add(1, std::memory_order_relaxed);
+					if (li < 48)
+						cemuLog_log(LogType::Force, "WyRenderScale #{}: phys={:08x} {}x{} -> {}x{} fmt={:04x} dep={} tm={} dim={} d={} m={}",
+							li, physAddress, width, height, newW, newH, (uint32)format, isDepth ? 1 : 0, (int)tileMode, (int)dim, depth, mipLevels);
+				}
+				else
+				{
+					WyRs_StatLog("skip_mip", physAddress, (uint32)format, isDepth, width, height, width, height, (uint32)tileMode, mipLevels);
+					static std::atomic<uint32> s_rsSkipLogN{ 0 };
+					const uint32 li = s_rsSkipLogN.fetch_add(1, std::memory_order_relaxed);
+					if (li < 16)
+						cemuLog_log(LogType::Force, "WyRenderScale skip mip-chain: phys={:08x} {}x{} scale={:.3f} m={} maxMips={}",
+							physAddress, width, height, s_wyRenderScale, mipLevels, (uint32)maxMipLevels);
+				}
 			}
 		}
 	}
