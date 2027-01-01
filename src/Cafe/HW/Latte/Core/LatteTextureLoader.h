@@ -1902,7 +1902,7 @@ static inline uint32x4_t wyDecodeBCColorRow_NEON(uint32 rowBits, uint8x16_t palB
 #if defined(__ANDROID__)
 struct WyBcParPool
 {
-	static constexpr int kWorkers = 2;
+	static constexpr int kWorkers = 3;
 	std::mutex mtx;
 	std::condition_variable cvStart;
 	std::condition_variable cvDone;
@@ -1938,7 +1938,7 @@ struct WyBcParPool
 	{
 		const bool l_pin = PinLittle();
 		__android_log_print(ANDROID_LOG_INFO, "AndWellU",
-			"bcpar enabled=1 workers=%d minBlks=16384 minBlkH=64 pinLittle=%d",
+			"bcpar enabled=1 workers=%d minBlks=8192 minBlkH=32 pinLittle=%d",
 			kWorkers, l_pin ? 1 : 0);
 		for (int i = 0; i < kWorkers; ++i)
 		{
@@ -2048,7 +2048,7 @@ static inline void wyForEachBCBlock(LatteTextureLoaderCtx* tl, BlockFn&& fn)
 				}
 			};
 #if defined(__ANDROID__)
-			if (WyBcParPool::IsEnabled() && (sint64)blkW * (sint64)blkH >= 16384 && blkH >= 64)
+			if (WyBcParPool::IsEnabled() && (sint64)blkW * (sint64)blkH >= 8192 && blkH >= 32)
 			{
 				std::atomic<sint32> nextYt{ 0 };
 				GetWyBcParPool().Run([&]() {
