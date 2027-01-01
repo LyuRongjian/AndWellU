@@ -856,11 +856,14 @@ void LatteTC_CleanupUnusedTextures()
 		const uint64 totalBytes = memTotalKB * 1024ULL;
 		const uint64 availRawBytes = memAvailKB * 1024ULL;
 		const uint64 availBytes = availRawBytes > 0 ? availRawBytes : (totalBytes * 30ULL / 100ULL);
-		// Bounded by both a fraction of physical RAM and currently available RAM. Keep a
-		// device-relative floor so an unreachable tiny target (avail*45% -> ~100MB) does not
-		// leave overBudget permanently set and churn the trim path; floor = min(768MB, total*15%).
+		// MemAvailable already excludes this process's resident texture allocations. Credit
+		// texUsedBytes back when computing the budget ceiling so growing the working set does
+		// not shrink budgetBytes into a self-inflicted trim feedback loop.
+		const uint64 availPlusTexBytes = std::min<uint64>(totalBytes, availBytes + texUsedBytes);
+		// Keep a device-relative floor so an unreachable tiny target does not leave overBudget
+		// permanently set and churn the trim path; floor = min(768MB, total*15%).
 		const uint64 floorBytes = std::min<uint64>(768ULL * 1024ULL * 1024ULL, totalBytes * 15ULL / 100ULL);
-		const uint64 variableBudget = std::min<uint64>(totalBytes * 30ULL / 100ULL, availBytes * 45ULL / 100ULL);
+		const uint64 variableBudget = std::min<uint64>(totalBytes * 30ULL / 100ULL, availPlusTexBytes * 45ULL / 100ULL);
 		budgetBytes = std::max<uint64>(floorBytes, variableBudget);
 	}
 	const bool overBudget = hasTexMemStats && budgetBytes > 0 && texUsedBytes > budgetBytes;

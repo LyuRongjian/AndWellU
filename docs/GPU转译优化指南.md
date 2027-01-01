@@ -426,3 +426,21 @@
   - **逐秒 `fps_trace`**（`ag_p3_fpstrace.txt`）：稳态 **`29.8–30.1 FPS`**（`gpu=612–701 ms/s`）；360° 旋转最低由 `ag_p2` 的 `26.2 FPS` 升至 **`27.6–29.8 FPS`**；全程 `bcZ=0 bcY=0`。
   - **`R17TS` / `R17M5`**：`bucket=16..20` **`wallMs/f=33.26–34.35 ms/f`**、`totalGpuMs/f=20.71–21.97 ms/f`、`dropCnt=0.0`、`ident=OK`。
   - **CPU**（`ag_p3_top.txt`，3 样本，8 核 = 800%）：整机 **`53.3% / 60.5% / 59.0%`**（**<90%**），`AndWellU` **`33.8%–40.0%`**（**<90%**）。
+
+## 23. 纹理缓存预算正反馈抖动修复（消除稳态 27.4 FPS 与旋转 23.4–27.3 FPS 掉帧）
+
+- **根因定位**（`ag_p2_log.txt` / `ag_p3_log.txt`）：
+  - `LatteTextureCache.cpp::LatteTC_CleanupUnusedTextures()` 计算动态预算时用 `availBytes * 45%`，而 `/proc/meminfo` 的 `MemAvailable` 已经扣除了本进程常驻纹理占用 `texUsedBytes`。
+  - 结果出现**自激正反馈**：随着 `texUsed` 从 `29MB` 涨到 `2350MB`，`budgetBytes` 反向从 `4012MB` 缩至 **`2307MB`**（kpad 总 RAM `15.5GB`），在 `frame=4687` 碰撞触发 `AndWellUTexTrim` 逐帧扫描 2000+ 纹理并驱逐 24–144 张（最高 8ms/帧），直接引发：
+    - 稳态 `18:38:04` 掉至 **`27.4 FPS`**（`ag_p3`）；
+    - 旋转尾段 `18:38:41–59` 连续 `trimDel=144` 并掉至 **`27.3 → 24.5 → 23.4 FPS`**。
+- **通用修复**（`src/Cafe/HW/Latte/Core/LatteTextureCache.cpp`，无游戏/地址/`psHash` 白名单）：
+  - 计算 `variableBudget` 时回补本进程自身纹理占用：`availPlusTexBytes = std::min(totalBytes, availBytes + texUsedBytes)`，避免自身工作集增长把预算压穿。
+- **实测验证**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动，无 `screencap` 干扰测量）：
+  - **`ag_p4` 稳态**：`budgetBytes` 稳定在 **`3411–3431MB`**（`over=0`、`AndWellUTexTrim` **0 次**）；**连续 36 秒 `29.8–30.1 FPS`**（34/36 秒 `30.0–30.1 FPS`）；`R17M5` `bucket=12..14` **`wallMs/f=33.25–33.34 ms/f`**、`totalGpuMs/f=20.62–20.80 ms/f`、`fenceWait=0.00`；截图 `ag_p4_final.png` **`30.00 FPS` / GPU `63.1%`（`21.02 ms/f`）**；`top` 进程 CPU **`303%–334%` / 800%（`37.9%–41.8%`，<90%）**，整机 **`58.9%–62.5%`（<90%）**。
+  - **`ag_p6` 真右摇杆 `(2485,1430)` 360° 旋转**：
+    - `budgetBytes` 稳定在 **`3233–3424MB`**（`over=0`）；
+    - **第二圈复用视角**（`18:59:58–19:00:04`）：**`29.5–30.1 FPS`**（`gpu=684–712 ms/s`），无任何 `<29.5` 掉帧；
+    - **首次扫过未缓存新区域**（`18:59:50–18:59:56`）：**`28.3–29.4 FPS`**（较修复前 `23.4–27.6 FPS` 大幅收窄），对应首次 `upS[0]=153–465`、2 次 `streamout` 同步编译与 7 次 `pl ASYNC`（`17.8–132.6ms`）；
+    - 截图 `ag_p4_final.png` / `ag_p5_after.png` / `ag_p6_after.png` 画面全部干净正确；全程 `bcZ=0 bcY=0`。
+  - **遗留观察（低优先）**：`WyTextureCacheLowMemory()` 中 `rssHigh`（`RES > 40%`）在 16GB 机上因 `RES=5.8–6.2GB`（含 `SHR=3.5GB`）触发 `lowMem=1`，每 ~2 秒零星 trim 1–8 张纹理；未引起显著掉帧，后续可评估按可用内存/匿名页比例判定。
