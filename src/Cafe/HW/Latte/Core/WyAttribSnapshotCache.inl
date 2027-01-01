@@ -696,7 +696,7 @@ uint64 LatteBufferCache_WyCaptureAttribSnapshot(MPTR address, const void* data, 
 		cemuLog_log(LogType::Force, "WySnap: capture crossed cache reset; falling back to RAM");
 		return 0;
 	}
-	if (s_wyAttribSnapshots.size() > 512)
+	if (s_wyAttribSnapshots.size() > 2048)
 		oldSnapshots.swap(s_wyAttribSnapshots);
 	s_wyAttribSnapshots[address] = snapshot;
 	while (!s_wyPendingAttribOrder.empty() &&
@@ -890,13 +890,13 @@ void LatteBufferCache_WyRecordAttribSnapshot(MPTR address, const void* data, uin
 		cemuLog_log(LogType::Force, "WySnap: recording crossed cache reset; falling back to RAM");
 		return;
 	}
-	if (s_wyAttribSnapshots.size() > 512)
+	if (s_wyAttribSnapshots.size() > 2048)
 		oldSnapshots.swap(s_wyAttribSnapshots);
 	s_wyAttribSnapshots[address] = snapshot;
 	s_wyAttribSnapshotLock.unlock();
 
 	bool cleared = false;
-	if (s_wyRecordedCount.load(std::memory_order_relaxed) >= 4096 ||
+	if (s_wyRecordedCount.load(std::memory_order_relaxed) >= 16384 ||
 		s_wyRecordedBytes.load(std::memory_order_relaxed) + size > 256 * 1024 * 1024)
 	{
 		WyClearAllRecordedShards(oldRecorded);
@@ -1049,7 +1049,7 @@ void LatteBufferCache_WyCopyRecordedSnapshots(const void* source, const void* de
 	for (const auto& copy : copies)
 		extra += copy.second.data->size;
 	bool cleared = false;
-	if (s_wyRecordedCount.load(std::memory_order_relaxed) + copies.size() > 4096 ||
+	if (s_wyRecordedCount.load(std::memory_order_relaxed) + copies.size() > 16384 ||
 		s_wyRecordedBytes.load(std::memory_order_relaxed) + extra > 256 * 1024 * 1024)
 	{
 		WyClearAllRecordedShards(oldRecorded);

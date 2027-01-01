@@ -1081,7 +1081,7 @@
 ## 63. 平滑非激进 LRU 回收（`maxDelete=1, maxDeleteMs=1, scanBudget=16`）与 `ag_p59_long` 复核（`fr=0..8077`）
 
 - **改动**（[LatteTextureCache.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp)）：非激进常规回收由 `maxDelete=2, maxDeleteMs=2, scanBudget=25` 收敛为 **`maxDelete=1, maxDeleteMs=1, scanBudget=16`**（仍保留每 300 帧最多 300 张的回收上限，远高于实测 `23–54 张/300f`），降低单帧同步销毁对 `33.3ms` VSync 截止线的挤压。
-- **测试条件**：纯默认路径（`renderscale=1.0, rsfilter=0, cpprof=0, b1prof=0, wallprof=0, vtxlazyrec=0, bcpar='', bcparpin=''`），仅开 `fpstrace=1, r17m5=1, r17ts=1`，`fr=0..8077`（8078 帧连续无缺帧，全轮 68 段 `>100ms`），日志在截图前拉取。
+- **测试条件**：纯默认路径（`renderscale=1.0, rsfilter=0, cpprof=0, b1prof=0, wallprof=0, vtxlazyrec=0, bcpar='', bcparpin=''`），仅开 `fpstrace=1, r17m5=1, r17ts=1`，`fr=0..8077`（8078 帧连续无缺帧；按统一口径连续 `dt≥35ms` 且累计 `>100ms` 计 **45 段**，起止取间隔前帧号），日志在截图前拉取。
 - **关键窗口结果（`[F]` 连续 `dt≥35ms` 累计 `>100ms` 口径，对照 `ag_p58_long`）**：
   - `0..299` `28.87` (2 段: `174/335ms`)；`300..599` `30.06` (0)；`600..899` `28.14` (2 段: `458/408ms`)；`900..1799` `30.06` (0/0/0)；`1800..2099` `29.71` (1 段: `166ms`)；`2100..2699` `30.05–30.06` (0/0)。
   - `2700..2999`: `21.50 FPS` (6 段，含 `fr=2826..2859 2687ms`、`fr=2877..2951 4318ms` — 启动/地形加载簇仍未消除)；`3000..3299`: `29.80 FPS` (4 段 `105–142ms`)。
@@ -1090,10 +1090,32 @@
   - `4800..6599` (缓存/长稳态): `30.01 / 29.91 / 29.92 / 29.96 / 29.96 / 29.81 FPS` (`dtMax=44–84ms`)。
   - **LRU 回收期 `6900..7799`（对比 `p58` 明显平滑）**：`6900..7199` `29.77` (vs `p58 28.89`, worst **`157ms` vs `818ms`**)、`7200..7499` `29.61` (vs `29.52`, 4 vs 7 段, worst **`174ms` vs `222ms`**)、`7500..7799` `29.71` (vs `29.57`, 5 vs 8 段, worst **`140ms` vs `166ms`**)；`7800..8077` `29.20` (4 段，worst `392ms`)。
 - **GPU / CPU / 内存 / 画面**：
-  - `R17TS`（稳态 `bucket 10..25`）：`totalGpuMs/f=20.61–21.79 ms/f`（`59.7%–64.3%`），`ident=OK`, `dropCnt=0`。
-  - `R17M5`（稳态 `bucket 11..26`）：`renderCpuMs/f=17.96–21.75 ms/f`。
+  - `R17TS`（稳态 `bucket 10..25`，`bucket 26` 因日志截断至 `05:01:11.109` 未输出）：`totalGpuMs/f=20.61–21.79 ms/f`（`59.7%–64.3%`），`ident=OK`, `dropCnt=0`。
+  - `R17M5`（稳态 `bucket 11..26`）：`renderCpuMs/f=17.83–21.75 ms/f`（`b17=17.83`, `b14=17.96`；`b10` `wallMs/f=46.77`、`b0=74.26`，其余 `33.27–35.54`）。
   - CPU：`top` 进程 `288%/800%`（`36.0%`）、整机 `59.3%`（`media.module 85.1%`）；`top_after` 进程 `300%/800%`（`37.5%`）、整机 `52.8%`。
   - 内存安全：`texUsed 3042 → 2445 → 2427 → 2389 → 2372 → 2314 MB`（`ded 1268 → 688 MB`），`lowMem=0, aggressive=0, over=0, trimDel=0`。
   - 画面：7/7（`ag_p59_long_rot_0..5.png` + `ag_p59_long_final.png`）全部干净，HUD `29.02–30.19 FPS`。
 - **尚未达标项**：启动/加载簇（`2700..2999`）、早期游戏侧同步资源加载（`fr=149/802..807/2052`）、冷圈与回收期偶发 `106–392ms` 短抖动尚未完全压至 `≤100ms`。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p59_long_{fpstrace,log,logcat_sel,top,top_after}.txt`、`ag_p59_long_rot_0..5.png`、`ag_p59_long_final.png`。
+
+## 64. 提高 `WySnap` 计数上限（`4096 → 16384` / `512 → 2048`）消除全分片清表抖动（`ag_p60_long`）
+
+- **根因**：`ag_p59_long` 日志显示 `WySnap: recorded snapshot limit reached; falling back to RAM` 在启动/流式洪峰期间触发 3 次（含 `04:58:12.705` 正落于最坏突发 `fr=2825..2859` 内），触发 `WyClearAllRecordedShards()` 同步清空全部 64 分片已录制快照。
+- **改动**（[WyAttribSnapshotCache.inl](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/WyAttribSnapshotCache.inl)）：将已录制快照计数上限 `4096 → 16384`（保持 `256 MB` 字节上限不变），并将 `s_wyAttribSnapshots` 上限 `512 → 2048`。
+- **验证条件**：纯默认路径（`renderscale=1.0, rsfilter=0, cpprof=0, b1prof=0, wallprof=0, vtxlazyrec=0, bcpar='', bcparpin=''`），仅开 `fpstrace=1, r17m5=1, r17ts=1`，覆盖 `fr=0..8094`（8095 帧，统一口径连续 `dt≥35ms` 累计 `>100ms` 计 **59 段**；`R17TS` 完整覆盖至 `bucket 27 fr=8401`），日志在截图前拉取。
+- **`ag_p60_long` 实测结果**：
+  - `WySnap: recorded snapshot limit reached` 仅剩 **1 次**（`05:19:31.350`，256MB 字节上限）；
+  - `0..299` `29.04` (2 段: `160/312ms`)；`300..599` `30.06` (0)；`600..899` `27.92` (3 段: `448/394/344ms`)；`900..1799` `30.05–30.07` (0/0/0)；`1800..2099` `29.62` (1 段: `186ms`)；`2100..2699` `30.06` (0/0)；
+  - **`2700..2999`**: `22.10 FPS`（vs `p59 21.48`；6 段，含 `fr=2818..2863 3285ms`、`fr=2865..2932 3884ms`）；**`3000..3299`**: **`29.96 FPS`**（仅 1 段 `152ms`，历史最佳）；
+  - `3300..3599` `29.91` (2 段 `107/120ms`)；**`3600..3899` `30.07` (0 段)**；
+  - `3900..4199` `29.30` (3 段 `112/124/644ms`)；`4200..4499` `28.12` (8 段, `dtMax=69ms`)；`4500..4799` `29.91` (3 段 `120/185/125ms`)；
+  - `4800..6599` `29.90 / 29.76 / 29.86 / 30.02 / 29.95 / 29.87 FPS`；
+  - 回收期：`6600..6899` `29.65` (4 段 `102–175ms`)；`6900..7199` `29.71` (3 段 `108–173ms`)；`7200..7499` `29.73` (3 段 `119–141ms`)；`7500..7799` `29.60` (5 段 `108–125ms`)；**`7800..8094` `29.65` (2 段 `132/110ms`，较 `p59 29.19`/392ms 明显收敛)**。
+- **GPU / CPU / 内存 / 画面**：
+  - `R17TS`（`bucket 11..27`）：`totalGpuMs/f=20.68–21.73 ms/f`（`57.3%–63.6%`），`ident=OK`, `dropCnt=0`。
+  - `R17M5`（`bucket 11..27`）：`renderCpuMs/f=18.51–22.34 ms/f`。
+  - CPU：`top` 进程 `333%/800%`（`41.6%`）、整机 `59.3%`（`media.module 85.1%`）；`top_after` 进程 `292%/800%`（`36.5%`）、整机 `49.1%`。
+  - 内存安全：`texUsed 3027 → 2440 → 2399 → 2389 → 2370 → 2149 → 2121 MB`（`ded=688 MB`），`lowMem=0, aggressive=0, over=0, trimDel=0`。
+  - 画面：7/7（`ag_p60_long_rot_0..5.png` + `ag_p60_long_final.png`）全部干净，HUD `29.25–30.11 FPS`。
+- **尚未达标项**：启动/加载簇（`2700..2999`）、早期同步资源加载（`fr=152/804..817/2042`）、冷圈与回收期偶发 `102–644ms` 段尚未完全压至 `≤100ms`。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p60_long_{fpstrace,log,logcat_sel,top,top_after}.txt`、`ag_p60_long_rot_0..5.png`、`ag_p60_long_final.png`。
