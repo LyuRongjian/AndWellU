@@ -333,3 +333,7 @@ public:
 		VKRSynchronizedHeapAllocator m_indexBuffer;
 		VKRSynchronizedRingAllocator m_vertexStrideMetalBuffer;
 };
+
+// Explicit teardown & accounting hooks for the background spare-chunk pool (no-op on non-Android).
+void WySpareChunkPool_Shutdown(VkDevice device);
+uint64 WySpareChunkPool_GetReadyBytes();

@@ -473,7 +473,7 @@
   - 首次旋转 `#26`（`dc=5261`）：**`beg` 由 `2.70` 跃升至 `6.85 ms/f`（`+4.15 ms/f`）**，`cont` `4.23→6.00 ms/f`（`+1.77 ms/f`），`other` `5.98→7.64 ms/f`；
   - 缓存后高 `dc` 视角 `#40`（`dc=5345`）：单线程 `LatteThread` 各类 draw 提交开销随 `dc` 线性放大（`cont=5.85`、`setRP=3.85`、`vkDrw=2.81`、`other=7.82`）。
 - **通用优化**（`src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp`）：
-  - 为 `s_wyG2BPendingClears` 维护变更代际 `s_wyG2BPendingClearsGen`；在每 draw 必经的 `wyFlushClearsIfSampled()` 中，若 `(gen, activeVertexDS, activeGeometryDS, activePixelDS)` 未变且上次无命中，直接跳过 `O(views × pendingClears)` 描述符视图遍历（顶点/索引重叠区间改为懒填充）。无游戏/地址/`psHash` 白名单，100% 语义等价。
+  - 为 `s_wyG2BPendingClears` 维护变更代际 `s_wyG2BPendingClearsGen`；在每 draw 必经的 `wyFlushClearsIfSampled()` 中，若 `(gen, activeVertexDS/Epoch, activeGeometryDS/Epoch, activePixelDS/Epoch)` 未变且上次无命中，直接跳过 `O(views × pendingClears)` 描述符视图遍历（顶点/索引重叠区间改为懒填充）。无游戏/地址/`psHash` 白名单，通过 DS 内容版本戳 `wyContentEpoch` 避免同指针就地改绑跳过 flush。
 - **实测验证**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动）：
   - **`ag_p10` 画面**：测量窗口外独立拍摄 6 角度 360°（`ag_p10_rot_0..5.png`）**6/6 全部干净正常**；`cpprof=1` 稳态 `setRP` `3.19→3.11 ms/f`（小幅降低，其余在 `cpprof` 自身开销噪声内）。
   - **`ag_p11` 无 `cpprof` 真实性能**（`cpprof=0`）：
@@ -676,7 +676,8 @@
   - **严格 `≤ 100 ms / ≥ 28 FPS` 逐帧连续抖动审计**（`ag_p25_fpstrace.txt` `[F]` 时间戳）：
     - **第二圈复用视角 360°**（`4001..4250`，250 帧）：均值 `33.28 ms`、最大 `46 ms`、**`0` 段超 100ms 突发（严格达标！）**；
     - **稳态**（`3300..3749`，449 帧）：均值 `33.38 ms`、最大 `53 ms`、仅 `1` 段超 100ms（`fr=3405` 4 帧/`158 ms`）；
-    - **首次未缓存 360°**（`3750..4000`，251 帧）：均值 `34.19 ms`、最大 `60 ms`、仍有 `5` 段 `116–206 ms` 突发（`fr=3863` 5 帧/206ms、`fr=3993` 5 帧/200ms、`fr=3817` 4 帧/160ms、`fr=3943` 4 帧/156ms、`fr=3957` 3 帧/155ms）。
+    - **首次未缓存 360°**（`3750..4000`，251 帧）：均值 `34.19 ms`、最大 `60 ms`、仍有 `6` 段 `116–206 ms` 突发（`fr=3812` 3 帧/116ms、`fr=3817` 4 帧/160ms、`fr=3863` 5 帧/206ms、`fr=3943` 4 帧/156ms、`fr=3957` 3 帧/155ms、`fr=3993` 5 帧/200ms）。
+    - （注：冷加载期 `bucket 10` ~21.8 FPS 不计入稳态/旋转验收窗口。）
   - **CPU / GPU / 画面 / 安全**：进程 CPU **`296% / 800%`（`37.0%`，<90%）**，整机 **`57.0%`（<90%）**，GPU **`58.5%–67.5%`（<90%）**；`ag_p25_rot_0..5.png` **6/6 全部干净正常**；`lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。
 - **结论**：
   - 1 秒窗口口径（`≥ 28 FPS`）、缓存第二圈严格 `≤ 100 ms` 口径、360° 画面正确性、稳态 CPU/GPU `< 90%` **均已达标**；
@@ -708,6 +709,22 @@
     - `fr=4500`（稳态 +10s）: `2728 / 3334 MB`（`2202 tex`, `ded=1224`）
     - `fr=4800`（稳态 +20s）: `2765 / 3344 MB`（`2224 tex`, `ded=1224`）
     - `fr=5100`（三圈后）: `2868 / 3372 MB`（`2390 tex`, `ded=1224`）—— 距 `budget` 仍有 **504 MB** 余量，`ded` 全程恒定 `1224 MB`，全程 **`low=0`、`over=0`、`trim=0`、`[CHUNKALLOC]=0`**。
+
+## 39. Doubao + Qoder 只读评审整改与回归验证（`ag_p28`）
+
+- **逐项核实与修复**：
+  1. **P0 `WySpareChunkPool` 生命周期**：在 `VulkanRenderer::~VulkanRenderer()` 中于 `vkDestroyDevice()` 前显式调用 `WySpareChunkPool_Shutdown(m_logicalDevice)`（即使 `map_textureHeap` 为空也能确保 `stop + notify + join + vkFreeMemory`）；`VKRMemoryManager.cpp` 中切换 `(device, memType, chunkSize)` 已在持锁/无锁分段下安全 `join` 旧线程并仅对存活旧 `device` 释放备用内存。
+  2. **P1 `bufferCache_copy`（S-1/S-2）**：将 `if (!m_wyPendingStreamoutCopies.empty() && size > 0) { wyFlushStreamoutIfDstOverlaps(srcOffset, size); wyFlushStreamoutIfDstOverlaps(dstOffset, size); }` 移至 `m_bchost` `memmove` 快路径**之前**；析构中补齐 `delete[] m_bchPageFrame; m_bchPageFrame = nullptr;`；为 `bchTrackWrite` 标注 `uint16` 65536 帧回绕语义。
+  3. **P1 描述符缓存（`b2a5c2f1`）**：在 `VkDescriptorSetInfo` 中增加 `wyContentEpoch`，于 `VulkanRendererCore.cpp` 全部 `list_referencedViews` / `wyTexBindings` / `wyShadowTarget` / `wyShadowMirrorTarget` 变更点自增；`wyFlushClearsIfSampled()` 缓存命中条件加入三组 DS 的 `wyContentEpoch`，同步修正 §25“100% 语义等价”表述。
+  4. **P2 严格别名 UB 与 batch upload 不变量**：`LatteTextureLoader.h` 中 `BC1_To_RGBA8` / `BC3_To_RGBA8` 将 `uint64* dst64` 写入替换为 `memcpy(dstRow + 0/2, &pair0/1, sizeof(uint64))`；`wyFlushBatchUpload()` 入口增加 `cemu_assert_debug(!m_wyZeroCopyActive || m_wyZeroCopyTex == m_wyBatchUploadTex)`。
+  5. **S-4 备用池内存口径**：新增 `WySpareChunkPool_GetReadyBytes()` 并在 `AndWellUMem:` 日志输出 `spare={}MB`。
+  6. **文档口径 §36 勘误**：补齐 `ag_p25` 首次未缓存 360° 第 6 段突发 `fr=3812`（3 帧/`116ms`），并明确冷加载期 `bucket 10`（~21.8 FPS）不计入稳态/旋转验收窗口。
+- **`ag_p28` 回归实测**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动，默认路径 `asyncchunk=1`, `zc=1`）：
+  - **零错误/零分配尖峰**：`[CHUNKALLOC]=0`、`bcZ/bcY=0`、零 assert/crash、`lowMem=0`、`over=0`、`trimDel=0`（`fr=4800` `texUsed=2420/3403 MB`, `ded=1224 MB`）。
+  - **稳态性能与占用**：`R17M5` `wallMs/f=33.36–33.37 ms/f`（`29.97 FPS`）、`fenceWaitMs/f=0.00`；`R17TS` `totalGpuMs/f=20.77–20.93 ms/f`（`60.7%–62.8% < 90%`）、`ident=OK`；进程 CPU **`318%/800%`（`39.8% < 90%`）**，整机 **`62.5% < 90%`**（后台 `media.module=85.1%` 仍活跃）。
+  - **逐帧抖动**：`steady1`（`3300..3900`，601 帧）均值 **`33.40 ms`**、最大 **`53 ms`**、**`0` 段 >100ms 突发**；`steady2`（`4501..4800`，300 帧）仅 `1` 段 `fr=4611`（3 帧/`120ms`）。
+  - **截图与测试局限**：`ag_p28_rot_1/3/5.png`（TV 视图）画面干净正常（无色块/异常几何），但本次 `swipe (2200,1000)` 误触 TV/GamePad 切换按钮导致未实际旋转视角（`rot_0/2/4` 为 GamePad 提示页，期间 `rot_mixed` 抖动系反复切换画面所致），故本轮仅作代码修复回归与稳态验收，未覆盖新一轮 360° 视角旋转。
+  - **备注**：上机检查发现此前设备 `debug.andwellu.asyncchunk` 与 `debug.andwellu.zc` 被置为 `0`（覆盖了默认 ON）；本轮已恢复并收尾清空为未设置（默认 ON）。
   - **`R17M5` / `R17TS`（连续 5 个 300 帧桶）**：
     - bucket 13（首圈）：`wallMs/f=34.86 ms/f`（`28.69 FPS`）、`totalGpu=22.24 ms/f`、`fenceWait=0.00`；
     - bucket 14（二圈）：`wallMs/f=33.70 ms/f`（`29.67 FPS`）、`totalGpu=21.38 ms/f`、`fenceWait=0.04`；

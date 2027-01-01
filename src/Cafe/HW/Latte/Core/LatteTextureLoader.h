@@ -1934,14 +1934,15 @@ public:
 			wyDecodeBCColorPal(c0, c1, pal, true);
 			if (blockSizeX == 4 && blockSizeY == 4 && ((w & 1) == 0))
 			{
-				uint64* dst64 = (uint64*)(dstBase + y * w + x);
-				const sint32 stride64 = w >> 1;
+				uint32* dstRow = dstBase + y * w + x;
 				for (sint32 py = 0; py < 4; py++)
 				{
-					dst64[0] = (uint64)pal[(indices >> 0) & 3] | ((uint64)pal[(indices >> 2) & 3] << 32);
-					dst64[1] = (uint64)pal[(indices >> 4) & 3] | ((uint64)pal[(indices >> 6) & 3] << 32);
+					const uint64 pair0 = (uint64)pal[(indices >> 0) & 3] | ((uint64)pal[(indices >> 2) & 3] << 32);
+					const uint64 pair1 = (uint64)pal[(indices >> 4) & 3] | ((uint64)pal[(indices >> 6) & 3] << 32);
+					memcpy(dstRow + 0, &pair0, sizeof(pair0));
+					memcpy(dstRow + 2, &pair1, sizeof(pair1));
 					indices >>= 8;
-					dst64 += stride64;
+					dstRow += w;
 				}
 			}
 			else
@@ -2266,19 +2267,20 @@ public:
 			wyDecodeBCColorPal(c0, c1, pal, false);
 			if (blockSizeX == 4 && blockSizeY == 4 && ((w & 1) == 0))
 			{
-				uint64* dst64 = (uint64*)(dstBase + y * w + x);
-				const sint32 stride64 = w >> 1;
+				uint32* dstRow = dstBase + y * w + x;
 				for (sint32 py = 0; py < 4; py++)
 				{
 					const uint32 p0 = pal[(indices >> 0) & 3] | ((uint32)aPal[(aBits >> 0) & 7] << 24);
 					const uint32 p1 = pal[(indices >> 2) & 3] | ((uint32)aPal[(aBits >> 3) & 7] << 24);
 					const uint32 p2 = pal[(indices >> 4) & 3] | ((uint32)aPal[(aBits >> 6) & 7] << 24);
 					const uint32 p3 = pal[(indices >> 6) & 3] | ((uint32)aPal[(aBits >> 9) & 7] << 24);
-					dst64[0] = (uint64)p0 | ((uint64)p1 << 32);
-					dst64[1] = (uint64)p2 | ((uint64)p3 << 32);
+					const uint64 pair0 = (uint64)p0 | ((uint64)p1 << 32);
+					const uint64 pair1 = (uint64)p2 | ((uint64)p3 << 32);
+					memcpy(dstRow + 0, &pair0, sizeof(pair0));
+					memcpy(dstRow + 2, &pair1, sizeof(pair1));
 					indices >>= 8;
 					aBits >>= 12;
-					dst64 += stride64;
+					dstRow += w;
 				}
 			}
 			else

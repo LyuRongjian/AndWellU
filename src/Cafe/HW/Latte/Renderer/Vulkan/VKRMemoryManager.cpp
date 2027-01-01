@@ -510,9 +510,27 @@ struct WySpareChunkPool
 		cv.notify_one();
 		return VK_NULL_HANDLE;
 	}
+	uint64 getReadyBytes()
+	{
+		std::lock_guard<std::mutex> lk(mtx);
+		return (uint64)ready.size() * (uint64)chunkSize;
+	}
 };
 static WySpareChunkPool s_wySpareChunkPool;
 } // namespace
+
+void WySpareChunkPool_Shutdown(VkDevice device)
+{
+	s_wySpareChunkPool.shutdown(device);
+}
+
+uint64 WySpareChunkPool_GetReadyBytes()
+{
+	return s_wySpareChunkPool.getReadyBytes();
+}
+#else
+void WySpareChunkPool_Shutdown(VkDevice) {}
+uint64 WySpareChunkPool_GetReadyBytes() { return 0; }
 #endif
 
 /* VkTextureChunkedHeap */
@@ -1083,11 +1101,12 @@ void VKRMemoryManager::wyLogMemoryStatsOnce()
 	const size_t stUsed = stTotal > stFree ? stTotal - stFree : 0;
 	const size_t idxUsed = idxTotal > idxFree ? idxTotal - idxFree : 0;
 	const size_t strUsed = strTotal > strFree ? strTotal - strFree : 0;
-	cemuLog_log(LogType::Force, "AndWellUMem: cmd={} staging={}x used={}MB reserved={}MB peak={}MB reclaim={} reject={} idx={}x used={}MB reserved={}MB stride={}x used={}MB reserved={}MB texHeap={}x {}/{}MB dedicated={}x/{}MB",
+	cemuLog_log(LogType::Force, "AndWellUMem: cmd={} staging={}x used={}MB reserved={}MB peak={}MB reclaim={} reject={} idx={}x used={}MB reserved={}MB stride={}x used={}MB reserved={}MB texHeap={}x {}/{}MB spare={}MB dedicated={}x/{}MB",
 		s_calls, stN, stUsed / (1024 * 1024), stTotal / (1024 * 1024), m_stagingBuffer.GetPeakUsedBytes() / (1024 * 1024), m_stagingBuffer.GetStagingBudgetReclaimCount(), m_stagingBuffer.GetStagingBudgetRejectCount(),
 		idxN, idxUsed / (1024 * 1024), idxTotal / (1024 * 1024),
 		strN, strUsed / (1024 * 1024), strTotal / (1024 * 1024),
 		(uint32)map_textureHeap.size(), heapAlloc / (1024 * 1024), heapTotal / (1024 * 1024),
+		WySpareChunkPool_GetReadyBytes() / (1024 * 1024),
 		s_wyDedicatedCount.load(std::memory_order_relaxed), s_wyDedicatedBytes.load(std::memory_order_relaxed) / (1024 * 1024));
 }
 

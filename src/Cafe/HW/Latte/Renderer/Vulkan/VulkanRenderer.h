@@ -81,6 +81,7 @@ struct VkDescriptorSetInfo
 	};
 	std::vector<WyTexBinding> wyTexBindings;
 	std::vector<uint32> wyBindings;
+	uint64 wyContentEpoch{ 0 }; // bumped whenever list_referencedViews/wyTexBindings/wyShadow*Target mutate
 	VkDescriptorSet wyShadowDS{ VK_NULL_HANDLE };
 	LatteTextureVk* wyShadowTarget{};
 	uint64 wyShadowSnapKey{}; // depth prototype: snapshot slot/generation identity bound by wyShadowDS

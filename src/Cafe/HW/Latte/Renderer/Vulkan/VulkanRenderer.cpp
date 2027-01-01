@@ -1464,12 +1464,17 @@ VulkanRenderer::~VulkanRenderer()
 
 	// destroy memory manager
 	memoryManager.reset();
+	delete[] m_bchPageFrame;
+	m_bchPageFrame = nullptr;
 
 	// destroy instance, devices
 	if (m_instance != VK_NULL_HANDLE)
 	{
 		if (m_logicalDevice != VK_NULL_HANDLE)
 		{
+			// Guarantee the background spare-chunk pool worker is stopped and joined before vkDestroyDevice,
+			// even if no VkTextureChunkedHeap existed to trigger shutdown in its destructor.
+			WySpareChunkPool_Shutdown(m_logicalDevice);
 			vkDestroyDevice(m_logicalDevice, nullptr);
 		}
 
@@ -8081,12 +8086,18 @@ bool VulkanRenderer::wyFlushClearsIfSampled()
 		static const VkDescriptorSetInfo* s_cachedVds = nullptr;
 		static const VkDescriptorSetInfo* s_cachedGds = nullptr;
 		static const VkDescriptorSetInfo* s_cachedPds = nullptr;
+		static uint64 s_cachedVdsEpoch = 0;
+		static uint64 s_cachedGdsEpoch = 0;
+		static uint64 s_cachedPdsEpoch = 0;
 		static uint32 s_cachedPendMin = UINT32_MAX;
 		static uint32 s_cachedPendMax = 0;
+		const uint64 l_vdsEpoch = m_state.activeVertexDS ? m_state.activeVertexDS->wyContentEpoch : 0;
+		const uint64 l_gdsEpoch = m_state.activeGeometryDS ? m_state.activeGeometryDS->wyContentEpoch : 0;
+		const uint64 l_pdsEpoch = m_state.activePixelDS ? m_state.activePixelDS->wyContentEpoch : 0;
 		const bool l_dsCacheHit = (s_cachedClearsGen == s_wyG2BPendingClearsGen &&
-			s_cachedVds == m_state.activeVertexDS &&
-			s_cachedGds == m_state.activeGeometryDS &&
-			s_cachedPds == m_state.activePixelDS);
+			s_cachedVds == m_state.activeVertexDS && s_cachedVdsEpoch == l_vdsEpoch &&
+			s_cachedGds == m_state.activeGeometryDS && s_cachedGdsEpoch == l_gdsEpoch &&
+			s_cachedPds == m_state.activePixelDS && s_cachedPdsEpoch == l_pdsEpoch);
 		bool l_rangesFilled = false;
 		auto ensureRanges = [&]() {
 			if (l_rangesFilled)
@@ -8189,6 +8200,9 @@ bool VulkanRenderer::wyFlushClearsIfSampled()
 				s_cachedVds = m_state.activeVertexDS;
 				s_cachedGds = m_state.activeGeometryDS;
 				s_cachedPds = m_state.activePixelDS;
+				s_cachedVdsEpoch = l_vdsEpoch;
+				s_cachedGdsEpoch = l_gdsEpoch;
+				s_cachedPdsEpoch = l_pdsEpoch;
 				s_cachedPendMin = l_pendMin;
 				s_cachedPendMax = l_pendMax;
 			}
@@ -9003,6 +9017,8 @@ void* VulkanRenderer::texture_beginZeroCopyUpload(LatteTexture* hostTexture, uin
 
 void VulkanRenderer::wyFlushBatchUpload()
 {
+	// Invariant: any pending zero-copy decode reservation must be committed or discarded before flushing.
+	cemu_assert_debug(!m_wyZeroCopyActive || m_wyZeroCopyTex == m_wyBatchUploadTex);
 	m_wyZeroCopyActive = false;
 	m_wyZeroCopyTex = nullptr;
 	if (!m_wyBatchUploadTex || m_wyBatchUploadRegions.empty())
@@ -11741,6 +11757,7 @@ void VulkanRenderer::bchTrackWrite(uint32 off, uint32 size)
 	const uint32 l_last = (off + size + kWyRingPageSize - 1) / kWyRingPageSize;
 	if (l_last > m_bchPageCount)
 		return;
+	// Note: diagnostic-only page tracking; uint16 frame stamp wraps every 65536 frames.
 	const uint16 l_now = (uint16)m_wyRingFrameNo;
 	const uint16 l_window = (uint16)(m_wyInflightDepth + 1);
 	for (uint32 i = l_first; i < l_last; ++i)
@@ -14156,6 +14173,11 @@ void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32
 		std::snprintf(l_g2bDetail, sizeof(l_g2bDetail), "src=%u dst=%u size=%u host=%u", srcOffset, dstOffset, size, m_bchost ? 1u : 0u);
 		G2B::DirectCmd(GetCurrentCommandBufferId(), (uint32)m_commandBufferIndex, "bufferCache_copy", l_g2bDetail);
 	}
+	if (!m_wyPendingStreamoutCopies.empty() && size > 0)
+	{
+		wyFlushStreamoutIfDstOverlaps(srcOffset, size);
+		wyFlushStreamoutIfDstOverlaps(dstOffset, size);
+	}
 	if (m_bchost && m_bchPtr != nullptr && size > 0
 		&& (uint64)srcOffset + (uint64)size <= m_bchSize && (uint64)dstOffset + (uint64)size <= m_bchSize) // OE349o68b
 	{
@@ -14165,11 +14187,6 @@ void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32
 		return;
 	}
 	cemu_assert_debug(!m_useHostMemoryForCache);
-	if (!m_wyPendingStreamoutCopies.empty() && size > 0)
-	{
-		wyFlushStreamoutIfDstOverlaps(srcOffset, size);
-		wyFlushStreamoutIfDstOverlaps(dstOffset, size);
-	}
 	if (m_wyCpuShadow && size > 0 &&
 		(uint64)srcOffset + size <= m_wyCpuShadowSize && (uint64)dstOffset + size <= m_wyCpuShadowSize)
 	{

@@ -2747,6 +2747,7 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 
 		// track relation between view and descriptor set
 		vectorAppendUnique(dsInfo->list_referencedViews, textureView);
+		dsInfo->wyContentEpoch++;
 		textureView->AddDescriptorSetReference(dsInfo);
 
 		if (!baseTexture->IsCompressedFormat())
@@ -2975,6 +2976,7 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 				const uint8 l_fl = wyTexFlags[i];
 				dsInfo->wyTexBindings.push_back({ write_descriptor.dstBinding, textureArray[i], wyTexBases[i], wyTexViews[i], wyTexSwizzles[i], wyTexViewObjs[i], wyTexSamplerObjs[i],
 					(uint8)(l_fl & 1u), (uint8)((l_fl >> 1) & 1u), (uint8)((l_fl >> 2) & 1u), wyTexMips[i] });
+				dsInfo->wyContentEpoch++;
 			}
 		}
 	}
@@ -4251,6 +4253,7 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 			wyReleaseDescriptorSetLater(pixelDS->wyShadowMirrorDS);
 			pixelDS->wyShadowMirrorDS = VK_NULL_HANDLE;
 			pixelDS->wyShadowMirrorTarget = nullptr;
+			pixelDS->wyContentEpoch++;
 		}
 		VkDescriptorSetLayout dsl = pixelDS->pipeline_info->m_vkrObjPipeline->m_pixelDSL;
 		auto buildShadowFrom = [&](VkDescriptorSet src) -> VkDescriptorSet
@@ -4337,6 +4340,7 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 			return VK_NULL_HANDLE;
 		pixelDS->wyShadowDS = shadow;
 		pixelDS->wyShadowTarget = targetTex;
+		pixelDS->wyContentEpoch++;
 		VkDescriptorSet mirrorSrc = wyEnsureMirrorDescriptorSet(pixelDS);
 		if (mirrorSrc != VK_NULL_HANDLE)
 		{
@@ -4345,6 +4349,7 @@ VkDescriptorSet VulkanRenderer::wy_getDepth720SnapshotDS(VkDescriptorSetInfo* pi
 			{
 				pixelDS->wyShadowMirrorDS = shadowMirror;
 				pixelDS->wyShadowMirrorTarget = targetTex;
+				pixelDS->wyContentEpoch++;
 			}
 		}
 	}
@@ -4698,6 +4703,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 		if (pixelDS->wyShadowMirrorDS != VK_NULL_HANDLE) { wyReleaseDescriptorSetLater(pixelDS->wyShadowMirrorDS); pixelDS->wyShadowMirrorDS = VK_NULL_HANDLE; }
 		pixelDS->wyShadowTarget = nullptr;
 		pixelDS->wyShadowMirrorTarget = nullptr;
+		pixelDS->wyContentEpoch++;
 
 		VkDescriptorSetLayout dsl = pixelDS->pipeline_info->m_vkrObjPipeline->m_pixelDSL;
 		auto buildShadowFrom = [&](VkDescriptorSet srcSet) -> VkDescriptorSet {
@@ -4775,6 +4781,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 			return VK_NULL_HANDLE;
 		pixelDS->wyShadowDS = shadow;
 		pixelDS->wyShadowTarget = targets[0];
+		pixelDS->wyContentEpoch++;
 		VkDescriptorSet mirrorSrc = wyEnsureMirrorDescriptorSet(pixelDS);
 		if (mirrorSrc != VK_NULL_HANDLE)
 		{
@@ -4783,6 +4790,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 			{
 				pixelDS->wyShadowMirrorDS = shadowMirror;
 				pixelDS->wyShadowMirrorTarget = targets[0];
+				pixelDS->wyContentEpoch++;
 			}
 		}
 	}
@@ -5487,6 +5495,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			wyReleaseDescriptorSetLater(pixelDS->wyShadowMirrorDS);
 			pixelDS->wyShadowMirrorDS = VK_NULL_HANDLE;
 			pixelDS->wyShadowMirrorTarget = nullptr;
+			pixelDS->wyContentEpoch++;
 		}
 		VkDescriptorSetLayout dsl = pixelDS->pipeline_info->m_vkrObjPipeline->m_pixelDSL;
 		auto buildShadowFrom = [&](VkDescriptorSet src) -> VkDescriptorSet
@@ -5583,6 +5592,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 		pixelDS->wyShadowDS = shadow;
 		pixelDS->wyShadowTarget = targetTex;
 		pixelDS->wyShadowSnapKey = snapKey;
+		pixelDS->wyContentEpoch++;
 		// OE375: also prepare the mirror-uniform variant of the self-feedback shadow when needed
 		VkDescriptorSet mirrorSrc = wyEnsureMirrorDescriptorSet(pixelDS);
 		if (mirrorSrc != VK_NULL_HANDLE)
@@ -5592,6 +5602,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			{
 				pixelDS->wyShadowMirrorDS = shadowMirror;
 				pixelDS->wyShadowMirrorTarget = targetTex;
+				pixelDS->wyContentEpoch++;
 			}
 		}
 	}
