@@ -1002,14 +1002,15 @@
   - **GPU / CPU / 画面**：GPU `54.5%–64.6% < 90%`、`fenceWait=0.00`；`top_after` 进程 CPU **`237%/800%`（`29.6% < 90%`，历史最低）**、整机 `43.0%`（`idle=456%`）；`ag_p54_rot_0..5.png` + `ag_p54_final.png` **7/7 全部干净正常**（OSD `26.76–30.05 FPS`，含 `5–27 async`）。
 - **诚实未达标项**：冷 1 圈 360°（`4200..4799`）与回收期仍存在 `>100 ms` 突发（稳态期 `media.module=82.1%` 仍活跃），全场景严格 `≤100 ms / ≥28 FPS` 尚未完全达成。
 
-## 59. `ag_p55_prof` 冷 1 圈慢帧精确拆解与两项历史优化收益量化
+## 59. `ag_p55_prof` 冷 1 圈 30 帧桶拆解与历史优化收益量化（口径校正）
 
-- **历史优化收益量化确认**（vs `ag_p42_cpprof`）：
-  - **4 路 `s_texUnitL1` 缓存（§50）**：`l1Miss` 从 **`51,180 / 30f` 降至 `21,850 / 30f`（`-57%`）**；
+- **历史优化收益量化确认**（等长稳态窗口 `f=3840..4110`, `n=10` 桶对比 `ag_p42_cpprof`）：
+  - **4 路 `s_texUnitL1` 缓存（§50）**：`l1Miss` 稳态均值从 **`51,171 / 30f`（51,122..51,209）降至 `29,336 / 30f`（29,283..29,386，`-42.7%`）**（`f=3180..4200` `n=35` 均值 `29,308 / 30f`；注：此前引用的 `21,850` 为低负载 `f=4290` 桶，已校正）；
   - **`WyRecShard` 无锁 `minKey/maxKey`（§51）**：`tryRec.lk` 从 **`0.33 ms/f` 降至 `0.13 ms/f`（`-61%`）**，`tryRec` 总计从 `1.11 ms/f` 降至 `0.85–0.90 ms/f`。
-- **冷 1 圈 `f=4560` 慢帧精准定位（`[B1PROF]`）**：
-  - `f=4530`（57 张 / 511 sl）：`map=29.44ms [cr=0.55 rel=27.60 alc=0.19 zc=0.27 dec=25.85 up=0.12]`；
-  - **`f=4560`（69 张 / 706 sl，`[STAGINGALLOC]=0` 运行期零新分配）**：**`map=75.83ms [cr=0.69 rel=73.34 alc=0.20 zc=15.84 dec=55.32 up=0.23]`**；
-  - 证实冷 1 圈突发仍集中于两大项：**① `dec=55.32ms`**（大批量新纹理 CPU 解码）与 **② `zc=15.84ms`**（`texture_beginZeroCopyUpload()` 内 `wyFlushBatchUpload()` / `AllocateBufferMemory()` / `draw_endRenderPass()` 同步等待，无新 `[STAGINGALLOC]`）；`cr`/`alc`/`up` 合计仅 `~1.1ms`。
-- **同步记录**：`f=4560` 附近出现 `OE349p16: atomic hold core=0 holdUs=6247`（PPC Core 0 原子锁持有 `6.2ms`）及 `FldObj_WaterFallBottom_A.Tex1.sbfres` 打开。
-- **后续突破点**：针对 `texture_beginZeroCopyUpload()` 的 `15.84ms` 尖峰进一步排查 `AllocateBufferMemory()` 环回绕等待与 `wyFlushBatchUpload()` 同步提交；评估是否扩大 staging 预算或拆分 `dec` 大纹理预解码队列。
+- **`B1PROF` 口径校正（30 帧累计桶，非单帧）**：
+  - **`f=4560` 桶（`f=4531..4560` 合计 30 帧，实测 `1281 ms / 30f = 23.4 FPS`）**：`map=75.83ms(69张)` 折合 **`2.53 ms/f`**（占该桶 `tot=33.05 ms/f` 的 ~7.6%），其中 `[cr=0.69 rel=73.34 alc=0.20 zc=15.84 dec=55.32 up=0.23 sl=706]`，`[STAGINGALLOC]=0`。
+  - **`f=4530` 桶（30 帧合计 `1280 ms`）**：`map=29.44ms(57张)` 折合 `0.98 ms/f`、`zc=0.27ms`、`dec=25.85ms`。
+  - **启动/加载期卡顿簇**：`f=3090` 桶 `map=336.33ms(466)` `reload=283.43ms(6)` `zc=156.69ms` `dec=415.24ms` `sl=7498`；`f=3150` 桶 `map=245.13ms(69)` `reload=135.71ms(3)` `alc=77.18ms`——与 `ag_p54` `2700..3299`（`23.90/28.32 FPS`）直接对应。
+- **冷 1 圈真实主因（分布式 draw 量放大）**：
+  - `WYCPPROF #44..#57`（`f=4410..4800`）`tot=26.85–33.05 ms/f` 较稳态 `~25.4 ms/f` 整段抬升 **`+4～+8 ms/f`**，源于该 360° 视角 **`dc1: 1334 → 1548 (+16%)`、`dcC: 2856 → 3744 (+31%)`**，导致各阶段等比例放大（`beg 2.75→4.41`、`cont 4.09→5.71`、`setRP 3.10→3.73`、`vkDrw 2.21→2.81`、`other 5.79→7.24` 其中 `tryRec 0.81→0.95`，其余约 `6.3 ms/f` 待进一步拆解）。
+- **备注**：`wallprof=1` 的 `[W]` 逐帧输出依赖 `fpstrace=1`；已在 [LatteTextureLegacy.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp) 为 `B1PROF` 增加桶内单帧峰值 `max=X.XXms@fYYYYY`。

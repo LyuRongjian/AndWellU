@@ -619,14 +619,20 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
 void WyB1ProfAdd(uint64 mapTsc, uint64 reloadTsc, uint64 dynTsc, uint64 chgTsc, uint32 mapN, uint32 reloadN, uint32 l1MissN)
 {
 	static uint64 s_map = 0, s_reload = 0, s_dyn = 0, s_chg = 0;
+	static uint64 s_curFrameMap = 0, s_maxFrameMap = 0;
+	static uint32 s_maxFrameMapF = 0;
 	static uint32 s_mapN = 0, s_reloadN = 0, s_l1MissN = 0, s_lastF = 0, s_fAccum = 0;
 	s_map += mapTsc; s_reload += reloadTsc; s_dyn += dynTsc; s_chg += chgTsc;
 	s_mapN += mapN; s_reloadN += reloadN; s_l1MissN += l1MissN;
+	s_curFrameMap += mapTsc;
 	const uint32 cf = LatteGPUState.frameCounter;
 	if (cf == s_lastF) return;
+	if (s_curFrameMap > s_maxFrameMap) { s_maxFrameMap = s_curFrameMap; s_maxFrameMapF = s_lastF; }
+	s_curFrameMap = 0;
 	s_lastF = cf;
 	if (++s_fAccum < 30) return;
 	const double mapMs = (double)PPCTimer_tscToMicroseconds(s_map) * 1e-3;
+	const double maxMapMs = (double)PPCTimer_tscToMicroseconds(s_maxFrameMap) * 1e-3;
 	const double relMs = (double)PPCTimer_tscToMicroseconds(s_reload) * 1e-3;
 	const double dynMs = (double)PPCTimer_tscToMicroseconds(s_dyn) * 1e-3;
 	const double chgMs = (double)PPCTimer_tscToMicroseconds(s_chg) * 1e-3;
@@ -638,10 +644,11 @@ void WyB1ProfAdd(uint64 mapTsc, uint64 reloadTsc, uint64 dynTsc, uint64 chgTsc, 
 		const double upMs = (double)PPCTimer_tscToMicroseconds(s_b1SubUp) * 1e-3;
 		const double alcMs = (double)PPCTimer_tscToMicroseconds(s_b1SubAlc) * 1e-3;
 		const double zcMs = (double)PPCTimer_tscToMicroseconds(s_b1SubZc) * 1e-3;
-		cemuLog_log(LogType::Force, "[B1PROF] f={} map={:.2f}ms({}) [cr={:.2f}ms({}) rel={:.2f}ms alc={:.2f}ms zc={:.2f}ms dec={:.2f}ms up={:.2f}ms sl={}] reload={:.2f}ms({}) dyn={:.2f}ms chg={:.2f}ms l1Miss={}",
-			cf, mapMs, s_mapN, crMs, s_b1SubTexN, relSubMs, alcMs, zcMs, decMs, upMs, s_b1SubSliceN, relMs, s_reloadN, dynMs, chgMs, s_l1MissN);
+		cemuLog_log(LogType::Force, "[B1PROF] f={} map={:.2f}ms({} max={:.2f}ms@f{}) [cr={:.2f}ms({}) rel={:.2f}ms alc={:.2f}ms zc={:.2f}ms dec={:.2f}ms up={:.2f}ms sl={}] reload={:.2f}ms({}) dyn={:.2f}ms chg={:.2f}ms l1Miss={}",
+			cf, mapMs, s_mapN, maxMapMs, s_maxFrameMapF, crMs, s_b1SubTexN, relSubMs, alcMs, zcMs, decMs, upMs, s_b1SubSliceN, relMs, s_reloadN, dynMs, chgMs, s_l1MissN);
 	}
 	s_map = s_reload = s_dyn = s_chg = 0;
+	s_maxFrameMap = 0; s_maxFrameMapF = 0;
 	s_mapN = s_reloadN = s_l1MissN = s_fAccum = 0;
 	s_b1SubCr = s_b1SubRel = s_b1SubDec = s_b1SubUp = s_b1SubAlc = s_b1SubZc = 0;
 	s_b1SubTexN = s_b1SubSliceN = 0;
