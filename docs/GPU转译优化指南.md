@@ -1232,3 +1232,21 @@
   - CPU 与内存：`top` 进程 `277%/800%`（整机忙 `456/800=57.0%`, used `14481M`, free `1040M`, Swap `1092M`, `media.module=81.4%`）；`top_after` 进程 `300%/800%`（整机忙 `400/800=50.0%`, used `15157M`, free `363M` 高于 `p67` 的 `320M`, Swap `1097M`）；`texUsed 3127→2214MB`（`ded=688MB`, `lowMem=0, over=0, trimDel=0`）。
   - 画面：**7/7 截图干净**（`ag_p68_long_rot_0..5.png` + `final.png`，HUD `28.84–30.02 FPS`）。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p68_long_{fpstrace,log,logcat_sel,top,top_after}.txt`、`ag_p68_long_rot_0..5.png`、`ag_p68_long_final.png`。
+
+## 71. `kStagingBudgetBytes=256MB / keepBuffers=8` 负结果回退（`ag_p69_long`）
+
+- **实验**：在 §70（`192MB / keep6`）基础上测试匹配 `256MB / keep8`（`VKRMemoryManager.h` / `VKRMemoryManager.cpp`），纯默认路径跑至 `fr=8586`（`fpstrace` `8,690,097 B` 未截断）；因 `log.txt` 在 8MB 处轮转，已从设备拉回 `log.txt.1` 至 `ag_p69_long_log_1.txt` 补齐全部启动段 `[STAGINGALLOC]/[STAGINGWAIT]` 与 `R17M5/R17TS` 证据。
+- **核心发现（单纯扩 staging 环已达收益上限）**：
+  - `128MB / keep4`（`p67`）：`25` 次等待，累计 **`286.24 ms`**（`idx=0..3`）
+  - **`192MB / keep6`（`p68`，保留 §70）**：`17` 次等待，累计 **`221.35 ms`**（`idx=0..5`）
+  - `256MB / keep8`（`p69`，**已回退**）：`11` 次等待（次数 `-56%`），累计 **`226.23 ms`**（`idx=0..7` 零重分配；`f=819..822` `56.58ms`、`f=2906..2907` `120.28ms`、`f=2994..2995` `49.37ms`）。
+  - **结论**：扩大环缓冲减少了提交/等待次数（`25→17→11`），但导致单次绕环等待更长（`8–15ms → 25–34ms`），总等待时间不再下降（`221.35 vs 226.23ms`）。说明瓶颈不是环容量本身，而是 **GPU 侧纹理拷贝/命令缓冲积压与同步 `SubmitCommandBuffer() + WaitForNextFinishedCommandBuffer()` 阻塞**。
+- **帧率与内存对比（vs §70 `192MB / keep6`，统一口径 `dt>35ms, sum>100ms` 共 `48 段` vs `p68 44 段`）**：
+  - `0..299` `28.86` (2 段, worst `306ms`)；`300..599` `30.06` (0)；`600..899` `28.04` (2 段, worst `f=817..819 476ms max=340ms`)；`900..2099` `30.06` (0)；`2100..2399` `29.66` (1 段 `173ms`)；`2400..2699` `30.06` (0)。
+  - `2700..2999` `23.61 FPS` (3 段, `max=616ms`, worst `fr=2953..3035 82f/4569ms`)；`3000..3299` **`27.74 FPS`** (5 段，较 `p68 29.40` 回退)。
+  - 稳态/冷圈：`3300..3599` `30.02` (0)；`3600..3899` `29.84` (1)；`3900..4199` `29.79` (3)；`4200..4499` `29.28` (3)；`4500..4799` `30.08` (0)；`4800..5099` `29.91` (1)；`5100..5699` `30.01/29.91` (0/0)；`5700..5999` `29.91` (1)；`6000..6599` `30.02/30.03` (0/1)。
+  - 回收期 **`6600..8586`**：`29.07 / 29.65 / 29.45 / 29.57 / 29.19 / 28.99 / 28.75 FPS`（每段 2–5 突发，较 `p68 29.47–29.76` 明显变差）。
+  - 内存余量更紧：`top_after` `free=229MB`（`p68` `363MB`）、`Swap=1105MB`、`RES=6.3G`、`texUsed=2157MB (ded=688+heap=1469)`、`lowMem=0, over=0, trimDel=0`。
+  - GPU/CPU/画面：`R17TS` `b20=21.04ms/f`、`b27=21.19ms/f`（`ident=OK, dropCnt=0`）；`top` 进程 `329%/800%`（整机 `478/800=59.8%`）、`top_after` `262%/800%`；**7/7 截图全部干净**（HUD `26.26–30.09 FPS`，GPU `59.2%–62.9%`）。
+- **决定**：**回退 `256MB / keep8`**，保持已提交的 §70（`192MB / keep6`）。后续攻启动簇应转向 **减少同步 `SubmitCommandBuffer` + `WaitForNextFinishedCommandBuffer` 阻塞**（如早期异步分段提交，避免攒满整环才一次性堵 30ms）以及 `LatteTexture_updateTextures` 内的 CPU 解码/上传流水线开销。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p69_long_{fpstrace,log,log_1,logcat_sel,top,top_after}.txt`、`ag_p69_long_rot_0..5.png`、`ag_p69_long_final.png`。
