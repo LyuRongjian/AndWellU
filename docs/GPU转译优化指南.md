@@ -646,3 +646,18 @@
       - `fr=3918`（3 帧连抖）：**`114 ms` (`26.3 FPS`)**。
     - 结论：**1 秒口径下已全程达标（36/36 秒 `28.9–30.2 FPS`），严格逐帧 `≤100ms` 突发口径在首次冷加载最重 1 秒内尚有 3 段 `114–167 ms` 突发**（主体为 `dec=22.29 ms` 及同期场景 draw/纹理冷流式压力）。
   - **CPU / GPU / 内存 / 画面 / 安全**：进程 CPU **`351% / 800%`（`43.9%`，<90%）**，整机 **`61.1%`（<90%）**，GPU **`52.4%–66.3%`（<90%）**；overlay 内存 **`5999–6337 MB`**；`ag_p23_rot_0..5.png` **6/6 全部干净正常**；`lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。
+
+## 35. 移除上传日志无条件全局锁 + 缓存 `m_wyBatchUploadAspect` + BCn `uint64` 对写
+
+- **通用优化**：
+  1. [LatteTextureLoader.cpp](file:///C:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLoader.cpp)：将 `s_uploadCount` 全局 `mutex` + `unordered_map` 移入 `if (cemuLog_spam())` 内部（此前关闭日志时仍每 slice 加锁插表）；
+  2. [VulkanRenderer.cpp](file:///C:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp)：在 `texture_beginBatchUpload()` 一次查询并缓存 `m_wyBatchUploadAspect`，消除 `texture_beginZeroCopyUpload()` 内每 slice 重复调用 `GetTextureFormatInfoVK()`；
+  3. [LatteTextureLoader.h](file:///C:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLoader.h)：`wyDecodeBCColorPal` 改用位扩展与精确乘移 `/3`（`* 21846u >> 16`），`BC1`/`BC3` 满 4×4 块且 `(w & 1) == 0` 时改用 `uint64` 双像素写入。
+- **`ag_p24` 实测验证**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动）：
+  - **`rel - dec - up` 再次骤降 -89%**：`f=3630`（`88 tex / 743 sl`）`map = 24.08 ms`（`cr=1.10`, `dec=18.18`, `up=0.11`, **`rel-dec-up=1.31 ms`**，对比 `ag_p23` 同量级 `f=3900` `83 tex / 720 sl` 的 `map=36.70 ms`, `rel-dec-up=11.84 ms`）；
+  - **累计冷加载 `map`（~83–88 tex / ~712–759 sl）**：`ag_p16` **`116.81 ms`** → `ag_p24` **`24.08 ms`（-79% / 4.85× 提速！）**；
+  - **`[CHUNKALLOC]`**：全程 **`0` 次**；
+  - **稳态 & 第二圈**：稳态 **21/21s `29.7–30.1 FPS`**（`wallMs/f=33.31 ms/f`、`totalGpuMs/f=20.75–20.76 ms/f`、`fenceWait=0.00`）；第二圈 **8/8s `29.5–30.2 FPS`**；
+  - **6 角度截图**：`ag_p24_rot_0..5.png` **6/6 全部干净正常**，overlay FPS 全程 **`28.01–29.63 FPS`**；
+  - **CPU / GPU / 安全**：进程 CPU 降至 **`296% / 800%`（`37.0%`，<90%）**，整机 **`57.0%`（<90%）**，GPU **`58.9%–68.9%`（<90%）**；`lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。
+- **严格 `100ms / ≥28 FPS` 逐帧审计**：本轮 `com.android.providers.media.module` 后台占用 `85.1%` 单核引起系统调度抖动，首次未缓存 360° 期间仍有超过 `100ms` 的短突发（`fr=3738` 13 帧/630ms、`fr=3604` 11 帧/537ms、`fr=3621` 4 帧/168ms），严格口径尚未完全通过。

@@ -1766,23 +1766,30 @@ public:
 // Integer RGB565 -> RGB888 bit replication for zero-float BC1/BC2/BC3 decoding.
 static inline void wyDecodeBCColorPal(uint16 c0, uint16 c1, uint32 pal[4], bool bc1Alpha)
 {
-	const uint32 r0 = ((c0 >> 11) & 0x1F) * 255u / 31u;
-	const uint32 g0 = ((c0 >> 5) & 0x3F) * 255u / 63u;
-	const uint32 b0 = (c0 & 0x1F) * 255u / 31u;
-	const uint32 r1 = ((c1 >> 11) & 0x1F) * 255u / 31u;
-	const uint32 g1 = ((c1 >> 5) & 0x3F) * 255u / 63u;
-	const uint32 b1 = (c1 & 0x1F) * 255u / 31u;
+	const uint32 r5_0 = (c0 >> 11) & 0x1Fu;
+	const uint32 g6_0 = (c0 >> 5) & 0x3Fu;
+	const uint32 b5_0 = c0 & 0x1Fu;
+	const uint32 r5_1 = (c1 >> 11) & 0x1Fu;
+	const uint32 g6_1 = (c1 >> 5) & 0x3Fu;
+	const uint32 b5_1 = c1 & 0x1Fu;
+	const uint32 r0 = (r5_0 << 3) | (r5_0 >> 2);
+	const uint32 g0 = (g6_0 << 2) | (g6_0 >> 4);
+	const uint32 b0 = (b5_0 << 3) | (b5_0 >> 2);
+	const uint32 r1 = (r5_1 << 3) | (r5_1 >> 2);
+	const uint32 g1 = (g6_1 << 2) | (g6_1 >> 4);
+	const uint32 b1 = (b5_1 << 3) | (b5_1 >> 2);
 	const uint32 aMask = bc1Alpha ? 0xFF000000u : 0u;
 	pal[0] = r0 | (g0 << 8) | (b0 << 16) | aMask;
 	pal[1] = r1 | (g1 << 8) | (b1 << 16) | aMask;
 	if (!bc1Alpha || c0 > c1)
 	{
-		const uint32 r2 = (2u * r0 + r1 + 1u) / 3u;
-		const uint32 g2 = (2u * g0 + g1 + 1u) / 3u;
-		const uint32 b2 = (2u * b0 + b1 + 1u) / 3u;
-		const uint32 r3 = (r0 + 2u * r1 + 1u) / 3u;
-		const uint32 g3 = (g0 + 2u * g1 + 1u) / 3u;
-		const uint32 b3 = (b0 + 2u * b1 + 1u) / 3u;
+		// Exact /3 for [0..765]: (x * 21846) >> 16
+		const uint32 r2 = ((2u * r0 + r1 + 1u) * 21846u) >> 16;
+		const uint32 g2 = ((2u * g0 + g1 + 1u) * 21846u) >> 16;
+		const uint32 b2 = ((2u * b0 + b1 + 1u) * 21846u) >> 16;
+		const uint32 r3 = ((r0 + 2u * r1 + 1u) * 21846u) >> 16;
+		const uint32 g3 = ((g0 + 2u * g1 + 1u) * 21846u) >> 16;
+		const uint32 b3 = ((b0 + 2u * b1 + 1u) * 21846u) >> 16;
 		pal[2] = r2 | (g2 << 8) | (b2 << 16) | aMask;
 		pal[3] = r3 | (g3 << 8) | (b3 << 16) | aMask;
 	}
@@ -1925,17 +1932,16 @@ public:
 			memcpy(&indices, blockData + 4, 4);
 			uint32 pal[4];
 			wyDecodeBCColorPal(c0, c1, pal, true);
-			if (blockSizeX == 4 && blockSizeY == 4)
+			if (blockSizeX == 4 && blockSizeY == 4 && ((w & 1) == 0))
 			{
-				uint32* dst = dstBase + y * w + x;
+				uint64* dst64 = (uint64*)(dstBase + y * w + x);
+				const sint32 stride64 = w >> 1;
 				for (sint32 py = 0; py < 4; py++)
 				{
-					dst[0] = pal[(indices >> 0) & 3];
-					dst[1] = pal[(indices >> 2) & 3];
-					dst[2] = pal[(indices >> 4) & 3];
-					dst[3] = pal[(indices >> 6) & 3];
+					dst64[0] = (uint64)pal[(indices >> 0) & 3] | ((uint64)pal[(indices >> 2) & 3] << 32);
+					dst64[1] = (uint64)pal[(indices >> 4) & 3] | ((uint64)pal[(indices >> 6) & 3] << 32);
 					indices >>= 8;
-					dst += w;
+					dst64 += stride64;
 				}
 			}
 			else
@@ -2258,18 +2264,21 @@ public:
 			memcpy(&indices, blockData + 12, 4);
 			uint32 pal[4];
 			wyDecodeBCColorPal(c0, c1, pal, false);
-			if (blockSizeX == 4 && blockSizeY == 4)
+			if (blockSizeX == 4 && blockSizeY == 4 && ((w & 1) == 0))
 			{
-				uint32* dst = dstBase + y * w + x;
+				uint64* dst64 = (uint64*)(dstBase + y * w + x);
+				const sint32 stride64 = w >> 1;
 				for (sint32 py = 0; py < 4; py++)
 				{
-					dst[0] = pal[(indices >> 0) & 3] | ((uint32)aPal[(aBits >> 0) & 7] << 24);
-					dst[1] = pal[(indices >> 2) & 3] | ((uint32)aPal[(aBits >> 3) & 7] << 24);
-					dst[2] = pal[(indices >> 4) & 3] | ((uint32)aPal[(aBits >> 6) & 7] << 24);
-					dst[3] = pal[(indices >> 6) & 3] | ((uint32)aPal[(aBits >> 9) & 7] << 24);
+					const uint32 p0 = pal[(indices >> 0) & 3] | ((uint32)aPal[(aBits >> 0) & 7] << 24);
+					const uint32 p1 = pal[(indices >> 2) & 3] | ((uint32)aPal[(aBits >> 3) & 7] << 24);
+					const uint32 p2 = pal[(indices >> 4) & 3] | ((uint32)aPal[(aBits >> 6) & 7] << 24);
+					const uint32 p3 = pal[(indices >> 6) & 3] | ((uint32)aPal[(aBits >> 9) & 7] << 24);
+					dst64[0] = (uint64)p0 | ((uint64)p1 << 32);
+					dst64[1] = (uint64)p2 | ((uint64)p3 << 32);
 					indices >>= 8;
 					aBits >>= 12;
-					dst += w;
+					dst64 += stride64;
 				}
 			}
 			else

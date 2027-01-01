@@ -8926,7 +8926,9 @@ void VulkanRenderer::texture_beginBatchUpload(LatteTexture* hostTexture)
 	m_wyBatchUploadTex = (LatteTextureVk*)hostTexture;
 	m_wyBatchUploadPrepped = false;
 	m_wyBatchUploadBuf = VK_NULL_HANDLE;
-	m_wyBatchUploadAspect = 0;
+	FormatInfoVK texFormatInfo;
+	GetTextureFormatInfoVK(hostTexture->format, hostTexture->isDepth, hostTexture->dim, 0, 0, &texFormatInfo);
+	m_wyBatchUploadAspect = texFormatInfo.vkImageAspect;
 	m_wyBatchUploadRegions.clear();
 }
 
@@ -8957,9 +8959,7 @@ void* VulkanRenderer::texture_beginZeroCopyUpload(LatteTexture* hostTexture, uin
 	auto vkTexture = (LatteTextureVk*)hostTexture;
 	if (m_wyBatchUploadTex != vkTexture)
 		return nullptr;
-	FormatInfoVK texFormatInfo;
-	GetTextureFormatInfoVK(hostTexture->format, hostTexture->isDepth, hostTexture->dim, 0, 0, &texFormatInfo);
-	if (texFormatInfo.vkImageAspect != VK_IMAGE_ASPECT_COLOR_BIT && texFormatInfo.vkImageAspect != VK_IMAGE_ASPECT_DEPTH_BIT)
+	if (m_wyBatchUploadAspect != VK_IMAGE_ASPECT_COLOR_BIT && m_wyBatchUploadAspect != VK_IMAGE_ASPECT_DEPTH_BIT)
 		return nullptr;
 
 	if (!m_wyBatchUploadPrepped)

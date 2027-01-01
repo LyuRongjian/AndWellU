@@ -874,6 +874,7 @@ LatteTextureUploadResult LatteTextureLoader_UpdateTextureSliceData(LatteTexture*
 	uint32 sourceOffset = memory_getVirtualOffsetFromPointer(textureLoader.inputData);
 	uint32 sourceSize = (uint32)std::max<sint32>(0, textureLoader.maxOffsetOutdated);
 	// Rate limited upload log (per texture address): first 4 uploads, then every 300th
+	if (cemuLog_spam())
 	{
 		static std::unordered_map<uint32, uint32> s_uploadCount;
 		static std::mutex s_uploadCountMtx;
@@ -883,7 +884,7 @@ LatteTextureUploadResult LatteTextureLoader_UpdateTextureSliceData(LatteTexture*
 			idx = s_uploadCount[physImagePtr]++;
 		}
 		if (idx < 4 || (idx % 300) == 0)
-			if (cemuLog_spam()) cemuLog_log(LogType::Force, "TexUpload #{}: f={} {}x{} fmt={:04x} tile={:02x} pitch={} phys={:08x} mip={} slice={} srcOff={:08x} srcSize={} imgSize={} gpuUpdated={} obj={:p}",
+			cemuLog_log(LogType::Force, "TexUpload #{}: f={} {}x{} fmt={:04x} tile={:02x} pitch={} phys={:08x} mip={} slice={} srcOff={:08x} srcSize={} imgSize={} gpuUpdated={} obj={:p}",
 				idx, LatteGPUState.frameCounter, width, height, (uint32)format, (uint32)tileMode, textureLoader.pitch, physImagePtr, mipIndex, sliceIndex, sourceOffset, sourceSize, imageSize, (int)tex->isUpdatedOnGPU, (void*)tex);
 	}
 	// A physical address of zero is a valid "texture not yet written" case in
