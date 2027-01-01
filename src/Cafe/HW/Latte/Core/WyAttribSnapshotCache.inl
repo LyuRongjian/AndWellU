@@ -896,8 +896,11 @@ void LatteBufferCache_WyRecordAttribSnapshot(MPTR address, const void* data, uin
 	s_wyAttribSnapshotLock.unlock();
 
 	bool cleared = false;
-	if (s_wyRecordedCount.load(std::memory_order_relaxed) >= 16384 ||
-		s_wyRecordedBytes.load(std::memory_order_relaxed) + size > 256 * 1024 * 1024)
+	const uint64 l_preCount = s_wyRecordedCount.load(std::memory_order_relaxed);
+	const uint64 l_preBytes = s_wyRecordedBytes.load(std::memory_order_relaxed);
+	const bool l_hitCount = (l_preCount >= 16384);
+	const bool l_hitBytes = (l_preBytes + size > 256 * 1024 * 1024);
+	if (l_hitCount || l_hitBytes)
 	{
 		WyClearAllRecordedShards(oldRecorded);
 		cleared = true;
@@ -937,10 +940,9 @@ void LatteBufferCache_WyRecordAttribSnapshot(MPTR address, const void* data, uin
 		l_known.gen = l_genAfterInsert;
 	}
 	if (cleared)
-		cemuLog_log(LogType::Force, "WySnap: recorded snapshot limit reached (count={} bytes={} size={}); falling back to RAM",
-			(unsigned long long)s_wyRecordedCount.load(std::memory_order_relaxed),
-			(unsigned long long)s_wyRecordedBytes.load(std::memory_order_relaxed),
-			(unsigned long long)size);
+		cemuLog_log(LogType::Force, "WySnap: recorded snapshot limit reached ({}, preCount={} preBytes={} size={}); falling back to RAM",
+			l_hitCount && l_hitBytes ? "count+byte_cap" : (l_hitCount ? "count_cap" : "byte_cap"),
+			(unsigned long long)l_preCount, (unsigned long long)l_preBytes, (unsigned long long)size);
 }
 
 void LatteBufferCache_WyForgetRecordedSnapshots(const void* start, uint32 size)
@@ -1052,8 +1054,11 @@ void LatteBufferCache_WyCopyRecordedSnapshots(const void* source, const void* de
 	for (const auto& copy : copies)
 		extra += copy.second.data->size;
 	bool cleared = false;
-	if (s_wyRecordedCount.load(std::memory_order_relaxed) + copies.size() > 16384 ||
-		s_wyRecordedBytes.load(std::memory_order_relaxed) + extra > 256 * 1024 * 1024)
+	const uint64 l_preCount2 = s_wyRecordedCount.load(std::memory_order_relaxed);
+	const uint64 l_preBytes2 = s_wyRecordedBytes.load(std::memory_order_relaxed);
+	const bool l_hitCount2 = (l_preCount2 + copies.size() > 16384);
+	const bool l_hitBytes2 = (l_preBytes2 + extra > 256 * 1024 * 1024);
+	if (l_hitCount2 || l_hitBytes2)
 	{
 		WyClearAllRecordedShards(oldRecorded);
 		cleared = true;
@@ -1082,10 +1087,9 @@ void LatteBufferCache_WyCopyRecordedSnapshots(const void* source, const void* de
 			oldData.push_back(std::move(replacedRef));
 	}
 	if (cleared)
-		cemuLog_log(LogType::Force, "WySnap: recorded snapshot limit reached (count={} bytes={} extra={}); falling back to RAM",
-			(unsigned long long)s_wyRecordedCount.load(std::memory_order_relaxed),
-			(unsigned long long)s_wyRecordedBytes.load(std::memory_order_relaxed),
-			(unsigned long long)extra);
+		cemuLog_log(LogType::Force, "WySnap: recorded snapshot limit reached ({}, preCount={} preBytes={} extra={}); falling back to RAM",
+			l_hitCount2 && l_hitBytes2 ? "count+extra_cap" : (l_hitCount2 ? "count_cap" : "extra_cap"),
+			(unsigned long long)l_preCount2, (unsigned long long)l_preBytes2, (unsigned long long)extra);
 }
 
 static std::atomic<uint64> s_wyLazySeenClean{0}, s_wyLazySeenDirty{0}, s_wyLazyDiagSafeDirty{0}, s_wyLazyDiagUnsafe{0};
