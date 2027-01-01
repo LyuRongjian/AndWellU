@@ -197,7 +197,7 @@ public:
 	// Hard staging budget: true if a request can fit into existing ring space or
 	// a new ring buffer without exceeding the fixed 128 MiB reservation ceiling.
 	bool CanAllocateWithinBudget(uint32 size, uint32 alignment) const;
-	static constexpr size_t kStagingBudgetBytes = 128ull * 1024 * 1024;
+	static constexpr size_t kStagingBudgetBytes = 192ull * 1024 * 1024;
 	static bool IsValidReservation(const AllocatorReservation_t& r) { return r.memPtr != nullptr && r.vkBuffer != VK_NULL_HANDLE && r.size != 0; }
 
 private:

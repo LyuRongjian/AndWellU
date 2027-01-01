@@ -1209,3 +1209,26 @@
   - 画面：7/7 截图干净（`ag_p67_long_rot_0..5.png` + `final.png`，HUD `28.77–29.92 FPS`）；`logcat_sel`（`--pid` 抓取 `MMUD`/`RenderInspector`/`MIUIInput` 等进程日志）。
 - **下一步**：基于 `[STAGINGWAIT]` 实锤，评估 `kStagingBudgetBytes=256MB` 配套 `l_keepBuffers=8`（或分块流式上传异步回收），消除 `f=825..2926` 共 **`286.24ms`** 的同步 fence 等待。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p67_long_{fpstrace,log,logcat_sel,top,top_after}.txt`、`ag_p67_long_rot_0..5.png`、`ag_p67_long_final.png`。
+
+## 70. `kStagingBudgetBytes=192MB` 配套 `l_keepBuffers=6`（`ag_p68_long`）
+
+- **改动**（默认路径，无游戏/psHash 白名单）：
+  1. [VKRMemoryManager.h](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.h)：`kStagingBudgetBytes` 由 `128MB → 192MB`。
+  2. [VKRMemoryManager.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.cpp)：`l_keepBuffers`（`STAGING`）由 `4 → 6`，与 `192MB` 严格匹配，避免 §66 中预算/保留不匹配导致的反复释放与重分配抖动。
+- **`[STAGINGALLOC]` / `[STAGINGWAIT]` 前后对照（vs `ag_p67_long` `128MB / keep4`）**：
+  - **`[STAGINGALLOC]`**：`idx=0..5` 仅各分配 **1 次**，运行期**零重分配**。
+  - **`[STAGINGWAIT]`**：触发次数 **`25 → 17`（`-32%`）**；累计等待 **`286.24ms → 221.35ms`（`-64.89ms` / `-22.7%`）**：`f=827` `32.18ms`、`f=830` `40.75ms`、`f=2864` `91.41ms`（最大单次 `35.21ms`）、`f=2865` `18.33ms`、`f=2947` `20.55ms`、`f=2948` `28.62ms`。
+  - 说明 `192MB` 在启动簇 `f=2864` 仍会绕环一次，后续可继续评估匹配 `256MB / keep8` 或分块异步回收。
+- **`ag_p68_long` 纯默认路径实测（`fr=0..8488`，`fpstrace` `8,743,672 B` 未截断；统一口径 `dt>35ms, sum>100ms` 共 `44 段`）**：
+  - `0..299` `28.95` (3 段: `160/131/315ms`)；`300..599` `30.06` (0)；`600..899` `27.79` (3 段: `442/437/347ms`)；`900..1799` `30.06` (0/0/0)；`1800..2099` `29.66` (1 段: `170ms`)；`2100..2699` `30.05–30.06` (0/0)。
+  - `2700..2999` `22.18 FPS` (3 段: `fr=2862..2903 41f/2984ms max476`、`fr=2905..2990 85f/4727ms max278`、`fr=2991..2994 3f/118ms`)；`3000..3299` `29.40` (3 段: `216/182/126ms`)。
+  - **稳态 `3300..3899`**：**`30.07 / 30.06 FPS`（连续 600 帧 `0 / 0` 段）**。
+  - **冷 1 圈**：`3900..4199` **`29.91` (1 段 `118ms`)**；`4200..4499` **`29.69` (2 段 `153/219ms`)**；`4500..4799` `29.57` (4 段 `218/117/109/169ms`)。
+  - **缓存/长稳态**：`4800..5099` `29.73` (2)；`5100..5399` `29.92` (2)；`5400..5699` `29.85` (0)；`5700..5999` `29.90` (2)；**`6000..6599` `30.01 / 30.03 FPS`（连续 600 帧 `0 / 0` 段）**。
+  - **回收期**：`6600..6899` `29.76` (3)；`6900..7199` `29.47` (3)；`7200..7499` `29.52` (3)；`7500..7799` `29.66` (4)；`7800..8099` `29.62` (3)；`8100..8399` `29.71` (2)；`8400..8488` `29.54` (0)。
+- **GPU / CPU / 内存 / 画面**：
+  - `R17TS` (`b16..27`)：`20.84–21.54 ms/f`（`57.8%–63.7% < 90%`，`ident=OK, dropCnt=0`）。
+  - `R17M5` (`b18..28`)：`renderCpuMs/f=17.79–21.61 ms/f`。
+  - CPU 与内存：`top` 进程 `277%/800%`（整机忙 `456/800=57.0%`, used `14481M`, free `1040M`, Swap `1092M`, `media.module=81.4%`）；`top_after` 进程 `300%/800%`（整机忙 `400/800=50.0%`, used `15157M`, free `363M` 高于 `p67` 的 `320M`, Swap `1097M`）；`texUsed 3127→2214MB`（`ded=688MB`, `lowMem=0, over=0, trimDel=0`）。
+  - 画面：**7/7 截图干净**（`ag_p68_long_rot_0..5.png` + `final.png`，HUD `28.84–30.02 FPS`）。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p68_long_{fpstrace,log,logcat_sel,top,top_after}.txt`、`ag_p68_long_rot_0..5.png`、`ag_p68_long_final.png`。
