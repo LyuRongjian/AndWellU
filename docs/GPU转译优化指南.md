@@ -824,6 +824,21 @@
   - **`R17M5` `bucket 17`**：`renderCpuMs/f` 降至 **`21.94 ms/f`**（vs `ag_p33` `22.74` / `ag_p29` `22.55`），`wallMs/f=36.27 ms/f`（vs `38.62` / `38.08`）。
   - **GPU / CPU / 内存安全**：`R17TS` `20.39–21.36 ms/f`（**`48.2%–63.3% < 90%`**）、`ident=OK`；进程 CPU **`329%–351%/800%`（`41.1%–43.9% < 90%`）**、整机 **`63.4%–66.3% < 90%`**（后台 `media.module=85.1%–88.8%` 仍活跃）；`[CHUNKALLOC]=0`、`[STAGINGALLOC]=4`（运行期 0）、`lowMem=0`、`over=0`、`trimDel=0`（`fr=5400` `texUsed=2890/3264 MB`, `ded=1246 MB`）。
   - **诚实未达标项**：首圈冷 360°（`4500..5099`）为 **`27.20 / 25.48 FPS`**，仍有 `>100 ms` 突发，尚未满足严格 `≥28 FPS / ≤100 ms` 口径。
+
+## 47. 异步编译器小核隔离 `PinCurrentThreadToLittleCores()`（`ag_p38`）
+
+- **硬件事实（天玑 9400+ / `turner`）**：`cpu0..3` 为 `4×A720 (cap=481–502, 2.40GHz)`，`cpu4..6` 为 `3×X4 (cap=871, 3.30GHz)`，`cpu7` 为 `1×X925 (cap=1024, 3.73GHz)`。此前 `OE368` 将 PPC Core 0/1/2 + `LatteThread` 钉在大核簇 `cpu4..7`，但 `compilePl` / `vkShaderComp` 未设亲和性，冷 360° 爆发期仍抢占大核并驱逐 L1/L2。
+- **通用修复**：
+  1. [HostCpuAffinity.h](file:///c:/Users/lvron/Desktop/AndWellU/src/util/helpers/HostCpuAffinity.h) 新增 `WyHostAffinity::PinCurrentThreadToLittleCores()`（复用 sysfs `cpu_capacity` / `cpuinfo_max_freq` 自动发现，均质 CPU 自动空操作，`debug.andwellu.comppin=0` 可关）；
+  2. [VulkanPipelineCompiler.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.cpp) 与 [RendererShaderVk.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.cpp) 在工作线程入口调用，将 4 个后台编译线程隔离至小核簇 `mask=0xf`（`cpu0..3`）。
+- **`ag_p38` 纯默认路径实测**（`kpad 25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, `b1prof=0`, `cpprof=0`, `compthreads=2`, `comppin=ON` 默认, 系统 Mali 驱动）：
+  - **亲和性确认**：`comppin little cpus=8 nLittle=4 useCap=1 mask=f rc=0`（4/4 成功）；`OE368` `slot=-1 mask=f0`、`core 0/1/2 -> cpu 6/7/5 rc=0`。
+  - **稳态 1,200 连续帧（40 秒）严格零突发**：`3300..4499` 四段依次 **`30.00 / 30.02 / 29.98 / 29.93 FPS`**，**全部 `0` 段 >100 ms**（`max=47–89 ms`，后台 `media.module=88.8%` 活跃下仍完全稳住！）。
+  - **首圈冷 360° 历史最佳**：前半 `4500..4799` **`28.00 FPS`（`35.71 ms/f`）**（纯默认路径**首次达到 `≥28.00 FPS`**，较 `ag_p29` `25.76 FPS` 提升 **`+2.24 FPS / -3.11 ms/f`**）；后半 `4800..5099` **`26.15 FPS`（`38.24 ms/f`）**（较 `ag_p29` `+1.65 FPS / -2.58 ms/f`）。
+  - **`R17M5`**：`bucket 15` **`34.37 ms/f`**，`bucket 16` **`37.00 ms/f`** (`cpu=19.30`)，`bucket 17` **`36.04 ms/f`** (**`cpu=21.82 ms/f`**，历史最低！)。
+  - **缓存第二圈 360°**：`5100..5399` `29.95 FPS`（1 段 `118 ms`），`5400..5484` **`30.10 FPS`（`0` 段 >100 ms，`max=42 ms`）**。
+  - **GPU / CPU / 内存 / 画面**：GPU **`20.57–21.67 ms/f`（`52.0%–63.8% < 90%`）**，`ident=OK`；进程 CPU **`340%–359%/800%`（`42.5%–44.9% < 90%`）**、整机 **`59.8%–62.5% < 90%`**；`[CHUNKALLOC]=0`、`[STAGINGALLOC]=4`（运行期 0）、`lowMem=0`、`over=0`、`trimDel=0`（`fr=5400` `texUsed=2889/3262 MB`, `ded=1246 MB`）；`ag_p38_rot_0..5.png` 全部 6 张逐张核对（`0/1/2/4/5` 干净正常，`rot_3` 同 `ag_p30/p32/p33` 为老人近距离镜头淡出，无渲染错误色块/异常几何）。
+  - **诚实未达标项**：首圈冷 360° 后半（`4800..5099`）仍为 `26.15 FPS` 且前后半存在 `>100 ms` 突发，尚未满足全场景严格 `≤100 ms` 突发口径。
     - bucket 13（首圈）：`wallMs/f=34.86 ms/f`（`28.69 FPS`）、`totalGpu=22.24 ms/f`、`fenceWait=0.00`；
     - bucket 14（二圈）：`wallMs/f=33.70 ms/f`（`29.67 FPS`）、`totalGpu=21.38 ms/f`、`fenceWait=0.04`；
     - bucket 15（稳态保持）：`wallMs/f=33.93 ms/f`（`29.47 FPS`）、`totalGpu=20.94 ms/f`、`fenceWait=0.00`；

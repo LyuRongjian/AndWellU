@@ -153,5 +153,78 @@ namespace WyHostAffinity
 			__android_log_print(ANDROID_LOG_INFO, "AndWellU", "OE368 pin slot=%d cpus=%d nBig=%d useCap=%d cpu=%d mask=%lx rc=%ld errno=%d", slot, l_cpus, l_nBig, l_useCap ? 1 : 0, l_cpu, l_mask, l_rc, l_rc ? errno : 0);
 		}
 	}
+
+	// Pin background async shader/pipeline compiler workers to the LITTLE/efficiency cluster
+	// so compile bursts never evict L1/L2 caches or preempt PPC Core 0/1/2 and LatteThread
+	// on the performance/prime cores. Generic sysfs cpu_capacity/max_freq discovery; no-ops
+	// on uniform CPUs. Opt-out via debug.andwellu.comppin=0.
+	inline void PinCurrentThreadToLittleCores()
+	{
+		static const bool s_enabled = []() {
+			char l_prop[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.comppin", l_prop) > 0 && l_prop[0] == '0')
+				return false;
+			return true;
+		}();
+		if (!s_enabled)
+			return;
+		const int l_cpus = std::min((int)sysconf(_SC_NPROCESSORS_ONLN), 16);
+		if (l_cpus <= 1)
+			return;
+		long l_freq[16] = { 0 };
+		long l_cap[16] = { 0 };
+		long l_maxFreq = 0, l_maxCap = 0, l_minCap = 0x7fffffffL;
+		int l_capCount = 0;
+		for (int i = 0; i < l_cpus; ++i)
+		{
+			char l_path[128];
+			snprintf(l_path, sizeof(l_path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+			if (FILE* f = fopen(l_path, "r"))
+			{
+				long v = 0;
+				if (fscanf(f, "%ld", &v) == 1 && v > 0)
+				{
+					l_freq[i] = v;
+					if (v > l_maxFreq) l_maxFreq = v;
+				}
+				fclose(f);
+			}
+			snprintf(l_path, sizeof(l_path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+			if (FILE* fc = fopen(l_path, "r"))
+			{
+				long c = 0;
+				if (fscanf(fc, "%ld", &c) == 1 && c > 0)
+				{
+					l_cap[i] = c;
+					l_capCount++;
+					if (c > l_maxCap) l_maxCap = c;
+					if (c < l_minCap) l_minCap = c;
+				}
+				fclose(fc);
+			}
+		}
+		const bool l_useCap = (l_capCount == l_cpus && l_maxCap > 0 && l_minCap < l_maxCap * 3 / 4);
+		unsigned long l_mask = 0;
+		int l_nLittle = 0;
+		if (l_useCap)
+		{
+			for (int i = 0; i < l_cpus; ++i)
+				if (l_cap[i] < l_maxCap / 2) { l_mask |= 1UL << i; l_nLittle++; }
+		}
+		else if (l_maxFreq > 0)
+		{
+			for (int i = 0; i < l_cpus; ++i)
+				if (l_freq[i] > 0 && l_freq[i] < l_maxFreq * 3 / 4) { l_mask |= 1UL << i; l_nLittle++; }
+		}
+		if (l_nLittle <= 0 || l_nLittle >= l_cpus)
+			return;
+		const long l_rc = syscall(__NR_sched_setaffinity, 0, sizeof(l_mask), &l_mask);
+		static int s_wyLittleLogged = 0;
+		if (s_wyLittleLogged < 6)
+		{
+			s_wyLittleLogged++;
+			__android_log_print(ANDROID_LOG_INFO, "AndWellU", "comppin little cpus=%d nLittle=%d useCap=%d mask=%lx rc=%ld errno=%d", l_cpus, l_nLittle, l_useCap ? 1 : 0, l_mask, l_rc, l_rc ? errno : 0);
+		}
+	}
 }
 #endif

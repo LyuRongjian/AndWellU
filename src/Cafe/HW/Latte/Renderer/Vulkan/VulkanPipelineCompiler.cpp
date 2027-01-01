@@ -1734,6 +1734,7 @@ static size_t GetPipelineCompileQueueSize()
 #if defined(__ANDROID__)
 #include <cerrno>
 #include <sys/resource.h>
+#include "util/helpers/HostCpuAffinity.h"
 #endif
 
 static void compilePipeline_thread(sint32 threadIndex)
@@ -1756,6 +1757,7 @@ static void compilePipeline_thread(sint32 threadIndex)
 	}();
 	if (s_lowerPrio && setpriority(PRIO_PROCESS, 0, (threadIndex == 0) ? 5 : 10) != 0)
 		cemuLog_log(LogType::Force, "Failed to lower compilePl priority: errno={}", errno);
+	WyHostAffinity::PinCurrentThreadToLittleCores();
 #endif
 	while (!s_compileThreadsShutdownSignal)
 	{

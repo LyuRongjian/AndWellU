@@ -1301,6 +1301,10 @@ consteval TBuiltInResource GetDefaultBuiltInResource()
 	return defaultResource;
 };
 
+#if defined(__ANDROID__)
+#include "util/helpers/HostCpuAffinity.h"
+#endif
+
 class _ShaderVkThreadPool
 {
 public:
@@ -1342,6 +1346,7 @@ public:
 		}();
 		if (s_lowerPrio && setpriority(PRIO_PROCESS, 0, (threadIndex == 0) ? 5 : 10) != 0)
 			cemuLog_log(LogType::Force, "Failed to lower vkShaderComp priority: errno={}", errno);
+		WyHostAffinity::PinCurrentThreadToLittleCores();
 #else
 		(void)threadIndex;
 #endif
