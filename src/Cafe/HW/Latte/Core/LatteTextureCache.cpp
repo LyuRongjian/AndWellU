@@ -879,9 +879,9 @@ void LatteTC_CleanupUnusedTextures()
 	}
 	const bool overBudget = hasTexMemStats && budgetBytes > 0 && texUsedBytes > budgetBytes;
 
-	sint32 maxDelete = aggressive ? 64 : 2;
-	sint32 scanBudget = aggressive ? 512 : 25;
-	const sint64 maxDeleteMs = aggressive ? 10 : 2;
+	sint32 maxDelete = aggressive ? 64 : 1;
+	sint32 scanBudget = aggressive ? 512 : 16;
+	const sint64 maxDeleteMs = aggressive ? 10 : 1;
 	const Clock::time_point cleanupStart = Clock::now();
 	std::vector<LatteTexture*>& allTextures = LatteTexture::GetAllTextures();
 	if (!allTextures.empty())
