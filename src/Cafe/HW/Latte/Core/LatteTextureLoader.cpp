@@ -840,9 +840,15 @@ LatteTextureUploadResult LatteTextureLoader_UpdateTextureSliceData(LatteTexture*
 	TextureDecoder* texDecoder = nullptr;
 	texDecoder = g_renderer->texture_chooseDecodedFormat(format, tex->isDepth, dim, width, height);
 
+	extern bool WyB1ProfEnabled();
+	extern void WyB1ProfAddRelSub(uint64 alcTsc, uint64 zcTsc);
+	const bool l_b1pOuter = WyB1ProfEnabled();
+	uint64 l_b1AlcTsc = 0;
 	if (tex->isDataDefined == false)
 	{
+		const uint64 l_a0 = l_b1pOuter ? PPCTimer_getRawTsc() : 0;
 		tex->AllocateOnHost();
+		if (l_b1pOuter) l_b1AlcTsc = PPCTimer_getRawTsc() - l_a0;
 		tex->isDataDefined = true;
 		// if decoder is not set then clear texture
 		// on Vulkan this is used to make sure the texture is no longer in UNDEFINED layout
@@ -968,10 +974,16 @@ LatteTextureUploadResult LatteTextureLoader_UpdateTextureSliceData(LatteTexture*
 	}
 
 	uint8* pixelData = nullptr;
+	uint64 l_b1ZcTsc = 0;
 	if (!tex->overwriteInfo.hasFormatOverwrite && !tex->overwriteInfo.hasResolutionOverwrite && !textureLoader.dump)
+	{
+		const uint64 l_z0 = l_b1pOuter ? PPCTimer_getRawTsc() : 0;
 		pixelData = (uint8*)g_renderer->texture_beginZeroCopyUpload(tex, imageSize);
+		if (l_b1pOuter) l_b1ZcTsc = PPCTimer_getRawTsc() - l_z0;
+	}
 	if (!pixelData)
 		pixelData = (uint8*)g_renderer->texture_acquireTextureUploadBuffer(imageSize);
+	if (l_b1pOuter) WyB1ProfAddRelSub(l_b1AlcTsc, l_b1ZcTsc);
 	// decode texture (if data is required)
 #ifdef BENCHMARK_TEXTURE_DECODING
 	LARGE_INTEGER benchmark_begin;

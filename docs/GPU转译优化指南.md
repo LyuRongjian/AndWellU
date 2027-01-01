@@ -754,6 +754,22 @@
   - `f=4980`（`99 tex / 870 sl`）：`map=41.31 ms`（`cr=0.79`, `rel=38.64`, `dec=26.91`, `up=0.15`, **`rel-dec-up=11.58 ms`**）；
   - `f=5460`（`23 tex / 228 sl`）：`map=35.23 ms`（`dec=18.96`, **`rel-dec-up=15.45 ms`**）。
   - 下一步如需继续压低首圈冷 360° 逐帧 `≤100 ms` 突发，应重点拆解 `LatteTexture_ReloadData()` 内 `rel - dec - up`（`texture_beginZeroCopyUpload()` 与源地址验证/解码缓冲路径）。
+
+## 42. `alc`/`zc` 子项拆分（`ag_p31`）+ STAGING 双缓冲热池（`ag_p32`）
+
+- **`ag_p31` 诊断定位（`b1prof=1` 增加 `alc` / `zc` 子项，`b1prof=0` 零开销）**：
+  - `f=4470`（`76 tex / 772 sl`）：`map=84.06 ms`（`cr=0.45`, `rel=81.91`, **`alc=0.17 ms`**, **`zc=31.46 ms`**, `dec=44.81`, `up=0.11`）；
+  - `f=4650`（`111 tex / 954 sl`）：`map=38.63 ms`（`cr=1.64`, `rel=34.70`, `alc=0.36`, **`zc=5.48 ms`**, `dec=26.63`, `up=0.16`）。
+  - 根因确认：`VKRMemoryManager.cpp` 原先在稳态空闲 60 帧（2 秒）后释放第 2+ 个 32 MB `STAGING` 环缓冲，导致每次冷 360° 流式爆发重新同步 `vkAllocateMemory + vkMapMemory` 并触发新页缺页中断（同时拖慢 `zc` 与 `dec`）。
+- **通用修复**：[VKRMemoryManager.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.cpp) 将 `STAGING` 环空闲保留缓冲数由 `1 → 2`（64 MB 热池，上限仍严格受 `kStagingBudgetBytes = 128 MB` 约束），并增加 `[STAGINGALLOC]`（`>=1.0 ms`）耗时日志。
+- **`ag_p32` 纯默认路径实测**（`b1prof=0`, `rsfilter=0`, `renderscale=1.0`, `compthreads=2` 默认, 系统 Mali 驱动, 精确右摇杆两圈真实 360°）：
+  - **vs `ag_p29`（同纯默认路径基线）**：
+    - 首圈冷 360° 前半 `4500..4799`：**`25.76 → 26.59 FPS`**（`38.82 → 37.60 ms/f`，**`-1.22 ms/f`**）；
+    - 首圈冷 360° 后半 `4800..5099`：**`24.50 → 25.93 FPS`**（`40.82 → 38.57 ms/f`，**`-2.25 ms/f / +1.43 FPS`**，bursts `19 → 14`，最长突发 `1314 → 839 ms`）；
+    - `R17M5` `bucket 16`：`39.32 → 37.85 ms/f`（**`-1.47 ms/f`**）；`bucket 17`：`38.08 → 36.10 ms/f`（**`-1.98 ms/f`**）；
+    - 纯稳态 `3900..4199`：**`30.04 FPS`、`0` 段 >100 ms**；缓存第二圈 `5100..5399`：**`29.96 FPS`**（1 段 `fr=5245` 3f/`111 ms`）。
+  - **GPU / CPU / 画面 / 安全**：`R17TS` `20.08–21.59 ms/f`（**`59.9%–64.8% < 90%`**）、进程 CPU **`325%/800%`（`40.6% < 90%`）**、整机 **`61.1% < 90%`**（后台 `media.module=85.1%` 仍活跃）；`[CHUNKALLOC]=0`、`lowMem=0`、`over=0`、`trimDel=0`（`fr=5400` `texUsed=2851/3399 MB`, `ded=1224 MB`）；`ag_p32_rot_0/1/2/4/5.png`（5/6）全部干净正常；`ag_p32_rot_3.png` 右侧出现一处半透明灰影剪影（同视角 `ag_p29_rot_3.png` 干净，疑似冷加载期瞬态阴影/管线跳过伪影，需后续复核）。
+  - **剩余发现**：`[STAGINGALLOC]` 日志捕获 `idx=2/3`（96/128 MB 处）仍发生 `4.10–11.36 ms` 的同步分配/释放（如 `23:03:07.518`、`23:03:44.984`），后续可将 `STAGING` 热池保留上限提升至 `kStagingBudgetBytes` 对应的 4 块（128 MB）以彻底消除。
     - bucket 13（首圈）：`wallMs/f=34.86 ms/f`（`28.69 FPS`）、`totalGpu=22.24 ms/f`、`fenceWait=0.00`；
     - bucket 14（二圈）：`wallMs/f=33.70 ms/f`（`29.67 FPS`）、`totalGpu=21.38 ms/f`、`fenceWait=0.04`；
     - bucket 15（稳态保持）：`wallMs/f=33.93 ms/f`（`29.47 FPS`）、`totalGpu=20.94 ms/f`、`fenceWait=0.00`；

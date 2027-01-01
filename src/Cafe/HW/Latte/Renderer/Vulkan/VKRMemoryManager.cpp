@@ -40,6 +40,7 @@ bool VKRSynchronizedRingAllocator::allocateAdditionalUploadBuffer(uint32 sizeReq
 	AllocatorBuffer_t newBuffer{};
 	newBuffer.writeIndex = 0;
 	newBuffer.basePtr = nullptr;
+	const auto l_t0 = std::chrono::steady_clock::now();
 	bool l_created = false;
 	if (m_bufferType == VKR_BUFFER_TYPE::STAGING)
 		l_created = m_vkrMemMgr->CreateBuffer(bufferAllocSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, newBuffer.vk_buffer, newBuffer.vk_mem);
@@ -67,6 +68,9 @@ bool VKRSynchronizedRingAllocator::allocateAdditionalUploadBuffer(uint32 sizeReq
 	newBuffer.size = bufferAllocSize;
 	newBuffer.index = (uint32)m_buffers.size();
 	m_buffers.push_back(newBuffer);
+	const double l_allocMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_t0).count();
+	if (l_allocMs >= 1.0)
+		cemuLog_log(LogType::Force, "[STAGINGALLOC] type={} idx={} sizeMB={} took={:.2f}ms", (uint32)m_bufferType, newBuffer.index, bufferAllocSize / (1024u * 1024u), l_allocMs);
 	return true;
 }
 
@@ -263,9 +267,11 @@ void VKRSynchronizedRingAllocator::CleanupBuffer(uint64 latestFinishedCommandBuf
 			itr.cleanupCounter++;
 	}
 
-	// Release idle trailing buffers promptly. Previously a buffer was only freed after
-	// cleanupCounter reached 1000 frames, which retained gigabytes of staging memory at low FPS.
-	while (m_buffers.size() > 1)
+	// Release idle trailing buffers promptly while keeping 2 STAGING buffers (64 MB) warm
+	// so bursts of streamed textures after brief steady intervals do not repeatedly unmap,
+	// re-allocate, and soft-fault the same 32 MB host-visible ring buffer.
+	const size_t l_keepBuffers = (m_bufferType == VKR_BUFFER_TYPE::STAGING) ? 2 : 1;
+	while (m_buffers.size() > l_keepBuffers)
 	{
 		auto& lastBuffer = m_buffers.back();
 		if (!lastBuffer.queue_syncPoints.empty() || lastBuffer.cleanupCounter < 60)

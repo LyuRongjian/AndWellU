@@ -280,7 +280,7 @@ bool WyB1ProfEnabled()
 #endif
 }
 
-static uint64 s_b1SubCr = 0, s_b1SubRel = 0, s_b1SubDec = 0, s_b1SubUp = 0;
+static uint64 s_b1SubCr = 0, s_b1SubRel = 0, s_b1SubDec = 0, s_b1SubUp = 0, s_b1SubAlc = 0, s_b1SubZc = 0;
 static uint32 s_b1SubTexN = 0, s_b1SubSliceN = 0;
 
 void WyB1ProfAddDecodeUpload(uint64 decTsc, uint64 upTsc)
@@ -288,6 +288,12 @@ void WyB1ProfAddDecodeUpload(uint64 decTsc, uint64 upTsc)
 	s_b1SubDec += decTsc;
 	s_b1SubUp += upTsc;
 	s_b1SubSliceN++;
+}
+
+void WyB1ProfAddRelSub(uint64 alcTsc, uint64 zcTsc)
+{
+	s_b1SubAlc += alcTsc;
+	s_b1SubZc += zcTsc;
 }
 
 LatteTextureView* LatteTexture_CreateTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels, uint32 swizzle, Latte::E_HWTILEMODE tileMode, bool isDepth)
@@ -617,12 +623,14 @@ void WyB1ProfAdd(uint64 mapTsc, uint64 reloadTsc, uint64 dynTsc, uint64 chgTsc, 
 		const double relSubMs = (double)PPCTimer_tscToMicroseconds(s_b1SubRel) * 1e-3;
 		const double decMs = (double)PPCTimer_tscToMicroseconds(s_b1SubDec) * 1e-3;
 		const double upMs = (double)PPCTimer_tscToMicroseconds(s_b1SubUp) * 1e-3;
-		cemuLog_log(LogType::Force, "[B1PROF] f={} map={:.2f}ms({}) [cr={:.2f}ms({}) rel={:.2f}ms dec={:.2f}ms up={:.2f}ms sl={}] reload={:.2f}ms({}) dyn={:.2f}ms chg={:.2f}ms l1Miss={}",
-			cf, mapMs, s_mapN, crMs, s_b1SubTexN, relSubMs, decMs, upMs, s_b1SubSliceN, relMs, s_reloadN, dynMs, chgMs, s_l1MissN);
+		const double alcMs = (double)PPCTimer_tscToMicroseconds(s_b1SubAlc) * 1e-3;
+		const double zcMs = (double)PPCTimer_tscToMicroseconds(s_b1SubZc) * 1e-3;
+		cemuLog_log(LogType::Force, "[B1PROF] f={} map={:.2f}ms({}) [cr={:.2f}ms({}) rel={:.2f}ms alc={:.2f}ms zc={:.2f}ms dec={:.2f}ms up={:.2f}ms sl={}] reload={:.2f}ms({}) dyn={:.2f}ms chg={:.2f}ms l1Miss={}",
+			cf, mapMs, s_mapN, crMs, s_b1SubTexN, relSubMs, alcMs, zcMs, decMs, upMs, s_b1SubSliceN, relMs, s_reloadN, dynMs, chgMs, s_l1MissN);
 	}
 	s_map = s_reload = s_dyn = s_chg = 0;
 	s_mapN = s_reloadN = s_l1MissN = s_fAccum = 0;
-	s_b1SubCr = s_b1SubRel = s_b1SubDec = s_b1SubUp = 0;
+	s_b1SubCr = s_b1SubRel = s_b1SubDec = s_b1SubUp = s_b1SubAlc = s_b1SubZc = 0;
 	s_b1SubTexN = s_b1SubSliceN = 0;
 }
 
