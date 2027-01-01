@@ -858,3 +858,19 @@
   - （注：`ag_p39_rot_4.png` 为 `1.22 MB`，核对系镜头紧贴岩壁背面。）
 - **原因**：天玑 9400+（`1×X925 @ 3.73GHz + 3×X4 @ 3.30GHz`）上，`LatteThread` 钉死在 `cpu4`（X4）后**失去了突发上到超大核 `cpu7`（X925）的能力**，导致 `renderCpuMs/f` 大幅退化。
 - **保留方案**：[LatteThread.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteThread.cpp) 回退为 `PinCurrentThreadToBigCores(-1)`（保留大核+超大核完整访问），仅保留 `setpriority(PRIO_PROCESS, 0, -4)`。
+
+## 49. `ag_p40` 核验回退 & ARM64 NEON `BC1–BC5` 解码 + 宏块偏移表预计算（`ag_p41`）
+
+- **`ag_p40` 核验 `ee7c1100`**（`LatteThread` `mask=4-7`, `nice -4`）：
+  - `ag_p40_rot_0..5.png` 6/6 干净正常（`rot_3` 再次确认系老人灯笼/手臂近距遮挡）。
+  - 稳态 `renderCpuMs/f` 从 `ag_p39` 的 `20.08–20.35 ms/f` 恢复至 `18.04–18.14 ms/f`；`3600..4199` 连续 600 帧 `30.01 / 30.06 FPS`、`0` 段 `>100 ms`；冷 360° `bucket 15/16/17` 均值 `37.09 ms/f`（`26.96 FPS`），`4200..5099` 为 `26.61 / 27.20 / 26.76 FPS`（`8/14/14` 段 `>100 ms`）。
+- **通用优化**（[LatteTextureLoader.h](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLoader.h)，`#if defined(__aarch64__) && defined(__ARM_NEON)`）：
+  - 新增 `wyDecodeBCAlpha16_NEON()`（单次 `vqtbl1q_u8` 查表并行解出整个 4×4 块 16 个 3-bit alpha/red 索引）与 `wyDecodeBCColorRow_NEON()`（单次 `vqtbl1q_u8` 并行解出 4 个 RGBA 像素）。
+  - 为 `BC1_To_RGBA8`、`BC3_To_RGBA8`、`BC4_To_R8`、`BC4_SNORM_To_R8`、`BC5_To_RG8` 接入 NEON 向量解码与 `vst1q_u32` / `vst1q_lane_u32` / `vst1q_lane_u64` 行写回（与标量路径 100% 比特等价）。
+  - `wyForEachBCBlock` 预计算 64 项宏块 `elemOffTbl[]`，消除内层循环每块重复移位/掩码/乘法。
+- **`ag_p41` 实测（vs `ag_p40`，纯默认路径 + `fpstrace=1`/`r17m5=1`/`r17ts=1`，`media.module=85.7%` 活跃）**：
+  - **冷 1 圈 360°**：`R17M5` 冷桶 `14/15/16/17` = `35.39 / 36.45 / 36.15 / 35.44 ms/f`（均值 **`35.86 ms/f` / `27.89 FPS`**，较 `ag_p40` `37.09 ms/f` 提升 **`+0.93 FPS / -1.23 ms/f`**）；`4800..5099` 达 **`28.77 FPS`（`34.76 ms/f`，仅 `1` 段 `>100 ms`）**。
+  - **稳态**：`3300..3899` `30.02 / 30.05 FPS`、`0 / 0` 段 `>100 ms`（`max=46 ms`）。
+  - **缓存第 2 圈**：`29.82 / 29.89 FPS`（`3` / `1` 段短 `3f/118–122 ms` 抖动）。
+  - **GPU / CPU / 内存 / 画面**：GPU `20.04–20.71 ms/f`（`52.1%–64.3% < 90%`）、`ident=OK`、`fenceWait=0.00`；进程 CPU **`346%/800%`（`43.3% < 90%`）**（较 `ag_p40` `425%` 明显下降），整机 `49.3% < 90%`；`lowMem=0`、`aggressive=0`、`CHUNKALLOC=0`、`STAGINGALLOC=4`（运行期 0）；`ag_p41_rot_0..5.png` **6/6 全部干净正常**（连带异步编译 OSD `23–32 async` 时仍达 `26.70–29.78 FPS`）。
+- **诚实未达标项**：冷 360° 前段（`4200..4799`）仍为 `27.20–27.37 FPS` 且存在 `>100 ms` 突发，尚未满足全场景严格 `≤100 ms / ≥28 FPS` 抖动口径。

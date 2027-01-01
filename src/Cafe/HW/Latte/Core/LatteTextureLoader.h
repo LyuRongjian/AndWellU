@@ -5,6 +5,9 @@
 #include "util/helpers/ClassWrapper.h"
 #include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
 #include "util/ImageWriter/tga.h"
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 struct WyDiagUploadOut
 {
@@ -1856,6 +1859,37 @@ static inline void wyDecodeBCAlphaPalSnorm(sint8 r0Raw, sint8 r1Raw, uint8 out[8
 	}
 }
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static inline uint8x16_t wyDecodeBCAlpha16_NEON(uint64 bits, const uint8 pal[8])
+{
+	const uint32 lo = (uint32)bits;
+	const uint32 hi = (uint32)(bits >> 24);
+	const uint32 rArr[4] = { lo, lo >> 12, hi, hi >> 12 };
+	const uint32x4_t rows = vld1q_u32(rArr);
+	const uint32x4_t mask7 = vdupq_n_u32(7u);
+	const uint32x4_t c0 = vandq_u32(rows, mask7);
+	const uint32x4_t c1 = vandq_u32(vshrq_n_u32(rows, 3), mask7);
+	const uint32x4_t c2 = vandq_u32(vshrq_n_u32(rows, 6), mask7);
+	const uint32x4_t c3 = vandq_u32(vshrq_n_u32(rows, 9), mask7);
+	uint32x4_t idx4x4 = vorrq_u32(c0, vshlq_n_u32(c1, 8));
+	idx4x4 = vorrq_u32(idx4x4, vshlq_n_u32(c2, 16));
+	idx4x4 = vorrq_u32(idx4x4, vshlq_n_u32(c3, 24));
+	const uint8x16_t pal16 = vcombine_u8(vld1_u8(pal), vdup_n_u8(0));
+	return vqtbl1q_u8(pal16, vreinterpretq_u8_u32(idx4x4));
+}
+
+static inline uint32x4_t wyDecodeBCColorRow_NEON(uint32 rowBits, uint8x16_t palBytes)
+{
+	static const uint32 kByteOffArr[4] = { 0x03020100u, 0x03020100u, 0x03020100u, 0x03020100u };
+	static const sint32 kColShiftArr[4] = { 0, -2, -4, -6 };
+	const uint32x4_t kByteOff = vld1q_u32(kByteOffArr);
+	const int32x4_t kColShift = vld1q_s32(kColShiftArr);
+	const uint32x4_t idx = vandq_u32(vshlq_u32(vdupq_n_u32(rowBits), kColShift), vdupq_n_u32(3u));
+	const uint8x16_t tblIdx = vreinterpretq_u8_u32(vmlaq_n_u32(kByteOff, idx, 0x04040404u));
+	return vreinterpretq_u32_u8(vqtbl1q_u8(palBytes, tblIdx));
+}
+#endif
+
 template<uint32 BlockBytes, typename BlockFn>
 static inline void wyForEachBCBlock(LatteTextureLoaderCtx* tl, BlockFn&& fn)
 {
@@ -1873,23 +1907,27 @@ static inline void wyForEachBCBlock(LatteTextureLoaderCtx* tl, BlockFn&& fn)
 		const uint16* tableBase = tl->computeAddrInfo.microTilePixelIndexTable + ((tl->computeAddrInfo.slice & 7) << 6);
 		if (tableBase[0] == 0)
 		{
+			uint32 elemOffTbl[64];
+			for (uint32 i = 0; i < 64; ++i)
+			{
+				const uint32 raw = (uint32)tableBase[i] * BlockBytes;
+				elemOffTbl[i] = (raw & 0xFFu) | ((raw & ~0xFFu) << 3);
+			}
 			for (sint32 yt = 0; yt < blkH; yt += 8)
 			{
 				const sint32 ryEnd = (std::min)(8, blkH - yt);
 				for (sint32 xt = 0; xt < blkW; xt += 8)
 				{
 					const sint32 rxEnd = (std::min)(8, blkW - xt);
-					const uint32 baseOffset = LatteAddrLib::ComputeSurfaceAddrFromCoordMacroTiledCached_tm04_sample1(xt, yt, &tl->computeAddrInfo);
+					const uint8* tileBase = tl->inputData + LatteAddrLib::ComputeSurfaceAddrFromCoordMacroTiledCached_tm04_sample1(xt, yt, &tl->computeAddrInfo);
 					for (sint32 ry = 0; ry < ryEnd; ++ry)
 					{
 						const sint32 y = (yt + ry) << 2;
-						const uint16* rowTbl = tableBase + (ry << 3);
+						const uint32* rowOff = elemOffTbl + (ry << 3);
 						for (sint32 rx = 0; rx < rxEnd; ++rx)
 						{
 							const sint32 x = (xt + rx) << 2;
-							uint32 elemOffset = (uint32)rowTbl[rx] * BlockBytes;
-							elemOffset = (elemOffset & 0xFFu) | ((elemOffset & ~0xFFu) << 3);
-							fn(tl->inputData + (baseOffset + elemOffset), x, y, 4, 4);
+							fn(tileBase + rowOff[rx], x, y, 4, 4);
 						}
 					}
 				}
@@ -1935,6 +1973,13 @@ public:
 			if (blockSizeX == 4 && blockSizeY == 4 && ((w & 1) == 0))
 			{
 				uint32* dstRow = dstBase + y * w + x;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+				const uint8x16_t palBytes = vld1q_u8((const uint8*)pal);
+				vst1q_u32(dstRow + 0 * w, wyDecodeBCColorRow_NEON(indices, palBytes));
+				vst1q_u32(dstRow + 1 * w, wyDecodeBCColorRow_NEON(indices >> 8, palBytes));
+				vst1q_u32(dstRow + 2 * w, wyDecodeBCColorRow_NEON(indices >> 16, palBytes));
+				vst1q_u32(dstRow + 3 * w, wyDecodeBCColorRow_NEON(indices >> 24, palBytes));
+#else
 				for (sint32 py = 0; py < 4; py++)
 				{
 					const uint64 pair0 = (uint64)pal[(indices >> 0) & 3] | ((uint64)pal[(indices >> 2) & 3] << 32);
@@ -1944,6 +1989,7 @@ public:
 					indices >>= 8;
 					dstRow += w;
 				}
+#endif
 			}
 			else
 			{
@@ -2268,6 +2314,20 @@ public:
 			if (blockSizeX == 4 && blockSizeY == 4 && ((w & 1) == 0))
 			{
 				uint32* dstRow = dstBase + y * w + x;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+				const uint8x16_t palBytes = vld1q_u8((const uint8*)pal);
+				const uint8x16_t a16 = wyDecodeBCAlpha16_NEON(aBits, aPal);
+				const uint16x8_t aLo16 = vmovl_u8(vget_low_u8(a16));
+				const uint16x8_t aHi16 = vmovl_u8(vget_high_u8(a16));
+				const uint32x4_t aR0 = vshlq_n_u32(vmovl_u16(vget_low_u16(aLo16)), 24);
+				const uint32x4_t aR1 = vshlq_n_u32(vmovl_u16(vget_high_u16(aLo16)), 24);
+				const uint32x4_t aR2 = vshlq_n_u32(vmovl_u16(vget_low_u16(aHi16)), 24);
+				const uint32x4_t aR3 = vshlq_n_u32(vmovl_u16(vget_high_u16(aHi16)), 24);
+				vst1q_u32(dstRow + 0 * w, vorrq_u32(wyDecodeBCColorRow_NEON(indices, palBytes), aR0));
+				vst1q_u32(dstRow + 1 * w, vorrq_u32(wyDecodeBCColorRow_NEON(indices >> 8, palBytes), aR1));
+				vst1q_u32(dstRow + 2 * w, vorrq_u32(wyDecodeBCColorRow_NEON(indices >> 16, palBytes), aR2));
+				vst1q_u32(dstRow + 3 * w, vorrq_u32(wyDecodeBCColorRow_NEON(indices >> 24, palBytes), aR3));
+#else
 				for (sint32 py = 0; py < 4; py++)
 				{
 					const uint32 p0 = pal[(indices >> 0) & 3] | ((uint32)aPal[(aBits >> 0) & 7] << 24);
@@ -2282,6 +2342,7 @@ public:
 					aBits >>= 12;
 					dstRow += w;
 				}
+#endif
 			}
 			else
 			{
@@ -2424,6 +2485,17 @@ public:
 			wyDecodeBCAlphaPalUnorm(blockData[0], blockData[1], rPal);
 			uint64 rBits = 0;
 			memcpy(&rBits, blockData + 2, 6);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+			if (blockSizeX == 4 && blockSizeY == 4)
+			{
+				const uint32x4_t r32 = vreinterpretq_u32_u8(wyDecodeBCAlpha16_NEON(rBits, rPal));
+				vst1q_lane_u32((uint32*)(outputData + (y + 0) * w + x), r32, 0);
+				vst1q_lane_u32((uint32*)(outputData + (y + 1) * w + x), r32, 1);
+				vst1q_lane_u32((uint32*)(outputData + (y + 2) * w + x), r32, 2);
+				vst1q_lane_u32((uint32*)(outputData + (y + 3) * w + x), r32, 3);
+				return;
+			}
+#endif
 			for (sint32 py = 0; py < blockSizeY; py++)
 			{
 				uint8* dst = outputData + (y + py) * w + x;
@@ -2473,6 +2545,17 @@ public:
 			wyDecodeBCAlphaPalSnorm((sint8)blockData[0], (sint8)blockData[1], rPal);
 			uint64 rBits = 0;
 			memcpy(&rBits, blockData + 2, 6);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+			if (blockSizeX == 4 && blockSizeY == 4)
+			{
+				const uint32x4_t r32 = vreinterpretq_u32_u8(wyDecodeBCAlpha16_NEON(rBits, rPal));
+				vst1q_lane_u32((uint32*)(outputData + (y + 0) * w + x), r32, 0);
+				vst1q_lane_u32((uint32*)(outputData + (y + 1) * w + x), r32, 1);
+				vst1q_lane_u32((uint32*)(outputData + (y + 2) * w + x), r32, 2);
+				vst1q_lane_u32((uint32*)(outputData + (y + 3) * w + x), r32, 3);
+				return;
+			}
+#endif
 			for (sint32 py = 0; py < blockSizeY; py++)
 			{
 				uint8* dst = outputData + (y + py) * w + x;
@@ -2566,6 +2649,16 @@ public:
 			if (blockSizeX == 4 && blockSizeY == 4)
 			{
 				uint16* dst = dstBase + y * w + x;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+				const uint8x16_t r16 = wyDecodeBCAlpha16_NEON(rBits, rPal);
+				const uint8x16_t g16 = wyDecodeBCAlpha16_NEON(gBits, gPal);
+				const uint64x2_t rgLo = vreinterpretq_u64_u8(vzip1q_u8(r16, g16));
+				const uint64x2_t rgHi = vreinterpretq_u64_u8(vzip2q_u8(r16, g16));
+				vst1q_lane_u64((uint64*)(dst + 0 * w), rgLo, 0);
+				vst1q_lane_u64((uint64*)(dst + 1 * w), rgLo, 1);
+				vst1q_lane_u64((uint64*)(dst + 2 * w), rgHi, 0);
+				vst1q_lane_u64((uint64*)(dst + 3 * w), rgHi, 1);
+#else
 				for (sint32 py = 0; py < 4; py++)
 				{
 					dst[0] = (uint16)rPal[(rBits >> 0) & 7] | ((uint16)gPal[(gBits >> 0) & 7] << 8);
@@ -2576,6 +2669,7 @@ public:
 					gBits >>= 12;
 					dst += w;
 				}
+#endif
 			}
 			else
 			{
