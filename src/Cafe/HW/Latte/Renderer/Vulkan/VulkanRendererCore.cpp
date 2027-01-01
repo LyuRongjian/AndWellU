@@ -11977,12 +11977,76 @@ struct WyDpScopeTimer
 void WyCpProfAddBegNs(uint64 ns);
 bool WyCpProfIsActive();
 
+static inline bool WyBegProfEnabled()
+{
+#ifdef __ANDROID__
+	static const bool s_on = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.begprof", p) > 0 && p[0] == '1';
+	}();
+	return s_on;
+#else
+	return false;
+#endif
+}
+
+struct WyBegProfState
+{
+	uint32 curFrame{ 0xFFFFFFFFu };
+	uint64 wallShd{ 0 }, wallMrt{ 0 }, wallTex{ 0 }, wallTot{ 0 };
+	uint64 cpuTot{ 0 };
+	uint32 calls{ 0 };
+	uint32 maxSingleMs10{ 0 };
+	void Flush(uint32 newFrame)
+	{
+		if (curFrame != 0xFFFFFFFFu && wallTot > 0)
+		{
+			const double totW = (double)PPCTimer_tscToMicroseconds(wallTot) * 1e-3;
+			const double totC = (double)cpuTot * 1e-6;
+			if (totW >= 20.0 || (curFrame >= 2750 && curFrame <= 3050 && totW >= 12.0))
+			{
+				const double shdW = (double)PPCTimer_tscToMicroseconds(wallShd) * 1e-3;
+				const double mrtW = (double)PPCTimer_tscToMicroseconds(wallMrt) * 1e-3;
+				const double texW = (double)PPCTimer_tscToMicroseconds(wallTex) * 1e-3;
+				const double restW = totW - (shdW + mrtW + texW);
+				cemuLog_log(LogType::Force,
+					"[BEGPROF] f={} calls={} totW={:.2f}ms totC={:.2f}ms | shd={:.2f} mrt={:.2f} tex={:.2f} rest={:.2f}",
+					curFrame, calls, totW, totC, shdW, mrtW, texW, restW > 0.0 ? restW : 0.0);
+			}
+		}
+		curFrame = newFrame;
+		wallShd = wallMrt = wallTex = wallTot = cpuTot = 0;
+		calls = maxSingleMs10 = 0;
+	}
+};
+static thread_local WyBegProfState s_wyBegProf;
+
 // G-2B Round 41 (G28): save/restore DB_DEPTH_CONTROL when WYDRET forces depth/stencil off for color-only FBO merge
 static bool s_wyDRetForceDsSaved = false;
 static Latte::LATTE_DB_DEPTH_CONTROL s_wyDRetSavedDc{};
 
 void VulkanRenderer::draw_beginSequence()
 {
+	const bool l_wyBegProf = WyBegProfEnabled();
+	if (l_wyBegProf && s_wyBegProf.curFrame != LatteGPUState.frameCounter)
+		s_wyBegProf.Flush(LatteGPUState.frameCounter);
+	const uint64 l_wyBpWall0 = l_wyBegProf ? PPCTimer_getRawTsc() : 0;
+	const uint64 l_wyBpCpu0 = l_wyBegProf ? WyPerf_GetThreadCpuNs() : 0;
+	struct WyBpTotGuard
+	{
+		bool on;
+		uint64 w0, c0;
+		~WyBpTotGuard()
+		{
+			if (!on) return;
+			const uint64 w1 = PPCTimer_getRawTsc();
+			const uint64 c1 = WyPerf_GetThreadCpuNs();
+			if (w1 >= w0) s_wyBegProf.wallTot += (w1 - w0);
+			if (c0 != kWyCpuNsInvalid && c1 != kWyCpuNsInvalid && c1 >= c0) s_wyBegProf.cpuTot += (c1 - c0);
+			s_wyBegProf.calls++;
+		}
+	} l_wyBpTotGuard{ l_wyBegProf, l_wyBpWall0, l_wyBpCpu0 };
+
 	const bool l_wyCpBegOn = WyCpProfIsActive();
 	const uint64 l_wyCpBegT0 = l_wyCpBegOn ? WyPerf_GetThreadCpuNs() : 0;
 	struct WyCpBegGuard
@@ -12006,7 +12070,9 @@ void VulkanRenderer::draw_beginSequence()
 	bool streamoutEnable = LatteGPUState.contextRegister[mmVGT_STRMOUT_EN] != 0;
 
 	// update shader state
+	const uint64 l_bpShd0 = l_wyBegProf ? PPCTimer_getRawTsc() : 0;
 	LatteSHRC_UpdateActiveShaders();
+	if (l_wyBegProf) s_wyBegProf.wallShd += (PPCTimer_getRawTsc() - l_bpShd0);
 	if (l_wyDp)
 	{
 		const uint64 l_wyNow = PPCTimer_getRawTsc();
@@ -12029,7 +12095,10 @@ void VulkanRenderer::draw_beginSequence()
 	while (true)
 	{
 		LatteGPUState.repeatTextureInitialization = false;
-		if (!LatteMRT::UpdateCurrentFBO())
+		const uint64 l_bpMrt0 = l_wyBegProf ? PPCTimer_getRawTsc() : 0;
+		const bool l_mrtOk = LatteMRT::UpdateCurrentFBO();
+		if (l_wyBegProf) s_wyBegProf.wallMrt += (PPCTimer_getRawTsc() - l_bpMrt0);
+		if (!l_mrtOk)
 		{
 			debug_printf("Rendertarget invalid\n");
 			m_state.drawSequenceSkip = true;
@@ -12048,7 +12117,9 @@ void VulkanRenderer::draw_beginSequence()
 			performanceMonitor.wySkTot++;
 			return; // no render target
 		}
+		const uint64 l_bpTex0 = l_wyBegProf ? PPCTimer_getRawTsc() : 0;
 		LatteTexture_updateTextures();
+		if (l_wyBegProf) s_wyBegProf.wallTex += (PPCTimer_getRawTsc() - l_bpTex0);
 		if (!LatteGPUState.repeatTextureInitialization)
 			break;
 	}

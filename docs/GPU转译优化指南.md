@@ -1165,3 +1165,23 @@
   - **发现 `WySnap` 计数上限翻 4 倍的稳态副作用**：对比 `ag_p56_diag`（`4096`），`ag_p63_prof`（`16384`）下每帧 `tryRec` 从 `0.74–0.89 ms/f`（`cm=0.55–0.62`, `KB=2819–3127`）抬升至 **`1.18–1.45 ms/f`（`cm=0.86–1.05`, `KB=4257–4543`）**，即每帧多出 **`+0.45ms/f`** 的 `memcmp` 开销，且未能消除启动簇。
 - **改动**（[WyAttribSnapshotCache.inl](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/WyAttribSnapshotCache.inl)）：将已录制快照上限回退为 **`4096`**、`s_wyAttribSnapshots` 回退为 **`512`**（保留清表前 `preCount/preBytes/branch` 诊断日志）。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p63_prof_{fpstrace,log}.txt`。
+
+## 68. A1 闭环：`begprof` 同帧直接实证 `tex` 占比 82%–99% + `bcpar` 三向 A/B（`ag_p64_a1` / `ag_p65_unpin` / `ag_p66_nopar`）
+
+- **诊断代码**（[VulkanRendererCore.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRendererCore.cpp)）：新增 opt-in `debug.andwellu.begprof=1`（默认关，零开销），在 `draw_beginSequence()` 内按帧拆分 `shd`（`LatteSHRC_UpdateActiveShaders`）、`mrt`（`LatteMRT::UpdateCurrentFBO`）、`tex`（`LatteTexture_updateTextures`）、`rest`，同时记录墙钟 `totW` 与线程 CPU `totC`。
+- **同帧直接实证（A1 闭环）**：启动簇与冷圈慢帧的 `draw_beginSequence()` 耗时 **82%–99% 全部落在 `LatteTexture_updateTextures()` (`tex`)**（`shd < 2.3ms`、`mrt < 4.2ms` 除首帧世界入口 `34–38ms`）。
+- **三向受控 A/B 对比（`[BEGPROF]` `totW / totC / tex`，单位 `ms`）**：
+  | 事件 | `bcpar=0` (`ag_p66_nopar`) | **`bcpar=1, pinLittle=1`** (`ag_p64_a1`, 默认) | `bcpar=1, pinLittle=0` (`ag_p65_unpin`) |
+  |---|---|---|---|
+  | 世界入口 #1 (`calls=424/425`) | `308.99 / 253.22 / 256.70` | `271.15 / 211.18 / 221.50` | **`258.00 / 202.88 / 209.00`** |
+  | 世界入口 #2 (`calls=278`) | `296.97 / 239.96 / 282.52` | `241.63 / 178.64 / 223.87` | **`217.79 / 160.37 / 201.45`** |
+  | **启动尖峰 #1 (`calls=1085–1088`)** | `424.85 / 268.21 / 411.11` | **`343.40 / 190.81 / 334.74` (`-81.5ms`)** | `450.47 / 180.43 / 434.43` |
+  | **启动尖峰 #2 (`calls=870–876`)** | `188.47 / 149.25 / 186.93` | **`153.85 / 97.27 / 150.13` (`-34.6ms`)** | `181.75 / 94.84 / 179.80` |
+  | **启动尖峰 #3 (`calls=1266–1371`)** | `292.78 / 250.90 / 290.98` | **`233.28 / 197.75 / 229.34` (`-59.5ms`)** | `276.48 / 201.65 / 274.95` |
+  | **启动尖峰 #4 (`calls=1297–1418`)** | `201.79 / 167.00 / 199.96` | **`160.81 / 109.15 / 159.02` (`-41.0ms`)** | `176.35 / 71.41 / 173.82` |
+  | **冷 1 圈 (`calls=1384–1471`)** | **`54.42 / 40.20 / 52.48`** | `64.67 / 30.27 / 63.11` | `74.00 / 30.55 / 72.28` |
+- **核心发现**：
+  1. 默认 `bcpar=1, pinLittle=1` 在 **全部 4 个启动簇尖峰** 上均大幅领先 `bcpar=0`（`-34.6～-81.5ms`）和 `pinLittle=0`（`-15.5～-107.1ms`）。
+  2. **关键新线索**：即便在 **`bcpar=0`**（完全无线程池等待）下，启动尖峰 #1 仍有 **`totW - totC = 424.85 - 268.21 = 156.64ms`** 的非 CPU 等待，说明 `LatteTexture_updateTextures()` 内部仍存在同步阻塞等待（待查 `WyEnsureStagingCapacity` / `WyReclaimStagingBudget` fence 等待或 `LatteThread` 抢占）。
+  3. **冷 1 圈（`54.42` vs `64.67ms`）**：`bcpar=0` 墙钟反快 `10.25ms`，提示 `minBlks=8192` 下中等纹理的唤醒/尾等待抵消了并行收益；下一轮可测试提高 `minBlks`（保留大纹理 `-35～-81ms` 收益、去除中等纹理 `10ms` 唤醒税）。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p64_a1_{fpstrace,log}.txt`、`ag_p65_unpin_{fpstrace,log}.txt`、`ag_p66_nopar_{fpstrace,log}.txt`。
