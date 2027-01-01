@@ -1781,9 +1781,10 @@ void PipelineCompiler::CompileThreadPool_Start()
 
 	numCompileThreads = std::min(numCompileThreads, 8u); // cap at 8
 #if defined(__ANDROID__)
-	// On mobile big.LITTLE SoCs, cap default async pipeline compiler workers at 4
-	// (instead of 7 on 8-core chips) to avoid oversubscribing cores during compile bursts.
-	numCompileThreads = std::min(numCompileThreads, 4u);
+	// On mobile big.LITTLE SoCs, cap default async pipeline compiler workers at 2
+	// (matching vkShaderComp) so compile bursts do not oversubscribe cores alongside
+	// the 3 guest PPC threads, LatteThread, audio, and SurfaceFlinger.
+	numCompileThreads = std::min(numCompileThreads, 2u);
 	{
 		char p[PROP_VALUE_MAX] = { 0 };
 		if (__system_property_get("debug.andwellu.compthreads", p) > 0)
