@@ -606,3 +606,23 @@
     - 首次未缓存 360°：**`26.1–29.2 FPS`**（仅在 1 秒涌入 125 张新纹理 / 1042 slices 的最冷瞬态短时触及 `26.1`/`26.8`）；
     - CPU：进程 **`296% / 800%`（`37.0%`，<90%）**，整机 **`60.6%`（<90%）**，GPU **`56.6%–66.3%`（<90%）**；
     - 画面：`ag_p21_rot_0..5.png` **6/6 全部干净正常**；`lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。
+
+## 33. 零拷贝直写 Staging Ring 解码（`texture_beginZeroCopyUpload`）
+
+- **通用优化**（`src/Cafe/HW/Latte/Renderer/Renderer.h`、`LatteTextureLoader.cpp`、`VulkanRenderer.h`、`VulkanRenderer.cpp`）：
+  - 在 `LatteTexture_ReloadData()` 批量上传期间，对无格式/分辨率覆盖且未开启 texture dump 的纹理，`LatteTextureLoader_UpdateTextureSliceData()` 直接调用 `texture_beginZeroCopyUpload(tex, imageSize)` 从 staging ring 预分配 `uploadResv.memPtr`，由 `texDecoder->decode()` **直接写入 staging 缓冲**，并在随后的 `texture_loadSlice()` 命中零拷贝路径跳过整块 `memcpy`（可通过 `debug.andwellu.zc=0` 关闭对照，默认 ON）。
+  - 保留 staging 预算回绕前的 `wyFlushBatchUpload()` 守卫，以及异常/未消费预留的清理逻辑；`WyBc2Astc::Enabled()` 与 `DEPTH|STENCIL` 双 aspect 回退原路径。
+- **`ag_p22` 实测验证**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动）：
+  - Mali 统一内存下 staging 为 **cached coherent**，直写不仅无 WC 惩罚，反而**彻底消灭 `up`**：
+    - `f=3660`（70 tex / 597 sl）：`up = 0.06 ms`；
+    - `f=3690`（134 tex / 1002 sl）：`up = 0.09 ms`（对比 `ag_p21` 941 sl 的 `5.00 ms`，**-98%**）；
+    - `f=3780`（113 tex / 950 sl）：`up = 0.17 ms`（对比 `ag_p21` 1042 sl 的 `11.36 ms`，**-98.5%**）。
+  - **帧率全面抬升**：
+    - **稳态**：**21/21s `29.8–30.2 FPS`**（`R17M5 wallMs/f=33.27–33.28 ms/f`、`R17TS totalGpuMs/f=20.64–20.76 ms/f`、`fenceWait=0.00`）；
+    - **第二圈复用视角 360°**：**8/8s `29.7–30.1 FPS`**；
+    - **首次未缓存 360°**：最低帧率由 `ag_p21` 的 `26.1 FPS` 提升至 **`27.4 FPS`**（`27.7, 27.8, 28.8, 27.9, 27.4, 28.5, 29.5`）。
+  - **CPU / GPU / 画面 / 安全**：进程 CPU **`337% / 800%`（`42.1%`，<90%）**，整机 **`66.3%`（<90%）**，GPU **`58.4%–70.3%`（<90%）**；`ag_p22_rot_0..5.png` **6/6 全部干净正常**；`lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。
+- **累计优化成果（`ag_p16 → ag_p22`）**：
+  - 单次冷加载突发（~85–134 tex / ~712–1002 sl）：`map` **`116.81 → 41.80 ms`（-64%）**，`dec` **`76.35 → 19.77 ms`（-74%）**，`up` **`8.46 → 0.09 ms`（-99%）**；
+  - 首次未缓存 360° 最低 FPS **`25.5–25.6 → 27.4 FPS`（+1.8–1.9 FPS）**，稳态 `29.8–30.2 FPS` 与第二圈 `29.7–30.1 FPS` 完全锁满 30 FPS。
+- **剩余 gap**：`f=3690`（134 tex / 1002 sl）`map=41.80 ms` 中 `dec=19.77 ms` + `rel-dec-up≈18.8 ms`（32MB 块按需分配 `~5 ms`×2–3 次），`up` 已压至 `0.09 ms` 无可再压。

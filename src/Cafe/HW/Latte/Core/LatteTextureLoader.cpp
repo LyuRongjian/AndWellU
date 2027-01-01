@@ -966,7 +966,11 @@ LatteTextureUploadResult LatteTextureLoader_UpdateTextureSliceData(LatteTexture*
 		textureLoader.wyDiagGenericReadBytes = (uint32)std::max<sint32>(0, l_srcReadBytes);
 	}
 
-	uint8* pixelData = (uint8*)g_renderer->texture_acquireTextureUploadBuffer(imageSize);
+	uint8* pixelData = nullptr;
+	if (!tex->overwriteInfo.hasFormatOverwrite && !tex->overwriteInfo.hasResolutionOverwrite && !textureLoader.dump)
+		pixelData = (uint8*)g_renderer->texture_beginZeroCopyUpload(tex, imageSize);
+	if (!pixelData)
+		pixelData = (uint8*)g_renderer->texture_acquireTextureUploadBuffer(imageSize);
 	// decode texture (if data is required)
 #ifdef BENCHMARK_TEXTURE_DECODING
 	LARGE_INTEGER benchmark_begin;

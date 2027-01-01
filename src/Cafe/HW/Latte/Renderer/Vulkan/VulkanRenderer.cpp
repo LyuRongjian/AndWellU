@@ -8934,10 +8934,65 @@ void VulkanRenderer::texture_endBatchUpload(LatteTexture* hostTexture)
 {
 	if (m_wyBatchUploadTex == (LatteTextureVk*)hostTexture)
 	{
+		m_wyZeroCopyActive = false;
+		m_wyZeroCopyTex = nullptr;
 		wyFlushBatchUpload();
 		m_wyBatchUploadTex = nullptr;
 		m_wyBatchUploadPrepped = false;
 	}
+}
+
+void* VulkanRenderer::texture_beginZeroCopyUpload(LatteTexture* hostTexture, uint32 uploadSize)
+{
+#ifdef __ANDROID__
+	static const bool s_zcEnabled = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.zc", p) == 0 || p[0] != '0';
+	}();
+	if (!s_zcEnabled)
+		return nullptr;
+#endif
+	if (!hostTexture || uploadSize == 0 || WyBc2Astc::Enabled() || m_wyZeroCopyActive)
+		return nullptr;
+	auto vkTexture = (LatteTextureVk*)hostTexture;
+	if (m_wyBatchUploadTex != vkTexture)
+		return nullptr;
+	FormatInfoVK texFormatInfo;
+	GetTextureFormatInfoVK(hostTexture->format, hostTexture->isDepth, hostTexture->dim, 0, 0, &texFormatInfo);
+	if (texFormatInfo.vkImageAspect != VK_IMAGE_ASPECT_COLOR_BIT && texFormatInfo.vkImageAspect != VK_IMAGE_ASPECT_DEPTH_BIT)
+		return nullptr;
+
+	if (!m_wyBatchUploadPrepped)
+	{
+		if (!s_wyG2BPendingCopies.empty())
+			wyG2BPendingCopiesOverlapTexture(hostTexture, true, true, "texture-upload");
+		wyG2BAnyPendingOverlapsTexture(hostTexture, "texture-upload");
+		wyFlushAttachClears(3, hostTexture);
+		if (vkTexture->WyIsAstcSwapped())
+		{
+			vkTexture->WyRevertFromAstcToRgba8();
+			WyBc2Astc::NotifyTextureInvalidated(vkTexture->wyD720TextureId);
+		}
+		if (vkTexture->WyIsPpAltActive())
+			wyPpMaterialize(vkTexture);
+		draw_endRenderPass();
+		m_wyBatchUploadPrepped = true;
+	}
+
+	constexpr uint32 uploadAlignment = 64u;
+	VKRSynchronizedRingAllocator& vkMemAllocator = memoryManager->getStagingAllocator();
+	if (!m_wyBatchUploadRegions.empty() && !vkMemAllocator.CanAllocateWithinBudget(uploadSize, uploadAlignment))
+		wyFlushBatchUpload();
+	if (!WyEnsureStagingCapacity(uploadSize, uploadAlignment))
+		return nullptr;
+	auto uploadResv = vkMemAllocator.AllocateBufferMemory(uploadSize, uploadAlignment);
+	if (!VKRSynchronizedRingAllocator::IsValidReservation(uploadResv) || !uploadResv.memPtr)
+		return nullptr;
+	m_wyZeroCopyActive = true;
+	m_wyZeroCopyTex = vkTexture;
+	m_wyZeroCopySize = uploadSize;
+	m_wyZeroCopyResv = uploadResv;
+	return uploadResv.memPtr;
 }
 
 void VulkanRenderer::wyFlushBatchUpload()
@@ -9074,18 +9129,37 @@ bool VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 	constexpr uint32 uploadAlignment = 64u;
 
 	VKRSynchronizedRingAllocator& vkMemAllocator = memoryManager->getStagingAllocator();
-	if (l_batchActive && !m_wyBatchUploadRegions.empty() && !vkMemAllocator.CanAllocateWithinBudget(uploadSize, uploadAlignment))
-		wyFlushBatchUpload();
-	// Safe boundary: rotation may submit the current command buffer, so every object
-	// reference for the copy below must be registered on the new command buffer afterwards.
-	if (!WyEnsureStagingCapacity(uploadSize, uploadAlignment))
-		return false;
-	auto uploadResv = vkMemAllocator.AllocateBufferMemory(uploadSize, uploadAlignment);
-	if (!VKRSynchronizedRingAllocator::IsValidReservation(uploadResv))
-		return false;
-	vkImageObj->flagForCurrentCommandBuffer();
-	memcpy(uploadResv.memPtr, pixelData, compressedImageSize);
-	vkMemAllocator.FlushReservation(uploadResv);
+	const bool l_zeroCopyHit = m_wyZeroCopyActive && (m_wyZeroCopyTex == vkTexture) &&
+		(pixelData == m_wyZeroCopyResv.memPtr) && (compressedImageSize == m_wyZeroCopySize);
+	VKRSynchronizedRingAllocator::AllocatorReservation_t uploadResv{};
+	if (l_zeroCopyHit)
+	{
+		uploadResv = m_wyZeroCopyResv;
+		m_wyZeroCopyActive = false;
+		m_wyZeroCopyTex = nullptr;
+		vkImageObj->flagForCurrentCommandBuffer();
+		vkMemAllocator.FlushReservation(uploadResv);
+	}
+	else
+	{
+		if (m_wyZeroCopyActive)
+		{
+			m_wyZeroCopyActive = false;
+			m_wyZeroCopyTex = nullptr;
+		}
+		if (l_batchActive && !m_wyBatchUploadRegions.empty() && !vkMemAllocator.CanAllocateWithinBudget(uploadSize, uploadAlignment))
+			wyFlushBatchUpload();
+		// Safe boundary: rotation may submit the current command buffer, so every object
+		// reference for the copy below must be registered on the new command buffer afterwards.
+		if (!WyEnsureStagingCapacity(uploadSize, uploadAlignment))
+			return false;
+		uploadResv = vkMemAllocator.AllocateBufferMemory(uploadSize, uploadAlignment);
+		if (!VKRSynchronizedRingAllocator::IsValidReservation(uploadResv))
+			return false;
+		vkImageObj->flagForCurrentCommandBuffer();
+		memcpy(uploadResv.memPtr, pixelData, compressedImageSize);
+		vkMemAllocator.FlushReservation(uploadResv);
+	}
 
 	FormatInfoVK texFormatInfo;
 	GetTextureFormatInfoVK(hostTexture->format, hostTexture->isDepth, hostTexture->dim, 0, 0, &texFormatInfo);

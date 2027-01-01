@@ -411,6 +411,7 @@ public:
 
 	void texture_beginBatchUpload(LatteTexture* hostTexture) override;
 	void texture_endBatchUpload(LatteTexture* hostTexture) override;
+	void* texture_beginZeroCopyUpload(LatteTexture* hostTexture, uint32 uploadSize) override;
 	bool texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize) override;
 
 	LatteTexture* texture_createTextureEx(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels, uint32 swizzle, Latte::E_HWTILEMODE tileMode, bool isDepth) override;
@@ -1798,6 +1799,11 @@ private:
 	VkBuffer m_wyBatchUploadBuf{ VK_NULL_HANDLE };
 	VkImageAspectFlags m_wyBatchUploadAspect{};
 	std::vector<VkBufferImageCopy> m_wyBatchUploadRegions;
+	// Zero-copy direct decode reservation (consumed by the immediately following texture_loadSlice)
+	bool m_wyZeroCopyActive{};
+	LatteTextureVk* m_wyZeroCopyTex{};
+	uint32 m_wyZeroCopySize{};
+	VKRSynchronizedRingAllocator::AllocatorReservation_t m_wyZeroCopyResv{};
 
 	// shaders
 	struct
