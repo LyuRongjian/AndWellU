@@ -1102,20 +1102,34 @@
 
 - **根因**：`ag_p59_long` 日志显示 `WySnap: recorded snapshot limit reached; falling back to RAM` 在启动/流式洪峰期间触发 3 次（含 `04:58:12.705` 正落于最坏突发 `fr=2825..2859` 内），触发 `WyClearAllRecordedShards()` 同步清空全部 64 分片已录制快照。
 - **改动**（[WyAttribSnapshotCache.inl](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/WyAttribSnapshotCache.inl)）：将已录制快照计数上限 `4096 → 16384`（保持 `256 MB` 字节上限不变），并将 `s_wyAttribSnapshots` 上限 `512 → 2048`。
-- **验证条件**：纯默认路径（`renderscale=1.0, rsfilter=0, cpprof=0, b1prof=0, wallprof=0, vtxlazyrec=0, bcpar='', bcparpin=''`），仅开 `fpstrace=1, r17m5=1, r17ts=1`，覆盖 `fr=0..8094`（8095 帧，统一口径连续 `dt≥35ms` 累计 `>100ms` 计 **59 段**；`R17TS` 完整覆盖至 `bucket 27 fr=8401`），日志在截图前拉取。
-- **`ag_p60_long` 实测结果**：
-  - `WySnap: recorded snapshot limit reached` 仅剩 **1 次**（`05:19:31.350`，256MB 字节上限）；
-  - `0..299` `29.04` (2 段: `160/312ms`)；`300..599` `30.06` (0)；`600..899` `27.92` (3 段: `448/394/344ms`)；`900..1799` `30.05–30.07` (0/0/0)；`1800..2099` `29.62` (1 段: `186ms`)；`2100..2699` `30.06` (0/0)；
-  - **`2700..2999`**: `22.10 FPS`（vs `p59 21.48`；6 段，含 `fr=2818..2863 3285ms`、`fr=2865..2932 3884ms`）；**`3000..3299`**: **`29.96 FPS`**（仅 1 段 `152ms`，历史最佳）；
-  - `3300..3599` `29.91` (2 段 `107/120ms`)；**`3600..3899` `30.07` (0 段)**；
-  - `3900..4199` `29.30` (3 段 `112/124/644ms`)；`4200..4499` `28.12` (8 段, `dtMax=69ms`)；`4500..4799` `29.91` (3 段 `120/185/125ms`)；
-  - `4800..6599` `29.90 / 29.76 / 29.86 / 30.02 / 29.95 / 29.87 FPS`；
-  - 回收期：`6600..6899` `29.65` (4 段 `102–175ms`)；`6900..7199` `29.71` (3 段 `108–173ms`)；`7200..7499` `29.73` (3 段 `119–141ms`)；`7500..7799` `29.60` (5 段 `108–125ms`)；**`7800..8094` `29.65` (2 段 `132/110ms`，较 `p59 29.19`/392ms 明显收敛)**。
+- **验证条件**：纯默认路径（`renderscale=1.0, rsfilter=0, cpprof=0, b1prof=0, wallprof=0, vtxlazyrec=0, bcpar='', bcparpin=''`），仅开 `fpstrace=1, r17m5=1, r17ts=1`，覆盖 `fr=0..8094`（8095 帧；主控统一口径连续 `dt≥35ms` 累计 `>100ms` 起止取间隔前帧号计 **40 段**，`R17TS` 覆盖至 `bucket 27 fr=8401`），日志在截图前拉取。
+- **`ag_p60_long` 实测结果（主控独立复算口径）**：
+  - `WySnap: recorded snapshot limit reached` 仅剩 **1 次**（`05:19:31.350`，约 `fr=2754`，与主突发起始 `fr=2817` 不重合；原日志未打印 `count`/`bytes`/`size`，已补打日志待下轮确认触发分支）；
+  - `0..299` `28.94` (2 段: `fr=0..2 160ms`, `151..152 312ms`)；`300..599` `30.06` (0)；`600..899` `27.91` (3 段: `803..805 448ms max317`, `806..809 394ms max281`, `810..817 344ms max50`)；`900..1799` `30.06–30.07` (0/0/0)；`1800..2099` `29.62` (1 段: `2041..2042 186ms`)；`2100..2699` `30.06` (0/0)；
+  - **`2700..2999`**: `22.08 FPS`（vs `p59 21.48`；7 段，含 `fr=2817..2863 46f/3285ms max526`、`fr=2864..2932 68f/3884ms max281`）；**`3000..3299`**: **`29.96 FPS`**（**0 段 `>100ms`**，历史最佳）；
+  - `3300..3599` `29.90` (1 段 `3519..3522 120ms`)；**`3600..3899` `30.07` (0 段)**；
+  - `3900..4199` `29.30` (1 段 `4114..4127 13f/609ms max63`)；`4200..4499` `28.09` (7 段, `119–704ms`)；`4500..4799` `29.91` (2 段 `4551..4554 113ms`, `4787..4790 125ms`)；
+  - `4800..6599` `29.91 / 29.76 / 29.86 / 30.01 / 29.96 / 29.86 FPS`；
+  - 回收期：`6600..6899` `29.65` (4 段 `102–175ms`)；`6900..7199` `29.70` (1 段 `7187..7190 138ms`)；**`7200..7499` `29.71` (0 段)**；`7500..7799` `29.62` (3 段 `121–125ms`)；**`7800..8094` `29.63` (0 段)**。
 - **GPU / CPU / 内存 / 画面**：
-  - `R17TS`（`bucket 11..27`）：`totalGpuMs/f=20.68–21.73 ms/f`（`57.3%–63.6%`），`ident=OK`, `dropCnt=0`。
-  - `R17M5`（`bucket 11..27`）：`renderCpuMs/f=18.51–22.34 ms/f`。
+  - `R17TS`（`bucket 10..27`）：`totalGpuMs/f=20.68–21.73 ms/f`（`bucket 10=20.70`, `bucket 11..27=20.78–21.73`，`bucket 12=20.68`），`ident=OK`, `dropCnt=0`。
+  - `R17M5`（`bucket 11..27`）：`renderCpuMs/f=18.51–22.34 ms/f`（`b11=18.64, b15=21.29, b17=18.51, b25=22.34`；`b10` `wallMs/f=45.37, renderCpuMs/f=22.24` 含启动簇尾，`b0` `wall=73.76`）。
   - CPU：`top` 进程 `333%/800%`（`41.6%`）、整机 `59.3%`（`media.module 85.1%`）；`top_after` 进程 `292%/800%`（`36.5%`）、整机 `49.1%`。
   - 内存安全：`texUsed 3027 → 2440 → 2399 → 2389 → 2370 → 2149 → 2121 MB`（`ded=688 MB`），`lowMem=0, aggressive=0, over=0, trimDel=0`。
   - 画面：7/7（`ag_p60_long_rot_0..5.png` + `ag_p60_long_final.png`）全部干净，HUD `29.25–30.11 FPS`。
 - **尚未达标项**：启动/加载簇（`2700..2999`）、早期同步资源加载（`fr=152/804..817/2042`）、冷圈与回收期偶发 `102–644ms` 段尚未完全压至 `≤100ms`。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p60_long_{fpstrace,log,logcat_sel,top,top_after}.txt`、`ag_p60_long_rot_0..5.png`、`ag_p60_long_final.png`。
+
+## 65. `bcpar` `2w` vs `3w` 受控对照与 `WySnap`/`bcpar` 日志落盘（`ag_p61_2w`）
+
+- **改动**：
+  1. [LatteTextureLoader.h](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLoader.h)：`AndWellU: bcpar enabled=...` 同时镜像输出到 `cemuLog_log(LogType::Force, ...)`（`log.txt` 稳定留痕），并新增运行时开关 `debug.andwellu.bcparw`（`1..3`，默认 `3`）。
+  2. [WyAttribSnapshotCache.inl](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/WyAttribSnapshotCache.inl)：`WySnap: recorded snapshot limit reached` 补充打印 `count/bytes/size`。
+- **口径说明**：§64 此前 `59` vs 主控 `40` 的差异系 `dt ≥ 35ms` 与 `dt > 35ms` 边界差异（例如 `ag_p60_long` `fr=3096..3099` 为 `36/46/35/35ms`）；本节及后续统一采用 **`dt > 35ms` 且累计 `> 100ms`**，起止取间隔前帧号。
+- **`ag_p61_2w`（`bcparw=2`）实测 vs `ag_p60_long`（`3w`）**：
+  - `log.txt` 生效行：`[05:43:29.678] AndWellU: bcpar enabled=1 workers=2 minBlks=8192 minBlkH=32 pinLittle=1`。
+  - `WySnap` 日志：`[05:45:03.267] WySnap: recorded snapshot limit reached (count=1 bytes=2000 size=2000)`（在 `WyClearAllRecordedShards()` 之后打印，故显示清空后的单条记录，实为触发 **256MB 字节上限**）。
+  - 统一口径全轮突发（`fr=0..8244`）：`2w` = **43 段** vs `3w` = **40 段**；`2700..2999` `22.02` (5 段) vs `22.08` (7 段)；`3000..3299` `29.80` (2) vs **`29.96` (0)**；`3300..3899` **`29.97/30.07` (0/0)** vs `29.90/30.07` (1/0)；`3900..4499` **`29.84/29.14`** vs `29.30/28.09`；`4500..4799` `29.63` (4) vs **`29.91` (2)**；`6900..8094` `29.77/29.02/29.53/29.50` vs **`29.70/29.71/29.62/29.63` (1/0/3/0)**。
+  - **结论**：`3w` 未见系统性回归（总数、启动簇、`3000..3299`、`4500..4799` 与回收期略优；`2w` 本轮 `3900..4499` 略优），保持默认 `kMaxWorkers=3`。
+- **GPU / CPU / 内存 / 画面**：`R17TS` `20.72–21.67 ms/f`（`ident=OK`, `dropCnt=0`）；`top` 进程 `337%/800%`（`42.1%`），`top_after` `292%/800%`（`36.5%`）；`texUsed 3053→2005MB`（`ded=688MB`），`lowMem=0, over=0, trimDel=0`；7/7 截图干净（`rot_0..5` + `final`）。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p61_2w_{fpstrace,log,logcat_sel,top,top_after}.txt`、`ag_p61_2w_rot_0..5.png`、`ag_p61_2w_final.png`。

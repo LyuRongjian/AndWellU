@@ -1902,14 +1902,25 @@ static inline uint32x4_t wyDecodeBCColorRow_NEON(uint32 rowBits, uint8x16_t palB
 #if defined(__ANDROID__)
 struct WyBcParPool
 {
-	static constexpr int kWorkers = 3;
+	static constexpr int kMaxWorkers = 3;
+	static int ActiveWorkers()
+	{
+		static const int s_w = []() {
+			char p[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.bcparw", p) > 0 && p[0] >= '1' && p[0] <= '3')
+				return p[0] - '0';
+			return kMaxWorkers;
+		}();
+		return s_w;
+	}
 	std::mutex mtx;
 	std::condition_variable cvStart;
 	std::condition_variable cvDone;
-	std::thread workers[kWorkers];
+	std::thread workers[kMaxWorkers];
 	std::atomic<bool> stop{ false };
 	uint64 jobGen{ 0 };
 	int workersDone{ 0 };
+	int activeWorkers{ kMaxWorkers };
 	std::function<void()> currentTask;
 
 	static bool IsEnabled()
@@ -1936,11 +1947,15 @@ struct WyBcParPool
 
 	WyBcParPool()
 	{
+		activeWorkers = ActiveWorkers();
 		const bool l_pin = PinLittle();
 		__android_log_print(ANDROID_LOG_INFO, "AndWellU",
 			"bcpar enabled=1 workers=%d minBlks=8192 minBlkH=32 pinLittle=%d",
-			kWorkers, l_pin ? 1 : 0);
-		for (int i = 0; i < kWorkers; ++i)
+			activeWorkers, l_pin ? 1 : 0);
+		cemuLog_log(LogType::Force,
+			"AndWellU: bcpar enabled=1 workers={} minBlks=8192 minBlkH=32 pinLittle={}",
+			activeWorkers, l_pin ? 1 : 0);
+		for (int i = 0; i < activeWorkers; ++i)
 		{
 			workers[i] = std::thread([this, l_pin]() {
 				if (l_pin)
@@ -1961,7 +1976,7 @@ struct WyBcParPool
 						task();
 					{
 						std::lock_guard<std::mutex> lk(mtx);
-						if (++workersDone == kWorkers)
+						if (++workersDone == activeWorkers)
 							cvDone.notify_one();
 					}
 				}
@@ -1976,7 +1991,7 @@ struct WyBcParPool
 			stop.store(true, std::memory_order_relaxed);
 		}
 		cvStart.notify_all();
-		for (int i = 0; i < kWorkers; ++i)
+		for (int i = 0; i < activeWorkers; ++i)
 			if (workers[i].joinable())
 				workers[i].join();
 	}
@@ -1993,7 +2008,7 @@ struct WyBcParPool
 		task();
 		{
 			std::unique_lock<std::mutex> lk(mtx);
-			cvDone.wait(lk, [&]() { return workersDone == kWorkers; });
+			cvDone.wait(lk, [&]() { return workersDone == activeWorkers; });
 			currentTask = nullptr;
 		}
 	}

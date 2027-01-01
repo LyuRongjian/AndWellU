@@ -937,7 +937,10 @@ void LatteBufferCache_WyRecordAttribSnapshot(MPTR address, const void* data, uin
 		l_known.gen = l_genAfterInsert;
 	}
 	if (cleared)
-		cemuLog_log(LogType::Force, "WySnap: recorded snapshot limit reached; falling back to RAM");
+		cemuLog_log(LogType::Force, "WySnap: recorded snapshot limit reached (count={} bytes={} size={}); falling back to RAM",
+			(unsigned long long)s_wyRecordedCount.load(std::memory_order_relaxed),
+			(unsigned long long)s_wyRecordedBytes.load(std::memory_order_relaxed),
+			(unsigned long long)size);
 }
 
 void LatteBufferCache_WyForgetRecordedSnapshots(const void* start, uint32 size)
@@ -1079,7 +1082,10 @@ void LatteBufferCache_WyCopyRecordedSnapshots(const void* source, const void* de
 			oldData.push_back(std::move(replacedRef));
 	}
 	if (cleared)
-		cemuLog_log(LogType::Force, "WySnap: recorded snapshot limit reached; falling back to RAM");
+		cemuLog_log(LogType::Force, "WySnap: recorded snapshot limit reached (count={} bytes={} extra={}); falling back to RAM",
+			(unsigned long long)s_wyRecordedCount.load(std::memory_order_relaxed),
+			(unsigned long long)s_wyRecordedBytes.load(std::memory_order_relaxed),
+			(unsigned long long)extra);
 }
 
 static std::atomic<uint64> s_wyLazySeenClean{0}, s_wyLazySeenDirty{0}, s_wyLazyDiagSafeDirty{0}, s_wyLazyDiagUnsafe{0};
