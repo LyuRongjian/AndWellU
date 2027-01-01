@@ -986,3 +986,18 @@
   - CPU：稳态 **`317%/800%`（`39.6%`）** → `top_after` **`292%/800%`（`36.5% < 90%`）**；
   - `ag_p52_rot_0..5.png` + `ag_p52_final.png`：**7/7 全部干净正常**（OSD `26.60–29.86 FPS`，无色块/异常几何）。
 - **诚实未达标项**：冷 1 圈 360° 首次 `.Tex1.sbfres` 流式加载期与回收期仍存在 `>100 ms` 突发，全场景严格 `≤100 ms / ≥28 FPS` 尚未达成。
+
+## 58. `WyBcParPool` 受控 A/B（`ag_p53_ab`）与默认绑小核 `pinLittle=1`（`ag_p54_long`）
+
+- **受控 A/B `ag_p53_ab`**（同为 1 圈冷旋转、`media.module=81.4% / 85.1%`）：
+  - `bcpar=0`（关闭）：冷 `4200..4499` `28.58 FPS`（**`8` 段** `>100 ms`），`R17M5` `bucket 15=35.00 ms/f`；`4500..4799` `29.82 FPS`、`4800..5099` `30.06 FPS`。
+  - **`bcpar=1, bcparpin=1`（绑小核 `cpu0..3`）**：冷 `4200..4499` **`29.13 FPS`（仅 `4` 段 `>100 ms`，突发减半）**，`R17M5` `bucket 15=34.22 ms/f`（**`-0.78 ms/f`**）；`4500..4799` **`30.03 FPS`**、`4800..5099` **`29.99 FPS`**。
+  - 根因：未绑核的 `WyBcParPool` 工作线程可能被调度至 `cpu4..7` 抢占 `LatteThread`/PPC 大核；绑至小核 `cpu0..3` 后消除大核竞争并保留并行解码收益。
+- **收敛默认路径**（[LatteTextureLoader.h](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLoader.h)）：
+  - `WyBcParPool::PinLittle()` 设为**编译期默认 `true`**（`debug.andwellu.bcparpin=0` 可关闭），并新增一次性启动日志：`AndWellU: bcpar enabled=1 workers=2 minBlks=16384 minBlkH=64 pinLittle=1`。
+- **`ag_p54_long` 实测（清空 `bcpar`/`bcparpin`，纯默认路径 3 圈 360° + 75 秒至 `fr=7850`）**：
+  - **启动日志确认**：`bcpar enabled=1 workers=2 minBlks=16384 minBlkH=64 pinLittle=1`。
+  - **纹理缓存 plateau / 自然回收安全（PASS）**：`fr=6300` 峰值 `3164MB (ded=1268+heap=1896) / budget=3278MB` → `fr=6600→7800` 经 LRU（`deleted=75/16/48/28/84`）**自动回落至 `2419MB (ded=688+heap=1730) / budget=3125MB`（`-745MB`）**；全程 `lowMem=0`、`aggressive=0`、`over=0`、`trimDel=0`、Swap 恒定 `1179MB`。
+  - **帧率与抖动**：稳态 `3300..3899` **`29.98 / 29.97 FPS`**；长稳态 `5100..6599` **`29.88 / 30.05 / 29.92 / 30.01 / 29.57 FPS`**（`5400..5999` `0/0` 段 `>100 ms`）；冷 1 圈 `R17M5` `15/16/17` 为 `36.81 / 37.01 / 35.64 ms/f`（均值 `36.49 ms/f`），`4800..5099` `29.01 FPS`（`2` 段）；回收期 `6600..7499` `29.70 / 29.53 / 29.16 FPS`；终态 `7500..7850` `29.69 / 29.51 FPS`。
+  - **GPU / CPU / 画面**：GPU `54.5%–64.6% < 90%`、`fenceWait=0.00`；`top_after` 进程 CPU **`237%/800%`（`29.6% < 90%`，历史最低）**、整机 `43.0%`（`idle=456%`）；`ag_p54_rot_0..5.png` + `ag_p54_final.png` **7/7 全部干净正常**（OSD `26.76–30.05 FPS`，含 `5–27 async`）。
+- **诚实未达标项**：冷 1 圈 360°（`4200..4799`）与回收期仍存在 `>100 ms` 突发（稳态期 `media.module=82.1%` 仍活跃），全场景严格 `≤100 ms / ≥28 FPS` 尚未完全达成。

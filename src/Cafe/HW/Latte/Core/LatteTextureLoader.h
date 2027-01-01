@@ -1927,17 +1927,23 @@ struct WyBcParPool
 	{
 		static const bool s_pin = []() {
 			char p[PROP_VALUE_MAX] = { 0 };
-			return __system_property_get("debug.andwellu.bcparpin", p) > 0 && p[0] == '1';
+			if (__system_property_get("debug.andwellu.bcparpin", p) > 0 && p[0] == '0')
+				return false;
+			return true;
 		}();
 		return s_pin;
 	}
 
 	WyBcParPool()
 	{
+		const bool l_pin = PinLittle();
+		__android_log_print(ANDROID_LOG_INFO, "AndWellU",
+			"bcpar enabled=1 workers=%d minBlks=16384 minBlkH=64 pinLittle=%d",
+			kWorkers, l_pin ? 1 : 0);
 		for (int i = 0; i < kWorkers; ++i)
 		{
-			workers[i] = std::thread([this]() {
-				if (PinLittle())
+			workers[i] = std::thread([this, l_pin]() {
+				if (l_pin)
 					WyHostAffinity::PinCurrentThreadToLittleCores();
 				uint64 myGen = 0;
 				while (true)
