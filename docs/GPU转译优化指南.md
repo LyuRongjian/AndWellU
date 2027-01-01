@@ -812,6 +812,18 @@
     - GPU **`20.07–21.62 ms/f`（`56.2%–62.8% < 90%`）**，`ident=OK`；`[CHUNKALLOC]=0`、`[STAGINGALLOC]=4`（运行期 0）、`lowMem=0`、`over=0`、`trimDel=0`（`fr=5400` `texUsed=2888/3290 MB`, `ded=1246 MB`）；
     - 6 张截图 `ag_p36_rot_0..5.png`（`4.31–5.83 MB`）均为完整 TV 视图，采样核对 `rot_0/2/4` 全部干净正常。
 - **诚实未达标项**：首圈冷 360° 前/后半分别为 `27.63 / 26.29 FPS`（距离 `≥28 FPS` 仅差 **`0.37 / 1.71 FPS`**），仍有 `>100 ms` 突发；后续可继续拆解 `WYCPPROF` 剩余大头 **`other`（`6.08–7.86 ms/f`）** 与 **`cont` / `setRP` / `beg`**。
+
+## 46. `draw_setRenderPass` 快速路径与 `RecordColorAttachmentWrite` 诊断短路（`ag_p37`）
+
+- **改动**：[VulkanRendererCore.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRendererCore.cpp)
+  1. `draw_setRenderPass()` 快速路径将 `IsR17WgProfEnabled()`、`IsR17RecEnabled()`、`WyR17Probes::M3Mode()` 提到 8 槽 MRT 循环外，默认全关时跳过 `LatteSHRC_GetActivePixelShader()` / `R17WgNoteWrite` / `R17RecRecordWrite` / `GetCurrentCommandBufferId`；
+  2. `RecordColorAttachmentWrite()` 内对 `IntervalTracker::OnWrite` 增加 `[[unlikely]]` 守卫，并对 `tex->depth <= 1 || s_snapshots.empty()` 快速短路，避免无数组快照时扫描 `s_snapshots`。
+- **`ag_p37` 纯默认路径实测**（`kpad 25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, `b1prof=0`, `cpprof=0`, `compthreads=2` 默认, 系统 Mali 驱动, 精确右摇杆两圈真实 360°）：
+  - **第一优先：6/6 截图全部核对干净**：`ag_p37_rot_0..5.png`（含 `rot_3`）全部干净正常，零色块、零破面、零异常几何、零灰影。
+  - **缓存第二圈 360° 严格达标**：`5100..5475`（376 帧 / 12.5s）**`29.96 / 29.85 FPS`、`0` 段 >100 ms**（`max=48–50 ms`）；纯稳态 `3600..3899`：**`30.02 FPS`、`0` 段 >100 ms**。
+  - **`R17M5` `bucket 17`**：`renderCpuMs/f` 降至 **`21.94 ms/f`**（vs `ag_p33` `22.74` / `ag_p29` `22.55`），`wallMs/f=36.27 ms/f`（vs `38.62` / `38.08`）。
+  - **GPU / CPU / 内存安全**：`R17TS` `20.39–21.36 ms/f`（**`48.2%–63.3% < 90%`**）、`ident=OK`；进程 CPU **`329%–351%/800%`（`41.1%–43.9% < 90%`）**、整机 **`63.4%–66.3% < 90%`**（后台 `media.module=85.1%–88.8%` 仍活跃）；`[CHUNKALLOC]=0`、`[STAGINGALLOC]=4`（运行期 0）、`lowMem=0`、`over=0`、`trimDel=0`（`fr=5400` `texUsed=2890/3264 MB`, `ded=1246 MB`）。
+  - **诚实未达标项**：首圈冷 360°（`4500..5099`）为 **`27.20 / 25.48 FPS`**，仍有 `>100 ms` 突发，尚未满足严格 `≥28 FPS / ≤100 ms` 口径。
     - bucket 13（首圈）：`wallMs/f=34.86 ms/f`（`28.69 FPS`）、`totalGpu=22.24 ms/f`、`fenceWait=0.00`；
     - bucket 14（二圈）：`wallMs/f=33.70 ms/f`（`29.67 FPS`）、`totalGpu=21.38 ms/f`、`fenceWait=0.04`；
     - bucket 15（稳态保持）：`wallMs/f=33.93 ms/f`（`29.47 FPS`）、`totalGpu=20.94 ms/f`、`fenceWait=0.00`；

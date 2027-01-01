@@ -3185,8 +3185,9 @@ namespace AndWellUSelfFeedback
 			return;
 		auto* tex = static_cast<LatteTextureVk*>(view->baseTexture);
 		tex->m_wyColorWriteGen++;
-		WyR17Probes::IntervalTracker::Inst().OnWrite(tex);
-		if (tex->depth <= 1)
+		if (WyR17Probes::IntervalEnabled()) [[unlikely]]
+			WyR17Probes::IntervalTracker::Inst().OnWrite(tex);
+		if (tex->depth <= 1 || s_snapshots.empty()) [[likely]]
 			return;
 		const uint32 firstMip = (uint32)std::max<sint32>(0, view->firstMip);
 		const uint32 numMip = (uint32)std::max<sint32>(1, view->numMip);
@@ -9733,16 +9734,29 @@ void VulkanRenderer::draw_setRenderPass()
 			const uint32 l_wyTmask = LatteGPUState.contextNew.CB_TARGET_MASK.get_MASK() & LatteGPUState.contextRegister[mmCB_SHADER_MASK];
 			if (l_wyTmask != 0)
 			{
+				const bool l_wyWg = AndWellUSelfFeedback::IsR17WgProfEnabled();
+				const bool l_wyRec = AndWellUSelfFeedback::IsR17RecEnabled();
+				const bool l_wyM3 = (WyR17Probes::M3Mode() == 1);
+				if (!l_wyWg && !l_wyRec && !l_wyM3) [[likely]]
+				{
+					for (int i = 0; i < 8; ++i)
+						if (((l_wyTmask >> (i * 4)) & 0xFu) != 0 && fboVk->colorBuffer[i].texture)
+							AndWellUSelfFeedback::RecordColorAttachmentWrite(fboVk->colorBuffer[i].texture);
+				}
+				else
+				{
 				auto* l_wyPs = LatteSHRC_GetActivePixelShader();
 				const uint8 l_wyPsOut = l_wyPs ? l_wyPs->pixelColorOutputMask : 0;
 				const bool l_wyScEmpty = (m_state.currentScissorRect.extent.width == 0 || m_state.currentScissorRect.extent.height == 0);
 				for (int i = 0; i < 8; ++i)
 					if (((l_wyTmask >> (i * 4)) & 0xFu) != 0 && fboVk->colorBuffer[i].texture)
 					{
-						AndWellUSelfFeedback::R17WgNoteWrite(fboVk->colorBuffer[i].texture, (uint32)i, l_wyPsOut, l_wyScEmpty);
+						if (l_wyWg)
+							AndWellUSelfFeedback::R17WgNoteWrite(fboVk->colorBuffer[i].texture, (uint32)i, l_wyPsOut, l_wyScEmpty);
 						AndWellUSelfFeedback::RecordColorAttachmentWrite(fboVk->colorBuffer[i].texture);
-						AndWellUSelfFeedback::R17RecRecordWrite(fboVk->colorBuffer[i].texture, fboVk, (uint32)i, GetCurrentCommandBufferId(), m_state.activePipelineInfo);
-						if (WyR17Probes::M3Mode() == 1 && fboVk->colorBuffer[i].texture->baseTexture)
+						if (l_wyRec)
+							AndWellUSelfFeedback::R17RecRecordWrite(fboVk->colorBuffer[i].texture, fboVk, (uint32)i, GetCurrentCommandBufferId(), m_state.activePipelineInfo);
+						if (l_wyM3 && fboVk->colorBuffer[i].texture->baseTexture)
 						{
 							const uint32_t a3 = fboVk->colorBuffer[i].texture->baseTexture->physAddress;
 							if (WyR17Probes::TargetRtIndex(a3) >= 0)
@@ -9791,6 +9805,7 @@ void VulkanRenderer::draw_setRenderPass()
 							}
 						}
 					}
+				}
 			}
 			return;
 		}
