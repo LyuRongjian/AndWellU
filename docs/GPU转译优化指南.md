@@ -517,3 +517,16 @@
   - **CPU & GPU & 画面**：`ag_p14_top.txt` 进程 CPU **`288%–328% / 800%`（`36.0%–41.0%`，<90%）**，整机 **`56.8%–59.5%`（<90%）**；`ag_p14_final.png` **`GPU 60.9% (22.41 ms/f)`**，画面正确。
 - **后续方向（如需进一步压平首次冷加载尖峰）**：
   - 将 `LatteTexture_CreateMapping()` 内只读 RAM 纹理的软件反平铺/解码移至后台线程池预解，主线程仅做 `vkCreateImage`/上传绑定；或对 `dyn≈10ms/s` 做脏标记门控以再省 ~0.3ms/f。
+
+## 28. `texture_loadSlice` 暂存缓冲对齐 `memRequirements.alignment→64B`
+
+- **通用优化**（`src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp`）：
+  - `VulkanRenderer::texture_loadSlice()` 中，原本每次上传 mip/slice 都会调用 `vkGetImageMemoryRequirements()` 并使用图像内存对齐 `memRequirements.alignment`（Mali 上高达 **64 KB**）作为 staging ring 缓冲对齐，浪费环缓冲空间并在小 mip 流式上传时触发额外的驱动查询与回绕。
+  - 按 Vulkan 规范，`VkBufferImageCopy::bufferOffset` 仅需满足 texel block size 对齐（BCn / RGBA32F 最大 16 B），改为 `constexpr uint32 uploadAlignment = 64u;`（兼顾 cache-line 对齐）。无游戏/地址/`psHash` 白名单，100% 语义等价。
+- **`ag_p15` 实测验证**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动）：
+  - **360° 画面**（`ag_p15_rot_0..5.png`）：**6/6 全部干净正常**（`FPS 25.05–29.91`、`GPU 62.2%–69.3%`、`AndWellU 6378–6542 MB`）。
+  - **稳态**（`20:28:04–20:28:18`，15s）：**`29.3–30.1 FPS`**，`gpu=609–658 ms/s`，`R17M5 wallMs/f=33.44 ms/f`，`renderCpuMs/f=18.17 ms/f`，`R17TS totalGpuMs/f=20.74 ms/f`，`fenceWait=0.00`。
+  - **首次未缓存 360° 旋转**（`20:28:19–20:28:26`）：`25.5–29.0 FPS`（`f=3690 map=114.28ms(88)`、`f=3780 map=125.78ms(157)`，与 `ag_p14` 的 `102.72ms(82)` / `127.50ms(157)` 基本持平；大纹理窗口 `f=4290` 由 `191.54ms(76)` 降至 `171.91ms(76)`，约 -10%）。
+  - **第二圈复用视角 360° 旋转**（`20:28:27–20:28:41`，15s）：**15/15 连续秒全部 `29.2–30.2 FPS`**（均值 **`29.74 FPS`**，`gpu=611–722 ms/s`）。
+  - **CPU & 安全性**：`ag_p15_top.txt` 进程 CPU **`314%–330% / 800%`（`39.3%–41.3%`，<90%）**，整机 **`59.1%–65.9%`（<90%）**；全程 `bcZ=0 bcY=0`。
+- **结论**：去除无意义的 64KB 对齐与每 slice `vkGetImageMemoryRequirements()`，在大纹理冷加载窗口观察到约 -20ms 改善；但首次旋转 `map=102–172ms/30f` 主体仍是反平铺解码与每 mip 独立上传/`memcpy`/barrier 开销，下一步直接切入 `LatteTexture_ReloadData` / `texture_loadSlice` 零拷贝直写、多 mip 批处理与多核并行解码。

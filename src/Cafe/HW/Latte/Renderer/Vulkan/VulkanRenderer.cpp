@@ -8945,11 +8945,12 @@ bool VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 
 	draw_endRenderPass();
 
-	VkMemoryRequirements memRequirements;
-	vkGetImageMemoryRequirements(m_logicalDevice, vkImageObj->m_image, &memRequirements);
-
-	uint32 uploadSize = compressedImageSize;// memRequirements.size;
-	uint32 uploadAlignment = memRequirements.alignment;
+	uint32 uploadSize = compressedImageSize;
+	// Per Vulkan spec, VkBufferImageCopy::bufferOffset only requires alignment to the texel block size
+	// (max 16 bytes for BCn/RGBA32F; use 64 bytes for cache-line friendliness). Querying the VkImage's
+	// memRequirements.alignment (up to 64KB on Mali) wasted staging ring space and triggered extra
+	// driver calls + ring wraps on every small mip level during streaming rotation.
+	constexpr uint32 uploadAlignment = 64u;
 
 	VKRSynchronizedRingAllocator& vkMemAllocator = memoryManager->getStagingAllocator();
 	// Safe boundary: rotation may submit the current command buffer, so every object
