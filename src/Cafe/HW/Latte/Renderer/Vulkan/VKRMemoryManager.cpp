@@ -1,4 +1,8 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.h"
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include <imgui.h>
 #include <atomic>
@@ -385,6 +389,91 @@ VkTextureChunkedHeap::~VkTextureChunkedHeap()
 	}
 }
 
+#ifdef __ANDROID__
+namespace
+{
+struct WySpareChunkPool
+{
+	static constexpr size_t kTargetSpare = 2; // 2 * 32MB = 64MB pre-allocated cushion
+	std::mutex mtx;
+	std::condition_variable cv;
+	std::thread worker;
+	bool started = false;
+	VkDevice device = VK_NULL_HANDLE;
+	uint32 memType = 0;
+	uint32 chunkSize = 0;
+	std::deque<VkDeviceMemory> ready;
+
+	void ensureStartedLocked()
+	{
+		if (started) return;
+		started = true;
+		worker = std::thread([this]() {
+			for (;;)
+			{
+				VkDevice dev;
+				uint32 mt;
+				uint32 sz;
+				{
+					std::unique_lock<std::mutex> lk(mtx);
+					cv.wait(lk, [&]() { return device != VK_NULL_HANDLE && chunkSize > 0 && ready.size() < kTargetSpare; });
+					dev = device;
+					mt = memType;
+					sz = chunkSize;
+				}
+				VkMemoryAllocateInfo allocInfo{};
+				allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+				allocInfo.allocationSize = sz;
+				allocInfo.memoryTypeIndex = mt;
+				VkDeviceMemory mem = VK_NULL_HANDLE;
+				VkResult r = vkAllocateMemory(dev, &allocInfo, nullptr, &mem);
+				if (r != VK_SUCCESS || mem == VK_NULL_HANDLE)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(50));
+					continue;
+				}
+				std::lock_guard<std::mutex> lk(mtx);
+				if (device == dev && memType == mt && chunkSize == sz && ready.size() < kTargetSpare)
+					ready.push_back(mem);
+				else
+					vkFreeMemory(dev, mem, nullptr);
+			}
+		});
+		worker.detach();
+	}
+
+	VkDeviceMemory tryPop(VkDevice dev, uint32 mt, uint32 sz)
+	{
+		std::lock_guard<std::mutex> lk(mtx);
+		if (device != dev)
+		{
+			while (!ready.empty())
+			{
+				vkFreeMemory(device, ready.front(), nullptr);
+				ready.pop_front();
+			}
+			device = dev;
+			memType = mt;
+			chunkSize = sz;
+		}
+		ensureStartedLocked();
+		if (memType == mt && chunkSize == sz && !ready.empty())
+		{
+			VkDeviceMemory m = ready.front();
+			ready.pop_front();
+			cv.notify_one();
+			return m;
+		}
+		memType = mt;
+		chunkSize = sz;
+		cv.notify_one();
+		return VK_NULL_HANDLE;
+	}
+};
+static WySpareChunkPool s_wySpareChunkPool;
+} // namespace
+#endif
+
 uint32 VkTextureChunkedHeap::allocateNewChunk(uint32 chunkIndex, uint32 minimumAllocationSize)
 {
 	cemu_assert_debug(m_list_chunkInfo.size() == chunkIndex);
@@ -405,7 +494,12 @@ uint32 VkTextureChunkedHeap::allocateNewChunk(uint32 chunkIndex, uint32 minimumA
 		}
 		return 32u;
 	}();
-	allocationSize = 1024u * 1024u * s_androidChunkSizeMB;
+	static const bool s_androidAsyncChunk = []() -> bool {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.asyncchunk", p) == 0 || p[0] != '0';
+	}();
+	const uint32 androidChunkBytes = 1024u * 1024u * s_androidChunkSizeMB;
+	allocationSize = androidChunkBytes;
 #endif
 	if (chunkIndex == 0)
 	{
@@ -423,11 +517,22 @@ uint32 VkTextureChunkedHeap::allocateNewChunk(uint32 chunkIndex, uint32 minimumA
 	};
 	hostLocalMemoryTypeIndices.erase(std::remove_if(hostLocalMemoryTypeIndices.begin(), hostLocalMemoryTypeIndices.end(), pred), hostLocalMemoryTypeIndices.end());
 	// allocate chunk memory
+	VkDevice dev = VulkanRenderer::GetInstance()->GetLogicalDevice();
 	for (sint32 t = 0; t < 3; t++)
 	{
 		// attempt to allocate from device local memory first
 		for (auto memType : deviceLocalMemoryTypeIndices)
 		{
+#ifdef __ANDROID__
+			if (s_androidAsyncChunk && chunkIndex >= 1 && allocationSize == androidChunkBytes)
+			{
+				if (VkDeviceMemory spare = s_wySpareChunkPool.tryPop(dev, memType, allocationSize))
+				{
+					m_list_chunkInfo[chunkIndex].mem = spare;
+					return allocationSize;
+				}
+			}
+#endif
 			VkMemoryAllocateInfo allocInfo{};
 			allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 			allocInfo.allocationSize = allocationSize;
@@ -435,7 +540,7 @@ uint32 VkTextureChunkedHeap::allocateNewChunk(uint32 chunkIndex, uint32 minimumA
 
 			VkDeviceMemory imageMemory;
 			const auto t0 = std::chrono::steady_clock::now();
-			VkResult r = vkAllocateMemory(VulkanRenderer::GetInstance()->GetLogicalDevice(), &allocInfo, nullptr, &imageMemory);
+			VkResult r = vkAllocateMemory(dev, &allocInfo, nullptr, &imageMemory);
 			if (r != VK_SUCCESS)
 				continue;
 			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
