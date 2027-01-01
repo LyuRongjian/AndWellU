@@ -1023,6 +1023,23 @@
   - `f=3180` 桶：`map=307.67ms(67, max=257.18ms@f3156)`、`alc=93.56ms`、`zc=55.00ms`、`dec=242.53ms`。
 - **冷 1 圈 360°（定性为“双因素叠加”，GPU/Fence/Swapchain 等待全部为 0）**：
   - **单帧 `map` 尖峰**：`f=4502` `wall=72.06ms`、`cpCpu=55.48ms`、**`map=34.98ms`（占该帧 `cpCpu` 的 63%）**；`f=4426` `wall=58.09ms`、`cpCpu=46.79ms`、`map=12.06ms`；`f=4186` `map=10.62ms`；`f=4303` `map=9.04ms`。
-  - **分布式每帧 `cpCpu` 抬升 + 调度等待**：`f=4500/4501/4503/4504/4505`（非 `map` 峰值帧）`wall=46.40–60.31ms`、`cpCpu=31.98–45.33ms`（`wall - cpCpu = 12–24ms` 为调度等待/后台竞争）。
+  - **分布式每帧 `cpCpu` 抬升**：`f=4500/4501/4503/4504/4505`（非 `map` 峰值帧）`wall=46.40–60.31ms`、`cpCpu=31.98–45.33ms`（`[W]` 的 `wall` 为帧间隔、`wall - cpCpu` 包含 30FPS 节拍睡眠与空闲时间：稳态 3300..4199 残余 `8.20–8.79ms`，冷圈 4200/4500 残余 `10.11/8.47ms`；尚无直接调度等待证据）；主因是 `cpCpu` 由稳态 `25.1ms` 抬升至冷圈 `31.3ms`（单帧 `32–55ms`）顶穿 `33.3ms` 帧预算。
   - 全程 **`sAcq=0.00ms`、`sFnc=0.00ms`、`sWAv=0.00ms`、`sPW=0.00ms`、`swp=0.20–0.71ms`**——彻底排除 GPU / swapchain / fence 阻塞。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p56_diag_{fpstrace,log,logcat}.txt`。
+
+## 61. 默认路径 `draw_setRenderPass` 自依赖去重 + `s_wyG2BPendingCopies` O(1) 缓存（`ag_p57`）
+
+- **改动**（通用 ARM/Mali CPU 优化，默认 ON，无游戏/psHash 白名单）：
+  1. [VulkanRenderer.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp)：新增 `s_wyG2BPendingCopiesGen`（在 `push_back` 与 `swap` 处递增），在 `wyFlushClearsIfSampled()` 中对 `s_wyG2BPendingCopies` 冲突检查增加 `(gen, vds, gds, pds, wyContentEpoch)` O(1) 命中缓存，避免同一描述符集重复遍历 `list_referencedViews` 与 `wyTexBindings` 比对延迟拷贝范围。
+  2. [VulkanRendererCore.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRendererCore.cpp)：`draw_execute_first()` 已调用 `CheckForSelfDependency(nullptr, nullptr, pixelDS)` 时，缓存结果供紧随的 `draw_setRenderPass()` 直接复用（仅当 `pixelSetOverride == VK_NULL_HANDLE`、`!m_wyForceRecomputeSelfDep`、FBO/DS 一致且 VS/GS 无 `list_fboCandidates` 时生效）。
+- **验证条件**：小米 kpad `25079RPDCC` / `turner`，纯默认路径（`renderscale=1.0, rsfilter=0, cpprof=0, b1prof=0, wallprof=0, vtxlazyrec=0, bcpar='', bcparpin=''`，日志确认 `bcpar enabled=1 workers=2 minBlks=16384 minBlkH=64 pinLittle=1`），仅开 `fpstrace=1, r17m5=1, r17ts=1`。`fps_trace.txt` 与 `log.txt` 均在截图前拉取，避免 `screencap`/`top` 干扰。
+- **`ag_p57` 实测结果（`fr=0..5587`，对比 `ag_p54_long`）**：
+  - 稳态：`3300..3599` `29.79 FPS`（1 段 `3f/115ms`，`dtMax=51ms`）；`3600..3899` **`30.06 FPS`（0 段 `>100ms`，`dtMax=44ms`）**。
+  - 冷 1 圈（`frame=3900→4500` 新增 571 张纹理，其中 `4200→4500` 新增 316 张）：`3900..4199` `29.70 FPS`（5 段，`dtMax=51ms`，worst `fr=3950 6f/231ms`）；`4200..4499` **`29.07 FPS`（6 段，`dtMax=62ms`，worst `fr=4346 5f/252ms`，较 `ag_p54` `27.19 FPS`/1588ms 大幅改善）**；`4500..4799` **`30.04 FPS`（0 段 `>100ms`，`dtMax=45ms`）**。
+  - 缓存 2 圈：`4800..5099` `29.71 FPS`（2 段 `107–108ms`）；`5100..5399` `29.66 FPS`（4 段 `105–151ms`）；`5400..5587` `29.91 FPS`（1 段 `133ms`）。
+  - `R17M5` 冷桶 `15/16`：`wallMs/f=34.38/33.32`、`renderCpuMs/f=20.19/20.71`、`fenceWaitMs/f=0.00`；`R17TS`：`totalGpuMs/f=20.71–22.04`（`58.6%–63.9%`），`ident=OK`。
+  - CPU：`top` 进程 `325%/800%`（`40.6%`）、整机 `62.5%`（`media.module 85.1%`）；`top_after` 进程 `303%/800%`（`37.9%`）、整机 `55.5%`。
+  - 内存安全：`texUsed 2155→2875MB / budget 3372–3442MB`，`lowMem=0, aggressive=0, over=0, trimDel=0`。
+  - 画面：7/7（`ag_p57_rot_0..5.png` + `ag_p57_final.png`）全部干净，无色块/异常几何；HUD `29.57–30.07 FPS`。
+- **尚未达标项（继续推进）**：`4200..4499` 等窗口仍存在 1–6 段 `105–252ms` 的连续 `≥35ms` 短抖动，尚未达到全场景严格 `≤100ms 且 ≥28FPS`。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p57_{fpstrace,log,logcat,top,top_after}.txt`、`ag_p57_rot_0..5.png`、`ag_p57_final.png`。

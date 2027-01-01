@@ -9681,6 +9681,11 @@ void VulkanRenderer::wyTrySubsetFboStayInPass()
 	m_state.activeFBO = openFBO;
 }
 
+static thread_local bool s_wyHasCachedPixelSelfDep = false;
+static thread_local CachedFBOVk* s_wyCachedPixelSelfDepFbo = nullptr;
+static thread_local VkDescriptorSetInfo* s_wyCachedPixelSelfDepDs = nullptr;
+static thread_local CachedFBOVk::RendertargetSelfDependencyMask s_wyCachedPixelSelfDepMask{};
+
 void VulkanRenderer::draw_setRenderPass()
 {
 	CachedFBOVk* fboVk = m_state.activeFBO;
@@ -9914,8 +9919,21 @@ void VulkanRenderer::draw_setRenderPass()
 	auto& currentSelfDependencyInfo = m_state.m_curRenderpassSelfDependencyInfo;
 	if (m_state.descriptorSetsChanged || m_state.activeRenderpassFBO != fboVk || m_wyForceRecomputeSelfDep)
 	{
-		currentSelfDependencyInfo = fboVk->CheckForSelfDependency(m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS);
+		if (s_wyHasCachedPixelSelfDep &&
+			!m_wyForceRecomputeSelfDep &&
+			s_wyCachedPixelSelfDepFbo == fboVk &&
+			s_wyCachedPixelSelfDepDs == m_state.activePixelDS &&
+			(!m_state.activeVertexDS || m_state.activeVertexDS->list_fboCandidates.empty()) &&
+			(!m_state.activeGeometryDS || m_state.activeGeometryDS->list_fboCandidates.empty()))
+		{
+			currentSelfDependencyInfo = s_wyCachedPixelSelfDepMask;
+		}
+		else
+		{
+			currentSelfDependencyInfo = fboVk->CheckForSelfDependency(m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS);
+		}
 	}
+	s_wyHasCachedPixelSelfDep = false;
 	// Color attachment sample(s) redirected to independent clean snapshot image(s).
 	if (m_wyColorShadowTargetCount > 0 && fboVk)
 	{
@@ -12993,9 +13011,14 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	// AndWellU: pixel stage self-dependency handling.
 	// - color self-dep -> try zero-copy fsovw ping-pong first, else legacy snapshot path;
 	// - depth self-dep -> cached depth720 shadow path (reuses snapshots until the depth is written again).
+	s_wyHasCachedPixelSelfDep = false;
 	if (pixelDS && m_state.activeFBO && !UseAttachmentFeedbackLoop())
 	{
 		auto selfDep = m_state.activeFBO->CheckForSelfDependency(nullptr, nullptr, pixelDS);
+		s_wyHasCachedPixelSelfDep = true;
+		s_wyCachedPixelSelfDepFbo = m_state.activeFBO;
+		s_wyCachedPixelSelfDepDs = pixelDS;
+		s_wyCachedPixelSelfDepMask = selfDep;
 		if ((selfDep.aspectMaskFlags & VK_IMAGE_ASPECT_COLOR_BIT) != 0)
 		{
 			LatteTextureVk* selfTex = nullptr;
@@ -13245,7 +13268,10 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 			for (const auto& tb : vertexDS->wyTexBindings)
 				wySubpassReorderCheckConflictTex(tb.baseTexture, false, "vs_read");
 	}
+	if (pixelSetOverride != VK_NULL_HANDLE)
+		s_wyHasCachedPixelSelfDep = false;
 	draw_setRenderPass();
+	s_wyHasCachedPixelSelfDep = false;
 	m_wyFirstDrawInfo.valid = false;
 	m_state.wyFirstDrawUsesPp = false;
 	const uint64 wyCpT6 = l_wyCpP ? WyPerf_GetThreadCpuNs() : 0;
@@ -13395,6 +13421,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 {
 	const bool l_wyCpContOn = WyCpProf::Active();
 	WyCpProf::ScopedAcc l_wyCpContScope(WyCpProf::s_nsCont, l_wyCpContOn);
+	s_wyHasCachedPixelSelfDep = false;
 	if (l_wyCpContOn)
 		WyCpProf::s_contCnt++;
 	const bool l_wyDp = WyPerf_DrawProfEnabled();

@@ -6996,6 +6996,7 @@ struct WyG2BPendingCopy
 	uint32 dstRangeEnd;
 };
 static std::vector<WyG2BPendingCopy> s_wyG2BPendingCopies;
+static uint64 s_wyG2BPendingCopiesGen = 1;
 static bool s_wyG2BFlushingCopies = false;
 static constexpr uint32 kWyG2BPendingCopyMax = 32;
 static std::atomic<uint64> s_wyG2BCopyDefCnt{ 0 };
@@ -7124,6 +7125,7 @@ bool VulkanRenderer::wyTryDeferG2BCopyImage(LatteTextureVk* srcVk, sint32 srcMip
 	item.dstRangeStart = dStart;
 	item.dstRangeEnd = dEnd;
 	s_wyG2BPendingCopies.push_back(item);
+	s_wyG2BPendingCopiesGen++;
 	// fix15h: accepted deferred copy writes foreign (non-own-RAM) content into dst.
 	LatteTexture_WyMarkContentNotFromOwnRam(dstVk, WY_FOREIGN_SRC_COPY);
 	s_wyG2BCopyDefCnt.fetch_add(1, std::memory_order_relaxed);
@@ -7139,6 +7141,7 @@ void VulkanRenderer::wyFlushG2BPendingCopies(const char* why)
 		draw_endRenderPass(WyFboBrkCopy);
 	std::vector<WyG2BPendingCopy> local;
 	local.swap(s_wyG2BPendingCopies);
+	s_wyG2BPendingCopiesGen++;
 	if (why)
 		s_wyG2BCopyGdCnt.fetch_add(1, std::memory_order_relaxed);
 	// G-2B Round 37 (G26): Batch barriers for >=2 mutually disjoint deferred copies into
@@ -8036,36 +8039,65 @@ bool VulkanRenderer::wyFlushClearsIfSampled()
 		return false;
 	if (!s_wyG2BPendingCopies.empty() && !s_wyG2BFlushingCopies)
 	{
-		const VkDescriptorSetInfo* l_dsListC[3] = { m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS };
-		bool copyHaz = false;
-		for (const VkDescriptorSetInfo* l_ds : l_dsListC)
+		static uint64 s_cachedCopiesGen = 0;
+		static const VkDescriptorSetInfo* s_cachedCopyVds = nullptr;
+		static const VkDescriptorSetInfo* s_cachedCopyGds = nullptr;
+		static const VkDescriptorSetInfo* s_cachedCopyPds = nullptr;
+		static uint64 s_cachedCopyVdsEpoch = 0;
+		static uint64 s_cachedCopyGdsEpoch = 0;
+		static uint64 s_cachedCopyPdsEpoch = 0;
+		const uint64 l_copyVdsEpoch = m_state.activeVertexDS ? m_state.activeVertexDS->wyContentEpoch : 0;
+		const uint64 l_copyGdsEpoch = m_state.activeGeometryDS ? m_state.activeGeometryDS->wyContentEpoch : 0;
+		const uint64 l_copyPdsEpoch = m_state.activePixelDS ? m_state.activePixelDS->wyContentEpoch : 0;
+		const bool l_copyCacheHit = (s_cachedCopiesGen == s_wyG2BPendingCopiesGen &&
+			s_cachedCopyVds == m_state.activeVertexDS && s_cachedCopyVdsEpoch == l_copyVdsEpoch &&
+			s_cachedCopyGds == m_state.activeGeometryDS && s_cachedCopyGdsEpoch == l_copyGdsEpoch &&
+			s_cachedCopyPds == m_state.activePixelDS && s_cachedCopyPdsEpoch == l_copyPdsEpoch);
+		if (!l_copyCacheHit)
 		{
-			if (!l_ds)
-				continue;
-			for (LatteTextureView* v : l_ds->list_referencedViews)
+			const VkDescriptorSetInfo* l_dsListC[3] = { m_state.activeVertexDS, m_state.activeGeometryDS, m_state.activePixelDS };
+			bool copyHaz = false;
+			for (const VkDescriptorSetInfo* l_ds : l_dsListC)
 			{
-				if (v && v->baseTexture && wyG2BPendingCopiesOverlapTexture(v->baseTexture, false, true, nullptr))
+				if (!l_ds)
+					continue;
+				for (LatteTextureView* v : l_ds->list_referencedViews)
 				{
-					copyHaz = true;
-					break;
+					if (v && v->baseTexture && wyG2BPendingCopiesOverlapTexture(v->baseTexture, false, true, nullptr))
+					{
+						copyHaz = true;
+						break;
+					}
 				}
+				if (copyHaz)
+					break;
+				for (const auto& tb : l_ds->wyTexBindings)
+				{
+					LatteTexture* t = tb.view ? tb.view->baseTexture : (LatteTexture*)tb.baseTexture;
+					if (t && wyG2BPendingCopiesOverlapTexture(t, false, true, nullptr))
+					{
+						copyHaz = true;
+						break;
+					}
+				}
+				if (copyHaz)
+					break;
 			}
 			if (copyHaz)
-				break;
-			for (const auto& tb : l_ds->wyTexBindings)
 			{
-				LatteTexture* t = tb.view ? tb.view->baseTexture : (LatteTexture*)tb.baseTexture;
-				if (t && wyG2BPendingCopiesOverlapTexture(t, false, true, nullptr))
-				{
-					copyHaz = true;
-					break;
-				}
+				wyFlushG2BPendingCopies("draw-sample-dst");
 			}
-			if (copyHaz)
-				break;
+			else
+			{
+				s_cachedCopiesGen = s_wyG2BPendingCopiesGen;
+				s_cachedCopyVds = m_state.activeVertexDS;
+				s_cachedCopyVdsEpoch = l_copyVdsEpoch;
+				s_cachedCopyGds = m_state.activeGeometryDS;
+				s_cachedCopyGdsEpoch = l_copyGdsEpoch;
+				s_cachedCopyPds = m_state.activePixelDS;
+				s_cachedCopyPdsEpoch = l_copyPdsEpoch;
+			}
 		}
-		if (copyHaz)
-			wyFlushG2BPendingCopies("draw-sample-dst");
 	}
 	if (s_wyFlushingClears || s_wyAttachFlushing)
 		return false;
