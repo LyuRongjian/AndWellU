@@ -1849,6 +1849,59 @@ static inline void wyDecodeBCAlphaPalSnorm(sint8 r0Raw, sint8 r1Raw, uint8 out[8
 	}
 }
 
+template<uint32 BlockBytes, typename BlockFn>
+static inline void wyForEachBCBlock(LatteTextureLoaderCtx* tl, BlockFn&& fn)
+{
+	const sint32 w = tl->width;
+	const sint32 h = tl->height;
+	const sint32 blkW = (w + 3) >> 2;
+	const sint32 blkH = (h + 3) >> 2;
+	if (!tl->wyDiagTrackReads &&
+		tl->tileMode == Latte::E_HWTILEMODE::TM_2D_TILED_THIN1 &&
+		tl->computeAddrInfo.numSamples == 1 &&
+		tl->stepX == 4 && tl->stepY == 4 &&
+		tl->bpp == BlockBytes * 8u &&
+		((w & 3) == 0) && ((h & 3) == 0))
+	{
+		const uint16* tableBase = tl->computeAddrInfo.microTilePixelIndexTable + ((tl->computeAddrInfo.slice & 7) << 6);
+		if (tableBase[0] == 0)
+		{
+			for (sint32 yt = 0; yt < blkH; yt += 8)
+			{
+				const sint32 ryEnd = (std::min)(8, blkH - yt);
+				for (sint32 xt = 0; xt < blkW; xt += 8)
+				{
+					const sint32 rxEnd = (std::min)(8, blkW - xt);
+					const uint32 baseOffset = LatteAddrLib::ComputeSurfaceAddrFromCoordMacroTiledCached_tm04_sample1(xt, yt, &tl->computeAddrInfo);
+					for (sint32 ry = 0; ry < ryEnd; ++ry)
+					{
+						const sint32 y = (yt + ry) << 2;
+						const uint16* rowTbl = tableBase + (ry << 3);
+						for (sint32 rx = 0; rx < rxEnd; ++rx)
+						{
+							const sint32 x = (xt + rx) << 2;
+							uint32 elemOffset = (uint32)rowTbl[rx] * BlockBytes;
+							elemOffset = (elemOffset & 0xFFu) | ((elemOffset & ~0xFFu) << 3);
+							fn(tl->inputData + (baseOffset + elemOffset), x, y, 4, 4);
+						}
+					}
+				}
+			}
+			return;
+		}
+	}
+	for (sint32 y = 0; y < h; y += tl->stepY)
+	{
+		const sint32 blockSizeY = (std::min)(4, h - y);
+		for (sint32 x = 0; x < w; x += tl->stepX)
+		{
+			const uint8* blockData = LatteTextureLoader_GetInput(tl, x, y);
+			const sint32 blockSizeX = (std::min)(4, w - x);
+			fn(blockData, x, y, blockSizeX, blockSizeY);
+		}
+	}
+}
+
 class TextureDecoder_BC1_To_R8G8B8A8 : public TextureDecoder, public SingletonClass<TextureDecoder_BC1_To_R8G8B8A8>
 {
 public:
@@ -1863,49 +1916,39 @@ public:
 	void decode(LatteTextureLoaderCtx* textureLoader, uint8* outputData) override
 	{
 		const sint32 w = textureLoader->width;
-		const sint32 h = textureLoader->height;
 		uint32* dstBase = (uint32*)outputData;
-		for (sint32 y = 0; y < h; y += textureLoader->stepY)
-		{
-			const sint32 blockSizeY = (std::min)(4, h - y);
-			for (sint32 x = 0; x < w; x += textureLoader->stepX)
+		wyForEachBCBlock<8>(textureLoader, [dstBase, w](const uint8* blockData, sint32 x, sint32 y, sint32 blockSizeX, sint32 blockSizeY) {
+			uint16 c0, c1;
+			uint32 indices;
+			memcpy(&c0, blockData + 0, 2);
+			memcpy(&c1, blockData + 2, 2);
+			memcpy(&indices, blockData + 4, 4);
+			uint32 pal[4];
+			wyDecodeBCColorPal(c0, c1, pal, true);
+			if (blockSizeX == 4 && blockSizeY == 4)
 			{
-				const uint8* blockData = LatteTextureLoader_GetInput(textureLoader, x, y);
-				const sint32 blockSizeX = (std::min)(4, w - x);
-				uint16 c0, c1;
-				uint32 indices;
-				memcpy(&c0, blockData + 0, 2);
-				memcpy(&c1, blockData + 2, 2);
-				memcpy(&indices, blockData + 4, 4);
-				uint32 pal[4];
-				wyDecodeBCColorPal(c0, c1, pal, true);
-				if (blockSizeX == 4 && blockSizeY == 4)
+				uint32* dst = dstBase + y * w + x;
+				for (sint32 py = 0; py < 4; py++)
 				{
-					uint32* dst = dstBase + y * w + x;
-					for (sint32 py = 0; py < 4; py++)
-					{
-						dst[0] = pal[(indices >> 0) & 3];
-						dst[1] = pal[(indices >> 2) & 3];
-						dst[2] = pal[(indices >> 4) & 3];
-						dst[3] = pal[(indices >> 6) & 3];
-						indices >>= 8;
-						dst += w;
-					}
-				}
-				else
-				{
-					for (sint32 py = 0; py < blockSizeY; py++)
-					{
-						uint32* dst = dstBase + (y + py) * w + x;
-						uint32 rowBits = (indices >> (py * 8)) & 0xFFu;
-						for (sint32 px = 0; px < blockSizeX; px++)
-						{
-							dst[px] = pal[(rowBits >> (px * 2)) & 3];
-						}
-					}
+					dst[0] = pal[(indices >> 0) & 3];
+					dst[1] = pal[(indices >> 2) & 3];
+					dst[2] = pal[(indices >> 4) & 3];
+					dst[3] = pal[(indices >> 6) & 3];
+					indices >>= 8;
+					dst += w;
 				}
 			}
-		}
+			else
+			{
+				for (sint32 py = 0; py < blockSizeY; py++)
+				{
+					uint32* dst = dstBase + (y + py) * w + x;
+					uint32 rowBits = (indices >> (py * 8)) & 0xFFu;
+					for (sint32 px = 0; px < blockSizeX; px++)
+						dst[px] = pal[(rowBits >> (px * 2)) & 3];
+				}
+			}
+		});
 	}
 	void decodePixelToRGBA(uint8* blockData, uint8* outputPixel, uint8 blockOffsetX, uint8 blockOffsetY) override
 	{
@@ -1927,54 +1970,46 @@ public:
 	void decode(LatteTextureLoaderCtx* textureLoader, uint8* outputData) override
 	{
 		const sint32 w = textureLoader->width;
-		const sint32 h = textureLoader->height;
 		uint32* dstBase = (uint32*)outputData;
-		for (sint32 y = 0; y < h; y += textureLoader->stepY)
-		{
-			const sint32 blockSizeY = (std::min)(4, h - y);
-			for (sint32 x = 0; x < w; x += textureLoader->stepX)
+		wyForEachBCBlock<16>(textureLoader, [dstBase, w](const uint8* blockData, sint32 x, sint32 y, sint32 blockSizeX, sint32 blockSizeY) {
+			uint64 alphaBits;
+			uint16 c0, c1;
+			uint32 indices;
+			memcpy(&alphaBits, blockData + 0, 8);
+			memcpy(&c0, blockData + 8, 2);
+			memcpy(&c1, blockData + 10, 2);
+			memcpy(&indices, blockData + 12, 4);
+			uint32 pal[4];
+			wyDecodeBCColorPal(c0, c1, pal, false);
+			if (blockSizeX == 4 && blockSizeY == 4)
 			{
-				const uint8* blockData = LatteTextureLoader_GetInput(textureLoader, x, y);
-				const sint32 blockSizeX = (std::min)(4, w - x);
-				uint64 alphaBits;
-				uint16 c0, c1;
-				uint32 indices;
-				memcpy(&alphaBits, blockData + 0, 8);
-				memcpy(&c0, blockData + 8, 2);
-				memcpy(&c1, blockData + 10, 2);
-				memcpy(&indices, blockData + 12, 4);
-				uint32 pal[4];
-				wyDecodeBCColorPal(c0, c1, pal, false);
-				if (blockSizeX == 4 && blockSizeY == 4)
+				uint32* dst = dstBase + y * w + x;
+				for (sint32 py = 0; py < 4; py++)
 				{
-					uint32* dst = dstBase + y * w + x;
-					for (sint32 py = 0; py < 4; py++)
-					{
-						dst[0] = pal[(indices >> 0) & 3] | (((uint32)(alphaBits & 0xFu) * 17u) << 24);
-						dst[1] = pal[(indices >> 2) & 3] | (((uint32)((alphaBits >> 4) & 0xFu) * 17u) << 24);
-						dst[2] = pal[(indices >> 4) & 3] | (((uint32)((alphaBits >> 8) & 0xFu) * 17u) << 24);
-						dst[3] = pal[(indices >> 6) & 3] | (((uint32)((alphaBits >> 12) & 0xFu) * 17u) << 24);
-						indices >>= 8;
-						alphaBits >>= 16;
-						dst += w;
-					}
+					dst[0] = pal[(indices >> 0) & 3] | (((uint32)(alphaBits & 0xFu) * 17u) << 24);
+					dst[1] = pal[(indices >> 2) & 3] | (((uint32)((alphaBits >> 4) & 0xFu) * 17u) << 24);
+					dst[2] = pal[(indices >> 4) & 3] | (((uint32)((alphaBits >> 8) & 0xFu) * 17u) << 24);
+					dst[3] = pal[(indices >> 6) & 3] | (((uint32)((alphaBits >> 12) & 0xFu) * 17u) << 24);
+					indices >>= 8;
+					alphaBits >>= 16;
+					dst += w;
 				}
-				else
+			}
+			else
+			{
+				for (sint32 py = 0; py < blockSizeY; py++)
 				{
-					for (sint32 py = 0; py < blockSizeY; py++)
+					uint32* dst = dstBase + (y + py) * w + x;
+					const uint32 rowC = (indices >> (py * 8)) & 0xFFu;
+					const uint32 rowA = (uint32)((alphaBits >> (py * 16)) & 0xFFFFu);
+					for (sint32 px = 0; px < blockSizeX; px++)
 					{
-						uint32* dst = dstBase + (y + py) * w + x;
-						const uint32 rowC = (indices >> (py * 8)) & 0xFFu;
-						const uint32 rowA = (uint32)((alphaBits >> (py * 16)) & 0xFFFFu);
-						for (sint32 px = 0; px < blockSizeX; px++)
-						{
-							const uint32 a = ((rowA >> (px * 4)) & 0xFu) * 17u;
-							dst[px] = pal[(rowC >> (px * 2)) & 3] | (a << 24);
-						}
+						const uint32 a = ((rowA >> (px * 4)) & 0xFu) * 17u;
+						dst[px] = pal[(rowC >> (px * 2)) & 3] | (a << 24);
 					}
 				}
 			}
-		}
+		});
 	}
 
 	void decodePixelToRGBA(uint8* blockData, uint8* outputPixel, uint8 blockOffsetX, uint8 blockOffsetY) override
@@ -2210,55 +2245,45 @@ public:
 	void decode(LatteTextureLoaderCtx* textureLoader, uint8* outputData) override
 	{
 		const sint32 w = textureLoader->width;
-		const sint32 h = textureLoader->height;
 		uint32* dstBase = (uint32*)outputData;
-		for (sint32 y = 0; y < h; y += textureLoader->stepY)
-		{
-			const sint32 blockSizeY = (std::min)(4, h - y);
-			for (sint32 x = 0; x < w; x += textureLoader->stepX)
+		wyForEachBCBlock<16>(textureLoader, [dstBase, w](const uint8* blockData, sint32 x, sint32 y, sint32 blockSizeX, sint32 blockSizeY) {
+			uint8 aPal[8];
+			wyDecodeBCAlphaPalUnorm(blockData[0], blockData[1], aPal);
+			uint64 aBits = 0;
+			memcpy(&aBits, blockData + 2, 6);
+			uint16 c0, c1;
+			uint32 indices;
+			memcpy(&c0, blockData + 8, 2);
+			memcpy(&c1, blockData + 10, 2);
+			memcpy(&indices, blockData + 12, 4);
+			uint32 pal[4];
+			wyDecodeBCColorPal(c0, c1, pal, false);
+			if (blockSizeX == 4 && blockSizeY == 4)
 			{
-				const uint8* blockData = LatteTextureLoader_GetInput(textureLoader, x, y);
-				const sint32 blockSizeX = (std::min)(4, w - x);
-				uint8 aPal[8];
-				wyDecodeBCAlphaPalUnorm(blockData[0], blockData[1], aPal);
-				uint64 aBits = 0;
-				memcpy(&aBits, blockData + 2, 6);
-				uint16 c0, c1;
-				uint32 indices;
-				memcpy(&c0, blockData + 8, 2);
-				memcpy(&c1, blockData + 10, 2);
-				memcpy(&indices, blockData + 12, 4);
-				uint32 pal[4];
-				wyDecodeBCColorPal(c0, c1, pal, false);
-				if (blockSizeX == 4 && blockSizeY == 4)
+				uint32* dst = dstBase + y * w + x;
+				for (sint32 py = 0; py < 4; py++)
 				{
-					uint32* dst = dstBase + y * w + x;
-					for (sint32 py = 0; py < 4; py++)
-					{
-						dst[0] = pal[(indices >> 0) & 3] | ((uint32)aPal[(aBits >> 0) & 7] << 24);
-						dst[1] = pal[(indices >> 2) & 3] | ((uint32)aPal[(aBits >> 3) & 7] << 24);
-						dst[2] = pal[(indices >> 4) & 3] | ((uint32)aPal[(aBits >> 6) & 7] << 24);
-						dst[3] = pal[(indices >> 6) & 3] | ((uint32)aPal[(aBits >> 9) & 7] << 24);
-						indices >>= 8;
-						aBits >>= 12;
-						dst += w;
-					}
-				}
-				else
-				{
-					for (sint32 py = 0; py < blockSizeY; py++)
-					{
-						uint32* dst = dstBase + (y + py) * w + x;
-						const uint32 rowC = (indices >> (py * 8)) & 0xFFu;
-						const uint32 rowA = (uint32)((aBits >> (py * 12)) & 0xFFFu);
-						for (sint32 px = 0; px < blockSizeX; px++)
-						{
-							dst[px] = pal[(rowC >> (px * 2)) & 3] | ((uint32)aPal[(rowA >> (px * 3)) & 7] << 24);
-						}
-					}
+					dst[0] = pal[(indices >> 0) & 3] | ((uint32)aPal[(aBits >> 0) & 7] << 24);
+					dst[1] = pal[(indices >> 2) & 3] | ((uint32)aPal[(aBits >> 3) & 7] << 24);
+					dst[2] = pal[(indices >> 4) & 3] | ((uint32)aPal[(aBits >> 6) & 7] << 24);
+					dst[3] = pal[(indices >> 6) & 3] | ((uint32)aPal[(aBits >> 9) & 7] << 24);
+					indices >>= 8;
+					aBits >>= 12;
+					dst += w;
 				}
 			}
-		}
+			else
+			{
+				for (sint32 py = 0; py < blockSizeY; py++)
+				{
+					uint32* dst = dstBase + (y + py) * w + x;
+					const uint32 rowC = (indices >> (py * 8)) & 0xFFu;
+					const uint32 rowA = (uint32)((aBits >> (py * 12)) & 0xFFFu);
+					for (sint32 px = 0; px < blockSizeX; px++)
+						dst[px] = pal[(rowC >> (px * 2)) & 3] | ((uint32)aPal[(rowA >> (px * 3)) & 7] << 24);
+				}
+			}
+		});
 	}
 
 	void decodePixelToRGBA(uint8* blockData, uint8* outputPixel, uint8 blockOffsetX, uint8 blockOffsetY) override
@@ -2383,27 +2408,19 @@ public:
 	void decode(LatteTextureLoaderCtx* textureLoader, uint8* outputData) override
 	{
 		const sint32 w = textureLoader->width;
-		const sint32 h = textureLoader->height;
-		for (sint32 y = 0; y < h; y += textureLoader->stepY)
-		{
-			const sint32 blockSizeY = (std::min)(4, h - y);
-			for (sint32 x = 0; x < w; x += textureLoader->stepX)
+		wyForEachBCBlock<8>(textureLoader, [outputData, w](const uint8* blockData, sint32 x, sint32 y, sint32 blockSizeX, sint32 blockSizeY) {
+			uint8 rPal[8];
+			wyDecodeBCAlphaPalUnorm(blockData[0], blockData[1], rPal);
+			uint64 rBits = 0;
+			memcpy(&rBits, blockData + 2, 6);
+			for (sint32 py = 0; py < blockSizeY; py++)
 			{
-				const uint8* blockData = LatteTextureLoader_GetInput(textureLoader, x, y);
-				const sint32 blockSizeX = (std::min)(4, w - x);
-				uint8 rPal[8];
-				wyDecodeBCAlphaPalUnorm(blockData[0], blockData[1], rPal);
-				uint64 rBits = 0;
-				memcpy(&rBits, blockData + 2, 6);
-				for (sint32 py = 0; py < blockSizeY; py++)
-				{
-					uint8* dst = outputData + (y + py) * w + x;
-					const uint32 rowR = (uint32)((rBits >> (py * 12)) & 0xFFFu);
-					for (sint32 px = 0; px < blockSizeX; px++)
-						dst[px] = rPal[(rowR >> (px * 3)) & 7];
-				}
+				uint8* dst = outputData + (y + py) * w + x;
+				const uint32 rowR = (uint32)((rBits >> (py * 12)) & 0xFFFu);
+				for (sint32 px = 0; px < blockSizeX; px++)
+					dst[px] = rPal[(rowR >> (px * 3)) & 7];
 			}
-		}
+		});
 	}
 
 	void decodePixelToRGBA(uint8* blockData, uint8* outputPixel, uint8 blockOffsetX, uint8 blockOffsetY) override
@@ -2440,27 +2457,19 @@ public:
 	void decode(LatteTextureLoaderCtx* textureLoader, uint8* outputData) override
 	{
 		const sint32 w = textureLoader->width;
-		const sint32 h = textureLoader->height;
-		for (sint32 y = 0; y < h; y += textureLoader->stepY)
-		{
-			const sint32 blockSizeY = (std::min)(4, h - y);
-			for (sint32 x = 0; x < w; x += textureLoader->stepX)
+		wyForEachBCBlock<8>(textureLoader, [outputData, w](const uint8* blockData, sint32 x, sint32 y, sint32 blockSizeX, sint32 blockSizeY) {
+			uint8 rPal[8];
+			wyDecodeBCAlphaPalSnorm((sint8)blockData[0], (sint8)blockData[1], rPal);
+			uint64 rBits = 0;
+			memcpy(&rBits, blockData + 2, 6);
+			for (sint32 py = 0; py < blockSizeY; py++)
 			{
-				const uint8* blockData = LatteTextureLoader_GetInput(textureLoader, x, y);
-				const sint32 blockSizeX = (std::min)(4, w - x);
-				uint8 rPal[8];
-				wyDecodeBCAlphaPalSnorm((sint8)blockData[0], (sint8)blockData[1], rPal);
-				uint64 rBits = 0;
-				memcpy(&rBits, blockData + 2, 6);
-				for (sint32 py = 0; py < blockSizeY; py++)
-				{
-					uint8* dst = outputData + (y + py) * w + x;
-					const uint32 rowR = (uint32)((rBits >> (py * 12)) & 0xFFFu);
-					for (sint32 px = 0; px < blockSizeX; px++)
-						dst[px] = rPal[(rowR >> (px * 3)) & 7];
-				}
+				uint8* dst = outputData + (y + py) * w + x;
+				const uint32 rowR = (uint32)((rBits >> (py * 12)) & 0xFFFu);
+				for (sint32 px = 0; px < blockSizeX; px++)
+					dst[px] = rPal[(rowR >> (px * 3)) & 7];
 			}
-		}
+		});
 	}
 
 	void decodePixelToRGBA(uint8* blockData, uint8* outputPixel, uint8 blockOffsetX, uint8 blockOffsetY) override
@@ -2527,56 +2536,48 @@ public:
 	void decode(LatteTextureLoaderCtx* textureLoader, uint8* outputData) override
 	{
 		const sint32 w = textureLoader->width;
-		const sint32 h = textureLoader->height;
 		uint16* dstBase = (uint16*)outputData;
-		for (sint32 y = 0; y < h; y += textureLoader->stepY)
-		{
-			const sint32 blockSizeY = (std::min)(4, h - y);
-			for (sint32 x = 0; x < w; x += textureLoader->stepX)
+		wyForEachBCBlock<16>(textureLoader, [dstBase, w](const uint8* blockData, sint32 x, sint32 y, sint32 blockSizeX, sint32 blockSizeY) {
+			uint8 rPal[8], gPal[8];
+			if constexpr (isSnorm)
 			{
-				const uint8* blockData = LatteTextureLoader_GetInput(textureLoader, x, y);
-				const sint32 blockSizeX = (std::min)(4, w - x);
-				uint8 rPal[8], gPal[8];
-				if constexpr (isSnorm)
+				wyDecodeBCAlphaPalSnorm((sint8)blockData[0], (sint8)blockData[1], rPal);
+				wyDecodeBCAlphaPalSnorm((sint8)blockData[8], (sint8)blockData[9], gPal);
+			}
+			else
+			{
+				wyDecodeBCAlphaPalUnorm(blockData[0], blockData[1], rPal);
+				wyDecodeBCAlphaPalUnorm(blockData[8], blockData[9], gPal);
+			}
+			uint64 rBits = 0, gBits = 0;
+			memcpy(&rBits, blockData + 2, 6);
+			memcpy(&gBits, blockData + 10, 6);
+			if (blockSizeX == 4 && blockSizeY == 4)
+			{
+				uint16* dst = dstBase + y * w + x;
+				for (sint32 py = 0; py < 4; py++)
 				{
-					wyDecodeBCAlphaPalSnorm((sint8)blockData[0], (sint8)blockData[1], rPal);
-					wyDecodeBCAlphaPalSnorm((sint8)blockData[8], (sint8)blockData[9], gPal);
-				}
-				else
-				{
-					wyDecodeBCAlphaPalUnorm(blockData[0], blockData[1], rPal);
-					wyDecodeBCAlphaPalUnorm(blockData[8], blockData[9], gPal);
-				}
-				uint64 rBits = 0, gBits = 0;
-				memcpy(&rBits, blockData + 2, 6);
-				memcpy(&gBits, blockData + 10, 6);
-				if (blockSizeX == 4 && blockSizeY == 4)
-				{
-					uint16* dst = dstBase + y * w + x;
-					for (sint32 py = 0; py < 4; py++)
-					{
-						dst[0] = (uint16)rPal[(rBits >> 0) & 7] | ((uint16)gPal[(gBits >> 0) & 7] << 8);
-						dst[1] = (uint16)rPal[(rBits >> 3) & 7] | ((uint16)gPal[(gBits >> 3) & 7] << 8);
-						dst[2] = (uint16)rPal[(rBits >> 6) & 7] | ((uint16)gPal[(gBits >> 6) & 7] << 8);
-						dst[3] = (uint16)rPal[(rBits >> 9) & 7] | ((uint16)gPal[(gBits >> 9) & 7] << 8);
-						rBits >>= 12;
-						gBits >>= 12;
-						dst += w;
-					}
-				}
-				else
-				{
-					for (sint32 py = 0; py < blockSizeY; py++)
-					{
-						uint16* dst = dstBase + (y + py) * w + x;
-						const uint32 rowR = (uint32)((rBits >> (py * 12)) & 0xFFFu);
-						const uint32 rowG = (uint32)((gBits >> (py * 12)) & 0xFFFu);
-						for (sint32 px = 0; px < blockSizeX; px++)
-							dst[px] = (uint16)rPal[(rowR >> (px * 3)) & 7] | ((uint16)gPal[(rowG >> (px * 3)) & 7] << 8);
-					}
+					dst[0] = (uint16)rPal[(rBits >> 0) & 7] | ((uint16)gPal[(gBits >> 0) & 7] << 8);
+					dst[1] = (uint16)rPal[(rBits >> 3) & 7] | ((uint16)gPal[(gBits >> 3) & 7] << 8);
+					dst[2] = (uint16)rPal[(rBits >> 6) & 7] | ((uint16)gPal[(gBits >> 6) & 7] << 8);
+					dst[3] = (uint16)rPal[(rBits >> 9) & 7] | ((uint16)gPal[(gBits >> 9) & 7] << 8);
+					rBits >>= 12;
+					gBits >>= 12;
+					dst += w;
 				}
 			}
-		}
+			else
+			{
+				for (sint32 py = 0; py < blockSizeY; py++)
+				{
+					uint16* dst = dstBase + (y + py) * w + x;
+					const uint32 rowR = (uint32)((rBits >> (py * 12)) & 0xFFFu);
+					const uint32 rowG = (uint32)((gBits >> (py * 12)) & 0xFFFu);
+					for (sint32 px = 0; px < blockSizeX; px++)
+						dst[px] = (uint16)rPal[(rowR >> (px * 3)) & 7] | ((uint16)gPal[(rowG >> (px * 3)) & 7] << 8);
+				}
+			}
+		});
 	}
 
 	void decodePixelToRGBA(uint8* blockData, uint8* outputPixel, uint8 blockOffsetX, uint8 blockOffsetY) override

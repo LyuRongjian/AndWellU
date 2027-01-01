@@ -566,3 +566,17 @@
   - **首次未缓存 360°**：冷区域涌入 94–114 张新纹理/30f 时仍有 `25.7–29.1 FPS`（`dec=30.5–38.9ms` + `up=12.5–14.0ms`）；
   - **CPU / GPU / 内存 / 画面**：进程 CPU **`307% / 800%`（`38.4%`，<90%）**，整机 **`53.8%`（<90%）**；overlay 内存降至 **`5978–6321 MB`**（较 `ag_p15` 再降 ~150MB）；`ag_p19_rot_0..5.png` **6/6 全部干净正常**；全程 `lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。
 - **后续方向**：若要继续消除首次未缓存 360° 旋转的 `25.7–29.1 FPS` 短暂波动，剩两项通用 CPU 优化：① 内联/快路径化 `LatteTextureLoader_GetInput()`（避免每 4×4 块跨 TU 调用与运行期 `stepX/stepY` 除法）并复用 `AddrLibFastDecode.h` 宏瓦片解交织；② 在 `LatteTexture_ReloadData()` 内合并多 mip 的 `FlushReservation` 与 `barrier_image`（针对 `up=12–14ms`）。
+
+## 31. `tm04` 8×8 微瓦片快路径（64× 减少 BC1–BC5 地址计算）
+
+- **通用优化**（`src/Cafe/HW/Latte/Core/LatteTextureLoader.h`）：
+  - 新增 `wyForEachBCBlock<BlockBytes>` 模板，复用 Cemu 已验证的 `LatteAddrLib::ComputeSurfaceAddrFromCoordMacroTiledCached_tm04_sample1()`（`TM_2D_TILED_THIN1`、`numSamples==1`、`step==4x4`、`tableBase[0]==0`、`!wyDiagTrackReads`），每 `8×8` 个 4×4 块（`32×32` 像素）仅计算 1 次宏瓦片基址，内部直接查 `microTilePixelIndexTable` 并按 pipe interleave 公式定位（64× 减少地址计算与跨 TU 调用）；其余模式完整回退 `LatteTextureLoader_GetInput()`。
+  - 统一接入全部 6 个 Android 软解器（`BC1`/`BC2`/`BC3`/`BC4`/`BC4_SNORM`/`BC5_UNORM/SNORM`）。
+- **`ag_p20` 实测验证**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动）：
+  - **`dec` 再次腰斩**：
+    - `f=3630`（91 tex / 786 sl）：`dec` **`24.30 ms`**（较 `ag_p16` `76.35 ms` **-68% / 3.1× 提速**，较 `ag_p17` `40.45 ms` **-40%**）；
+    - `f=3660`（135 tex / 946 sl）：`dec` **`13.31 ms`**（较 `ag_p19` 同量级 964 sl 的 `30.54 ms` **-56% / 2.3× 提速**）；
+    - `f=3750`（49 tex / 456 sl）：`dec` **`15.61 ms`**。
+  - **帧率**：稳态 **20/20s `29.8–30.2 FPS`**（`wallMs/f=33.32 ms/f`、`totalGpuMs/f=20.76 ms/f`、`fenceWait=0.00`）；第二圈 **8/8s `29.5–30.2 FPS`**；首次未缓存 360° 旋转显著抬升至 **`28.5–29.6 FPS`**（仅剩 2 秒因冷区域集中涌入出现 `26.3–26.4 FPS`，其中 `up=11.2–12.9 ms`）。
+  - **CPU / GPU / 画面 / 安全**：进程 CPU **`292% / 800%`（`36.5%`，<90%）**，整机 **`55.5%`（<90%）**，GPU **`58.7%–68.5%`（<90%）**；`ag_p20_rot_0..5.png` **6/6 全部干净正常**；`lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。
+- **下一步**：在 `LatteTexture_ReloadData()` 内对单张纹理的多 mip/slice 做批量上传（合并 `draw_endRenderPass` + `barrier_image` + `FlushReservation` + `vkCmdCopyBufferToImage`），直接砍掉 `up=11.2–12.9 ms`。
