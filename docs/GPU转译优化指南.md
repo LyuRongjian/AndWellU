@@ -1014,3 +1014,15 @@
 - **冷 1 圈真实主因（分布式 draw 量放大）**：
   - `WYCPPROF #44..#57`（`f=4410..4800`）`tot=26.85–33.05 ms/f` 较稳态 `~25.4 ms/f` 整段抬升 **`+4～+8 ms/f`**，源于该 360° 视角 **`dc1: 1334 → 1548 (+16%)`、`dcC: 2856 → 3744 (+31%)`**，导致各阶段等比例放大（`beg 2.75→4.41`、`cont 4.09→5.71`、`setRP 3.10→3.73`、`vkDrw 2.21→2.81`、`other 5.79→7.24` 其中 `tryRec 0.81→0.95`，其余约 `6.3 ms/f` 待进一步拆解）。
 - **备注**：`wallprof=1` 的 `[W]` 逐帧输出依赖 `fpstrace=1`；已在 [LatteTextureLegacy.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp) 为 `B1PROF` 增加桶内单帧峰值 `max=X.XXms@fYYYYY`。
+
+## 60. `ag_p56_diag` 单帧 `[W]` + `B1PROF max=` 定性冷 1 圈与启动簇根因
+
+- **测试条件**：`9e02f41e` 上运行 `fpstrace=1 + wallprof=1 + b1prof=1 + cpprof=1`，纯默认 `rsfilter=0, renderscale=1.0, bcpar=1, pinLittle=1`，覆盖启动簇至 `f=5045+`。
+- **启动/加载期卡顿簇（确认系单帧纹理加载炸弹）**：
+  - `f=3090` 桶：`map=336.72ms(469, max=197.94ms@f3073)`、`zc=128.05ms`、`dec=406.24ms`；
+  - `f=3180` 桶：`map=307.67ms(67, max=257.18ms@f3156)`、`alc=93.56ms`、`zc=55.00ms`、`dec=242.53ms`。
+- **冷 1 圈 360°（定性为“双因素叠加”，GPU/Fence/Swapchain 等待全部为 0）**：
+  - **单帧 `map` 尖峰**：`f=4502` `wall=72.06ms`、`cpCpu=55.48ms`、**`map=34.98ms`（占该帧 `cpCpu` 的 63%）**；`f=4426` `wall=58.09ms`、`cpCpu=46.79ms`、`map=12.06ms`；`f=4186` `map=10.62ms`；`f=4303` `map=9.04ms`。
+  - **分布式每帧 `cpCpu` 抬升 + 调度等待**：`f=4500/4501/4503/4504/4505`（非 `map` 峰值帧）`wall=46.40–60.31ms`、`cpCpu=31.98–45.33ms`（`wall - cpCpu = 12–24ms` 为调度等待/后台竞争）。
+  - 全程 **`sAcq=0.00ms`、`sFnc=0.00ms`、`sWAv=0.00ms`、`sPW=0.00ms`、`swp=0.20–0.71ms`**——彻底排除 GPU / swapchain / fence 阻塞。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p56_diag_{fpstrace,log,logcat}.txt`。
