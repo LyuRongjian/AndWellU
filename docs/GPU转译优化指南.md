@@ -846,3 +846,15 @@
     - bucket 17（三圈）：`wallMs/f=34.72 ms/f`（`28.80 FPS`）、`totalGpu=22.34 ms/f`、`fenceWait=0.00`。
   - **CPU / GPU / 画面 / 安全**：进程 CPU **`285% / 800%`（`35.6%`，<90%）**，整机 **`56.0%`（<90%）**，GPU **`61.2%–71.0%`（<90%）**；`ag_p27_rot_0..5.png` **6/6 全部干净正常**（overlay `27.28–29.71 FPS`）；`bcZ=0`、`bcY=0`。
   - **严格 `≤100ms / ≥28 FPS` 逐帧审计**：1870 帧内仍有 `16` 段 >100ms 突发（首圈冷载 `120–292 ms`；另在稳态 `fr=4467` 与三圈 `fr=5058` 出现 `735 ms` / `1102 ms` 下降，同期 `top` 显示 `Mem free=146MB`、`[kdamond.0]` 与 `com.android.providers.media.module=81.4%` 后台活动活跃，非本模拟器缓存裁剪或块分配引发）。严格口径尚未完全通过。
+
+## 48. `LatteThread` 独占第 4 大核（`slot=3 → cpu4`）A/B 负结果回退（`ag_p39`）
+
+- **实验**：将 `LatteThread` 由 `slot=-1`（`mask=0xf0`, `cpu4..7`）改为 `slot=3`（`mask=0x10`, `cpu4` X4 3.30GHz）+ `setpriority(PRIO_PROCESS, 0, -4)`。
+- **`ag_p39` 实测（vs `ag_p38` `slot=-1`）— 明确退化，已回退 `slot=-1`（保留 `nice -4`）**：
+  - 稳态 `renderCpuMs/f`：`17.85–18.13 → 20.08–20.35 ms/f`（**`+2.2 ms/f` 退化**）；
+  - 冷 360° `bucket 17` `renderCpuMs/f`：`21.82 → 24.50 ms/f`（**`+2.68 ms/f` 退化**）；
+  - 首圈冷 360° 前半 `4500..4799`：`28.00 → 27.01 FPS`（**`-0.99 FPS`**）；
+  - 稳态 `3300..4499`：`0/0/0/0 → 1/1/0/1` 段 >100 ms；缓存第二圈 `5100..5399`：`29.95 → 29.58 FPS`。
+  - （注：`ag_p39_rot_4.png` 为 `1.22 MB`，核对系镜头紧贴岩壁背面。）
+- **原因**：天玑 9400+（`1×X925 @ 3.73GHz + 3×X4 @ 3.30GHz`）上，`LatteThread` 钉死在 `cpu4`（X4）后**失去了突发上到超大核 `cpu7`（X925）的能力**，导致 `renderCpuMs/f` 大幅退化。
+- **保留方案**：[LatteThread.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteThread.cpp) 回退为 `PinCurrentThreadToBigCores(-1)`（保留大核+超大核完整访问），仅保留 `setpriority(PRIO_PROCESS, 0, -4)`。

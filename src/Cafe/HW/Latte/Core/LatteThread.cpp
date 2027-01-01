@@ -15,6 +15,7 @@
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
 #include "util/helpers/helpers.h"
 #if defined(__ANDROID__)
+#include <sys/resource.h>
 #include "util/helpers/HostCpuAffinity.h" // OE368
 #endif
 
@@ -131,7 +132,14 @@ int Latte_ThreadEntry()
 {
 	SetThreadName("LatteThread");
 #if defined(__ANDROID__)
-	WyHostAffinity::PinCurrentThreadToBigCores(-1); // OE368: 渲染/CP 线程允许在大核簇内调度 (r26 -1 优于 r28 单核 3)
+	{
+		// Best-effort nice boost so background nice-0 tasks (e.g. media indexing) do not preempt
+		// the command-processor / render thread during streaming bursts.
+		// Keep slot=-1 (full big+prime cluster) — pinning to slot=3 (cpu4 X4) regressed
+		// renderCpuMs/f by +2.2~2.7ms/f on Dimensity 9400+ by locking LatteThread out of cpu7 (X925).
+		setpriority(PRIO_PROCESS, 0, -4);
+		WyHostAffinity::PinCurrentThreadToBigCores(-1);
+	}
 #endif
 	sint32 w,h;
 	WindowSystem::GetWindowPhysSize(w,h);
