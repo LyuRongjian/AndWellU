@@ -4573,8 +4573,22 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 			!m_state.colorBufferSyncPending &&
 			snap->cleanFbo == m_state.activeFBO &&
 			snap->cleanSyncEpoch == m_wyColorSyncEpoch);
+		const bool l_wyNoSyncSnapReuse = []() -> bool {
+#ifdef __ANDROID__
+			static const bool s_en = []() -> bool {
+				char p[PROP_VALUE_MAX] = { 0 };
+				if (__system_property_get("debug.andwellu.nosyncsnap", p) > 0 && p[0] == '0')
+					return false;
+				return true;
+			}();
+			return s_en;
+#else
+			return true;
+#endif
+		}();
 		const bool l_sameOpenFboNoSync = (l_sameOpenFboBase &&
 			(snap->cleanWriteGen == t->m_wyColorWriteGen ||
+			l_wyNoSyncSnapReuse ||
 			WyR17Probes::IsBisectAddr(t->physAddress)));
 		WyR17Probes::SlotStatTracker::Inst().OnTextureRead(t);
 		if (l_sameOpenFboBase && snap->cleanValid && snap->cleanTex == t &&
@@ -5125,6 +5139,76 @@ VkDescriptorSet VulkanRenderer::wy_resolveColorReadOnlyShadow(VkDescriptorSetInf
 	if (!l_eligible)
 		return VK_NULL_HANDLE;
 
+	// Diagnostic (debug.andwellu.snapaudit=1): check how many snapshotted color targets are
+	// NOT written by the current draw's CB_TARGET_MASK & CB_SHADER_MASK (or are read-only),
+	// and check FBO shape (color count, depth attached, blend enabled) for ping-pong/ELISION design.
+	{
+		static const bool s_snapAuditEn = []() -> bool {
+#ifdef __ANDROID__
+			char p[PROP_VALUE_MAX] = { 0 };
+			return __system_property_get("debug.andwellu.snapaudit", p) > 0 && p[0] == '1';
+#else
+			return false;
+#endif
+		}();
+		if (s_snapAuditEn)
+		{
+			const uint32 l_tmask = LatteGPUState.contextNew.CB_TARGET_MASK.get_MASK() & LatteGPUState.contextRegister[mmCB_SHADER_MASK];
+			const uint32 l_blendEn = LatteGPUState.contextNew.CB_COLOR_CONTROL.get_BLEND_MASK();
+			uint32 l_fboCols = 0;
+			for (uint32 i = 0; i < 8; ++i)
+				if (m_state.activeFBO->colorBuffer[i].texture) l_fboCols++;
+			const bool l_hasDepth = (m_state.activeFBO->depthBuffer.texture != nullptr);
+			uint32 l_unwritten = 0;
+			uint32 l_written = 0;
+			for (uint32 k = 0; k < l_numCols; ++k)
+			{
+				bool isWritten = false;
+				for (uint32 i = 0; i < 8; ++i)
+				{
+					auto& cb = m_state.activeFBO->colorBuffer[i];
+					if (cb.texture && static_cast<LatteTextureVk*>(cb.texture->baseTexture) == l_cols[k])
+					{
+						if ((l_tmask & (0xFu << (i * 4))) != 0)
+							isWritten = true;
+					}
+				}
+				if (isWritten) l_written++; else l_unwritten++;
+			}
+			static uint64 s_calls = 0, s_totCols = 0, s_unwCols = 0, s_wrCols = 0, s_roDraws = 0, s_hasDep = 0, s_bl = 0, s_c1 = 0, s_c2 = 0, s_c3p = 0;
+			static uint64 s_depWr = 0, s_depTest = 0, s_fsInfo = 0, s_fsOvwOk = 0;
+			static uint32 s_lastFr = 0;
+			s_calls++;
+			s_totCols += l_numCols;
+			s_unwCols += l_unwritten;
+			s_wrCols += l_written;
+			if (l_written == 0) s_roDraws++;
+			if (l_hasDepth) s_hasDep++;
+			if (l_blendEn) s_bl++;
+			if (l_fboCols == 1) s_c1++;
+			else if (l_fboCols == 2) s_c2++;
+			else if (l_fboCols >= 3) s_c3p++;
+			const auto& l_db = LatteGPUState.contextNew.DB_DEPTH_CONTROL;
+			if (l_db.get_Z_WRITE_ENABLE()) s_depWr++;
+			if (l_db.get_Z_ENABLE()) s_depTest++;
+			if (m_wyFirstDrawInfo.valid)
+			{
+				s_fsInfo++;
+				if (m_wyFirstDrawInfo.count <= 6)
+					s_fsOvwOk++;
+			}
+			const uint32 curFr = LatteGPUState.frameCounter;
+			if (curFr != s_lastFr && (curFr % 120) == 0)
+			{
+				s_lastFr = curFr;
+				cemuLog_log(LogType::Force, "[SNAPAUDIT] fr={} calls={} cols={} unw={} dTest={} dWr={} fsInfo={} fsSmall={} blend={} fboCols(1/2/3+)={}/{}/{} tmask={:08x}",
+					curFr, s_calls, s_totCols, s_unwCols, s_depTest, s_depWr, s_fsInfo, s_fsOvwOk, s_bl, s_c1, s_c2, s_c3p, l_tmask);
+				s_calls = s_totCols = s_unwCols = s_wrCols = s_roDraws = s_hasDep = s_bl = s_c1 = s_c2 = s_c3p = 0;
+				s_depWr = s_depTest = s_fsInfo = s_fsOvwOk = 0;
+			}
+		}
+	}
+
 	VkDescriptorSet ds = wy_getSelfFeedbackSnapshotDSMulti(pixelDS, l_cols, l_numCols);
 	if (ds == VK_NULL_HANDLE)
 		return VK_NULL_HANDLE;
@@ -5495,8 +5579,22 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			!m_state.colorBufferSyncPending &&
 			snap->cleanFbo == m_state.activeFBO &&
 			snap->cleanSyncEpoch == m_wyColorSyncEpoch);
+		const bool l_wyNoSyncSnapReuse = []() -> bool {
+#ifdef __ANDROID__
+			static const bool s_en = []() -> bool {
+				char p[PROP_VALUE_MAX] = { 0 };
+				if (__system_property_get("debug.andwellu.nosyncsnap", p) > 0 && p[0] == '0')
+					return false;
+				return true;
+			}();
+			return s_en;
+#else
+			return true;
+#endif
+		}();
 		const bool l_sameOpenFboNoSync = (l_sameOpenFboBase &&
 			(snap->cleanWriteGen == targetTex->m_wyColorWriteGen ||
+			l_wyNoSyncSnapReuse ||
 			WyR17Probes::IsBisectAddr(targetTex->physAddress)));
 		WyR17Probes::SlotStatTracker::Inst().OnTextureRead(targetTex);
 		if (l_sameOpenFboBase && snap->cleanValid && snap->cleanTex == targetTex &&

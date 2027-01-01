@@ -317,3 +317,21 @@
   - `[RSMIXFIX] unscale depth phys=f4240800 64x64 fmt=080e` 触发 1 次，64×64 `[RSMIX]` 归零；
   - `[RSMEM2] phys=38040000 1280x720 -> 1920x1080 fmt=0001` 与 `phys=38aaa800 1280x720 -> 1920x1080 fmt=0019` 正常缩放，`38040000` `[RSMIXSAMPL]` 归零；
   - 截图 `rs15_clean_final1.png` 画面完全正确（中央 RGB `121.48 / 124.71 / 91.33`，`Diff1to2=4.29`）；当前 1080p 基线 **`10.08–11.56 FPS / 86.2–97.9 ms/f`（GPU 98.7–99.7%）**。
+
+## 19. 原生 720p30 达标：通用 `SurfaceSync` 门控自快照复用（`nosyncsnap` 默认 ON）
+
+- 目标变更：用户拍板停止 1080p45/2K 方向，唯一目标改为 **kpad `25079RPDCC` + 原生 720p（`renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动）+ 原生 30FPS 稳态 + 画面正确 + 稳态 GPU/CPU 均 <90%**。
+- 根因定位：
+  - `snapaudit3` 证实 317/f 自反馈 draw 中 `unw=0`、`blend=0`、`fboCols>=3` 占 99.7%、`dTest=100%`、`dWr=78.2%`、`fsInfo=57/f`、`fsSmall=1/f`（非全屏覆盖 pass，排除 `ppAlt` 全屏覆写作为主力）。
+  - 进一步核查 `wy_getSelfFeedbackSnapshotDSMulti` 与 `wy_getSelfFeedbackSnapshotDS`：两条路径在**同一已打开 render pass FBO、期间未发生客端 `SurfaceSync(CB_ALL_DEST_BASE_ENA)`（`!colorBufferSyncPending && snap->cleanSyncEpoch == m_wyColorSyncEpoch`）、同一 cmdBuf、同一 `transferWriteSeq` 与 `overlapSum`** 时，仍因 `m_wyColorWriteGen` 递增而悲观触发全屏 `vkCmdCopyImage` + 断 pass。
+  - 在 Wii U GX2（R600/Latte）硬件语义中，CB 写缓存与 TC 纹理缓存之间在未发出 `SurfaceSync(CB_ALL_DEST_BASE_ENA)` 前并不保证同 pass 可见性；此前代码每 draw 强制全屏快照拷贝属于过度悲观同步。
+- 通用实现（无任何地址/游戏/`psHash` 白名单，默认 ON，opt-out `debug.andwellu.nosyncsnap=0`）：
+  - 在 `VulkanRendererCore.cpp` 的 `wy_getSelfFeedbackSnapshotDSMulti` 与 `wy_getSelfFeedbackSnapshotDS` 中，`l_sameOpenFboBase` 成立时直接复用已有快照（仍保留 `SurfaceSync(CB_ALL_DEST_BASE_ENA)`、FBO 切换、`cmdBuf`、`transferWriteSeq`、`overlapSum` 失效条件）。
+  - 同步保留 `debug.andwellu.snapaudit=1` 纯诊断（默认关）。
+- kpad 原生 720p A/B 与稳态证据（`rs_harness.ps1`，`renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动）：
+  - **基线 `rs10_clean_base`**（关闭复用，`r17bisect=none`）：`18.54–19.01 FPS`、GPU **`99.1–100.0%`（`52.34–54.14 ms/f`）**；`R17TS`（buckets 11–14）：`copyCnt/f=508.1–510.0`（`17.45–19.26 ms/f`）、`breakCnt/f=316.7–318.0`（`brkExcl=6.60–6.97 ms/f`）、`passMs/f=25.94–26.58 ms/f`、`totalGpuMs/f=50.37–52.31 ms/f`。
+  - **默认 ON `rs10_nosyncsnap_def`**（未设 `r17bisect`，未设 `nosyncsnap`）：
+    - 截图 FPS/GPU：**`30.04 / 30.12 / 29.61 FPS`**、GPU **`64.6% / 65.2% / 65.4%`（`21.50 / 21.65 / 22.08 ms/f`）**（**<90%**）。
+    - `R17TS` 连续 13 个 300 帧稳态桶（`bucket=11..23`, `fr=3601..7201`, 3,900 帧）：`copyCnt/f=9.0`（**`0.76–0.81 ms/f`，-98.2%/-95.7%**）、`breakCnt/f=6.0`（**`brkExcl=0.16–0.18 ms/f`，-98.1%/-97.4%**）、`passMs/f=20.28–21.62 ms/f`（**-21%**）、`totalGpuMs/f=21.21–22.60 ms/f`（**-58%，2.4× 加速**）、`dropCnt/f=0.0`、`ident=OK`。
+    - 稳态 CPU（`top -b -n 3 -d 2`，8 核 = 800%，`bucket=11` 同期采样）：整机 CPU **`49.1% / 57.8% / 58.1%`**（**<90%**）；`dev.andwellu.emulator.debug` 进程 **`270% / 312% / 314%`（折合整机 `33.8% / 39.0% / 39.3%`，<90%）**。
+    - 画面验证：`rs10_nosyncsnap_def_final1/2/3.jpg` 天空、云层、远山、时光神殿、岩壁、藤蔓、林克、老人、草地、阴影、篝火火焰与半透明烟雾、HUD 全部清晰正常（`final2` 为实时云影飘过，`final3` 恢复阳光照射）。
