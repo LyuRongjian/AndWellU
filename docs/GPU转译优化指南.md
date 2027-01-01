@@ -956,3 +956,15 @@
   - **冷 1 圈 `4200..5099`**：`27.45 / 27.33 / 26.80 FPS`（`12/13/8` 段 `>100 ms`；`media.module` 运行期一度占 `82.1%`）；
   - **GPU / CPU / 内存 / 画面**：GPU `21.11–21.77 ms/f`（`56.9%–64.0% < 90%`）、`ident=OK`、`fenceWait=0.00`；`top_after` 进程 CPU **`259%/800%`（`32.4% < 90%`，历史最低）**、整机 `44.5%`（`idle=444%`）；`lowMem=0`、`aggressive=0`、`over=0`、`trimDel=0`、Swap 恒定 `1197MB`；`ag_p50_rot_0..5.png` + `ag_p50_final.png` **7/7 全部干净正常**（OSD `27.25–29.87 FPS`）。
 - **诚实未达标项**：冷 1 圈 360° 首次 `.Tex1.sbfres` 流式加载期与回收期仍存在 `>100 ms` 突发，全场景严格 `≤100 ms / ≥28 FPS` 仍未达成。
+
+## 56. `WyBcParPool` 大纹理（`≥512×512`）宏块行工作窃取并行解码（`ag_p51`）
+
+- **前提核验**：`ag_p50_long` 在冷圈 `fr=4800..5400` 期间 `deleted=0`，证实 `fr=4919` 长慢帧段与 `maxDelete=2` 平滑回收无关（系流式 `.Tex1.sbfres` + `media.module=82.1%` 所致）。
+- **通用优化**（[LatteTextureLoader.h](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLoader.h)）：
+  - 新增 `WyBcParPool`（2 个常驻工作线程 + `LatteThread` 自身协作，按 `yt += 8` 宏块行 `fetch_add` 工作窃取，输出行完全互不重叠，比特等价；退出时 `join` 清理）。
+  - 仅在 `blkW * blkH >= 16384 && blkH >= 64`（`≥512×512`）时启用，完全避免小纹理/小 mip 的线程唤醒开销；支持 `debug.andwellu.bcpar=0` 关闭、`debug.andwellu.bcparpin=1` 绑小核 A/B。
+- **`ag_p51` 实测（`bcpar=1, bcparpin=0`，纯默认 `rsfilter=0, renderscale=1.0, vtxlazyrec=0`，3 圈 360° 至 `fr=6464`）**：
+  - **冷 1 圈 `R17M5`**：冷桶 `14/15/16` 为 **`36.42 / 35.53 / 36.68 ms/f`**（均值 **`36.21 ms/f`**，较 `ag_p50_long` 峰值桶 `37.81 ms/f` 降 **`-1.13 ms/f`**）；`4200..4499` `28.44 FPS`、`4500..4799` `27.42 FPS`、`4800..5099` `29.96 FPS`（`1` 段 `3f/123 ms`）；（注：`ag_p51` 旋转起始略早，`3900..4199` 为 `27.03 FPS`）。
+  - **稳态 & 长稳态**：`3300..3599` `30.00 FPS`（`0` 段）、`3600..3899` `29.97 FPS`（`1` 段 `3f/122 ms`）、`6000..6464` **`30.06 / 30.06 FPS`，`0 / 0` 段 `>100 ms`**（`max=41–44 ms`）。
+  - **GPU / CPU / 内存 / 画面**：GPU `20.61–21.97 ms/f`（`60.0%–66.0% < 90%`）、`ident=OK`、`fenceWait=0.00`；`top_after` 进程 CPU **`255%/800%`（`31.9% < 90%`，历史最低）**、`idle=459%`、`sys=59%`（`top` 稳态期 `media.module=79.3%`）；`lowMem=0`、`aggressive=0`、`over=0`、`trimDel=0`、Swap 恒定 `1197MB`；`ag_p51_rot_0..5.png` + `ag_p51_final.png` **7/7 全部干净正常**（OSD `26.56–30.04 FPS`，含 `2–28 async`）。
+- **诚实未达标项**：冷 1 圈 360° 首次流式加载期仍存在 `>100 ms` 突发，全场景严格 `≤100 ms / ≥28 FPS` 仍未达成。

@@ -8,6 +8,15 @@
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
+#if defined(__ANDROID__)
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <sys/system_properties.h>
+#include "util/helpers/HostCpuAffinity.h"
+#endif
 
 struct WyDiagUploadOut
 {
@@ -1890,6 +1899,107 @@ static inline uint32x4_t wyDecodeBCColorRow_NEON(uint32 rowBits, uint8x16_t palB
 }
 #endif
 
+#if defined(__ANDROID__)
+struct WyBcParPool
+{
+	static constexpr int kWorkers = 2;
+	std::mutex mtx;
+	std::condition_variable cvStart;
+	std::condition_variable cvDone;
+	std::thread workers[kWorkers];
+	std::atomic<bool> stop{ false };
+	uint64 jobGen{ 0 };
+	int workersDone{ 0 };
+	std::function<void()> currentTask;
+
+	static bool IsEnabled()
+	{
+		static const bool s_on = []() {
+			char p[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.bcpar", p) > 0 && p[0] == '0')
+				return false;
+			return true;
+		}();
+		return s_on;
+	}
+
+	static bool PinLittle()
+	{
+		static const bool s_pin = []() {
+			char p[PROP_VALUE_MAX] = { 0 };
+			return __system_property_get("debug.andwellu.bcparpin", p) > 0 && p[0] == '1';
+		}();
+		return s_pin;
+	}
+
+	WyBcParPool()
+	{
+		for (int i = 0; i < kWorkers; ++i)
+		{
+			workers[i] = std::thread([this]() {
+				if (PinLittle())
+					WyHostAffinity::PinCurrentThreadToLittleCores();
+				uint64 myGen = 0;
+				while (true)
+				{
+					std::function<void()> task;
+					{
+						std::unique_lock<std::mutex> lk(mtx);
+						cvStart.wait(lk, [&]() { return stop.load(std::memory_order_relaxed) || jobGen != myGen; });
+						if (stop.load(std::memory_order_relaxed))
+							return;
+						myGen = jobGen;
+						task = currentTask;
+					}
+					if (task)
+						task();
+					{
+						std::lock_guard<std::mutex> lk(mtx);
+						if (++workersDone == kWorkers)
+							cvDone.notify_one();
+					}
+				}
+			});
+		}
+	}
+
+	~WyBcParPool()
+	{
+		{
+			std::lock_guard<std::mutex> lk(mtx);
+			stop.store(true, std::memory_order_relaxed);
+		}
+		cvStart.notify_all();
+		for (int i = 0; i < kWorkers; ++i)
+			if (workers[i].joinable())
+				workers[i].join();
+	}
+
+	void Run(std::function<void()> task)
+	{
+		{
+			std::lock_guard<std::mutex> lk(mtx);
+			currentTask = task;
+			workersDone = 0;
+			++jobGen;
+		}
+		cvStart.notify_all();
+		task();
+		{
+			std::unique_lock<std::mutex> lk(mtx);
+			cvDone.wait(lk, [&]() { return workersDone == kWorkers; });
+			currentTask = nullptr;
+		}
+	}
+};
+
+inline WyBcParPool& GetWyBcParPool()
+{
+	static WyBcParPool s_pool;
+	return s_pool;
+}
+#endif
+
 template<uint32 BlockBytes, typename BlockFn>
 static inline void wyForEachBCBlock(LatteTextureLoaderCtx* tl, BlockFn&& fn)
 {
@@ -1913,8 +2023,7 @@ static inline void wyForEachBCBlock(LatteTextureLoaderCtx* tl, BlockFn&& fn)
 				const uint32 raw = (uint32)tableBase[i] * BlockBytes;
 				elemOffTbl[i] = (raw & 0xFFu) | ((raw & ~0xFFu) << 3);
 			}
-			for (sint32 yt = 0; yt < blkH; yt += 8)
-			{
+			auto processTileRow = [tl, blkW, blkH, &elemOffTbl, &fn](sint32 yt) {
 				const sint32 ryEnd = (std::min)(8, blkH - yt);
 				for (sint32 xt = 0; xt < blkW; xt += 8)
 				{
@@ -1931,7 +2040,25 @@ static inline void wyForEachBCBlock(LatteTextureLoaderCtx* tl, BlockFn&& fn)
 						}
 					}
 				}
+			};
+#if defined(__ANDROID__)
+			if (WyBcParPool::IsEnabled() && (sint64)blkW * (sint64)blkH >= 16384 && blkH >= 64)
+			{
+				std::atomic<sint32> nextYt{ 0 };
+				GetWyBcParPool().Run([&]() {
+					while (true)
+					{
+						const sint32 yt = nextYt.fetch_add(8, std::memory_order_relaxed);
+						if (yt >= blkH)
+							break;
+						processTileRow(yt);
+					}
+				});
+				return;
 			}
+#endif
+			for (sint32 yt = 0; yt < blkH; yt += 8)
+				processTileRow(yt);
 			return;
 		}
 	}
