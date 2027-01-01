@@ -394,6 +394,19 @@ uint32 VkTextureChunkedHeap::allocateNewChunk(uint32 chunkIndex, uint32 minimumA
 	minimumAllocationSize = (minimumAllocationSize + (32 * 1024 - 1)) & ~(32 * 1024 - 1);
 
 	uint32 allocationSize = 1024 * 1024 * 128;
+#ifdef __ANDROID__
+	static const uint32 s_androidChunkSizeMB = []() -> uint32 {
+		char p[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.chunkmb", p) > 0)
+		{
+			const int mb = atoi(p);
+			if (mb >= 16 && mb <= 256)
+				return (uint32)mb;
+		}
+		return 32u;
+	}();
+	allocationSize = 1024u * 1024u * s_androidChunkSizeMB;
+#endif
 	if (chunkIndex == 0)
 	{
 		// make the first allocation smaller, this decreases wasted memory when there are textures that require specific flags (and thus separate heaps)
@@ -421,9 +434,13 @@ uint32 VkTextureChunkedHeap::allocateNewChunk(uint32 chunkIndex, uint32 minimumA
 			allocInfo.memoryTypeIndex = memType;
 
 			VkDeviceMemory imageMemory;
+			const auto t0 = std::chrono::steady_clock::now();
 			VkResult r = vkAllocateMemory(VulkanRenderer::GetInstance()->GetLogicalDevice(), &allocInfo, nullptr, &imageMemory);
 			if (r != VK_SUCCESS)
 				continue;
+			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+			if (ms >= 1.0)
+				cemuLog_log(LogType::Force, "[CHUNKALLOC] chunk={} sizeMB={} type={} took={:.2f}ms", chunkIndex, allocationSize / (1024u * 1024u), memType, ms);
 			m_list_chunkInfo[chunkIndex].mem = imageMemory;
 			return allocationSize;
 		}

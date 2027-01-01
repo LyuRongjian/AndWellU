@@ -550,3 +550,19 @@
   - **稳态 & 第二圈**：稳态 **`29.5–30.2 FPS`**（19/19 秒），第二圈 **`29.4–30.1 FPS`**（8/8 秒）；`R17M5 wallMs/f=33.44–33.57 ms/f`、`renderCpuMs/f=18.02–18.05 ms/f`、`R17TS totalGpuMs/f=20.67–20.93 ms/f`。
   - **CPU & 安全**：进程 CPU **`303% / 800%`（`37.9%`，<90%）**，整机 **`58.4%`（<90%）**；全程 `lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。
 - **下一步**：① 排查 `rel - dec - up` 中仍存在的 `22–25 ms` 尖峰（`AllocateOnHost` vs `ResetTextureChangeTracker`）；② 对大纹理 `BC*_To_*::decode()` 做多核行条带并行（利用 kpad 空闲 5 核）进一步消除首次冷旋转掉帧。
+
+## 30. 并行 BCn 负结果回滚 + Android 纹理块 `128MB→32MB` 消除 22ms 同步卡顿
+
+- **`ag_p18` 负结果（已回滚）**：
+  - 尝试用 3 个常驻工作线程 + `std::condition_variable` 对 `BC1`/`BC2`/`BC3`/`BC5` 做行条带并行（`>= 2048` 块触发）。`ag_p18_rot_0..5.png` 6/6 画面正常，但 Android 上 `cv.notify_all()` / futex 唤醒开销压过并行收益，`dec` 由 `40.45 → 64.66 ms`、`33.87 → 52.22 ms` 退化，已立即回滚至 `ee00b515`。
+  - 同时 `ag_p18` `f=4020`（仅 3 张新纹理、`dec=2.84ms`、`up=0.18ms` 却 **`rel=23.71ms`**）实锤 `rel - dec - up` 的 `20–25ms` 单帧尖峰来自 `VkTextureChunkedHeap::allocateNewChunk()` 同步调用 **`vkAllocateMemory(128MB)`**。
+- **通用优化**（`src/Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.cpp`）：
+  - Android 下将 `VkTextureChunkedHeap::allocateNewChunk()` 的常规块大小由 `128MB` 降至 **`32MB`**（可通过 `debug.andwellu.chunkmb` 覆盖），并增加 `[CHUNKALLOC]` 耗时日志（>=1ms 打印）。仍覆盖 16MB 专用阈值下的全部常规纹理，减少内存浪费并将单次内核清零停顿缩小 4×。
+- **`ag_p19` 实测验证**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动）：
+  - **`[CHUNKALLOC]` 实证**：全部 32MB `vkAllocateMemory()` 耗时稳定在 **`3.38–7.15 ms`（均值 `~5.1 ms`）**，彻底消除原 128MB 块的 `20–25ms` 突刺；
+  - 历史尖峰窗口改善：`f=3360`（5 tex）`22.91–27.79 → 4.62 ms`，`f=4020`（2–3 tex）`23.90 → 1.48 ms`，`f=3720`（72 tex）`44.33 → 23.73 ms`；
+  - **稳态**：**20/20 连续秒 `29.6–30.1 FPS`**，`R17M5 wallMs/f=33.26 ms/f`、`R17TS totalGpuMs/f=20.72–20.75 ms/f`、`fenceWait=0.00`；
+  - **第二圈复用视角 360°**：**8/8 连续秒 `29.5–30.2 FPS`**（末 6 秒 `30.0–30.1 FPS`）；
+  - **首次未缓存 360°**：冷区域涌入 94–114 张新纹理/30f 时仍有 `25.7–29.1 FPS`（`dec=30.5–38.9ms` + `up=12.5–14.0ms`）；
+  - **CPU / GPU / 内存 / 画面**：进程 CPU **`307% / 800%`（`38.4%`，<90%）**，整机 **`53.8%`（<90%）**；overlay 内存降至 **`5978–6321 MB`**（较 `ag_p15` 再降 ~150MB）；`ag_p19_rot_0..5.png` **6/6 全部干净正常**；全程 `lowMem=0`、`over=0`、`trimDel=0`、`bcZ=0`、`bcY=0`。
+- **后续方向**：若要继续消除首次未缓存 360° 旋转的 `25.7–29.1 FPS` 短暂波动，剩两项通用 CPU 优化：① 内联/快路径化 `LatteTextureLoader_GetInput()`（避免每 4×4 块跨 TU 调用与运行期 `stepX/stepY` 除法）并复用 `AddrLibFastDecode.h` 宏瓦片解交织；② 在 `LatteTexture_ReloadData()` 内合并多 mip 的 `FlushReservation` 与 `barrier_image`（针对 `up=12–14ms`）。
