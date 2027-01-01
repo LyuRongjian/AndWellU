@@ -10201,9 +10201,16 @@ void VulkanRenderer::bufferCache_init(const sint32 bufferSize)
 	}
 	*/
 	char l_bcHost[PROP_VALUE_MAX] = { 0 }; // OE349o68b
-	// OE372: 恢复显式 opt-in。bchost 仍有 in-flight 数据竞争问题（Copilot 审查），
-	// 正确性修复前默认关闭；debug.andwellu.bchost=1 仅用于实验。
+	// Default ON on Android (opt-out via debug.andwellu.bchost=0): bypasses the broken m_wyRing
+	// indirection (which caused 360-deg vertex corruption on Mali-G925) and eliminates ~48/f
+	// mid-pass bufferCache_upload render-pass breaks, achieving ~21 ms/f (61-66% GPU) with 360-deg
+	// clean visuals (ag_t10). Caveat: no per-range in-flight lock across frames; monitor for
+	// flicker in future scenes and keep debug.andwellu.bchost=0 available as a fallback.
+#if defined(__ANDROID__)
+	m_bchost = !(__system_property_get("debug.andwellu.bchost", l_bcHost) > 0 && l_bcHost[0] == '0');
+#else
 	m_bchost = (__system_property_get("debug.andwellu.bchost", l_bcHost) > 0 && l_bcHost[0] == '1');
+#endif
 	if(!m_useHostMemoryForCache)
 	{
 		bool l_created = false;

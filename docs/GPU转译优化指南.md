@@ -394,3 +394,19 @@
   3. 保留 `IsAsyncPipelineAllowed` 对启用 streamout 的 draw 强制同步编译的通用正确性修复。
   4. 保留 Android 编译线程优先级降低（`nice +10`，对齐 `_WIN32`）与 `compilePl` 上限 4 线程（opt-out `debug.andwellu.compprio=0`）、`copySurface_initShaders()` 初始化预热及 `VulkanPipelineStableCache` 加载不刷 overlay。
 - 后续性能优化目标（优先级 2，在保证 100% 画面正确前提下）：当前默认正确性基线 `ag_t9` 在 720p 下约 **`27.8 FPS / 30.4–33.3 GPU ms/f`**（CPU `<50%`，已达标），距稳态 `30 FPS` 且 `GPU <90%` 仅差 **`~2–4 ms/f`**（主因 `bcring=0` 后 `passMs` 由 `21 ms/f` 升至 `29–32 ms/f`）。下一步应在不引入 `m_wyRing` 直接顶点绑定的前提下，优化 `bufferCache_upload` 合批 / 减少 pass 中断，或定位 `m_wyRing` 顶点直接绑定在 Mali-G925 上的具体原因后再恢复。
+
+## 21. 达成 720p30 + 稳态 GPU/CPU <90% + 360° 无错：默认启用 `m_bchost`（`debug.andwellu.bchost=0` 可回退）
+
+- `fpstrace` 归因（`ag_upprof_log.txt` / `fps_trace.txt`，`bcring=0, strmdefer=0, nosyncsnap=1`）：
+  - `upB = 0,916,396,32,0,155,0,0` → 每秒 **1,499 次（`48.4/f`）** pass 中途 `bufferCache_upload` 断 pass（`site[1]` `uploadPages` 29.5/f、`site[2/3]` `uploadPageWithStreamoutFiltered` 13.8/f、`site[6]` `snapshotData` 5.0/f）；总 `bcN=5,668/s`、`bcMB=29.0 MB/s`、`attL=attS=22.3 GB/s`。
+- `bchost=1` 对照验证（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 系统 Mali 驱动）：
+  - `ag_t10`（`bchost=1`，零重编译，18 角度两圈 360°）：**18/18 完全干净**，`R17TS` **`20.38–21.59 GPU ms/f`**，HUD **GPU `60.6%–66.5%`**，`top` 整机 CPU **`45.9%–46.9%`**、`AndWellU` **`31.4%–35.1%`**。
+  - **结论**：Mali-G925 可正常直接读取 `HOST_VISIBLE | HOST_COHERENT` 顶点/常量缓冲；此前 `ag_t2..ag_t8` 的 360° 几何损坏源自 `m_wyRing` 间接映射层自身，而非 Mali 对 `HOST_VISIBLE` 顶点缓冲不兼容。启用 `m_bchost` 同时消除了全部 `48.4/f` 的 mid-pass `bufferCache_upload` 断 pass。
+- 默认路径改动（无游戏/地址/`psHash` 白名单）：
+  - `VulkanRenderer.cpp`：Android 默认开启 `m_bchost`（opt-out：`debug.andwellu.bchost=0`，同时保持 `bcring=0`、`strmdefer=0`、`nosyncsnap=1`）。
+  - 保留已知风险说明：`m_bchost` 没有跨帧逐范围 in-flight 锁；后续若在特定场景发现闪烁，可通过 `debug.andwellu.bchost=0` 回退对照。
+- 纯默认路径 `ag_bchost_def` 验收（稳态 + 27 角度三圈 360° 旋转，临时 prop 已清）：
+  - **画面**：`ag_bh_steady1.png` + `ag_bh_sheet_1/10/19.jpg` — **29/29 全部干净**（叠加 `ag_t10` 合计 **47/47 超过 5 圈 360° 全部无色块/无拉丝/无异常几何**）。
+  - **稳态 FPS / GPU**：`ag_bh_steady1.png` **`29.61 FPS`**、GPU **`62.1%`（`20.95 ms/f`）**（**<90%**）；三圈旋转 `ag_bh_sheet_1/10/19.jpg` GPU **`56.3%–65.4%`（`20.24–24.57 ms/f`）**、`28.0–29.99 FPS`（仅新着色器异步编译瞬时落至 25–27）。
+  - **`R17TS`（`bucket=22..28`，2,100 连续旋转帧）**：**`20.08–21.52 GPU ms/f`**（`copyCnt=9.4–13.0/f`, `breakCnt=6.2–7.2/f`, `passMs=18.77–20.48 ms/f`, `dropCnt=0.0`, `ident=OK`）。
+  - **CPU**（`ag_bh_top.txt`，3 样本，8 核 = 800%）：整机 **`58.0% / 60.6% / 60.1%`**（**<90%**）；`dev.andwellu.emulator.debug` **`288% / 319% / 326%`（`36.0%–40.8%`，<90%）**。
