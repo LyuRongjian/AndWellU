@@ -353,8 +353,9 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
 	uint64 bpMap = 0, bpReload = 0, bpDyn = 0, bpChg = 0;
 	uint32 bpMapN = 0, bpReloadN = 0, bpL1MissN = 0;
 
-	// G-2B Round 6: per-host-unit L1 register-to-view cache (invalidated whenever LatteTextureViewLookupCache changes)
-	struct WyTexUnitL1
+	// G-2B Round 6 + ag_p45: per-host-unit 4-way L1 register-to-view cache (invalidated whenever LatteTextureViewLookupCache changes)
+	constexpr uint32 kTexUnitL1Ways = 4;
+	struct WyTexUnitL1Entry
 	{
 		uint64 lookupGen{ 0 };
 		uint32 words[6]{};
@@ -365,7 +366,12 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
 		uint32 viewFirstMip{ 0 };
 		uint32 viewNumMips{ 0 };
 	};
-	static WyTexUnitL1 s_texUnitL1[LATTE_NUM_MAX_TEX_UNITS]{};
+	struct WyTexUnitL1Set
+	{
+		uint32 nextSlot{ 0 };
+		WyTexUnitL1Entry ways[kTexUnitL1Ways]{};
+	};
+	static WyTexUnitL1Set s_texUnitL1[LATTE_NUM_MAX_TEX_UNITS]{};
 	const uint64 l_lookupGen = LatteTextureViewLookupCache::GetLookupCacheGeneration();
 
 	for (sint32 z = 0; z < shaderContext->textureUnitListCount; z++)
@@ -389,16 +395,21 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
 
 		if (hostUnit < LATTE_NUM_MAX_TEX_UNITS)
 		{
-			const WyTexUnitL1& l1 = s_texUnitL1[hostUnit];
-			if (l1.lookupGen == l_lookupGen && l1.view != nullptr && l1.isDepthSampler == isDepthSampler &&
-				l1.words[0] == rawWords[0] && l1.words[1] == rawWords[1] && l1.words[2] == rawWords[2] &&
-				l1.words[3] == rawWords[3] && l1.words[4] == rawWords[4] && l1.words[5] == rawWords[5])
+			const WyTexUnitL1Set& set = s_texUnitL1[hostUnit];
+			for (uint32 w = 0; w < kTexUnitL1Ways; ++w)
 			{
-				textureView = l1.view;
-				swizzle = l1.swizzle;
-				physMipAddr = l1.physMipAddr;
-				viewFirstMip = l1.viewFirstMip;
-				viewNumMips = l1.viewNumMips;
+				const WyTexUnitL1Entry& l1 = set.ways[w];
+				if (l1.lookupGen == l_lookupGen && l1.view != nullptr && l1.isDepthSampler == isDepthSampler &&
+					l1.words[0] == rawWords[0] && l1.words[1] == rawWords[1] && l1.words[2] == rawWords[2] &&
+					l1.words[3] == rawWords[3] && l1.words[4] == rawWords[4] && l1.words[5] == rawWords[5])
+				{
+					textureView = l1.view;
+					swizzle = l1.swizzle;
+					physMipAddr = l1.physMipAddr;
+					viewFirstMip = l1.viewFirstMip;
+					viewNumMips = l1.viewNumMips;
+					break;
+				}
 			}
 		}
 
@@ -480,7 +491,9 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
 			else if (hostUnit < LATTE_NUM_MAX_TEX_UNITS)
 			{
 				if (s_b1Prof) bpL1MissN++;
-				WyTexUnitL1& l1 = s_texUnitL1[hostUnit];
+				WyTexUnitL1Set& set = s_texUnitL1[hostUnit];
+				WyTexUnitL1Entry& l1 = set.ways[set.nextSlot];
+				set.nextSlot = (set.nextSlot + 1) & (kTexUnitL1Ways - 1);
 				l1.lookupGen = l_lookupGen;
 				l1.words[0] = rawWords[0];
 				l1.words[1] = rawWords[1];

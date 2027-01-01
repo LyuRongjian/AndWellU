@@ -874,3 +874,21 @@
   - **缓存第 2 圈**：`29.82 / 29.89 FPS`（`3` / `1` 段短 `3f/118–122 ms` 抖动）。
   - **GPU / CPU / 内存 / 画面**：GPU `20.04–20.71 ms/f`（`52.1%–64.3% < 90%`）、`ident=OK`、`fenceWait=0.00`；进程 CPU **`346%/800%`（`43.3% < 90%`）**（较 `ag_p40` `425%` 明显下降），整机 `49.3% < 90%`；`lowMem=0`、`aggressive=0`、`CHUNKALLOC=0`、`STAGINGALLOC=4`（运行期 0）；`ag_p41_rot_0..5.png` **6/6 全部干净正常**（连带异步编译 OSD `23–32 async` 时仍达 `26.70–29.78 FPS`）。
 - **诚实未达标项**：冷 360° 前段（`4200..4799`）仍为 `27.20–27.37 FPS` 且存在 `>100 ms` 突发，尚未满足全场景严格 `≤100 ms / ≥28 FPS` 抖动口径。
+
+## 50. `vtxlazyrec=1` 负结果排查（`ag_p42–p44`）& 4 路 `s_texUnitL1` 缓存（`ag_p45`）
+
+- **`ag_p42_cpprof`**（`d743803b` 上 `cpprof=1`/`b1prof=1`）：
+  - NEON BC1–BC5 后旋转期 `f=3270`（82 张/707 sl）`dec=14.70 ms`、`f=3450`（82 张/592 sl）`dec=6.62 ms`。
+  - 主要每帧可消除 CPU 项：`tryRec=1.07–1.12 ms/f`（`lk=0.32, cm=0.59, miss=2386, c=0, m=1048, KB=3027`）与 `LatteTexture_updateTextures()` 的 `l1Miss=51,180/30f`（~1,706 次/帧）。
+- **`ag_p43_lazycheck` & `ag_p44`（`vtxlazyrec=1` 安全核验与 A/B 负结果）**：
+  - `ag_p43_lazycheck`（`vtxlazyrec=1` + `snapcmpdiag=1`）：**`unsafe=0`**（所有不一致均为 `watchClean=0 memcmpClean=1` 保守回退），截图干净（`29.84 FPS`）。
+  - `ag_p44`（`vtxlazyrec=1`, `snapcmpdiag=0` vs `ag_p41` `vtxlazyrec=0`）：画面 6/6 干净，但**性能明确退化**——冷 360° `R17M5` 均值从 `35.86 ms/f` 升至 **`37.26 ms/f`（`+1.40 ms/f`）**，`4200..5099` 降至 `27.08 / 26.99 / 25.84 FPS`，进程 CPU `346% → 400%`（内核 `sys` 由 `121% → 156%`，`mprotect`/缺页中断系统调用开销高于省下的 `memcmp`）。**结论：保持 `vtxlazyrec=0` 默认关闭。**
+- **通用优化**（[LatteTextureLegacy.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp)）：
+  - 将每纹理单元 `s_texUnitL1` 注册表-视图缓存从 **1 路** 升级为 **4 路组相联**（轮询替换，零系统调用，保持完全一致的 `lookupGen` 失效与 6 字精确比对）。
+- **`ag_p45` 实测（纯默认路径 `rsfilter=0, renderscale=1.0, vtxlazyrec=0`，`media.module=88.8%` 活跃）**：
+  - **进程 CPU**：从 `ag_p41` `346%/800%`（`43.3%`）进一步降至 **`318%/800%`（`39.8%`）**（整机 `63.4% < 90%`）。
+  - **稳态**：`3300..4199` **`29.98 / 30.04 / 29.97 FPS`**（`0/1/1` 段 `3f/119–125 ms`）。
+  - **缓存第 2 圈**：`5100..5399` **`29.98 FPS`（`max=44 ms`，仅 `1` 段 `3f/117 ms`）**，`5400..5699` `29.78 FPS`（`2` 段 `3f/125–136 ms`）。
+  - **冷 1 圈 360°**：`R17M5` `bucket 15/16/17` 为 `37.97 / 37.57 / 36.09 ms/f`（均值 `37.21 ms/f`），`4200..5099` 为 `27.21 / 27.12 / 25.97 FPS`（本期 `media.module=88.8%` 与 `sys=137%` 较 `ag_p41` 更忙）。
+  - **GPU / 内存 / 画面**：GPU `20.36–21.12 ms/f`（`58.9%–63.9% < 90%`）、`ident=OK`、`fenceWait=0.00`；`AndWellUTexCache` `fr=3900→5400` `texUsed=2150→2847MB / budget 3310–3345MB`、`ded=1224MB` 恒定、`lowMem=0`、`aggressive=0`、`over=0`、`trimDel=0`、`pendingRb=0`、`texrb=0`；`ag_p45_rot_0..5.png` **6/6 干净正常**（`rot_3` 再次确认系老人灯笼近距遮挡）。
+- **诚实未达标项**：冷 1 圈 360° 与缓存圈偶发 `3f/117–136 ms` 短抖动仍未完全归零，全场景严格 `≤100 ms / ≥28 FPS` 尚未达标。
