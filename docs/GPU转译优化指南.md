@@ -1001,3 +1001,15 @@
   - **帧率与抖动**：稳态 `3300..3899` **`29.98 / 29.97 FPS`**；长稳态 `5100..6599` **`29.88 / 30.05 / 29.92 / 30.01 / 29.57 FPS`**（`5400..5999` `0/0` 段 `>100 ms`）；冷 1 圈 `R17M5` `15/16/17` 为 `36.81 / 37.01 / 35.64 ms/f`（均值 `36.49 ms/f`），`4800..5099` `29.01 FPS`（`2` 段）；回收期 `6600..7499` `29.70 / 29.53 / 29.16 FPS`；终态 `7500..7850` `29.69 / 29.51 FPS`。
   - **GPU / CPU / 画面**：GPU `54.5%–64.6% < 90%`、`fenceWait=0.00`；`top_after` 进程 CPU **`237%/800%`（`29.6% < 90%`，历史最低）**、整机 `43.0%`（`idle=456%`）；`ag_p54_rot_0..5.png` + `ag_p54_final.png` **7/7 全部干净正常**（OSD `26.76–30.05 FPS`，含 `5–27 async`）。
 - **诚实未达标项**：冷 1 圈 360°（`4200..4799`）与回收期仍存在 `>100 ms` 突发（稳态期 `media.module=82.1%` 仍活跃），全场景严格 `≤100 ms / ≥28 FPS` 尚未完全达成。
+
+## 59. `ag_p55_prof` 冷 1 圈慢帧精确拆解与两项历史优化收益量化
+
+- **历史优化收益量化确认**（vs `ag_p42_cpprof`）：
+  - **4 路 `s_texUnitL1` 缓存（§50）**：`l1Miss` 从 **`51,180 / 30f` 降至 `21,850 / 30f`（`-57%`）**；
+  - **`WyRecShard` 无锁 `minKey/maxKey`（§51）**：`tryRec.lk` 从 **`0.33 ms/f` 降至 `0.13 ms/f`（`-61%`）**，`tryRec` 总计从 `1.11 ms/f` 降至 `0.85–0.90 ms/f`。
+- **冷 1 圈 `f=4560` 慢帧精准定位（`[B1PROF]`）**：
+  - `f=4530`（57 张 / 511 sl）：`map=29.44ms [cr=0.55 rel=27.60 alc=0.19 zc=0.27 dec=25.85 up=0.12]`；
+  - **`f=4560`（69 张 / 706 sl，`[STAGINGALLOC]=0` 运行期零新分配）**：**`map=75.83ms [cr=0.69 rel=73.34 alc=0.20 zc=15.84 dec=55.32 up=0.23]`**；
+  - 证实冷 1 圈突发仍集中于两大项：**① `dec=55.32ms`**（大批量新纹理 CPU 解码）与 **② `zc=15.84ms`**（`texture_beginZeroCopyUpload()` 内 `wyFlushBatchUpload()` / `AllocateBufferMemory()` / `draw_endRenderPass()` 同步等待，无新 `[STAGINGALLOC]`）；`cr`/`alc`/`up` 合计仅 `~1.1ms`。
+- **同步记录**：`f=4560` 附近出现 `OE349p16: atomic hold core=0 holdUs=6247`（PPC Core 0 原子锁持有 `6.2ms`）及 `FldObj_WaterFallBottom_A.Tex1.sbfres` 打开。
+- **后续突破点**：针对 `texture_beginZeroCopyUpload()` 的 `15.84ms` 尖峰进一步排查 `AllocateBufferMemory()` 环回绕等待与 `wyFlushBatchUpload()` 同步提交；评估是否扩大 staging 预算或拆分 `dec` 大纹理预解码队列。
