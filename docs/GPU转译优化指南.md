@@ -795,6 +795,23 @@
   1. `swp / sAcq / sFnc / sWAv / sPW / log / post` 全程 **`0.00–0.44 ms`**，**彻底排除 GPU / swapchain / 日志写入阻塞**；
   2. 冷 360° 慢帧中 `LatteThread` 纯在核 CPU 时间（`cpCpu`）由 **`16–19 ms/f` 飙升至 `25–33 ms/f`**（叠加 `wall - tCpu` 从 `13.9 ms` 升至 `20.6–34.7 ms` 的调度/PPC 等待），每 draw 开销从 **`4.2 µs`** 升至 **`5.3–6.3 µs`**（`+30–50%`）。
   3. **下一步明确方向**：停止内存/热池微调（`CHUNKALLOC=0`, `STAGINGALLOC` 运行期 `0`），专项剖析并压低 `LatteThread` **per-draw CPU 热路径**（目标省 `0.5–1.0 µs/draw` ≈ **`3–6 ms/f`**，对稳态与冷 360° 同步生效）。
+
+## 45. `cpprof=1` 拆解（`ag_p35`）+ `WyDiagMarkDrawDS` 快速短路（`ag_p36`）
+
+- **`ag_p35`（`cpprof=1` 零改码拆解）**：
+  - 稳态 `#32`（`dc=4187`, `tot=25.82 ms/f`）：`other=6.08`, `cont=4.21`, `setRP=3.18`, `beg=2.67`, `vkDrw=2.21`, `buf=1.92`, `desc=1.42`, `idx=1.16`, `unif=1.05`, `pipe=0.81`；
+  - 冷 360° 峰值 `#55`（`dc=5340`, `tot=33.38 ms/f`）：`other=7.86`, `cont=6.00`, `setRP=3.95`, `beg=3.29`, `vkDrw=2.89`, `buf=2.48`, `desc=1.76`, `idx=1.41`, `unif=1.28`, `pipe=1.10`。
+- **通用修复**：[VulkanRendererCore.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRendererCore.cpp) 中 `WyDiagMarkDrawDS()` 每 draw 被调用 `3` 次（`5,340 × 3 = 16,020` 次/帧），原实现在 `LatteTexture_WyDiagEnabled()` 与 `WyRsDiag::StatEnabled()` 均关闭时仍无条件遍历 `ds->list_referencedViews` 并逐个调用两项诊断函数（约 `130–260` 万次/秒无效迭代）。已在入口增加 `if (!l_texDiag && !l_rsStat) [[likely]] return;` 快速短路，零渲染语义变化。
+- **`ag_p36` 纯默认路径实测**（`kpad 25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, `b1prof=0`, `cpprof=0`, `compthreads=2` 默认, 系统 Mali 驱动, 精确右摇杆两圈真实 360°）：
+  - **较 `ag_p29` 基线全面提升（纯默认路径历史最佳）**：
+    - 首圈冷 360° 前半 `4500..4799`：**`25.76 → 27.63 FPS`**（`38.82 → 36.19 ms/f`，**`+1.87 FPS / -2.63 ms/f`**）；
+    - 首圈冷 360° 后半 `4800..5099`：**`24.50 → 26.29 FPS`**（`40.82 → 38.04 ms/f`，**`+1.79 FPS / -2.78 ms/f`**）；
+    - `R17M5` `renderCpuMs/f`：稳态 `18.22 → 17.82–17.88 ms/f`，`bucket 16` `19.60 → 19.22 ms/f`（`wall 39.32 → 36.85 ms/f`），`bucket 17` `22.55 → 22.08 ms/f`（`wall 38.08 → 36.90 ms/f`）；
+    - 稳态 `3300..3599`（`30.01 FPS`）与 `3900..4199`（`30.06 FPS`）**均 `0` 段 >100 ms**；
+    - 进程 CPU **`333% → 285%`（`35.6% < 90%`，降 `48%` 单核！）**，整机 **`57.4% < 90%`**（后台 `media.module=88.8%` 仍活跃）；
+    - GPU **`20.07–21.62 ms/f`（`56.2%–62.8% < 90%`）**，`ident=OK`；`[CHUNKALLOC]=0`、`[STAGINGALLOC]=4`（运行期 0）、`lowMem=0`、`over=0`、`trimDel=0`（`fr=5400` `texUsed=2888/3290 MB`, `ded=1246 MB`）；
+    - 6 张截图 `ag_p36_rot_0..5.png`（`4.31–5.83 MB`）均为完整 TV 视图，采样核对 `rot_0/2/4` 全部干净正常。
+- **诚实未达标项**：首圈冷 360° 前/后半分别为 `27.63 / 26.29 FPS`（距离 `≥28 FPS` 仅差 **`0.37 / 1.71 FPS`**），仍有 `>100 ms` 突发；后续可继续拆解 `WYCPPROF` 剩余大头 **`other`（`6.08–7.86 ms/f`）** 与 **`cont` / `setRP` / `beg`**。
     - bucket 13（首圈）：`wallMs/f=34.86 ms/f`（`28.69 FPS`）、`totalGpu=22.24 ms/f`、`fenceWait=0.00`；
     - bucket 14（二圈）：`wallMs/f=33.70 ms/f`（`29.67 FPS`）、`totalGpu=21.38 ms/f`、`fenceWait=0.04`；
     - bucket 15（稳态保持）：`wallMs/f=33.93 ms/f`（`29.47 FPS`）、`totalGpu=20.94 ms/f`、`fenceWait=0.00`；

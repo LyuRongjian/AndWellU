@@ -473,15 +473,21 @@ static void WyDiagMarkDrawDS(VkDescriptorSetInfo* ds)
 {
 	if (!ds)
 		return;
+	const bool l_texDiag = LatteTexture_WyDiagEnabled();
+	const bool l_rsStat = WyRsDiag::StatEnabled();
+	if (!l_texDiag && !l_rsStat) [[likely]]
+		return;
 	for (LatteTextureView* v : ds->list_referencedViews)
 	{
 		if (v && v->baseTexture)
 		{
-			LatteTexture_WyDiagOnDrawTexture(v->baseTexture);
-			WyRsDiag::NoteUse(v->baseTexture, WyRsDiag::ROLE_SAMPLE);
+			if (l_texDiag)
+				LatteTexture_WyDiagOnDrawTexture(v->baseTexture);
+			if (l_rsStat)
+				WyRsDiag::NoteUse(v->baseTexture, WyRsDiag::ROLE_SAMPLE);
 		}
 	}
-	if (!WyRsDiag::StatEnabled())
+	if (!l_rsStat)
 		return;
 	// Generic mixed-scale sampling diagnostic (opt-in rsstat=1): a single descriptor set that
 	// samples both a scaled and an unscaled texture of the same guest dimensions can indicate
