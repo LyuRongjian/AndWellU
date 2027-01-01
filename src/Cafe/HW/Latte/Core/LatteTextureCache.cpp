@@ -843,8 +843,16 @@ void LatteTC_CleanupUnusedTextures()
 			aggressive = (l_gcProp[0] == '1');
 	}
 #endif
-	uint64 memTotalKB = 0, memAvailKB = 0;
-	const bool lowMem = WyTextureCacheLowMemory(&memTotalKB, &memAvailKB);
+	static uint64 s_cachedMemTotalKB = 0, s_cachedMemAvailKB = 0;
+	static bool s_cachedLowMem = false;
+	static uint32 s_lastMemCheckFrame = 0;
+	if (s_lastMemCheckFrame == 0 || LatteGPUState.frameCounter >= s_lastMemCheckFrame + 15 || aggressive)
+	{
+		s_lastMemCheckFrame = LatteGPUState.frameCounter;
+		s_cachedLowMem = WyTextureCacheLowMemory(&s_cachedMemTotalKB, &s_cachedMemAvailKB);
+	}
+	uint64 memTotalKB = s_cachedMemTotalKB, memAvailKB = s_cachedMemAvailKB;
+	const bool lowMem = s_cachedLowMem;
 	// Host-resident texture memory (driver dedicated allocations + texture chunk heaps). The
 	// legacy GC required 2000 idle frames, which at 3 FPS is ~11 minutes: far too slow to stop
 	// scene loading from growing dedicated allocations past the LMK threshold. Apply a dynamic
@@ -871,8 +879,9 @@ void LatteTC_CleanupUnusedTextures()
 	}
 	const bool overBudget = hasTexMemStats && budgetBytes > 0 && texUsedBytes > budgetBytes;
 
-	sint32 maxDelete = aggressive ? 64 : 10;
+	sint32 maxDelete = aggressive ? 64 : 2;
 	sint32 scanBudget = aggressive ? 512 : 25;
+	const sint64 maxDeleteMs = aggressive ? 10 : 2;
 	const Clock::time_point cleanupStart = Clock::now();
 	std::vector<LatteTexture*>& allTextures = LatteTexture::GetAllTextures();
 	if (!allTextures.empty())
@@ -891,9 +900,8 @@ void LatteTC_CleanupUnusedTextures()
 				maxDelete--;
 				if (maxDelete <= 0)
 					break;
-				// Time-sliced budget: under low FPS a frame is long, but never spend more than ~10ms
-				// deleting textures in a single frame.
-				if (aggressive && std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - cleanupStart).count() >= 10)
+				// Time-sliced budget: avoid stalling LatteThread with multiple synchronous destroys in one frame.
+				if (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - cleanupStart).count() >= maxDeleteMs)
 					break;
 				if (allTextures.empty())
 					break;

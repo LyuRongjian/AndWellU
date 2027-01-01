@@ -943,3 +943,16 @@
   - `ag_p49_final.png`（`fr=7600+`）：**`30.10 FPS`，GPU `61.9% (20.57 ms/f)`**，进程 CPU **`274%/800%`（`34.3% < 90%`）**，整机 `49.1%`（`idle=407%`）；
   - `ag_p49_rot_0..5.png` + `ag_p49_final.png`：**7/7 全部干净正常**（OSD `26.29–30.10 FPS`，无色块/异常几何）。
 - **诚实未达标项**：仅冷 1 圈 360° 首次 `.Tex1.sbfres` 流式加载期与回收期偶发 `>100 ms` 突发尚未归零，全场景严格 `≤100 ms / ≥28 FPS` 仍未完全达成。
+
+## 55. `LatteTC_CleanupUnusedTextures` `/proc/meminfo` 15 帧缓存 + 普通模式删除平滑限流（`ag_p50_long`）
+
+- **通用优化**（[LatteTextureCache.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp)）：
+  - 缓存 `WyTextureCacheLowMemory()` 结果每 15 帧刷新一次（`aggressive` 模式仍每帧刷新），消除普通模式下每帧打开/解析 `/proc/meminfo` 的系统调用；
+  - 将普通模式单帧回收上限由 `maxDelete=10`（无时间片）收紧为 **`maxDelete=2` + `2 ms` 时间片保护**，平滑大批量纹理 `vkDestroyImage`/`vkFreeMemory` 释放。
+- **`ag_p50_long` 实测（纯默认 `rsfilter=0, renderscale=1.0, vtxlazyrec=0`，3 圈 360° + 65 秒长稳态至 `fr=7714`，拉取日志后再拍终态截图）**：
+  - **连续 1,500 帧零抖动（`5100..6599`，50 秒）**：**`30.01 / 30.01 / 29.91 / 30.07 / 30.05 FPS`，`0 / 0 / 0 / 0 / 0` 段 `>100 ms`**（`max=43–52 ms`）！
+  - **自然回收期 `6600..7499`**：`deleted=72/32/37`，`texUsed=3171→2508MB`（`ded=1268→688MB`, `-580MB`），帧率 **`29.42 / 29.79 / 29.69 FPS`**（`3/1/4` 段 `>100 ms`，其中 `6900..7199` 仅 `1` 段 `3f/119 ms`）；
+  - **终态 `7500..7714`（排除 `screencap` 干扰）**：由 `ag_p49_long` 的 `26.32 FPS` 回升至 **`28.98 FPS`**，证实 `ag_p49` `fr=7540–7577` 掉速系收尾 `screencap`/`top` 干扰；
+  - **冷 1 圈 `4200..5099`**：`27.45 / 27.33 / 26.80 FPS`（`12/13/8` 段 `>100 ms`；`media.module` 运行期一度占 `82.1%`）；
+  - **GPU / CPU / 内存 / 画面**：GPU `21.11–21.77 ms/f`（`56.9%–64.0% < 90%`）、`ident=OK`、`fenceWait=0.00`；`top_after` 进程 CPU **`259%/800%`（`32.4% < 90%`，历史最低）**、整机 `44.5%`（`idle=444%`）；`lowMem=0`、`aggressive=0`、`over=0`、`trimDel=0`、Swap 恒定 `1197MB`；`ag_p50_rot_0..5.png` + `ag_p50_final.png` **7/7 全部干净正常**（OSD `27.25–29.87 FPS`）。
+- **诚实未达标项**：冷 1 圈 360° 首次 `.Tex1.sbfres` 流式加载期与回收期仍存在 `>100 ms` 突发，全场景严格 `≤100 ms / ≥28 FPS` 仍未达成。
