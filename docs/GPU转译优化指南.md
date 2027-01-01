@@ -784,6 +784,17 @@
     - 缓存第二圈 `5100..5399`：`29.82 FPS`（2 段 `120–123 ms`），`5400..5479`：`29.84 FPS`（`0` 段 >100 ms）。
   - **GPU / CPU 占用**：`R17TS` `20.43–21.61 ms/f`（**`58.8%–66.0% < 90%`**）、`ident=OK`；进程 CPU **`311%–329%/800%`（`38.9%–41.1% < 90%`）**，整机 **`63.0%–66.3% < 90%`**（后台 `media.module=70.3%–81.4%`、`kdamond.0` 活跃、`Mem free=604MB`）。
   - **结论**：分配/热池层面尖峰已彻底归零，剩余首圈冷 360° 后半（`4800..5099`）的掉帧完全在 CPU 端世界流式加载突发（25+ `.sbfres` + 大量新纹理 CPU 解码 + 异步管线编译 + 系统后台 `media.module` 干扰）。
+
+## 44. `wallprof=1` 逐帧阶段拆分（`ag_p34`）
+
+- **测试条件**：`kpad 25079RPDCC`、原生 720p `renderscale=1.0`, `rsfilter=0`, `b1prof=0`, `compthreads=2` 默认, 系统 Mali 驱动, `debug.andwellu.wallprof=1`（零改码）。
+- **逐帧 `[W]` 实测对比（稳态 `4000..4005` vs 冷 360° 最慢帧 `4665..4676`）**：
+  - **稳态**（`dc≈4200`, `frF≈35–40`）：`wall=31.46–37.61 ms`, `log=0.06–0.09`, `swp=0.26–0.57`, `sAcq/sFnc/sWAv/sPW=0.00`, `post=0.01`, **`tCpu=15.99–19.80 ms` (`cpCpu=15.65–19.44 ms`, `≈4.2 µs/draw`)**；
+  - **冷 360° 慢帧**（`4665..4676`, `dc=5180–5882`, `frF=46–66`, `sk=0`, 同期 20+ `.sbfres` 打开）：`wall=47.59–60.14 ms`, `log=0.06–0.14`, `swp=0.18–0.44`, `sAcq/sFnc/sWAv/sPW=0.00`, `post=0.01–0.02`, **`tCpu=25.46–33.22 ms` (`cpCpu=24.93–32.95 ms`, `≈5.3–6.3 µs/draw`)**。
+- **核心结论**：
+  1. `swp / sAcq / sFnc / sWAv / sPW / log / post` 全程 **`0.00–0.44 ms`**，**彻底排除 GPU / swapchain / 日志写入阻塞**；
+  2. 冷 360° 慢帧中 `LatteThread` 纯在核 CPU 时间（`cpCpu`）由 **`16–19 ms/f` 飙升至 `25–33 ms/f`**（叠加 `wall - tCpu` 从 `13.9 ms` 升至 `20.6–34.7 ms` 的调度/PPC 等待），每 draw 开销从 **`4.2 µs`** 升至 **`5.3–6.3 µs`**（`+30–50%`）。
+  3. **下一步明确方向**：停止内存/热池微调（`CHUNKALLOC=0`, `STAGINGALLOC` 运行期 `0`），专项剖析并压低 `LatteThread` **per-draw CPU 热路径**（目标省 `0.5–1.0 µs/draw` ≈ **`3–6 ms/f`**，对稳态与冷 360° 同步生效）。
     - bucket 13（首圈）：`wallMs/f=34.86 ms/f`（`28.69 FPS`）、`totalGpu=22.24 ms/f`、`fenceWait=0.00`；
     - bucket 14（二圈）：`wallMs/f=33.70 ms/f`（`29.67 FPS`）、`totalGpu=21.38 ms/f`、`fenceWait=0.04`；
     - bucket 15（稳态保持）：`wallMs/f=33.93 ms/f`（`29.47 FPS`）、`totalGpu=20.94 ms/f`、`fenceWait=0.00`；
