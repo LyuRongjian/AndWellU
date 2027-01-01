@@ -1340,7 +1340,7 @@ public:
 				return false;
 			return true;
 		}();
-		if (s_lowerPrio && threadIndex != 0 && setpriority(PRIO_PROCESS, 0, 10) != 0)
+		if (s_lowerPrio && setpriority(PRIO_PROCESS, 0, (threadIndex == 0) ? 5 : 10) != 0)
 			cemuLog_log(LogType::Force, "Failed to lower vkShaderComp priority: errno={}", errno);
 #else
 		(void)threadIndex;

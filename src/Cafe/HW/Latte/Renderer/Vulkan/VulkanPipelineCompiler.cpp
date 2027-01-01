@@ -1754,7 +1754,7 @@ static void compilePipeline_thread(sint32 threadIndex)
 			return false;
 		return true;
 	}();
-	if (s_lowerPrio && threadIndex != 0 && setpriority(PRIO_PROCESS, 0, 10) != 0)
+	if (s_lowerPrio && setpriority(PRIO_PROCESS, 0, (threadIndex == 0) ? 5 : 10) != 0)
 		cemuLog_log(LogType::Force, "Failed to lower compilePl priority: errno={}", errno);
 #endif
 	while (!s_compileThreadsShutdownSignal)

@@ -410,3 +410,19 @@
   - **稳态 FPS / GPU**：`ag_bh_steady1.png` **`29.61 FPS`**、GPU **`62.1%`（`20.95 ms/f`）**（**<90%**）；三圈旋转 `ag_bh_sheet_1/10/19.jpg` GPU **`56.3%–65.4%`（`20.24–24.57 ms/f`）**、`28.0–29.99 FPS`（仅新着色器异步编译瞬时落至 25–27）。
   - **`R17TS`（`bucket=22..28`，2,100 连续旋转帧）**：**`20.08–21.52 GPU ms/f`**（`copyCnt=9.4–13.0/f`, `breakCnt=6.2–7.2/f`, `passMs=18.77–20.48 ms/f`, `dropCnt=0.0`, `ident=OK`）。
   - **CPU**（`ag_bh_top.txt`，3 样本，8 核 = 800%）：整机 **`58.0% / 60.6% / 60.1%`**（**<90%**）；`dev.andwellu.emulator.debug` **`288% / 319% / 326%`（`36.0%–40.8%`，<90%）**。
+
+## 22. 异步编译与旋转掉帧归因 + `m_bchost` 跨帧覆盖量化 + 线程调度收尾
+
+- **`m_bchost` 跨帧/同帧覆写实测**（`ag_p2_fpstrace.txt`，稳态 + 360° 旋转 35 秒，约 5,442–6,121 次/s 上传）：
+  - 全程 **`wyBchInflight`（`bcZ`）= `0`**、**`wyBchSame`（`bcY`）= `0`**（1 KB 页粒度零重叠）。仍保留 `debug.andwellu.bchost=0` 作为理论风险回退开关。
+- **旋转掉帧归因**（`ag_p1` / `ag_p2`，去除 `screencap` 干扰后）：
+  - `ag_p1` 无 `screencap`：`bucket=12..17` 稳态 `wallMs/f=33.38–33.59 ms/f`（**`29.77–29.96 FPS`**）、`renderCpu=17.86–18.15 ms/f`、`totalGpu=20.65–21.01 ms/f`、`fenceWait=0.00`；游戏内（`fr>=3000`）**`0 sh SYNC`、`0 sh WAIT`**，仅 2 次 `pl ASYNC`（`30.47 ms`、`30.36 ms`）。说明此前 `ag_bh` 的 `35–36 ms/f` 中有 ~1.5–2.0 ms/f 来自每 1.5s 一次的 `screencap`。
+  - `ag_p2`（`18:31:21.701`，瞬时 `fps=26.2`）：`gpu` **反降至 `555.95 ms/s`（`21.2 ms/f`，64%）**，而 `dcFrame` `4,187→4,792`、`upS[0]`（新建缓冲缓存段）`0→73`、`rbRe` `31→69`、`tioN` `10→24` → **确认为 CPU 端新区域流式加载/读回尖峰，而非 GPU 或着色器同步编译**。
+- **通用调度收尾**：
+  - `VulkanPipelineCompiler.cpp` 与 `RendererShaderVk.cpp`：Android 下将 `compilePl` / `vkShaderComp` 的 `threadIndex==0` 也由 `NI=0` 降至 **`nice +5`**（其余 worker 保持 `nice +10`，`compilePl` 上限 4 线程），保证后台编译前进的同时让出大核给 `LatteThread`/PPC 线程。
+- **`ag_p3_final` 实测证据**（kpad `25079RPDCC`，原生 720p `renderscale=1.0`, `rsfilter=0`, 默认 `m_bchost=1` / `nosyncsnap=1` / `bcring=0` / `strmdefer=0`）：
+  - **线程优先级确认**（`ag_p3_threads.txt`）：`compilePl` ×4 为 `NI=5/10/10/10`，`vkShaderComp` ×2 为 `NI=5/10`，`LatteThread` 为 `NI=0`。
+  - **异步编译提示同框截图**（`ag_p3_final.png`）：左上角显示 **`Compiled 1 new pipeline... (1 async)`** 时仍为 **`29.84 FPS` / GPU `69.4%`（`23.27 ms/f`）**，画面完全正确。
+  - **逐秒 `fps_trace`**（`ag_p3_fpstrace.txt`）：稳态 **`29.8–30.1 FPS`**（`gpu=612–701 ms/s`）；360° 旋转最低由 `ag_p2` 的 `26.2 FPS` 升至 **`27.6–29.8 FPS`**；全程 `bcZ=0 bcY=0`。
+  - **`R17TS` / `R17M5`**：`bucket=16..20` **`wallMs/f=33.26–34.35 ms/f`**、`totalGpuMs/f=20.71–21.97 ms/f`、`dropCnt=0.0`、`ident=OK`。
+  - **CPU**（`ag_p3_top.txt`，3 样本，8 核 = 800%）：整机 **`53.3% / 60.5% / 59.0%`**（**<90%**），`AndWellU` **`33.8%–40.0%`**（**<90%**）。
