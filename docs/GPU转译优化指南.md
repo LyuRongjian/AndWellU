@@ -1324,3 +1324,22 @@
   - **GPU / CPU / 内存**：`R17TS` `b10..16`: `20.63–21.36 ms/f`（`ident=OK, dropCnt=0`）；`top` 进程 `285%`（`media.module=85.1%`），`top_after` 进程 `292%`（`free=388M`, `Swap=1058M`）；频点 `cpu0..3=2.0GHz`、`cpu4..6=2.8GHz`、`cpu7=2.9GHz`。
 - **结论**：`texture_loadSlice()` 内 mid-CB 拆分在 **8× 高压（`4 MB`）** 下依然完全安全正确；已清空 `debug.andwellu.stagingsubmitmb` 恢复默认 `32 MB`。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p74_ss4b_{meta,fpstrace,log,log_session,logcat_sel,top,top_after,freqs}.txt`、`ag_p74_ss4b_rot_0..5.png`、`ag_p74_ss4b_final.png`。
+
+## 77. `[TEXBIG]` 破案 + 零拷贝自旋 `WyBcParPool` 两轮 A/B（`ag_p75_texbig` / `ag_p76_r1,r2`）
+
+- **`[TEXBIG]` 定位（`ag_p75_texbig`，`debug.andwellu.texbig=1`，默认关零开销）**：
+  - 启动簇最差帧的 `tex=` **85%–99% 来自仅 2 张巨型 BC1 `2D_ARRAY` 纹理**（而非大量小 2D 纹理）：
+    - `dim=5 1024×1024×83 mips=11 fmt=0x431 (BC1_SRGB)`（解码后 **≈443 MB RGBA8**）：`f=791` `143.97ms`、`f=794` `80.17ms`、`f=2863` `97.54ms`、`f=2864` `93.60ms`、`f=2940` **`176.38ms`**（占 `tex=188.20ms` 的 93.7%）、`f=2941` `135.87ms`。
+    - `dim=5 512×512×83 mips=10 fmt=0x31 (BC1_UNORM)`（解码后 **≈111 MB RGBA8**）：`f=794` `33.03ms`、`f=2863` `34.03ms`、`f=2941` **`51.80ms`**。
+  - 这 6 帧合计 CPU 解码并写出 **`>2.5 GB` RGBA8 像素**，已逼近天玑 9400+ 小核+大核混合带宽上限（~3 GB/s）。
+- **改动**（方案 a，100% 零拷贝直写 staging ring，无 `s_parScratch`）：
+  - [LatteTextureLoader.h](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLoader.h)：`WyBcParPool` 升级为 **Dekker `seq_cst` 无锁自旋等待**（`kSpinIters=20000` `yield`，空闲后自动休眠 0% CPU），并将门槛降至 `16384/64`（覆盖 `≥512×512` 单 slice 2D 与 `512×512×83` `mip0` / `1024×1024×83` `mip1`）。
+  - [LatteTextureLegacy.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp)：保留 opt-in `debug.andwellu.texbig=1` 诊断（默认关）。
+- **两轮中位数 A/B（`ag_p76_r1/r2` vs §73 `p71_r1/r2`）**：
+  - `2700..2999` FPS：`22.58 / 21.85`（中位 `22.22`）→ `23.23 / 21.67`（中位 **`22.45`，`+0.23`，未达 `≥26`**）。
+  - `2700..2999` 最长单帧：`388 / 414ms`（中位 `401ms`）→ `390 / 453ms`（中位 **`421.5ms`，未达 `<200ms`**）。
+  - `600..899` FPS / 最长单帧：`28.20 / 261.5ms` → **`28.51 FPS / 260.5ms`（`+0.31`）**。
+  - 全程均值：`29.35` → `29.31`（噪声）；`dt>35ms`: `207.8 → 208.6/千帧`；严格突发：`53.5 → 51.5`（`51 / 52`）。
+  - `[STAGINGWAIT]` = `0`；`R17TS` `b16..27`: `20.86–21.81 ms/f`（`ident=OK, dropCnt=0`）；`top_after` 进程 `251% / 259%`（整机 `43.5% / 48.1%`），`idle=452% / 415%`（零空转 CPU）；频点 `cpu0..3=2.0GHz`、`cpu4..6=2.8GHz`、`cpu7=3.2GHz`；**14/14 截图干净**（`r2_rot_5` 右侧为老人灯笼近距前景，正常几何）。
+- **结论与转轨**：方案 a（零拷贝并行解码）已达内存带宽瓶颈、未达 `2700..2999 <200ms / ≥26 FPS` 验收线；按既定路线**保留零拷贝自旋 `WyBcParPool`（无回退、零空转），下一阶段转入方案 b：稳态余量工程**（`draw_execute_continued()` / 描述符缓存等 per-draw CPU 热路径，目标 `renderCpuMs/f` 均值下降）。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p75_texbig_{meta,fpstrace,log,log_session,top,freqs}.txt`、`ag_p76_r{1,2}_{meta,fpstrace,log,log_session,logcat_sel,top,top_after,freqs}.txt`、`ag_p76_r{1,2}_rot_0..5.png`、`ag_p76_r{1,2}_final.png`。

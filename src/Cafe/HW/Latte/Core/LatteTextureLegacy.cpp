@@ -52,6 +52,15 @@ bool LatteTexture_ReloadData(LatteTexture* tex)
 {
 	const bool l_wasDataDefined = tex->isDataDefined;
 	tex->reloadCount++;
+	static const bool s_texBig = []() {
+#if defined(__ANDROID__)
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.texbig", p) > 0 && p[0] == '1';
+#else
+		return false;
+#endif
+	}();
+	const auto l_tbT0 = s_texBig ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 	tex->wyLastReloadAllSlices = false;
 	const bool l_traceEligible = LatteTexture_WyDiagEnabled() && (tex->mipLevels >= 2 && std::max(tex->width, tex->height) <= 256);
 	const bool l_traceDetail = l_traceEligible && (tex->reloadCount <= 2 || tex->wyDiagRecreateOfId != 0 || (tex->reloadCount % 100) == 0);
@@ -163,6 +172,14 @@ bool LatteTexture_ReloadData(LatteTexture* tex)
 	}
 	if (g_renderer)
 		g_renderer->texture_endBatchUpload(tex);
+	if (s_texBig)
+	{
+		const double l_tbMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_tbT0).count();
+		if (l_tbMs >= 3.0)
+			cemuLog_log(LogType::Force, "[TEXBIG] f={} dim={} {}x{}x{} mips={} fmt=0x{:x} tm={} rb={} took={:.2f}ms",
+				LatteGPUState.frameCounter, (int)tex->dim, tex->width, tex->height, tex->depth, tex->mipLevels,
+				(int)tex->format, (int)tex->tileMode, tex->enableReadback ? 1 : 0, l_tbMs);
+	}
 	if (!l_wasDataDefined && l_countSkipped > 0 && g_renderer)
 	{
 		// A brand-new texture whose some slices failed source validation would otherwise stay in

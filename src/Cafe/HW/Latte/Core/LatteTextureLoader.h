@@ -1918,10 +1918,13 @@ struct WyBcParPool
 	std::condition_variable cvDone;
 	std::thread workers[kMaxWorkers];
 	std::atomic<bool> stop{ false };
-	uint64 jobGen{ 0 };
-	int workersDone{ 0 };
+	std::atomic<uint64> jobGen{ 0 };
+	std::atomic<int> workersDone{ 0 };
+	std::atomic<int> sleepingWorkers{ 0 };
+	std::atomic<bool> callerSleeping{ false };
+	std::atomic<const std::function<void()>*> currentTaskPtr{ nullptr };
 	int activeWorkers{ kMaxWorkers };
-	std::function<void()> currentTask;
+	static constexpr int kSpinIters = 20000;
 
 	static bool IsEnabled()
 	{
@@ -1950,11 +1953,11 @@ struct WyBcParPool
 		activeWorkers = ActiveWorkers();
 		const bool l_pin = PinLittle();
 		__android_log_print(ANDROID_LOG_INFO, "AndWellU",
-			"bcpar enabled=1 workers=%d minBlks=32768 minBlkH=128 pinLittle=%d",
-			activeWorkers, l_pin ? 1 : 0);
+			"bcpar enabled=1 workers=%d minBlks=16384 minBlkH=64 pinLittle=%d spin=%d",
+			activeWorkers, l_pin ? 1 : 0, kSpinIters);
 		cemuLog_log(LogType::Force,
-			"AndWellU: bcpar enabled=1 workers={} minBlks=32768 minBlkH=128 pinLittle={}",
-			activeWorkers, l_pin ? 1 : 0);
+			"AndWellU: bcpar enabled=1 workers={} minBlks=16384 minBlkH=64 pinLittle={} spin={}",
+			activeWorkers, l_pin ? 1 : 0, kSpinIters);
 		for (int i = 0; i < activeWorkers; ++i)
 		{
 			workers[i] = std::thread([this, l_pin]() {
@@ -1963,21 +1966,40 @@ struct WyBcParPool
 				uint64 myGen = 0;
 				while (true)
 				{
-					std::function<void()> task;
+					bool gotJob = false;
+					for (int s = 0; s < kSpinIters; ++s)
 					{
-						std::unique_lock<std::mutex> lk(mtx);
-						cvStart.wait(lk, [&]() { return stop.load(std::memory_order_relaxed) || jobGen != myGen; });
 						if (stop.load(std::memory_order_relaxed))
 							return;
-						myGen = jobGen;
-						task = currentTask;
+						if (jobGen.load(std::memory_order_acquire) != myGen)
+						{
+							gotJob = true;
+							break;
+						}
+#if defined(__aarch64__)
+						__asm__ __volatile__("yield" ::: "memory");
+#endif
 					}
-					if (task)
-						task();
+					if (!gotJob)
 					{
-						std::lock_guard<std::mutex> lk(mtx);
-						if (++workersDone == activeWorkers)
+						sleepingWorkers.fetch_add(1, std::memory_order_seq_cst);
+						std::unique_lock<std::mutex> lk(mtx);
+						cvStart.wait(lk, [&]() { return stop.load(std::memory_order_relaxed) || jobGen.load(std::memory_order_acquire) != myGen; });
+						sleepingWorkers.fetch_sub(1, std::memory_order_relaxed);
+						if (stop.load(std::memory_order_relaxed))
+							return;
+					}
+					myGen = jobGen.load(std::memory_order_acquire);
+					const auto* taskPtr = currentTaskPtr.load(std::memory_order_acquire);
+					if (taskPtr && *taskPtr)
+						(*taskPtr)();
+					if (workersDone.fetch_add(1, std::memory_order_acq_rel) + 1 == activeWorkers)
+					{
+						if (callerSleeping.load(std::memory_order_seq_cst))
+						{
+							std::lock_guard<std::mutex> lk(mtx);
 							cvDone.notify_one();
+						}
 					}
 				}
 			});
@@ -1996,21 +2018,41 @@ struct WyBcParPool
 				workers[i].join();
 	}
 
-	void Run(std::function<void()> task)
+	void Run(const std::function<void()>& task)
 	{
+		workersDone.store(0, std::memory_order_relaxed);
+		callerSleeping.store(false, std::memory_order_relaxed);
+		currentTaskPtr.store(&task, std::memory_order_release);
+		jobGen.fetch_add(1, std::memory_order_seq_cst);
+		if (sleepingWorkers.load(std::memory_order_seq_cst) > 0)
 		{
 			std::lock_guard<std::mutex> lk(mtx);
-			currentTask = task;
-			workersDone = 0;
-			++jobGen;
+			cvStart.notify_all();
 		}
-		cvStart.notify_all();
 		task();
+		bool allDone = false;
+		for (int s = 0; s < kSpinIters; ++s)
 		{
-			std::unique_lock<std::mutex> lk(mtx);
-			cvDone.wait(lk, [&]() { return workersDone == activeWorkers; });
-			currentTask = nullptr;
+			if (workersDone.load(std::memory_order_acquire) == activeWorkers)
+			{
+				allDone = true;
+				break;
+			}
+#if defined(__aarch64__)
+			__asm__ __volatile__("yield" ::: "memory");
+#endif
 		}
+		if (!allDone)
+		{
+			callerSleeping.store(true, std::memory_order_seq_cst);
+			if (workersDone.load(std::memory_order_acquire) != activeWorkers)
+			{
+				std::unique_lock<std::mutex> lk(mtx);
+				cvDone.wait(lk, [&]() { return workersDone.load(std::memory_order_acquire) == activeWorkers; });
+			}
+			callerSleeping.store(false, std::memory_order_relaxed);
+		}
+		currentTaskPtr.store(nullptr, std::memory_order_release);
 	}
 };
 
@@ -2063,7 +2105,7 @@ static inline void wyForEachBCBlock(LatteTextureLoaderCtx* tl, BlockFn&& fn)
 				}
 			};
 #if defined(__ANDROID__)
-			if (WyBcParPool::IsEnabled() && (sint64)blkW * (sint64)blkH >= 32768 && blkH >= 128)
+			if (WyBcParPool::IsEnabled() && (sint64)blkW * (sint64)blkH >= 16384 && blkH >= 64)
 			{
 				std::atomic<sint32> nextYt{ 0 };
 				GetWyBcParPool().Run([&]() {
