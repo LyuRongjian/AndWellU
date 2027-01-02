@@ -1288,3 +1288,29 @@
   - **GPU / CPU / 内存 / 画面**：`R17TS` `b16..27`: `21.05–21.91 ms/f`（`ident=OK, dropCnt=0`）；`top` 进程 `251% / 333%`（整机 `51.4% / 59.8%`），`top_after` 进程 **`240% / 240%`（整机 `44.0% / 44.0%`）**，`free=240M / 501M`（中位数 `370.5M`），`Swap=1069M / 1069M`；`texUsed`: `3063→2204MB` / `3058→2142MB`（`lowMem=0, over=0, trimDel=0`）；**14/14 截图全部干净**（`ag_p71_r1/r2_rot_0..5.png` + `final.png`，HUD `29.27–29.96 FPS`，GPU `56.9%–64.6%`）。
 - **结论**：**staging 阻塞等待章节已彻底关闭（`0.00 ms`）**。剩余 `2700..2999 = 22.22 FPS` 与 `4200..4499 = 28.76–29.55 FPS` 慢帧已 100% 证实为 **CPU 侧纹理批量解码/上传与高 draw 数（`dc=4000–5400`）的 per-draw CPU 热路径**，后续不再调整 staging 参数，转攻 CPU 热路径与冷纹理异步/分帧解码。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p71_r{1,2}_{fpstrace,log,logcat_sel,top,top_after}.txt`、`ag_p71_r{1,2}_rot_0..5.png`、`ag_p71_r{1,2}_final.png`（另含 `ag_p71_r2_log_1.txt`）。
+
+## 74. P0 同构建五本账拆账（`ag_p72_p0`）—— `tex=` 占 97–99%，M2 排除
+
+- **背景与 §73 校正**：豆包 + Qoder 复核指出 §73 的“剩余慢帧 100% 来自 CPU 解码/上传与 per-draw”证据不足（`WySnap count_cap` 与 `skPipe` 同窗，`log.txt` 跨会话追加，`[STAGINGSUB-MID]` 存在 `l_en<=24 || %64` 节流）。已在 `WyAttribSnapshotCache.inl` 加入 `WySnap clear took=X.XXms count=Y bytes=Z reason=...` 纯计时诊断，harness 记录 `START_BYTES` 并按字节偏移严格切分会话、补充 `scaling_cur_freq`。
+- **`ag_p72_p0`（`b1prof=1 + wallprof=1 + begprof=1 + fpstrace=1`，会话 `START_BYTES=2295311`）五本账实锤**：
+  - **`f=2818`（`wall=409.61ms`）**：`tCpu/cpCpu=340.63/339.98ms`，`BEGPROF` **`tex=259.03ms`（`beg=267.64ms` 的 96.8%）**，`shd=1.17 / mrt=3.81`，`skPipe=0`，`sAcq/sFnc/sWAv/sPW=0.00/0.00/0.00/0.00`。
+  - **`f=2819`（`wall=167.37ms`）**：`tCpu/cpCpu=129.76/129.40ms`，`BEGPROF` **`tex=133.62ms`（98.7%）**，`shd=0.30 / mrt=0.60`，`skPipe=0`，GPU 等待全 `0.00`。
+  - **`f=2900`（`wall=248.43ms`）**：`tCpu/cpCpu=225.43/225.03ms`，`BEGPROF` **`tex=215.59ms`（98.5%）**，`shd=0.21 / mrt=0.63`，`skPipe=0`，GPU 等待全 `0.00`。
+  - **`f=2901`（`wall=154.36ms`）**：`tCpu/cpCpu=115.18/114.76ms`，`BEGPROF` **`tex=122.34ms`（97.9%）**，`shd=0.19 / mrt=0.43`，`skPipe=0`，GPU 等待全 `0.00`。
+  - **`f=2823`（`wall=108.90ms`）**：`BEGPROF tex=45.23ms`（97.2%）；**`f=2825`（`wall=117.95ms`）**：`BEGPROF tex=41.41ms`（70.7%）；`f=2827`（`wall=136.09ms`）：残差 `108.21ms`（PPC/OS）。
+  - **`WySnap clear`（M2 排除）**：5 次清表合计仅 **`13.81 ms`**（`f=2413: 1.91ms` / `f=2490: 2.12ms` / `f=2624: 2.99ms` / `f=2740: 4.70ms` / `f=2828: 2.09ms`），远低于 `100 ms` 门槛。
+  - 采样频点：`cpu0..3 = 1.9–2.0 GHz`，`cpu4..6 = 2.8 GHz`，`cpu7 = 3.2 GHz`；`media.module = 85.1%`。
+- **结论**：**M2（WySnap 清表）排除**；最差 4 帧 `730.58 ms` 明确落在 `LatteTexture_updateTextures()`（`tex=` 97%–99%），GPU/fence/swapchain 等待全部 `0.00 ms`。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p72_p0_{meta,fpstrace,log,log_session,logcat_sel,top,freqs}.txt`。
+
+## 75. M1 多 slice 并行 BC 解码两轮 A/B 负结果回退（`ag_p73_r1` / `ag_p73_r2`）
+
+- **实验**：复用 `WyBcParPool`（3 小核），对 `DIM_2D_ARRAY / CUBEMAP / 3D` 且 `numSlices ≥ 4`、`mip ≥ 64×64` 按波（≤16 slice / ≤32MB）并行解码到复用 `s_parScratch` 后再在 `LatteThread` 上传（`InParTask()` 防递归死锁，`debug.andwellu.bcpar_slice=1`）。
+- **两轮中位数对照（vs §73 `p71_r1/r2`）**：
+  - `2700..2999` FPS：`22.58 / 21.85`（中位 `22.22`）→ `23.16 / 22.19`（中位 **`22.68`，`+0.46`，未达 `≥26`**）。
+  - `2700..2999` 最长单帧：`388 / 414ms`（中位 `401ms`）→ `388 / 421ms`（中位 **`404.5ms`，未达 `<200ms`**）。
+  - `600..899` 最长单帧：`266 / 257ms`（中位 `261.5ms`）→ **`303 / 286ms`（中位 `294.5ms`，回退 `+33ms`）**。
+  - 全程均值：`29.36 / 29.34`（中位 `29.35`）→ `29.44 / 29.29`（中位 `29.37`，噪声）；`dt>35ms`: `207.8 → 203.0/千帧`；严格突发：`58/49`（中位 `53.5`）→ `38/62`（中位 `50.0`）。
+  - `R17TS` `b16..27`: `20.82–21.79 ms/f`（`ident=OK, dropCnt=0`）；`WySnap clear`：`16.92ms`（r1）/ `18.06ms`（r2）；`[STAGINGWAIT]` = `0`；`top_after` 进程 `300% / 266%`（整机 `52.8% / 46.8%`），`Swap=1068MB`；**14/14 截图干净**（HUD `29.28–30.11 FPS`，GPU `57.1%–64.5%`）。
+- **原因与决定**：`s_parScratch` 破坏零拷贝并引入额外内存带宽开销（反拖慢 `f=786..827`），且簇内大量单 slice `2D` 纹理未命中 `numSlices ≥ 4`。未达验收线，**已回退 M1 代码**，仅保留 §74 的 `WySnap clear` 纯计时诊断。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p73_r{1,2}_{meta,fpstrace,log,log_session,logcat_sel,top,top_after,freqs}.txt`、`ag_p73_r{1,2}_rot_0..5.png`、`ag_p73_r{1,2}_final.png`。
