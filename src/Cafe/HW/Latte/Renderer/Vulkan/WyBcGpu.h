@@ -60,7 +60,21 @@ namespace WyBcGpu
 
 	inline uint64_t MinDecodedBytes()
 	{
-		return 1024ull * 1024ull; // 1 MB decoded RGBA8 threshold
+#if defined(__ANDROID__)
+		static const uint64_t s_minBytes = []() -> uint64_t {
+			char p[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.bcgpuminkb", p) > 0)
+			{
+				const int kb = atoi(p);
+				if (kb >= 0)
+					return (uint64_t)kb * 1024ull;
+			}
+			return 256ull * 1024ull; // 256 KB decoded RGBA8 default (sweet spot vs 1024/64 KB)
+		}();
+		return s_minBytes;
+#else
+		return 256ull * 1024ull;
+#endif
 	}
 
 	inline bool IsSupportedDim(Latte::E_DIM dim)

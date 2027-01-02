@@ -1447,3 +1447,16 @@
   - `3300..3599` 稳态：`29.97 FPS / max 49.5ms`；`R17TS` `20.7–21.3ms/f`（`ident=OK`、`dropCnt=0`）；`bcgpu_verify` 6/6 PASS（`0 mismatch`）；6/6 TV 截图干净。
 - **下一步**：继续保持 `WyBcGpu` 默认 OFF，围绕世界入口首帧 `f=2804/2871`（`<1MB` 小 BC 纹理批量 GPU 化、非巨型 2D 首帧创建/绘制与 `STAGING` 分配）推进；不引入白名单/有损/空间重建/442MB 常驻预留。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p88_ded512_*`、`ag_p87_st_{r1,r2}_*`。
+
+## §84 `[TEXFRAME]` 逐帧汇总与 `bcgpuminkb=256` 最佳阈值收敛
+
+- **诊断能力**：[WyBcGpu.h](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/WyBcGpu.h) 新增 `debug.andwellu.bcgpuminkb`；[LatteTextureLegacy.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp) 在 `texbig=1` 下新增 `[TEXFRAME]`（输出 `totMs>=25` 或 `n>=20` 的帧，拆分 `big>=3ms` 与 `sm<3ms`）。
+- **阈值扫描（`ag_p89_kb1024` / `ag_p89_kb256` / `ag_p89_kb64`，kpad 25079RPDCC，`bcgpu=1`）**：
+  - `f=51`（`n=13–14`）：`42.86ms` → **`37.55ms`**（256KB）vs `41.45ms`（64KB）。
+  - `f=769/795`（`n=36`）：`86.31ms` → **`69.55ms`**（**−19.4%**）vs `86.00ms`（64KB）。
+  - 世界入口首帧（`n=308–319`）：`87.10ms` → **`59.21ms`**（**−27.89ms，−32.0%**）vs `74.45ms`（64KB）。
+  - `n=75` 帧：`16.21ms` → **`13.00ms`** vs `12.65ms`（64KB）；`n=56` 帧：`27.17ms` → **`18.28ms`**（**−32.7%**）vs `23.98ms`（64KB）。
+  - **`600..899`**：`28.86/199ms` → **`29.00/191ms`**（256KB，首次达 29.00 FPS！）vs `28.86/189ms`（64KB）。
+  - **`3000..3299`**：`28.97/53ms` → **`30.03/45ms`**（256KB，+1.06 FPS）vs `30.03/47ms`（64KB）。
+- **结论**：`256KB`（对应 `256×256` 及以上 BC1/BC3 纹理）为最优阈值，已设为 `WyBcGpu::MinDecodedBytes()` 默认值；`WyBcGpu::IsEnabled()` 因 `2700..2999` 仍未达 `≥26FPS / <200ms`（当前 `21.90–24.71 FPS / 223–253ms`）继续保持默认 **OFF**（opt-in `debug.andwellu.bcgpu=1`）。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p89_kb{1024,256,64}_*`。

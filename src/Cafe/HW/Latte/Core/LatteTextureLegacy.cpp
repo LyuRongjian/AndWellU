@@ -183,6 +183,23 @@ bool LatteTexture_ReloadData(LatteTexture* tex)
 		const auto l_tbEnd = std::chrono::steady_clock::now();
 		const double l_tbEndMs = std::chrono::duration<double, std::milli>(l_tbEnd - l_tbEndT0).count();
 		const double l_tbMs = std::chrono::duration<double, std::milli>(l_tbEnd - l_tbT0).count();
+		static uint32 s_tfFrame = 0xFFFFFFFFu;
+		static uint32 s_tfCnt = 0, s_tfNew = 0, s_tfRel = 0;
+		static double s_tfMs = 0.0, s_tfBigMs = 0.0, s_tfSmMs = 0.0;
+		const uint32 l_curF = LatteGPUState.frameCounter;
+		if (l_curF != s_tfFrame)
+		{
+			if (s_tfFrame != 0xFFFFFFFFu && (s_tfMs >= 25.0 || s_tfCnt >= 20))
+				cemuLog_log(LogType::Force, "[TEXFRAME] f={} n={} new={} rel={} totMs={:.2f} (big>=3={:.2f} sm<3={:.2f})",
+					s_tfFrame, s_tfCnt, s_tfNew, s_tfRel, s_tfMs, s_tfBigMs, s_tfSmMs);
+			s_tfFrame = l_curF;
+			s_tfCnt = s_tfNew = s_tfRel = 0;
+			s_tfMs = s_tfBigMs = s_tfSmMs = 0.0;
+		}
+		s_tfCnt++;
+		if (tex->reloadCount == 1) s_tfNew++; else s_tfRel++;
+		s_tfMs += l_tbMs;
+		if (l_tbMs >= 3.0) s_tfBigMs += l_tbMs; else s_tfSmMs += l_tbMs;
 		if (l_tbMs >= 3.0)
 		{
 			const bool l_isBc1 = (tex->format == Latte::E_GX2SURFFMT::BC1_UNORM || tex->format == Latte::E_GX2SURFFMT::BC1_SRGB);

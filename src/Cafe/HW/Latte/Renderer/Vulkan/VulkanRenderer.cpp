@@ -9261,8 +9261,9 @@ bool VulkanRenderer::wyBcGpuEnsureInit()
 		return false;
 	}
 	m_wyBcGpuReady = true;
-	cemuLog_log(LogType::Force, "[BCGPU] ready: align={} maxRangeMB={} storageImgUint=1 minDecMB=1",
-		(unsigned long long)m_wyBcGpuOffsetAlign, (unsigned long long)(m_wyBcGpuMaxRange / (1024ull * 1024ull)));
+	cemuLog_log(LogType::Force, "[BCGPU] ready: align={} maxRangeMB={} storageImgUint=1 minDecKB={}",
+		(unsigned long long)m_wyBcGpuOffsetAlign, (unsigned long long)(m_wyBcGpuMaxRange / (1024ull * 1024ull)),
+		(unsigned long long)(WyBcGpu::MinDecodedBytes() / 1024ull));
 	return true;
 }
 
