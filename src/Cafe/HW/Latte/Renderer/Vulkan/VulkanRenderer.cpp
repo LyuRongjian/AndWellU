@@ -9012,6 +9012,9 @@ void VulkanRenderer::texture_beginBatchUpload(LatteTexture* hostTexture)
 	m_wyBatchUploadTex = (LatteTextureVk*)hostTexture;
 	m_wyBatchUploadPrepped = false;
 	m_wyBatchUploadBuf = VK_NULL_HANDLE;
+	m_wyBatchUploadMem = VK_NULL_HANDLE;
+	m_wyBatchUploadFlushMin = 0xFFFFFFFFu;
+	m_wyBatchUploadFlushMax = 0;
 	FormatInfoVK texFormatInfo;
 	GetTextureFormatInfoVK(hostTexture->format, hostTexture->isDepth, hostTexture->dim, 0, 0, &texFormatInfo);
 	m_wyBatchUploadAspect = texFormatInfo.vkImageAspect;
@@ -9111,7 +9114,18 @@ void VulkanRenderer::wyFlushBatchUpload()
 	{
 		m_wyBatchUploadRegions.clear();
 		m_wyBatchUploadBuf = VK_NULL_HANDLE;
+		m_wyBatchUploadMem = VK_NULL_HANDLE;
+		m_wyBatchUploadFlushMin = 0xFFFFFFFFu;
+		m_wyBatchUploadFlushMax = 0;
 		return;
+	}
+	if (m_wyBatchUploadMem != VK_NULL_HANDLE && m_wyBatchUploadFlushMax > m_wyBatchUploadFlushMin)
+	{
+		VkMappedMemoryRange mr{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+		mr.memory = m_wyBatchUploadMem;
+		mr.offset = m_wyBatchUploadFlushMin;
+		mr.size = m_wyBatchUploadFlushMax - m_wyBatchUploadFlushMin;
+		vkFlushMappedMemoryRanges(m_logicalDevice, 1, &mr);
 	}
 	LatteTextureVk* vkTexture = m_wyBatchUploadTex;
 	auto vkImageObj = vkTexture->GetImageObj();
@@ -9177,6 +9191,9 @@ void VulkanRenderer::wyFlushBatchUpload()
 	vkTexture->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq;
 	m_wyBatchUploadRegions.clear();
 	m_wyBatchUploadBuf = VK_NULL_HANDLE;
+	m_wyBatchUploadMem = VK_NULL_HANDLE;
+	m_wyBatchUploadFlushMin = 0xFFFFFFFFu;
+	m_wyBatchUploadFlushMax = 0;
 }
 
 bool VulkanRenderer::wyBcGpuEnsureInit()
@@ -9876,7 +9893,8 @@ bool VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 		m_wyZeroCopyActive = false;
 		m_wyZeroCopyTex = nullptr;
 		vkImageObj->flagForCurrentCommandBuffer();
-		vkMemAllocator.FlushReservation(uploadResv);
+		if (!l_batchActive)
+			vkMemAllocator.FlushReservation(uploadResv);
 	}
 	else
 	{
@@ -9896,7 +9914,8 @@ bool VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 			return false;
 		vkImageObj->flagForCurrentCommandBuffer();
 		memcpy(uploadResv.memPtr, pixelData, compressedImageSize);
-		vkMemAllocator.FlushReservation(uploadResv);
+		if (!l_batchActive)
+			vkMemAllocator.FlushReservation(uploadResv);
 	}
 
 	FormatInfoVK texFormatInfo;
@@ -9909,6 +9928,9 @@ bool VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 		if (!m_wyBatchUploadRegions.empty() && (m_wyBatchUploadBuf != uploadResv.vkBuffer || m_wyBatchUploadAspect != texFormatInfo.vkImageAspect))
 			wyFlushBatchUpload();
 		m_wyBatchUploadBuf = uploadResv.vkBuffer;
+		m_wyBatchUploadMem = uploadResv.vkMem;
+		m_wyBatchUploadFlushMin = std::min(m_wyBatchUploadFlushMin, uploadResv.bufferOffset);
+		m_wyBatchUploadFlushMax = std::max(m_wyBatchUploadFlushMax, uploadResv.bufferOffset + uploadResv.size);
 		m_wyBatchUploadAspect = texFormatInfo.vkImageAspect;
 
 		VkBufferImageCopy region{};
@@ -9954,6 +9976,8 @@ bool VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 	}
 	if (l_batchActive && !m_wyBatchUploadRegions.empty())
 		wyFlushBatchUpload();
+	if (l_batchActive)
+		vkMemAllocator.FlushReservation(uploadResv);
 
 	VkImageSubresourceLayers barrierSubresourceRange{};
 	barrierSubresourceRange.aspectMask = texFormatInfo.vkImageAspect;

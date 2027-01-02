@@ -1802,6 +1802,9 @@ private:
 	LatteTextureVk* m_wyBatchUploadTex{};
 	bool m_wyBatchUploadPrepped{};
 	VkBuffer m_wyBatchUploadBuf{ VK_NULL_HANDLE };
+	VkDeviceMemory m_wyBatchUploadMem{ VK_NULL_HANDLE };
+	uint32 m_wyBatchUploadFlushMin{ 0xFFFFFFFFu };
+	uint32 m_wyBatchUploadFlushMax{ 0 };
 	VkImageAspectFlags m_wyBatchUploadAspect{};
 	std::vector<VkBufferImageCopy> m_wyBatchUploadRegions;
 	// Zero-copy direct decode reservation (consumed by the immediately following texture_loadSlice)

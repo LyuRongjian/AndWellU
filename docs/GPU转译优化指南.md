@@ -1488,3 +1488,18 @@
   - **内存与 CPU**：`free=984 / 1,768 MB`、`SwapUsed=1,081 / 1,126 MB`、`top` 进程 `329% / 333%`（`41.1%–41.6%`）、整机 `58.4%–60.6%`；全程 `28.59 / 28.63 FPS`。
 - **结论**：因 `2700..2999` 仍未达 `≥26FPS / <200ms`，**`WyBcGpu` 保持默认 OFF**（opt-in `debug.andwellu.bcgpu=1`）；但两项通用机制均零额外常驻内存且无回退，保留并推送。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p91_{r1,r2}_*`。
+
+## §87 `wyFlushBatchUpload()` cache flush 合并（零额外内存，同时惠及 `bcgpu=0/1`）
+
+- **通用改动**：
+  - [VulkanRenderer.h](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h) + [VulkanRenderer.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp)：为 `wyFlushBatchUpload()` 增加 3 个标量字段（`m_wyBatchUploadMem` / `FlushMin` / `FlushMax`），将 `texture_loadSlice()` 批量路径中每 mip/slice 的 `vkFlushMappedMemoryRanges` 合并为每个 `VkBuffer` batch **仅 flush 1 次**（覆盖 `<256KB` 及非 `BC1/BC3` 纹理，非批量路径与 aspect 不匹配回退仍即时 flush，零额外内存）。
+  - [LatteTextureLegacy.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp)：`[TEXFRAME]` 追加 `gpuN / cpuBcN / nonBcN` 分布字段（注：`g_wyTbGpuCnt` 仅在 `tex->depth>=16 && max(w,h)>=512` 的 `l_tbSub` 路径递增，故 `2D` 纹理计入 `cpuBcN`）。
+- **非 prof 验证（`ag_p92_r1`，kpad 25079RPDCC，`bcgpu=1`, `256KB` 默认阈值）**：
+  - **`f=788`（`n=372` 新纹理）**：`123.3–127.2ms →` **`102.57ms`**（**−22.6ms，−18.1%**）。
+  - **`[STAGINGALLOC]`**：`idx=0..3` `1.15 / 3.00 / 4.54 / 4.93ms`（全部 `<5ms`）。
+  - **`600..899`**：`28.81 FPS / max 192ms`。
+  - **`2700..2999`**：`23.19 FPS / max 234ms`（vs `bcgpu=0` `21.71 / 445.5ms` → **+1.48 FPS / −211.5ms**）。
+  - **`3000..3299`**：`29.74 FPS / max 50ms`；**`3300..3599` 稳态**：**`30.02 FPS / max 47ms`**；全程 **`28.75 FPS`**（`5,146f`）。
+  - **资源与画面**：`free=1,630 MB`、`SwapUsed=1,126 MB`、`top` 进程 `340%/800%`（`42.5%`）、整机 `60.6%`；**`6/6 TV + final` 截图全部 `4.1–5.1 MB`**，目检 `rot_1/rot_3` 干净无伪影（左上角 OSD `FPS: 30.07, GPU: 61.8% / 20.55ms/f`）。
+- **结论**：因 `2700..2999` 仍未达 `≥26FPS / <200ms`，**`WyBcGpu` 继续保持默认 OFF**（opt-in `debug.andwellu.bcgpu=1`）；该改动零额外常驻内存、无回退且明显降低启动 `n=372` 突发帧耗时，保留并推送。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p92_r1_*`。
