@@ -3564,6 +3564,27 @@ extern bool WyCpProfIsActive();
 extern void WyCpProfAddBindVbNs(uint64 ns);
 extern void WyCpProfAddUploadPartsNs(uint64 ns);
 
+static uint64 s_wyStagingBytesSinceSubmit = 0;
+
+static uint64 WyStagingEarlySubmitThresholdBytes()
+{
+	static int s_mb = -1;
+	if (s_mb < 0)
+	{
+		s_mb = 32; // default 32 MB non-blocking chunk submit for staging pipelining
+#if BOOST_OS_ANDROID
+		char l_buf[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.andwellu.stagingsubmitmb", l_buf) > 0 && l_buf[0] != '\0')
+		{
+			const int l_v = std::atoi(l_buf);
+			s_mb = (l_v >= 0 && l_v <= 256) ? l_v : 32;
+		}
+#endif
+		cemuLog_log(LogType::Force, "AndWellU: stagingsubmitmb={}", s_mb);
+	}
+	return static_cast<uint64>(s_mb) * 1024ull * 1024ull;
+}
+
 void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphore waitSemaphore)
 {
 	const uint64 l_cpProfSubT0 = WyPerf_GetThreadCpuNs();
@@ -3576,6 +3597,7 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	wyEndSwapchainPassIfOpen();
 	wyRingFlushIfPossible(); // G-2B Round 8: ensure any batched non-pass ring uploads are mirrored before submit
 	m_wyPendingThresholdSubmit = false;
+	s_wyStagingBytesSinceSubmit = 0;
 	wyFlushPendingStreamoutCopies();
 	wyFlushG2BPendingCopies("submit");
 	// G-2C.3: explicit sync point - materialize queued clears before submitting this command buffer.
@@ -9003,6 +9025,23 @@ void VulkanRenderer::texture_endBatchUpload(LatteTexture* hostTexture)
 		wyFlushBatchUpload();
 		m_wyBatchUploadTex = nullptr;
 		m_wyBatchUploadPrepped = false;
+		// Non-blocking early staging submit: overlap GPU vkCmdCopyBufferToImage for
+		// already-decoded texture chunks with CPU decoding of the next chunk, instead
+		// of letting the GPU sit idle until the 192 MB ring fills and stalls on a fence.
+		const uint64 l_earlyBytes = WyStagingEarlySubmitThresholdBytes();
+		if (l_earlyBytes > 0 && s_wyStagingBytesSinceSubmit >= l_earlyBytes && m_state.activeRenderpassFBO == nullptr)
+		{
+			const uint64 l_mb = (s_wyStagingBytesSinceSubmit + (1024ull * 1024ull - 1)) / (1024ull * 1024ull);
+			const uint32 l_finBefore = m_countCommandBufferFinished;
+			s_wyStagingBytesSinceSubmit = 0;
+			SubmitCommandBuffer();
+			ProcessFinishedCommandBuffers();
+			static std::atomic<uint32> s_earlyLog{ 0 };
+			const uint32 l_en = s_earlyLog.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (l_en <= 24 || (l_en % 64) == 0)
+				cemuLog_log(LogType::Force, "[STAGINGSUB] #{} f={} mb={} retired={} cnt={}",
+					l_en, LatteGPUState.frameCounter, l_mb, m_countCommandBufferFinished - l_finBefore, l_en);
+		}
 	}
 }
 
@@ -9250,6 +9289,7 @@ bool VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 		region.imageSubresource.baseArrayLayer = is3DTexture ? 0 : sliceIndex;
 		region.imageSubresource.layerCount = 1;
 		m_wyBatchUploadRegions.push_back(region);
+		s_wyStagingBytesSinceSubmit += uploadResv.size;
 
 		if (WyPerf_Depth720TrackEnabled() && hostTexture->isDepth && hostTexture->width == 1280 && hostTexture->height == 720)
 		{

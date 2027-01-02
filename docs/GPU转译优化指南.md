@@ -1250,3 +1250,27 @@
   - GPU/CPU/画面：`R17TS` `b20=21.04ms/f`、`b27=21.19ms/f`（`ident=OK, dropCnt=0`）；`top` 进程 `329%/800%`（整机 `478/800=59.8%`）、`top_after` `262%/800%`；**7/7 截图全部干净**（HUD `26.26–30.09 FPS`，GPU `59.2%–62.9%`）。
 - **决定**：**回退 `256MB / keep8`**，保持已提交的 §70（`192MB / keep6`）。后续攻启动簇应转向 **减少同步 `SubmitCommandBuffer` + `WaitForNextFinishedCommandBuffer` 阻塞**（如早期异步分段提交，避免攒满整环才一次性堵 30ms）以及 `LatteTexture_updateTextures` 内的 CPU 解码/上传流水线开销。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p69_long_{fpstrace,log,log_1,logcat_sel,top,top_after}.txt`、`ag_p69_long_rot_0..5.png`、`ag_p69_long_final.png`。
+
+## 72. 非阻塞分段早期提交 `stagingsubmitmb=32` 流水线化（`ag_p70_long`）
+
+- **改动**（默认路径，[VulkanRenderer.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp)，基于 §70 `192MB / keep6`）：
+  - 在 `texture_loadSlice()` 累计 `s_wyStagingBytesSinceSubmit += uploadResv.size`，`SubmitCommandBuffer()` 清零；
+  - 在 `texture_endBatchUpload()` 刷新批上传且 `activeRenderpassFBO == nullptr` 的安全边界，若累计字节 `≥ stagingsubmitmb`（默认 `32 MB`，`debug.andwellu.stagingsubmitmb=0` 可关），立即非阻塞调用 `SubmitCommandBuffer() + ProcessFinishedCommandBuffers()` 并记录 `[STAGINGSUB]`。
+  - 目的：消除 §71 暴露的“CPU 解码期间 GPU 空转、直到 192MB 环打满才一次性阻塞 25–34ms”的串行等待。
+- **`[STAGINGSUB]` / `[STAGINGWAIT]` 显著改善（vs `p67 128MB` / `p68 192MB` / `p69 256MB`）**：
+  - `128MB / keep4` (`p67`)：`25` 次等待，累计 **`286.24 ms`**
+  - `192MB / keep6` (`p68`)：`17` 次等待，累计 **`221.35 ms`**
+  - `256MB / keep8` (`p69`, 已回退)：`11` 次等待，累计 **`226.23 ms`**
+  - **`192MB / keep6 + stagingsubmitmb=32` (`p70`)**：**`12` 次等待**，累计 **`156.32 ms`（较 `p68 -65.03ms / -29.4%`，较 `p67 -129.92ms / -45.4%`）**！其中 `f=2901..2902` 等待由 `p68 109.74ms → 56.74ms`（**`-48%`**）；`f=2901` 连续 **13 个 ~32–38MB 块**边解码边异步回收（`retired=1–2`），零同步等待。
+  - **单帧最长卡顿下降**：`2700..2999` 最大单帧 `476ms (p68) / 616ms (p69) → 381ms (p70, -95ms)`；`2700..2999` FPS **`22.18 → 23.38 (+1.20)`**。
+- **`ag_p70_long` 纯默认路径实测（`fr=0..8600`，`fpstrace` `8,699,600 B` 未截断；`dt>35ms, sum>100ms` 共 `50 段`）**：
+  - `0..299` `28.94` (3, worst `251ms`)；`300..599` `30.06` (0)；`600..899` `28.31` (2, worst `453ms max=317ms`)；`900..2099` `30.06` (0)；`2100..2399` `29.66` (1 `169ms`)；`2400..2699` `30.06` (0)。
+  - `2700..2999` `23.38 FPS` (3, `max=381ms`, worst `fr=2949..3024 75f/4235ms`)；`3000..3299` `27.86` (3, `max=62ms`)。
+  - 稳态/冷圈：`3300..3599` `29.86` (0)；`3600..3899` `29.90` (1)；`3900..4199` `29.85` (2)；`4200..4499` `29.37` (2)；`4500..4799` `29.86` (0)；`4800..5099` **`29.95` (0)**；`5100..5699` `29.56/29.84` (4/1)；`5700..5999` **`30.04` (0)**；`6000..6599` `29.91/29.91` (1/1)。
+  - 回收期 `6600..8600`：`29.46 / 29.52 / 29.65 / 28.40 / 29.76 / 29.52 / 29.86 FPS`。
+- **GPU / CPU / 内存 / 画面**：
+  - `R17TS` (`b17..27`)：`20.81–21.54 ms/f`（`ident=OK, dropCnt=0`）；`R17M5` (`b19..28`)：`renderCpuMs/f=20.97–22.49 ms/f`。
+  - `top` 进程 `333%/800%`（整机 `478/800=59.8%`, `free=1063M`, `Swap=1086M`, `media.module=85.1%`）；`top_after` 进程 `292%/800%`（整机 `400/800=50.0%`, `free=317M`, `Swap=1079M`）；`texUsed 3124→2121MB`（`ded=688MB`, `lowMem=0, over=0, trimDel=0`）。
+  - 画面：**7/7 截图全部干净**（`ag_p70_long_rot_0..5.png` + `final.png`，HUD **`29.22–30.09 FPS`**，GPU **`57.1%–64.9%`**）。
+- **下一步**：`[STAGINGSUB]` 日志显示仍有单张大数组纹理一次上传 `63–117 MB`（`#1 mb=63`、`#5 mb=78`、`#6 mb=111`、`#7 mb=71`、`#8 mb=117`、`#20 mb=87`），因只在 `texture_endBatchUpload()` 检查阈值而未能拆分。可在 `texture_loadSlice()` 刷新批上传后也按阈值触发非阻塞提交，进一步把剩余 `156.32 ms` `[STAGINGWAIT]` 压低。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p70_long_{fpstrace,log,log_1,logcat_sel,top,top_after}.txt`、`ag_p70_long_rot_0..5.png`、`ag_p70_long_final.png`。
