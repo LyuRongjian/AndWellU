@@ -10,6 +10,11 @@
 #include <map> // OE349o8
 #include <cstdio> // OE349o7
 #include <unordered_set>
+#if defined(__ANDROID__)
+#include <sys/resource.h>
+#include <sys/system_properties.h>
+#include "util/helpers/HostCpuAffinity.h"
+#endif
 #include "config/ActiveSettings.h"
 #include "config/LaunchSettings.h"
 #include "Common/ExceptionHandler/ExceptionHandler.h"
@@ -54,9 +59,10 @@ struct
 	std::queue<MPTR> targetQueue;
 	std::vector<ppcInvalidationRange> invalidationRanges;
 	std::atomic_int_fast32_t recompilerEnableCount{0};
-	// recompiler thread
-	std::thread workerThread;
+	// recompiler threads
+	std::vector<std::thread> workerThreads;
 	std::atomic_bool workerThreadStopSignal{false};
+	std::mutex reserveBlockMutex;
 	// function storage
 	RangeStore<PPCRecFunction_t*, uint32, 7703, 0x2000> functionStorage;
 }s_ppcRecompilerState;
@@ -519,18 +525,55 @@ void PPCRecompiler_recompileAtAddress(uint32 address)
 	PPCRecompiler_makeRecompiledFunctionActive(address, range, func, functionEntryPoints);
 }
 
-void PPCRecompiler_thread()
+void PPCRecompiler_thread(int workerIdx)
 {
-	SetThreadName("PPCRecompiler");
+	SetThreadName(workerIdx == 0 ? "PPCRecompiler" : fmt::format("PPCRecompiler{}", workerIdx).c_str());
 #if PPCREC_FORCE_SYNCHRONOUS_COMPILATION
 	return;
 #endif
+	int l_sleepMs = 10;
+	bool l_diag = false;
+#if defined(__ANDROID__)
+	{
+		char l_pv[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.ppcrec_sleepms", l_pv) > 0)
+		{
+			const int v = atoi(l_pv);
+			if (v >= 0 && v <= 50)
+				l_sleepMs = v;
+		}
+		if (__system_property_get("debug.andwellu.ppcrec_diag", l_pv) > 0 && atoi(l_pv) != 0)
+			l_diag = true;
+		if (__system_property_get("debug.andwellu.ppcrec_prio", l_pv) > 0)
+		{
+			const int p = atoi(l_pv);
+			if (p < 0 && p >= -10)
+			{
+				setpriority(PRIO_PROCESS, 0, p);
+				cemuLog_log(LogType::Force, "AndWellU: PPCRecompiler[{}] setpriority nice={}", workerIdx, p);
+			}
+		}
+		if (__system_property_get("debug.andwellu.ppcrec_big", l_pv) > 0 && atoi(l_pv) != 0)
+		{
+			WyHostAffinity::PinCurrentThreadToBigCores(-1);
+			cemuLog_log(LogType::Force, "AndWellU: PPCRecompiler[{}] pinned to big cores", workerIdx);
+		}
+	}
+#endif
+	static std::atomic<uint64_t> s_diagCount{0};
+	static std::atomic<uint64_t> s_diagTotalUs{0};
+	static std::atomic<uint64_t> s_diagMaxUs{0};
+	static std::atomic<size_t> s_diagQueueMax{0};
+	auto l_lastDiag = std::chrono::steady_clock::now();
 
 	while (true)
 	{
         if(s_ppcRecompilerState.workerThreadStopSignal)
             return;
-		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		if (l_sleepMs > 0)
+			std::this_thread::sleep_for(std::chrono::milliseconds(l_sleepMs));
+		else
+			std::this_thread::sleep_for(std::chrono::microseconds(500));
 		// asynchronous recompilation:
 		// 1) take address from queue
 		// 2) check if address is still marked as visited
@@ -538,10 +581,16 @@ void PPCRecompiler_thread()
 		while (true)
 		{
 			s_ppcRecompilerState.recompilerSpinlock.lock();
-			if (s_ppcRecompilerState.targetQueue.empty())
+			const size_t l_qSize = s_ppcRecompilerState.targetQueue.size();
+			if (l_qSize == 0)
 			{
 				s_ppcRecompilerState.recompilerSpinlock.unlock();
 				break;
+			}
+			if (l_diag)
+			{
+				size_t prevMax = s_diagQueueMax.load(std::memory_order_relaxed);
+				while (l_qSize > prevMax && !s_diagQueueMax.compare_exchange_weak(prevMax, l_qSize, std::memory_order_relaxed)) {}
 			}
 			auto enterAddress = s_ppcRecompilerState.targetQueue.front();
 			s_ppcRecompilerState.targetQueue.pop();
@@ -555,7 +604,30 @@ void PPCRecompiler_thread()
 			}
 			s_ppcRecompilerState.recompilerSpinlock.unlock();
 
+			const auto l_t0 = l_diag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 			PPCRecompiler_recompileAtAddress(enterAddress);
+			if (l_diag)
+			{
+				const uint64_t l_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - l_t0).count();
+				s_diagCount.fetch_add(1, std::memory_order_relaxed);
+				s_diagTotalUs.fetch_add(l_us, std::memory_order_relaxed);
+				uint64_t prevMax = s_diagMaxUs.load(std::memory_order_relaxed);
+				while (l_us > prevMax && !s_diagMaxUs.compare_exchange_weak(prevMax, l_us, std::memory_order_relaxed)) {}
+				if (workerIdx == 0)
+				{
+					const auto l_now = std::chrono::steady_clock::now();
+					if (l_now - l_lastDiag >= std::chrono::seconds(1))
+					{
+						cemuLog_log(LogType::Force, "AndWellU: [PPCREC] compiled={} qNow={} qMax={} busyMs={:.1f} maxMs={:.2f}",
+							s_diagCount.exchange(0, std::memory_order_relaxed),
+							l_qSize,
+							s_diagQueueMax.exchange(0, std::memory_order_relaxed),
+							s_diagTotalUs.exchange(0, std::memory_order_relaxed) / 1000.0,
+							s_diagMaxUs.exchange(0, std::memory_order_relaxed) / 1000.0);
+						l_lastDiag = l_now;
+					}
+				}
+			}
 			if(s_ppcRecompilerState.workerThreadStopSignal)
 				return;
 		}
@@ -576,6 +648,9 @@ void PPCRecompiler_reserveLookupTableBlock(uint32 offset)
 	uint32 blockIndex = offset / PPC_REC_ALLOC_BLOCK_SIZE;
 	offset = blockIndex * PPC_REC_ALLOC_BLOCK_SIZE;
 
+	if (ppcRecompiler_reservedBlockMask[blockIndex])
+		return;
+	std::lock_guard<std::mutex> lock(s_ppcRecompilerState.reserveBlockMutex);
 	if (ppcRecompiler_reservedBlockMask[blockIndex])
 		return;
 	ppcRecompiler_reservedBlockMask[blockIndex] = true;
@@ -941,18 +1016,37 @@ void PPCRecompiler_init()
 	s_ppcRecompilerState.initialized = true;
 	s_ppcRecompilerState.recompilerEnableCount = 1; // enabled
 
-	// launch recompilation thread
+	// launch recompilation threads
     s_ppcRecompilerState.workerThreadStopSignal = false;
-    s_ppcRecompilerState.workerThread = std::thread(PPCRecompiler_thread);
+	int l_numWorkers = 1;
+#if defined(__ANDROID__)
+	{
+		char l_pv[PROP_VALUE_MAX] = { 0 };
+		if (__system_property_get("debug.andwellu.ppcrec_workers", l_pv) > 0)
+		{
+			const int w = atoi(l_pv);
+			if (w >= 1 && w <= 4)
+				l_numWorkers = w;
+		}
+	}
+#endif
+	cemuLog_log(LogType::Force, "AndWellU: PPCRecompiler launching {} worker(s)", l_numWorkers);
+	s_ppcRecompilerState.workerThreads.clear();
+	for (int i = 0; i < l_numWorkers; i++)
+		s_ppcRecompilerState.workerThreads.emplace_back(PPCRecompiler_thread, i);
 }
 
 void PPCRecompiler_Shutdown()
 {
 	PPCRecompilerProfile_ShutdownDump();
-    // shut down recompiler thread
+    // shut down recompiler threads
     s_ppcRecompilerState.workerThreadStopSignal = true;
-    if(s_ppcRecompilerState.workerThread.joinable())
-        s_ppcRecompilerState.workerThread.join();
+	for (auto& t : s_ppcRecompilerState.workerThreads)
+	{
+		if (t.joinable())
+			t.join();
+	}
+	s_ppcRecompilerState.workerThreads.clear();
     // clean up queues
     while(!s_ppcRecompilerState.targetQueue.empty())
         s_ppcRecompilerState.targetQueue.pop();

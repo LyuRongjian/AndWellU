@@ -196,7 +196,7 @@ static void GetInstructionFixedRegisters(IMLInstruction* instruction, IMLFixedRe
 
 uint32 IMLRA_GetNextIterationIndex()
 {
-	static uint32 recRACurrentIterationIndex = 0;
+	thread_local uint32 recRACurrentIterationIndex = 0;
 	recRACurrentIterationIndex++;
 	return recRACurrentIterationIndex;
 }

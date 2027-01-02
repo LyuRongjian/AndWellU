@@ -67,7 +67,7 @@ static const FPReg TEMP_FPR{TEMP_FPR_ID};
 
 static const util::Cpu s_cpu;
 // OE349g: emit-time diagnostics, active only while emitting crash function ppc=0x35bb364
-static bool s_oe349gDiagActive = false;
+thread_local bool s_oe349gDiagActive = false;
 
 class AArch64Allocator : public Allocator
 {
@@ -77,6 +77,7 @@ class AArch64Allocator : public Allocator
 #else
 	inline static Allocator s_allocator;
 #endif
+	inline static std::mutex s_allocMutex;
 	Allocator* m_allocatorImpl;
 	bool m_freeDisabled = false;
 
@@ -86,6 +87,7 @@ class AArch64Allocator : public Allocator
 
 	uint32* alloc(size_t size) override
 	{
+		std::lock_guard<std::mutex> lock(s_allocMutex);
 		return m_allocatorImpl->alloc(size);
 	}
 
@@ -97,7 +99,10 @@ class AArch64Allocator : public Allocator
 	void free(uint32* p) override
 	{
 		if (!m_freeDisabled)
+		{
+			std::lock_guard<std::mutex> lock(s_allocMutex);
 			m_allocatorImpl->free(p);
+		}
 	}
 
 	[[nodiscard]] bool useProtect() const override

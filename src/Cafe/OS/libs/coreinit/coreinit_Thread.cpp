@@ -2109,6 +2109,10 @@ static const bool s_oe349o55dIdleAlarm = oe349o55d_QueryIdleAlarm();
 #if BOOST_OS_LINUX
 	#include <unistd.h>
 	#include <sys/prctl.h>
+#if defined(__ANDROID__)
+	#include <sys/resource.h>
+	#include <sys/system_properties.h>
+#endif
 
 	std::vector<pid_t> g_schedulerThreadIds;
 	std::mutex g_schedulerThreadIdsLock;
@@ -2125,6 +2129,18 @@ static const bool s_oe349o55dIdleAlarm = oe349o55d_QueryIdleAlarm();
 		SetThreadName(fmt::format("OSSched[core={}]", (uintptr_t)_assignedCoreIndex).c_str());
 #if defined(__ANDROID__)
 		WyHostAffinity::PinCurrentThreadToBigCores((int)(uintptr_t)_assignedCoreIndex); // OE368
+		{
+			char l_pp[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.ppcprio", l_pp) > 0)
+			{
+				const int l_prio = atoi(l_pp);
+				if (l_prio < 0 && l_prio >= -10)
+				{
+					setpriority(PRIO_PROCESS, 0, l_prio);
+					cemuLog_log(LogType::Force, "AndWellU: OSSched[core={}] setpriority nice={}", (uintptr_t)_assignedCoreIndex, l_prio);
+				}
+			}
+		}
 #endif
 		t_assignedCoreIndex = (sint32)(uintptr_t)_assignedCoreIndex;
 		// OE363: [C] guest CPU 归因（debug.andwellu.cpuprof=1），绑定本 OSSched 线程的统计桶

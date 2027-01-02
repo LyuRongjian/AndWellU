@@ -8,7 +8,7 @@
 #include "PPCFunctionBoundaryTracker.h"
 
 bool PPCRecompiler_decodePPCInstruction(ppcImlGenContext_t* ppcImlGenContext);
-static uint32 s_lastDecodedOpcode = 0;
+thread_local uint32 s_lastDecodedOpcode = 0;
 
 struct PPCBasicBlockInfo
 {

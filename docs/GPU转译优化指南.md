@@ -1535,3 +1535,21 @@
   - 世界入口簇最大超额分桶（`50..99ms`）的 **56.4%（`31.78ms/f`）** 以及 `f=3035/3041` 的 **`102.9–109.8ms`** 均是 **`LatteThread` 等待客端 Wii U CPU 命令 buffer 供给**（`.sbfres` I/O/解压 + 客端模拟 + 线程调度/抢占）。
   - **`WyBcGpu` 保持默认 OFF**（opt-in `debug.andwellu.bcgpu=1`）；后续工作重心正式从 GPU 渲染端转入**供给侧**：对客端 `.sbfres` 解压/I/O、PPC 主线程/模拟线程调度与 `LatteThread` 命令供给唤醒路径做低开销定量拆解。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p93_wp_{fpstrace,log}.txt`。
+
+## §90 供给侧根因实锤：`PPCRecompiler` 单线程饱和 + 8,304 次 `mmap`/`mprotect` TLB shootdown
+
+- **排查 `OSSched` 优先级（`ag_p94_p4_wp`，`debug.andwellu.ppcprio=-4`）**：
+  - 确认 3 个 `OSSched[core=0/1/2]` 均已 `setpriority nice=-4`，但世界入口簇 `3000..3299` 仅从 `23.00 FPS` (`gap=22.80ms/f`) 变为 `23.48 FPS` (`gap=22.21ms/f`，`50..99ms` 桶 `gap=31.78 → 33.90ms/f`)，`max` `253 → 259ms` —— **排除 `media.module` 优先级抢占为主因**。
+- **`PPCCpuProf` 归因实锤（`ag_p94_cpuprof`，`debug.andwellu.cpuprof=1`）**：
+  - 稳态（`15:25:42` 后）：三核合计 **`PPC_PROF_PHASE_INTERP` (`i=`) 仅 `7.1–7.4 ms/s`**（~0.2%）。
+  - 世界入口簇（`15:25:32`–`15:25:40`，`fps=16.1–23.9`）：三核合计 **`i=` 暴增至 `672.9–1,323.8 ms/s`（约 186×！）**，同步伴随 `OSFastMutex_Lock` 尖峰（`15:25:37.172` 单秒 `2,474.5ms`）。队列排空瞬间 `i=` 立刻跌回 `7.1ms/s`，FPS 跳回 `30.0`。
+- **`[PPCREC]` 吞吐量实测（`ag_p94_ppcrecdiag`，`workers=1`，默认 `sleepms=10`）**：
+  - 世界入口 `2700..2999`（`23.08 FPS` / `max 232ms`）期间，**单 `PPCRecompiler` 线程连续 ~10 秒 `busyMs=1000.0ms/s` 100% 饱和**，积压队列峰值 **`qMax=21,057`**，累计编译 **`8,304` 个函数**（约 `926–1,206/s`，单函数 `maxMs=131.40ms`）。
+- **多线程 `PPCRecompiler` 线程安全修复与实测（`ag_p94_w3_r2` / `ag_p94_w1_big`）**：
+  - 修复并发竞态：`memPool_livenessSubrange`（`IMLRegisterAllocatorRanges.cpp:203`）与 `recRACurrentIterationIndex`（`IMLRegisterAllocator.cpp:199`）、`s_lastDecodedOpcode`（`PPCRecompilerImlGen.cpp:11`）、`s_oe349gDiagActive`（`BackendAArch64.cpp:70`）改为 `thread_local`；`AArch64Allocator::alloc/free` 与 `PPCRecompiler_reserveLookupTableBlock` 加互斥锁（快速路径保持无锁）。
+  - `ag_p94_w3_r2`（`workers=3`, `sleepms=1`, 未绑核）：**零崩溃、7/7 TV 截图干净（4.2–5.8 MB）**；但 **`2700..2999` 退化至 `18.66 FPS`**（`busyMs=3,059–3,381ms/s` 为 3× CPU，而 `compiled=` 仍仅 `384–1,317/s`、`maxMs` 恶化至 `144.27ms`）。
+  - `ag_p94_w1_big`（`workers=1`, `sleepms=1`, 绑大核）：`2700..2999 = 22.10 FPS`（抢占大核 `OSSched`）。
+- **根因定位（`xbyak_aarch64_code_array.h:69,266`）**：
+  - 每个 PPC 函数编译都调用 **`mmap()` (`:69`) + `mprotect(PROT_READ|PROT_EXEC)` (`:266`)**——世界入口 10 秒内触发 **~8,304 次 `mmap_lock` 写锁与跨 8 核 IPI TLB shootdown**，导致多线程扩展完全被内核锁串行化并拖慢 `OSSched`/`LatteThread`。
+- **当前状态**：全部新增开关（`ppcprio`、`ppcrec_diag`、`ppcrec_workers=1`、`ppcrec_sleepms=10`、`ppcrec_prio`、`ppcrec_big`）默认 OFF / 1 worker，`WyBcGpu` 保持默认 **OFF**。下一步：用通用 slab/arena 分配器消除逐函数 `mmap()` + `mprotect()`（并在可能时结合小核并行编译）再重测 `2700..2999`。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p94_{p4_wp,cpuprof,ppcrecdiag,w3_r2,w1_big}_*`。
