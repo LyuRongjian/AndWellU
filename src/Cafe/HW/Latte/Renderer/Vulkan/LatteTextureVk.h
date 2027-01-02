@@ -25,6 +25,7 @@ public:
 	VkImageLayout GetAttachmentLayout() const { return m_defaultLayout; }
 	VkImageLayout GetSampledLayout() const { return m_defaultLayout; }
 	bool WyOptMutableDropped() const { return m_wyOptMutableDropped; }
+	bool WyBcGpuEligible() const { return m_wyBcGpuEligible; }
 
 	VkImageLayout GetImageLayout(VkImageSubresource& subresource)
 	{
@@ -196,6 +197,7 @@ private:
 	VKRObjectTexture* vkObjTex{};
 	VkImageLayout m_defaultLayout{ VK_IMAGE_LAYOUT_GENERAL }; // the targetted long term layout of the texture. Can be either VK_IMAGE_LAYOUT_GENERAL or VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT for potential rendertargets if supported
 	bool m_wyOptMutableDropped{}; // OE403 V3: created without MUTABLE_FORMAT (debug.andwellu.optmutable=1)
+	bool m_wyBcGpuEligible{}; // debug.andwellu.bcgpu=1: created with STORAGE_BIT + MUTABLE_FORMAT for GPU BC1/BC3 decode
 	std::vector<VkImageLayout> m_layouts;
 	uint32 m_layoutsMips;
 	uint32 m_layoutsDepth;

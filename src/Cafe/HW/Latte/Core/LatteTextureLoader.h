@@ -2137,6 +2137,17 @@ static inline void wyForEachBCBlock(LatteTextureLoaderCtx* tl, BlockFn&& fn)
 	}
 }
 
+template <uint32 BlockBytes>
+static inline void wyDetileBCBlocksToLinear(LatteTextureLoaderCtx* tl, uint8* dstLinear, uint32 blkW)
+{
+	wyForEachBCBlock<BlockBytes>(tl, [dstLinear, blkW](const uint8* blockData, sint32 x, sint32 y, sint32 /*blockSizeX*/, sint32 /*blockSizeY*/) {
+		const uint32 bx = (uint32)x >> 2;
+		const uint32 by = (uint32)y >> 2;
+		uint8* dst = dstLinear + ((size_t)by * blkW + bx) * BlockBytes;
+		memcpy(dst, blockData, BlockBytes);
+	});
+}
+
 class TextureDecoder_BC1_To_R8G8B8A8 : public TextureDecoder, public SingletonClass<TextureDecoder_BC1_To_R8G8B8A8>
 {
 public:

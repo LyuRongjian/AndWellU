@@ -973,6 +973,41 @@ LatteTextureUploadResult LatteTextureLoader_UpdateTextureSliceData(LatteTexture*
 		textureLoader.wyDiagGenericReadBytes = (uint32)std::max<sint32>(0, l_srcReadBytes);
 	}
 
+	if (!tex->overwriteInfo.hasFormatOverwrite && !tex->overwriteInfo.hasResolutionOverwrite && !textureLoader.dump &&
+		(format == Latte::E_GX2SURFFMT::BC1_UNORM || format == Latte::E_GX2SURFFMT::BC1_SRGB ||
+		 format == Latte::E_GX2SURFFMT::BC3_UNORM || format == Latte::E_GX2SURFFMT::BC3_SRGB) &&
+		g_renderer->texture_supportsBcGpuDecode(tex, textureLoader.width, textureLoader.height))
+	{
+		const bool l_isBc3 = (format == Latte::E_GX2SURFFMT::BC3_UNORM || format == Latte::E_GX2SURFFMT::BC3_SRGB);
+		const uint32 l_blkW = ((uint32)textureLoader.width + 3u) >> 2;
+		const uint32 l_blkH = ((uint32)textureLoader.height + 3u) >> 2;
+		const uint32 l_cmpBytes = l_blkW * l_blkH * (l_isBc3 ? 16u : 8u);
+		uint8* l_dst = (uint8*)g_renderer->texture_beginZeroCopyUpload(tex, l_cmpBytes);
+		if (l_dst)
+		{
+			const uint64 l_d0 = l_b1pOuter ? PPCTimer_getRawTsc() : 0;
+			if (l_isBc3)
+				wyDetileBCBlocksToLinear<16>(&textureLoader, l_dst, l_blkW);
+			else
+				wyDetileBCBlocksToLinear<8>(&textureLoader, l_dst, l_blkW);
+			const uint64 l_d1 = l_b1pOuter ? PPCTimer_getRawTsc() : 0;
+			if ((mipIndex == 0 && sliceIndex == 0) || (tex->texDataPtrLow == 0 && tex->texDataPtrHigh == 0))
+			{
+				tex->texDataPtrLow = physImagePtr + textureLoader.minOffsetOutdated;
+				tex->texDataPtrHigh = physImagePtr + textureLoader.maxOffsetOutdated;
+				LatteTC_ResetTextureChangeTracker(tex, true);
+			}
+			const bool l_gpuOk = g_renderer->texture_loadSliceBcGpu(tex, textureLoader.width, textureLoader.height, depth, l_dst, sliceIndex, mipIndex, l_cmpBytes, l_isBc3);
+			if (l_b1pOuter)
+			{
+				extern void WyB1ProfAddDecodeUpload(uint64 decTsc, uint64 upTsc);
+				WyB1ProfAddDecodeUpload(l_d1 - l_d0, PPCTimer_getRawTsc() - l_d1);
+			}
+			if (l_gpuOk)
+				return LatteTextureUploadResult::Uploaded;
+		}
+	}
+
 	uint8* pixelData = nullptr;
 	uint64 l_b1ZcTsc = 0;
 	if (!tex->overwriteInfo.hasFormatOverwrite && !tex->overwriteInfo.hasResolutionOverwrite && !textureLoader.dump)

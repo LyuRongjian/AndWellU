@@ -12,6 +12,8 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/CocoaSurface.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyRingScatterSpv.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyBcGpu.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyBcGpuDecodeSpv.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyDrcSkip.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyBc2Astc.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyR17DiagProbes.h"
@@ -9023,6 +9025,7 @@ void VulkanRenderer::texture_endBatchUpload(LatteTexture* hostTexture)
 		m_wyZeroCopyActive = false;
 		m_wyZeroCopyTex = nullptr;
 		wyFlushBatchUpload();
+		wyFlushBcGpuBatch();
 		m_wyBatchUploadTex = nullptr;
 		m_wyBatchUploadPrepped = false;
 		// Non-blocking early staging submit: overlap GPU vkCmdCopyBufferToImage for
@@ -9084,6 +9087,8 @@ void* VulkanRenderer::texture_beginZeroCopyUpload(LatteTexture* hostTexture, uin
 	VKRSynchronizedRingAllocator& vkMemAllocator = memoryManager->getStagingAllocator();
 	if (!m_wyBatchUploadRegions.empty() && !vkMemAllocator.CanAllocateWithinBudget(uploadSize, uploadAlignment))
 		wyFlushBatchUpload();
+	if (!m_wyBcGpuPending.empty() && !vkMemAllocator.CanAllocateWithinBudget(uploadSize, uploadAlignment))
+		wyFlushBcGpuBatch();
 	if (!WyEnsureStagingCapacity(uploadSize, uploadAlignment))
 		return nullptr;
 	auto uploadResv = vkMemAllocator.AllocateBufferMemory(uploadSize, uploadAlignment);
@@ -9172,6 +9177,514 @@ void VulkanRenderer::wyFlushBatchUpload()
 	vkTexture->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq;
 	m_wyBatchUploadRegions.clear();
 	m_wyBatchUploadBuf = VK_NULL_HANDLE;
+}
+
+bool VulkanRenderer::wyBcGpuEnsureInit()
+{
+	if (m_wyBcGpuInitTried)
+		return m_wyBcGpuReady;
+	m_wyBcGpuInitTried = true;
+	if (!WyBcGpu::IsEnabled())
+		return false;
+
+	VkPhysicalDeviceProperties props{};
+	vkGetPhysicalDeviceProperties(m_physicalDevice, &props);
+	VkFormatProperties fmtProps{};
+	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, VK_FORMAT_R8G8B8A8_UINT, &fmtProps);
+	uint32 qfCount = 0;
+	vkGetPhysicalDeviceQueueFamilyProperties(m_physicalDevice, &qfCount, nullptr);
+	std::vector<VkQueueFamilyProperties> qfProps(qfCount);
+	vkGetPhysicalDeviceQueueFamilyProperties(m_physicalDevice, &qfCount, qfProps.data());
+	const bool queueHasCompute = m_indices.graphicsFamily >= 0 && (uint32)m_indices.graphicsFamily < qfCount &&
+		(qfProps[m_indices.graphicsFamily].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
+	const bool hasStorageImg = (fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+	if (!queueHasCompute || !hasStorageImg ||
+		props.limits.maxPushConstantsSize < 28 ||
+		props.limits.maxComputeWorkGroupSize[0] < 8 ||
+		props.limits.maxComputeWorkGroupSize[1] < 8 ||
+		props.limits.maxPerStageDescriptorStorageBuffers < 1 ||
+		props.limits.maxPerStageDescriptorStorageImages < 1)
+	{
+		cemuLog_log(LogType::Force, "[BCGPU] disabled: computeQ={} storageImg={} maxPC={} maxSSBO={} wg={}x{}",
+			queueHasCompute ? 1 : 0, hasStorageImg ? 1 : 0, props.limits.maxPushConstantsSize,
+			props.limits.maxStorageBufferRange, props.limits.maxComputeWorkGroupSize[0], props.limits.maxComputeWorkGroupSize[1]);
+		return false;
+	}
+	m_wyBcGpuOffsetAlign = std::max<VkDeviceSize>(4, props.limits.minStorageBufferOffsetAlignment);
+	m_wyBcGpuMaxRange = std::min<VkDeviceSize>(props.limits.maxStorageBufferRange, 64ull * 1024ull * 1024ull);
+
+	VkDescriptorSetLayoutBinding bindings[2]{};
+	bindings[0].binding = 0;
+	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	bindings[0].descriptorCount = 1;
+	bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	bindings[1].binding = 1;
+	bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	bindings[1].descriptorCount = 1;
+	bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	VkDescriptorSetLayoutCreateInfo dslCi{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+	dslCi.bindingCount = 2;
+	dslCi.pBindings = bindings;
+	if (vkCreateDescriptorSetLayout(m_logicalDevice, &dslCi, nullptr, &m_wyBcGpuDSL) != VK_SUCCESS)
+	{
+		wyBcGpuShutdown();
+		return false;
+	}
+	VkPushConstantRange pcr{ VK_SHADER_STAGE_COMPUTE_BIT, 0, 28 };
+	VkPipelineLayoutCreateInfo plCi{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	plCi.setLayoutCount = 1;
+	plCi.pSetLayouts = &m_wyBcGpuDSL;
+	plCi.pushConstantRangeCount = 1;
+	plCi.pPushConstantRanges = &pcr;
+	if (vkCreatePipelineLayout(m_logicalDevice, &plCi, nullptr, &m_wyBcGpuPipeLayout) != VK_SUCCESS)
+	{
+		wyBcGpuShutdown();
+		return false;
+	}
+	VkShaderModuleCreateInfo smCi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+	smCi.codeSize = sizeof(kWyBcGpuDecodeSpv);
+	smCi.pCode = kWyBcGpuDecodeSpv;
+	if (vkCreateShaderModule(m_logicalDevice, &smCi, nullptr, &m_wyBcGpuMod) != VK_SUCCESS)
+	{
+		wyBcGpuShutdown();
+		return false;
+	}
+	VkComputePipelineCreateInfo cpCi{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+	cpCi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	cpCi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	cpCi.stage.module = m_wyBcGpuMod;
+	cpCi.stage.pName = "main";
+	cpCi.layout = m_wyBcGpuPipeLayout;
+	if (vkCreateComputePipelines(m_logicalDevice, VK_NULL_HANDLE, 1, &cpCi, nullptr, &m_wyBcGpuPipe) != VK_SUCCESS)
+	{
+		wyBcGpuShutdown();
+		return false;
+	}
+	m_wyBcGpuReady = true;
+	cemuLog_log(LogType::Force, "[BCGPU] ready: align={} maxRangeMB={} storageImgUint=1 minDecMB=1",
+		(unsigned long long)m_wyBcGpuOffsetAlign, (unsigned long long)(m_wyBcGpuMaxRange / (1024ull * 1024ull)));
+	return true;
+}
+
+void VulkanRenderer::wyBcGpuRecycle(uint64 finishedCmdBufId)
+{
+	if (!m_wyBcGpuRetiredViews.empty())
+	{
+		size_t write = 0;
+		for (size_t i = 0; i < m_wyBcGpuRetiredViews.size(); ++i)
+		{
+			if (m_wyBcGpuRetiredViews[i].cmdBufId < finishedCmdBufId)
+				vkDestroyImageView(m_logicalDevice, m_wyBcGpuRetiredViews[i].view, nullptr);
+			else
+				m_wyBcGpuRetiredViews[write++] = m_wyBcGpuRetiredViews[i];
+		}
+		m_wyBcGpuRetiredViews.resize(write);
+	}
+	size_t writeP = 0;
+	for (size_t i = 0; i < m_wyBcGpuPools.size(); ++i)
+	{
+		auto& p = m_wyBcGpuPools[i];
+		if (p.used >= p.capacity && p.lastCmdBufId < finishedCmdBufId)
+			vkDestroyDescriptorPool(m_logicalDevice, p.pool, nullptr);
+		else
+			m_wyBcGpuPools[writeP++] = p;
+	}
+	m_wyBcGpuPools.resize(writeP);
+}
+
+void VulkanRenderer::wyBcGpuShutdown()
+{
+	m_wyBcGpuReady = false;
+	m_wyBcGpuPending.clear();
+	for (auto& v : m_wyBcGpuRetiredViews)
+		vkDestroyImageView(m_logicalDevice, v.view, nullptr);
+	m_wyBcGpuRetiredViews.clear();
+	for (auto& p : m_wyBcGpuPools)
+		vkDestroyDescriptorPool(m_logicalDevice, p.pool, nullptr);
+	m_wyBcGpuPools.clear();
+	if (m_wyBcGpuPipe) { vkDestroyPipeline(m_logicalDevice, m_wyBcGpuPipe, nullptr); m_wyBcGpuPipe = VK_NULL_HANDLE; }
+	if (m_wyBcGpuMod) { vkDestroyShaderModule(m_logicalDevice, m_wyBcGpuMod, nullptr); m_wyBcGpuMod = VK_NULL_HANDLE; }
+	if (m_wyBcGpuPipeLayout) { vkDestroyPipelineLayout(m_logicalDevice, m_wyBcGpuPipeLayout, nullptr); m_wyBcGpuPipeLayout = VK_NULL_HANDLE; }
+	if (m_wyBcGpuDSL) { vkDestroyDescriptorSetLayout(m_logicalDevice, m_wyBcGpuDSL, nullptr); m_wyBcGpuDSL = VK_NULL_HANDLE; }
+}
+
+VkDescriptorSet VulkanRenderer::wyBcGpuAllocDescriptorSet()
+{
+	const uint64 curCmdId = GetCurrentCommandBufferId();
+	wyBcGpuRecycle(m_countCommandBufferFinished);
+	WyBcGpuPool* chosen = nullptr;
+	for (auto& p : m_wyBcGpuPools)
+	{
+		if (p.used < p.capacity)
+		{
+			chosen = &p;
+			break;
+		}
+	}
+	if (!chosen)
+	{
+		constexpr uint32 kPoolCap = 512;
+		VkDescriptorPoolSize poolSizes[2]{
+			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kPoolCap },
+			{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kPoolCap }
+		};
+		VkDescriptorPoolCreateInfo dpCi{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+		dpCi.maxSets = kPoolCap;
+		dpCi.poolSizeCount = 2;
+		dpCi.pPoolSizes = poolSizes;
+		VkDescriptorPool newPool = VK_NULL_HANDLE;
+		if (vkCreateDescriptorPool(m_logicalDevice, &dpCi, nullptr, &newPool) != VK_SUCCESS)
+			return VK_NULL_HANDLE;
+		m_wyBcGpuPools.push_back({ newPool, 0, kPoolCap, curCmdId });
+		chosen = &m_wyBcGpuPools.back();
+	}
+	VkDescriptorSetAllocateInfo dsAi{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	dsAi.descriptorPool = chosen->pool;
+	dsAi.descriptorSetCount = 1;
+	dsAi.pSetLayouts = &m_wyBcGpuDSL;
+	VkDescriptorSet ds = VK_NULL_HANDLE;
+	if (vkAllocateDescriptorSets(m_logicalDevice, &dsAi, &ds) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	chosen->used++;
+	chosen->lastCmdBufId = curCmdId;
+	return ds;
+}
+
+bool VulkanRenderer::texture_supportsBcGpuDecode(LatteTexture* hostTexture, sint32 width, sint32 height)
+{
+	if (!hostTexture || !WyBcGpu::IsEnabled() || WyBc2Astc::Enabled())
+		return false;
+	auto vkTexture = (LatteTextureVk*)hostTexture;
+	if (!vkTexture->WyBcGpuEligible() || m_wyBatchUploadTex != vkTexture)
+		return false;
+	if (width <= 0 || height <= 0)
+		return false;
+	if (m_wyZeroCopyActive)
+		return false;
+	return wyBcGpuEnsureInit();
+}
+
+bool VulkanRenderer::texture_loadSliceBcGpu(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedBytes, bool isBc3)
+{
+	auto vkTexture = (LatteTextureVk*)hostTexture;
+	if (!vkTexture || !vkTexture->WyBcGpuEligible() || m_wyBatchUploadTex != vkTexture || !m_wyBcGpuReady)
+		return false;
+	if (!m_wyBatchUploadPrepped)
+	{
+		if (!s_wyG2BPendingCopies.empty())
+			wyG2BPendingCopiesOverlapTexture(hostTexture, true, true, "texture-upload");
+		wyG2BAnyPendingOverlapsTexture(hostTexture, "texture-upload");
+		wyFlushAttachClears(3, hostTexture);
+		if (vkTexture->WyIsAstcSwapped())
+		{
+			vkTexture->WyRevertFromAstcToRgba8();
+			WyBc2Astc::NotifyTextureInvalidated(vkTexture->wyD720TextureId);
+		}
+		if (vkTexture->WyIsPpAltActive())
+			wyPpMaterialize(vkTexture);
+		draw_endRenderPass();
+		m_wyBatchUploadPrepped = true;
+	}
+	if (!m_wyBatchUploadRegions.empty())
+		wyFlushBatchUpload();
+
+	const uint32 align = (uint32)std::max<VkDeviceSize>(64, m_wyBcGpuOffsetAlign);
+	VKRSynchronizedRingAllocator& vkMemAllocator = memoryManager->getStagingAllocator();
+	const bool l_zeroCopyHit = m_wyZeroCopyActive && (m_wyZeroCopyTex == vkTexture) &&
+		(pixelData == m_wyZeroCopyResv.memPtr) && (compressedBytes == m_wyZeroCopySize);
+	VKRSynchronizedRingAllocator::AllocatorReservation_t uploadResv{};
+	if (l_zeroCopyHit)
+	{
+		uploadResv = m_wyZeroCopyResv;
+		m_wyZeroCopyActive = false;
+		m_wyZeroCopyTex = nullptr;
+		vkTexture->GetImageObj()->flagForCurrentCommandBuffer();
+		vkMemAllocator.FlushReservation(uploadResv);
+	}
+	else
+	{
+		if (m_wyZeroCopyActive)
+		{
+			m_wyZeroCopyActive = false;
+			m_wyZeroCopyTex = nullptr;
+		}
+		if (!m_wyBcGpuPending.empty() && !vkMemAllocator.CanAllocateWithinBudget(compressedBytes, align))
+			wyFlushBcGpuBatch();
+		if (!WyEnsureStagingCapacity(compressedBytes, align))
+			return false;
+		uploadResv = vkMemAllocator.AllocateBufferMemory(compressedBytes, align);
+		if (!VKRSynchronizedRingAllocator::IsValidReservation(uploadResv))
+			return false;
+		vkTexture->GetImageObj()->flagForCurrentCommandBuffer();
+		memcpy(uploadResv.memPtr, pixelData, compressedBytes);
+		vkMemAllocator.FlushReservation(uploadResv);
+	}
+
+	WyBcGpuPendingSlice s{};
+	s.vkBuffer = uploadResv.vkBuffer;
+	s.bufferOffset = uploadResv.bufferOffset;
+	s.mipIndex = (uint32)mipIndex;
+	s.sliceIndex = (uint32)sliceIndex;
+	s.width = (uint32)width;
+	s.height = (uint32)height;
+	s.blkW = ((uint32)width + 3u) >> 2;
+	s.blkH = ((uint32)height + 3u) >> 2;
+	s.isBc3 = isBc3 ? 1u : 0u;
+	m_wyBcGpuPending.push_back(s);
+	s_wyStagingBytesSinceSubmit += uploadResv.size;
+	m_wyBcGpuBytesIn += compressedBytes;
+	m_wyBcGpuPixelsOut += (uint64)width * (uint64)height;
+
+	// If a single array texture fills the mid-texture early-submit threshold, flush & submit now.
+	const uint64 l_earlyBytes = WyStagingEarlySubmitThresholdBytes();
+	if (l_earlyBytes > 0 && s_wyStagingBytesSinceSubmit >= l_earlyBytes && m_state.activeRenderpassFBO == nullptr)
+	{
+		const auto l_t0 = std::chrono::steady_clock::now();
+		wyFlushBcGpuBatch();
+		const auto l_t1 = std::chrono::steady_clock::now();
+		s_wyStagingBytesSinceSubmit = 0;
+		SubmitCommandBuffer();
+		ProcessFinishedCommandBuffers();
+		const auto l_t2 = std::chrono::steady_clock::now();
+		const double l_flMs = std::chrono::duration<double, std::milli>(l_t1 - l_t0).count();
+		const double l_sbMs = std::chrono::duration<double, std::milli>(l_t2 - l_t1).count();
+		if (l_flMs >= 2.0 || l_sbMs >= 2.0)
+			cemuLog_log(LogType::Force, "[BCGPU-MID] f={} mip={} sl={} flMs={:.2f} sbMs={:.2f}",
+				LatteGPUState.frameCounter, mipIndex, sliceIndex, l_flMs, l_sbMs);
+	}
+	return true;
+}
+
+void VulkanRenderer::wyFlushBcGpuBatch()
+{
+	if (!m_wyBatchUploadTex || m_wyBcGpuPending.empty() || !m_wyBcGpuReady)
+	{
+		m_wyBcGpuPending.clear();
+		return;
+	}
+	const auto l_fbt0 = std::chrono::steady_clock::now();
+	const size_t l_fbSlices = m_wyBcGpuPending.size();
+	LatteTextureVk* vkTexture = m_wyBatchUploadTex;
+	auto vkImageObj = vkTexture->GetImageObj();
+	vkImageObj->flagForCurrentCommandBuffer();
+	const VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+	const uint32 numLayers = (uint32)std::max(1, vkTexture->depth);
+	const uint64 curCmdId = GetCurrentCommandBufferId();
+
+	// Sort by (mipIndex, vkBuffer) so each mip uses 1 uimage2DArray view.
+	// Preserve slice order inside each mip.
+	std::stable_sort(m_wyBcGpuPending.begin(), m_wyBcGpuPending.end(),
+		[](const WyBcGpuPendingSlice& a, const WyBcGpuPendingSlice& b) {
+			if (a.mipIndex != b.mipIndex) return a.mipIndex < b.mipIndex;
+			return a.vkBuffer < b.vkBuffer;
+		});
+
+	vkCmdBindPipeline(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_wyBcGpuPipe);
+
+	size_t idx = 0;
+	while (idx < m_wyBcGpuPending.size())
+	{
+		const uint32 mip = m_wyBcGpuPending[idx].mipIndex;
+		size_t mipEnd = idx;
+		while (mipEnd < m_wyBcGpuPending.size() && m_wyBcGpuPending[mipEnd].mipIndex == mip)
+			mipEnd++;
+
+		// Transition all layers referenced in this mip to GENERAL.
+		VkImageSubresourceRange fullMipRange{ aspect, mip, 1, 0, numLayers };
+		bool sameLayout = true;
+		VkImageSubresourceRange one0{ aspect, mip, 1, 0, 1 };
+		VkImageLayout oldLayout = vkTexture->GetImageLayout(one0);
+		for (uint32 l = 1; l < numLayers; ++l)
+		{
+			VkImageSubresourceRange one{ aspect, mip, 1, l, 1 };
+			if (vkTexture->GetImageLayout(one) != oldLayout) { sameLayout = false; break; }
+		}
+		if (sameLayout)
+		{
+			VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+			b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+			b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+			b.oldLayout = oldLayout;
+			b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.image = vkImageObj->m_image;
+			b.subresourceRange = fullMipRange;
+			vkCmdPipelineBarrier(m_state.currentCommandBuffer,
+				VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+			vkTexture->SetImageLayout(fullMipRange, VK_IMAGE_LAYOUT_GENERAL);
+		}
+		else
+		{
+			for (size_t k = idx; k < mipEnd; ++k)
+			{
+				VkImageSubresourceRange one{ aspect, mip, 1, m_wyBcGpuPending[k].sliceIndex, 1 };
+				VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+				b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+				b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+				b.oldLayout = vkTexture->GetImageLayout(one);
+				b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+				b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				b.image = vkImageObj->m_image;
+				b.subresourceRange = one;
+				vkCmdPipelineBarrier(m_state.currentCommandBuffer,
+					VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+				vkTexture->SetImageLayout(one, VK_IMAGE_LAYOUT_GENERAL);
+			}
+		}
+
+		VkImageViewCreateInfo ivCi{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+		ivCi.image = vkImageObj->m_image;
+		ivCi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+		ivCi.format = VK_FORMAT_R8G8B8A8_UINT;
+		ivCi.subresourceRange = fullMipRange;
+		VkImageView mipView = VK_NULL_HANDLE;
+		if (vkCreateImageView(m_logicalDevice, &ivCi, nullptr, &mipView) == VK_SUCCESS)
+		{
+			m_wyBcGpuRetiredViews.push_back({ mipView, curCmdId });
+			size_t k = idx;
+			while (k < mipEnd)
+			{
+				const VkBuffer curBuf = m_wyBcGpuPending[k].vkBuffer;
+				size_t bufEnd = k;
+				uint32 minOff = 0xFFFFFFFFu;
+				uint32 maxEnd = 0;
+				while (bufEnd < mipEnd && m_wyBcGpuPending[bufEnd].vkBuffer == curBuf)
+				{
+					const auto& sl = m_wyBcGpuPending[bufEnd];
+					const uint32 slBytes = sl.blkW * sl.blkH * (sl.isBc3 ? 16u : 8u);
+					minOff = std::min(minOff, sl.bufferOffset);
+					maxEnd = std::max(maxEnd, sl.bufferOffset + slBytes);
+					bufEnd++;
+				}
+				const VkDeviceSize alignedBase = (VkDeviceSize)(minOff - (minOff % (uint32)m_wyBcGpuOffsetAlign));
+				const VkDeviceSize rangeBytes = (VkDeviceSize)maxEnd - alignedBase;
+				if (rangeBytes <= m_wyBcGpuMaxRange)
+				{
+					VkDescriptorSet ds = wyBcGpuAllocDescriptorSet();
+					if (ds != VK_NULL_HANDLE)
+					{
+						VkDescriptorBufferInfo bi{ curBuf, alignedBase, rangeBytes };
+						VkDescriptorImageInfo ii{ VK_NULL_HANDLE, mipView, VK_IMAGE_LAYOUT_GENERAL };
+						VkWriteDescriptorSet ws[2]{};
+						ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+						ws[0].dstSet = ds;
+						ws[0].dstBinding = 0;
+						ws[0].descriptorCount = 1;
+						ws[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+						ws[0].pBufferInfo = &bi;
+						ws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+						ws[1].dstSet = ds;
+						ws[1].dstBinding = 1;
+						ws[1].descriptorCount = 1;
+						ws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+						ws[1].pImageInfo = &ii;
+						vkUpdateDescriptorSets(m_logicalDevice, 2, ws, 0, nullptr);
+						vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_wyBcGpuPipeLayout, 0, 1, &ds, 0, nullptr);
+						for (size_t j = k; j < bufEnd; ++j)
+						{
+							const auto& sl = m_wyBcGpuPending[j];
+							struct { uint32 srcWordOffset, blkW, blkH, width, height, isBc3, dstLayer; } pc{
+								(uint32)((sl.bufferOffset - (uint32)alignedBase) >> 2),
+								sl.blkW, sl.blkH, sl.width, sl.height, sl.isBc3, sl.sliceIndex
+							};
+							vkCmdPushConstants(m_state.currentCommandBuffer, m_wyBcGpuPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+							vkCmdDispatch(m_state.currentCommandBuffer, (sl.blkW + 7u) >> 3, (sl.blkH + 7u) >> 3, 1);
+							m_wyBcGpuDispatches++;
+						}
+					}
+				}
+				else
+				{
+					// Slice span exceeds maxStorageBufferRange: bind each slice individually.
+					for (size_t j = k; j < bufEnd; ++j)
+					{
+						const auto& sl = m_wyBcGpuPending[j];
+						const uint32 slBytes = sl.blkW * sl.blkH * (sl.isBc3 ? 16u : 8u);
+						const VkDeviceSize sBase = (VkDeviceSize)(sl.bufferOffset - (sl.bufferOffset % (uint32)m_wyBcGpuOffsetAlign));
+						VkDescriptorSet ds = wyBcGpuAllocDescriptorSet();
+						if (ds == VK_NULL_HANDLE)
+							continue;
+						VkDescriptorBufferInfo bi{ curBuf, sBase, (VkDeviceSize)(sl.bufferOffset + slBytes) - sBase };
+						VkDescriptorImageInfo ii{ VK_NULL_HANDLE, mipView, VK_IMAGE_LAYOUT_GENERAL };
+						VkWriteDescriptorSet ws[2]{};
+						ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+						ws[0].dstSet = ds;
+						ws[0].dstBinding = 0;
+						ws[0].descriptorCount = 1;
+						ws[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+						ws[0].pBufferInfo = &bi;
+						ws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+						ws[1].dstSet = ds;
+						ws[1].dstBinding = 1;
+						ws[1].descriptorCount = 1;
+						ws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+						ws[1].pImageInfo = &ii;
+						vkUpdateDescriptorSets(m_logicalDevice, 2, ws, 0, nullptr);
+						vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_wyBcGpuPipeLayout, 0, 1, &ds, 0, nullptr);
+						struct { uint32 srcWordOffset, blkW, blkH, width, height, isBc3, dstLayer; } pc{
+							(uint32)((sl.bufferOffset - (uint32)sBase) >> 2),
+							sl.blkW, sl.blkH, sl.width, sl.height, sl.isBc3, sl.sliceIndex
+						};
+						vkCmdPushConstants(m_state.currentCommandBuffer, m_wyBcGpuPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+						vkCmdDispatch(m_state.currentCommandBuffer, (sl.blkW + 7u) >> 3, (sl.blkH + 7u) >> 3, 1);
+						m_wyBcGpuDispatches++;
+					}
+				}
+				k = bufEnd;
+			}
+		}
+
+		// Transition back to texture default layout after compute writes.
+		const VkImageLayout dstLay = vkTexture->GetDefaultLayout();
+		if (sameLayout)
+		{
+			VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+			b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+			b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+			b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+			b.newLayout = dstLay;
+			b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.image = vkImageObj->m_image;
+			b.subresourceRange = fullMipRange;
+			vkCmdPipelineBarrier(m_state.currentCommandBuffer,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+			vkTexture->SetImageLayout(fullMipRange, dstLay);
+		}
+		else
+		{
+			for (size_t k = idx; k < mipEnd; ++k)
+			{
+				VkImageSubresourceRange one{ aspect, mip, 1, m_wyBcGpuPending[k].sliceIndex, 1 };
+				VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+				b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+				b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+				b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+				b.newLayout = dstLay;
+				b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				b.image = vkImageObj->m_image;
+				b.subresourceRange = one;
+				vkCmdPipelineBarrier(m_state.currentCommandBuffer,
+					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+				vkTexture->SetImageLayout(one, dstLay);
+			}
+		}
+		idx = mipEnd;
+	}
+
+	vkTexture->m_wyTransferWriteSeq = ++m_state.wyTransferWriteSeq;
+	m_wyBcGpuPending.clear();
+	const double l_fbMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_fbt0).count();
+	if (l_fbMs >= 2.0)
+		cemuLog_log(LogType::Force, "[BCGPU-FLUSH] f={} tex={:p} {}x{}x{} slices={} ms={:.2f}",
+			LatteGPUState.frameCounter, (const void*)vkTexture, vkTexture->width, vkTexture->height, vkTexture->depth, l_fbSlices, l_fbMs);
 }
 
 bool VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize)
@@ -11135,6 +11648,7 @@ void VulkanRenderer::wyRingShadowBanProcess(uint32 ringOff, uint32 size, bool co
 void VulkanRenderer::wyRingShutdown()
 {
 	wyRingScatterShutdown();
+	wyBcGpuShutdown();
 	if (m_wyRing != VK_NULL_HANDLE && m_wyRingPtr != nullptr)
 		vkUnmapMemory(GetLogicalDevice(), m_wyRingMemory);
 	if (m_wyRing != VK_NULL_HANDLE)

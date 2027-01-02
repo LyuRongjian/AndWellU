@@ -176,9 +176,20 @@ bool LatteTexture_ReloadData(LatteTexture* tex)
 	{
 		const double l_tbMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_tbT0).count();
 		if (l_tbMs >= 3.0)
-			cemuLog_log(LogType::Force, "[TEXBIG] f={} dim={} {}x{}x{} mips={} fmt=0x{:x} tm={} rb={} took={:.2f}ms",
-				LatteGPUState.frameCounter, (int)tex->dim, tex->width, tex->height, tex->depth, tex->mipLevels,
-				(int)tex->format, (int)tex->tileMode, tex->enableReadback ? 1 : 0, l_tbMs);
+		{
+			const bool l_isBc1 = (tex->format == Latte::E_GX2SURFFMT::BC1_UNORM || tex->format == Latte::E_GX2SURFFMT::BC1_SRGB);
+			const bool l_isBc3 = (tex->format == Latte::E_GX2SURFFMT::BC3_UNORM || tex->format == Latte::E_GX2SURFFMT::BC3_SRGB);
+			const uint64 l_basePx = (uint64)std::max(1, tex->width) * (uint64)std::max(1, tex->height) * (uint64)std::max(1, tex->depth);
+			const uint64 l_mipFactor = (tex->mipLevels > 1) ? 4ull : 3ull;
+			const uint64 l_decBytes = (l_basePx * 4ull * l_mipFactor) / 3ull;
+			const uint64 l_cmpBytes = l_isBc1 ? (l_decBytes / 8ull) : (l_isBc3 ? (l_decBytes / 4ull) : 0ull);
+			cemuLog_log(LogType::Force, "[TEXBIG] f={} tex={:p} phys=0x{:08x} mip=0x{:08x} seq={} reason={} dim={} {}x{}x{} mips={} fmt=0x{:x} tm={} rb={} def={} decMB={:.1f} cmpMB={:.1f} took={:.2f}ms",
+				LatteGPUState.frameCounter, (const void*)tex, tex->physAddress, tex->physMipAddress, tex->reloadCount,
+				(tex->reloadCount == 1) ? "new" : (l_wasDataDefined ? "reload" : "redef"),
+				(int)tex->dim, tex->width, tex->height, tex->depth, tex->mipLevels,
+				(int)tex->format, (int)tex->tileMode, tex->enableReadback ? 1 : 0, l_wasDataDefined ? 1 : 0,
+				(double)l_decBytes / (1024.0 * 1024.0), (double)l_cmpBytes / (1024.0 * 1024.0), l_tbMs);
+		}
 	}
 	if (!l_wasDataDefined && l_countSkipped > 0 && g_renderer)
 	{

@@ -1,4 +1,5 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyBcGpu.h"
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -43,7 +44,12 @@ bool VKRSynchronizedRingAllocator::allocateAdditionalUploadBuffer(uint32 sizeReq
 	const auto l_t0 = std::chrono::steady_clock::now();
 	bool l_created = false;
 	if (m_bufferType == VKR_BUFFER_TYPE::STAGING)
-		l_created = m_vkrMemMgr->CreateBuffer(bufferAllocSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, newBuffer.vk_buffer, newBuffer.vk_mem);
+	{
+		VkBufferUsageFlags stUsage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		if (WyBcGpu::IsEnabled())
+			stUsage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		l_created = m_vkrMemMgr->CreateBuffer(bufferAllocSize, stUsage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, newBuffer.vk_buffer, newBuffer.vk_mem);
+	}
 	else if (m_bufferType == VKR_BUFFER_TYPE::INDEX)
 		l_created = m_vkrMemMgr->CreateBuffer(bufferAllocSize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, newBuffer.vk_buffer, newBuffer.vk_mem);
 	else if (m_bufferType == VKR_BUFFER_TYPE::STRIDE)

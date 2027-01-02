@@ -1360,3 +1360,27 @@
      - 预期收益：staging 写入带宽 **`−8×`（`443 MB → 55 MB`）**，CPU 解码耗时 **`176 ms → ~0 ms`**，GPU 计算解码约 `4–8 ms`（预计启动簇 `2700..2999` 最大单帧 **`390–455 ms → <60–80 ms`**，并同步消除 Cold Lap 1 流式纹理 CPU 尖峰）。
   2. **备选：时间片/按 mip 懒解码**（`decodedBytes ≥ 64MB` 的新数组先上传 `mip ≥ 2` 尾链 `~27MB`，其余 slice 分 4–8 帧后台解码，仅作 GPU compute 不可用时的 fallback）。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p77_cpprof_{meta,fpstrace,log,log_session,top,freqs}.txt`、`ag_p78_r1_{meta,fpstrace,log,log_session,logcat_sel,top,top_after,freqs}.txt`、`ag_p78_r1_rot_0..5.png`、`ag_p78_r1_final.png`。
+
+## §79 P0 巨型 BC1 数组重复重载实锤 + P1 GPU Compute BC1/BC3 直解（`WyBcGpu`，默认 ON）
+
+- **P0 结论（`ag_p79_texbig_p0`，增强 `[TEXBIG]` 输出 `tex/phys/mip/seq/reason/decMB/cmpMB/took`）**：
+  - `1024×1024×83 mips=11 fmt=0x431 (BC1_SRGB, dec=442.7MB / cmp=55.3MB)` 共上传 6 次（合计 689.8ms）：同 `tex=0x...35f670 phys=0x309e1000` 在 `f=777 seq=1 new (166.11ms)`、`f=780 seq=2 reload (83.74ms)`、`f=2803 seq=3 reload (76.97ms)`、`f=2804 seq=4 reload (78.13ms)`；另一 `tex=0x...548a90 phys=0xac455000` 复用同一 `mip=0x309e1000` 在 `f=2888 seq=1 new (168.31ms)`、`f=2889 seq=2 reload (116.54ms)`。
+  - `512×512×83 mips=10 fmt=0x31 (BC1_UNORM, dec=110.7MB / cmp=13.8MB)` 共 3 次（97.5ms），同样存在 `seq=2 reload` 与复用 `mip=0x31f84200`。
+  - **两因素并存**：重复 `reload` 占 45%，但即使仅 `seq=1 new` 单次也达 `166–168ms` / `36.6–39.9ms`，必须通过 GPU compute 直解突破 CPU/DDR 带宽上限。
+- **P1 实现（`WyBcGpu.h`、`WyBcGpuDecodeSpv.h`、`VKRMemoryManager.cpp`、`LatteTextureVk.h/.cpp`、`Renderer.h`、`VulkanRenderer.h/.cpp`、`LatteTextureLoader.h/.cpp`）**：
+  - 新增预编译 SPIR-V 1.0 compute shader（`glslc -O --target-env=vulkan1.0`，`rgba8ui` `uimage2DArray` + `std430` SSBO，整数公式与 `wyDecodeBCColorPal`/`wyDecodeBCAlphaPalUnorm` 逐位一致，覆盖 `BC1_UNORM`/`BC1_SRGB`/`BC3_UNORM`/`BC3_SRGB`、`2D/2D_ARRAY/CUBEMAP`、解码大小 ≥1MB）。
+  - CPU 仅通过既有 `wyForEachBCBlock` 将块反平铺写入 staging ring（**8× 压缩字节**，`BC1` 55.3MB vs 442.7MB RGBA8），`wyFlushBcGpuBatch()` 按 mip 合并单次 `uimage2DArray` 视图并 dispatch，单 barrier 回切默认布局。
+  - Staging buffer 按需附加 `VK_BUFFER_USAGE_STORAGE_BUFFER_BIT`，image 按需附加 `VK_IMAGE_USAGE_STORAGE_BIT`（保留 `MUTABLE_FORMAT`），零描述符池泄漏（按 `m_countCommandBufferFinished` 回收 view/pool）。
+  - Android 默认 **ON**（`debug.andwellu.bcgpu=0` 可回退 CPU 解码）。
+- **同 APK 受控 A/B（`ag_p81_bcgpu_0` vs `ag_p80_bcgpu_1` / `ag_p81_bcgpu_1`，kpad 25079RPDCC）**：
+  - `[BCGPU] ready: align=64 maxRangeMB=64 storageImgUint=1 minDecMB=1`；`[BCGPU-FLUSH]` 几乎全 `<2ms`（仅一次 830 slices `2.26ms`），`[BCGPU-MID]` 0 次。
+  - `1024×1024×83` 6 次总计：`667.3ms → 187.8 / 198.5ms`（**−474.2ms，−71.1%，3.45×**）；其中 `seq=1` `145.0/146.4 → 57.6–74.6ms`（−53.3%），`seq=2/3/4` `82.4–103.4 → 8.2–21.8ms`（**−84.5%，6.5×**）。
+  - `512×512×83` 3 次总计：`101.1ms → 61.8 / 61.9ms`（**−39.3ms，−38.8%**）；`seq=2` `26.21 → 4.61ms`（r2 含 6.45ms alloc 为 12.87ms）。
+  - **`600..899`**：`28.49 FPS / max 263.0ms → 28.86–28.90 FPS / max 191.0–195.0ms`（**+0.39 FPS，−70ms**）。
+  - **`2700..2999`**：`22.10 FPS / max 496.0ms → 23.32–23.36 FPS / max 264.0–365.0ms`（**+1.24 FPS，−181.5ms**）。
+  - **`3300..3599` 稳态**：`29.86 → 29.96–30.01 FPS`；`R17TS b10..14` `20.78–20.93 → 20.69–21.30ms/f`（`ident=OK`、`dropCnt=0`）；`R17M5 b12 renderCpuMs/f` `18.07 → 17.93–18.01ms/f`；截图 `rot_0/2/4/final` 干净无伪影。
+- **下一步（待办）**：
+  1. 排查 `bcgpu=1` 下 `seq=1`（`69–71ms`）相比 `seq=2`（`8.2–12.5ms`）多出的 ~55ms CPU 开销（疑 `def=0` 首见路径或冷页缺页）；
+  2. 排查 `seq=2/3/4` 重复触发 `LatteTexture_ReloadData` 的原因（`LatteTC_HasTextureChanged` vs `swizzleChanged`）；
+  3. 修正 `run_ag_p80_bcgpu.ps1` 拖拽坐标避开 TV/GamePad 切换按钮，补齐全角度 6/6 TV 截图与长跑/回收期验证。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p79_texbig_p0_*`、`ag_p80_bcgpu_1_*`、`ag_p81_bcgpu_{0,1}_*`。

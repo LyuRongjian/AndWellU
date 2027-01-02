@@ -4,6 +4,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureViewVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WyBc2Astc.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/WyBcGpu.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/WySubpassPp.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
@@ -105,6 +106,15 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 			imageInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 			if (WySubpassPp::Enabled() && dim == Latte::E_DIM::DIM_2D && mipLevels == 1 && depth == 1)
 				imageInfo.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+		}
+		if (WyBcGpu::IsEnabled() &&
+			!m_wyOptMutableDropped &&
+			(imageInfo.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0 &&
+			(imageInfo.format == VK_FORMAT_R8G8B8A8_UNORM || imageInfo.format == VK_FORMAT_R8G8B8A8_SRGB) &&
+			WyBcGpu::IsEligibleTexture(dim, format, (uint32)effectiveBaseWidth, (uint32)effectiveBaseHeight, (uint32)effectiveBaseDepth, mipLevels, isDepth, m_isAlternateFormat))
+		{
+			imageInfo.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+			m_wyBcGpuEligible = true;
 		}
 	}
 

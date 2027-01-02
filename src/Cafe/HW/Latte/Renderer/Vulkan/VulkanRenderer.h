@@ -414,6 +414,8 @@ public:
 	void texture_beginBatchUpload(LatteTexture* hostTexture) override;
 	void texture_endBatchUpload(LatteTexture* hostTexture) override;
 	void* texture_beginZeroCopyUpload(LatteTexture* hostTexture, uint32 uploadSize) override;
+	bool texture_supportsBcGpuDecode(LatteTexture* hostTexture, sint32 width, sint32 height) override;
+	bool texture_loadSliceBcGpu(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedBytes, bool isBc3) override;
 	bool texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize) override;
 
 	LatteTexture* texture_createTextureEx(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels, uint32 swizzle, Latte::E_HWTILEMODE tileMode, bool isDepth) override;
@@ -1806,6 +1808,51 @@ private:
 	LatteTextureVk* m_wyZeroCopyTex{};
 	uint32 m_wyZeroCopySize{};
 	VKRSynchronizedRingAllocator::AllocatorReservation_t m_wyZeroCopyResv{};
+
+	// GPU compute BC1/BC3 -> RGBA8 decode (debug.andwellu.bcgpu=1)
+	struct WyBcGpuPendingSlice
+	{
+		VkBuffer vkBuffer{ VK_NULL_HANDLE };
+		uint32 bufferOffset{};
+		uint32 mipIndex{};
+		uint32 sliceIndex{};
+		uint32 width{};
+		uint32 height{};
+		uint32 blkW{};
+		uint32 blkH{};
+		uint32 isBc3{};
+	};
+	struct WyBcGpuPool
+	{
+		VkDescriptorPool pool{ VK_NULL_HANDLE };
+		uint32 used{ 0 };
+		uint32 capacity{ 0 };
+		uint64 lastCmdBufId{ 0 };
+	};
+	struct WyBcGpuRetiredView
+	{
+		VkImageView view{ VK_NULL_HANDLE };
+		uint64 cmdBufId{ 0 };
+	};
+	bool wyBcGpuEnsureInit();
+	void wyBcGpuShutdown();
+	void wyBcGpuRecycle(uint64 finishedCmdBufId);
+	VkDescriptorSet wyBcGpuAllocDescriptorSet();
+	void wyFlushBcGpuBatch();
+	bool m_wyBcGpuInitTried{};
+	bool m_wyBcGpuReady{};
+	VkDeviceSize m_wyBcGpuOffsetAlign{ 256 };
+	VkDeviceSize m_wyBcGpuMaxRange{ 128ull * 1024ull * 1024ull };
+	VkDescriptorSetLayout m_wyBcGpuDSL{ VK_NULL_HANDLE };
+	VkPipelineLayout m_wyBcGpuPipeLayout{ VK_NULL_HANDLE };
+	VkShaderModule m_wyBcGpuMod{ VK_NULL_HANDLE };
+	VkPipeline m_wyBcGpuPipe{ VK_NULL_HANDLE };
+	std::vector<WyBcGpuPool> m_wyBcGpuPools;
+	std::vector<WyBcGpuRetiredView> m_wyBcGpuRetiredViews;
+	std::vector<WyBcGpuPendingSlice> m_wyBcGpuPending;
+	uint64 m_wyBcGpuDispatches{ 0 };
+	uint64 m_wyBcGpuBytesIn{ 0 };
+	uint64 m_wyBcGpuPixelsOut{ 0 };
 
 	// shaders
 	struct
