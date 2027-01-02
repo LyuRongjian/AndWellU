@@ -1575,3 +1575,31 @@
   - **`WyBcGpu` 保持默认 OFF**（opt-in `debug.andwellu.bcgpu=1`）。
   - **距离新验收口径“任意场景无肉眼明显卡顿”仍未完全达标**：世界入口（`2600..3299`）仍存在 `7–8` 帧 `>100ms`（`max 226ms`）以及启动/加载 `170–246ms` 单帧峰值；后续若要真正消除肉眼可见卡顿，重点是 **① PPCRecompiler 跨 worker 区间去重后再启小核并行**，或 **② 减少世界入口冷启动阶段重复/同步的 JIT 函数发现与纹理/着色器首载尖峰**。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p95_slab_{w1,w2L,w2U,w3L}_*`。
+
+## §92 `PPCRecompiler` 跨 worker 区间去重落地，默认收敛 `2 小核 worker + dedup + WyRwxSlabAllocator`
+
+- **实现（通用无白名单，零额外常驻大内存）**：
+  - [PPCRecompiler.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp)：
+    1. 新增 `inFlightRanges` 区间登记（RAII `InFlightGuard` 退出即移除）：`PPCRecompiler_recompileAtAddress()` 在锁内检测 `[rStart, rEnd)` 是否与任一在编区间重叠——完全覆盖 `address` 时直接跳过（由在编 worker 的 `makeRecompiledFunctionActive()` 统一回写/复位），部分重叠时复位 `address` 为 `unvisited` 后跳过。
+    2. `makeRecompiledFunctionActive()` 返回 `false` 时调用 `PPCRecompiler_cleanupAArch64Code()` + `delete func` 消除失败/失效编译泄漏。
+    3. Android 默认路径收敛为 **`workers=2`、`pinLittle=true`、`sleepMs=1`、`WyRwxSlabAllocator=ON`**（均保留 `debug.andwellu.ppcrec_*` 覆写开关）；`WyBcGpu` 继续保持默认 **OFF**（opt-in `debug.andwellu.bcgpu=1`）。
+- **kpad 25079RPDCC 全矩阵对比（统一 `2600..3299` 700 帧窗口）**：
+  - `ag_p94_ppcrecdiag`（Legacy `w=1`, `bcgpu=1`）：`26,668ms` / `26.25 FPS` / `>50=70` / `>100=9` / `max=232ms` / 实编 `54,385` / `busy=26,228ms` / `free=1,545MB`。
+  - `ag_p95_slab_w1`（Slab `w=1`, `bcgpu=1`）：`26,617ms` / `26.30 FPS` / `>50=71` / `>100=8` / `max=226ms` / 实编 `54,752` / `busy=26,025ms` / `free=1,425MB`。
+  - `ag_p95_slab_w2L`（Slab `w=2L`, 无 dedup, `bcgpu=1`）：`26,118ms` / `26.80 FPS` / `>50=55` / `>100=7` / `max=240ms` / 实编 `66,374` (**+21.2%**) / `busy=82,313ms` / `free=1,168MB`。
+  - `ag_p95_slab_w3L`（Slab `w=3L`, 无 dedup, `bcgpu=1`）：`27,513ms` / `25.44 FPS` / `>50=76` / `>100=8` / `max=249ms` / 实编 `74,151` (**+35.4%**) / `busy=175,299ms` / `free=703MB`。
+  - **`ag_p96_dedup_w2L`（Slab+dedup `w=2L`, `bcgpu=1`）**：**`24,953ms` / `28.05 FPS`（+1.80 FPS）/ `>50=28`（−60.6%）/ `>100=6`** / `max=253ms` / 实编 **`54,876`**（`dedup=50,747`，仅 **+0.2%**）/ `busy=54,772ms`（**−33.5%**）/ `free=1,306MB`；`f=3072..5123`（2,052 帧 / ~68s 游玩与 360° 环顾）**`>100ms = 0`**。
+  - `ag_p96_dedup_w3L`（Slab+dedup `w=3L`, `bcgpu=1`）：`26,101ms` / `26.82 FPS` / `>50=43` / `>100=8` / `max=205ms` / 实编 **`54,755`**（`dedup=69,949`，仅 **+0.005%**）/ `busy=87,249ms`（**−50.2%**）/ `free=1,444MB`（**+741MB**）。
+  - `ag_p96_dedup_w2U`（Slab+dedup `w=2U`, 未绑核, `bcgpu=1`）：`26,640ms` / `26.28 FPS` / `>50=77` / `>100=5` / `max=282ms` / 实编 `54,674` / `busy=36,454ms` / `free=1,366MB`。
+- **纯默认路径验收（`ag_p96_default`，全 `ppcrec_*` 清空、`rsfilter=0, renderscale=1.0, bcgpu=0`）**：
+  - `boot 0..599`：`29.43 FPS`, `p95=35`, `p99=37`, `max=381ms@f150`, `>50=4`, `>100=2`
+  - `load 600..899`：**`30.06 FPS`, `p95=34`, `p99=34`, `max=36ms`, `>50=0`, `>100=0`**
+  - `pre 900..2699`：`29.74 FPS`, `p95=35`, `p99=37`, `max=263ms@f977`, `>50=5`, `>100=4`
+  - `wEnt 2700..2999`：`26.91 FPS`, `p95=50`, `p99=112`, `max=348ms@f2966`, `>50=14`, `>100=5`
+  - `post 3000..3299`：`27.70 FPS`, `p95=49`, `p99=54`, `max=296ms@f3048`, `>50=7`, `>100=2`
+  - `stdy 3300..3599`：**`30.01 FPS`, `p95=41`, `p99=43`, `max=49ms`, `>50=0`, `>100=0`**
+  - `tail 3600..4856`（1,257 帧 360° 环顾）：`26.81 FPS`, `p95=51`, `p99=56`, `max=68ms`, **`>100=0`**
+  - **`2600..3299`**：**`25,304ms` / `27.66 FPS` / `>50=21`（全项目最低，较 `w=1` 70 降 −70.0%）/ `>100=7`** / `max=348ms@f2966`（系 `bcgpu=0` 下 CPU BC 解码突发，`bcgpu=1` 为 `253ms`）。
+  - **资源与画面**：`R17TS` GPU `20.54–21.53ms/f` (`ident=OK`)；`top` 进程 `292%/800%`（`36.5%`）、`media.module 81.4%`；`free=1,232MB`、`Swap=1,150MB`；`ag_p96_dedup_w2L` 与 `ag_p96_default` 各 `7/7 TV` 截图全部 `4.1–5.9MB`，目检 `rot_0`/`rot_3` 干净无色块与异常几何。
+- **验收状态**：**游玩稳态与 360° 环顾（`f=3300..4856`）已连续 `0` 帧 `>100ms`**、`load` `>50ms=0`、`2600..3299` `>50ms` 降 **−60.6%~−70.0%**；剩余肉眼可见峰值集中在 `boot f=150 (381ms)`、加载切换 `f=977 (263ms)` 及 `wEnt` 单帧 `253–348ms`（`bcgpu=0` 时更明显）。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p96_{dedup_w2L,dedup_w3L,dedup_w2U,default}_*`。

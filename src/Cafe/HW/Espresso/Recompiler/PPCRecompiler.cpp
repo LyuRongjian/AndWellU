@@ -58,6 +58,8 @@ struct
 	FSpinlock recompilerSpinlock;
 	std::queue<MPTR> targetQueue;
 	std::vector<ppcInvalidationRange> invalidationRanges;
+	std::vector<std::pair<uint32, uint32>> inFlightRanges;
+	std::atomic<uint64_t> diagDedupSkip{0};
 	std::atomic_int_fast32_t recompilerEnableCount{0};
 	// recompiler threads
 	std::vector<std::thread> workerThreads;
@@ -507,13 +509,62 @@ void PPCRecompiler_recompileAtAddress(uint32 address)
 		cemu_assert_debug(false);
 	}
 
-	// todo - use info from previously compiled ranges to determine full size of this function (and merge all the entryAddresses)
+	const uint32 rStart = range.startAddress;
+	const uint32 rEnd = range.startAddress + range.length;
 
-	// collect all currently known entry points for this range
+	// collect all currently known entry points for this range and deduplicate against in-flight workers
 	s_ppcRecompilerState.recompilerSpinlock.lock();
+	if (ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[address / 4] != PPCRecompiler_leaveRecompilerCode_visited)
+	{
+		s_ppcRecompilerState.recompilerSpinlock.unlock();
+		s_ppcRecompilerState.diagDedupSkip.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	bool overlapsInFlight = false;
+	bool addressCovered = false;
+	for (const auto& ifr : s_ppcRecompilerState.inFlightRanges)
+	{
+		if (rStart < ifr.second && rEnd > ifr.first)
+		{
+			overlapsInFlight = true;
+			if (address >= ifr.first && address < ifr.second)
+				addressCovered = true;
+			break;
+		}
+	}
+	if (overlapsInFlight)
+	{
+		if (!addressCovered && ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[address / 4] == PPCRecompiler_leaveRecompilerCode_visited)
+			ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[address / 4] = PPCRecompiler_leaveRecompilerCode_unvisited;
+		s_ppcRecompilerState.recompilerSpinlock.unlock();
+		s_ppcRecompilerState.diagDedupSkip.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	s_ppcRecompilerState.inFlightRanges.emplace_back(rStart, rEnd);
 	std::set<uint32> entryAddresses;
 	entryAddresses.emplace(address);
 	s_ppcRecompilerState.recompilerSpinlock.unlock();
+
+	struct InFlightGuard
+	{
+		uint32 start;
+		uint32 end;
+		~InFlightGuard()
+		{
+			s_ppcRecompilerState.recompilerSpinlock.lock();
+			auto& vec = s_ppcRecompilerState.inFlightRanges;
+			for (size_t i = vec.size(); i > 0; --i)
+			{
+				if (vec[i - 1].first == start && vec[i - 1].second == end)
+				{
+					vec[i - 1] = vec.back();
+					vec.pop_back();
+					break;
+				}
+			}
+			s_ppcRecompilerState.recompilerSpinlock.unlock();
+		}
+	} guard{ rStart, rEnd };
 
 	std::vector<std::pair<MPTR, uint32>> functionEntryPoints;
 	PPCRecFunction_t* func = PPCRecompiler_recompileFunction(range, entryAddresses, functionEntryPoints, funcBoundaries);
@@ -522,7 +573,14 @@ void PPCRecompiler_recompileAtAddress(uint32 address)
 		// OE349o10: OE335 log/dump removed (zero zone fully diagnosed; log spammed 748MB)
 		return; // recompilation failed
 	}
-	PPCRecompiler_makeRecompiledFunctionActive(address, range, func, functionEntryPoints);
+	if (!PPCRecompiler_makeRecompiledFunctionActive(address, range, func, functionEntryPoints))
+	{
+#ifdef __aarch64__
+		if (func->x86Code)
+			PPCRecompiler_cleanupAArch64Code(func->x86Code, func->x86Size);
+#endif
+		delete func;
+	}
 }
 
 void PPCRecompiler_thread(int workerIdx)
@@ -531,9 +589,11 @@ void PPCRecompiler_thread(int workerIdx)
 #if PPCREC_FORCE_SYNCHRONOUS_COMPILATION
 	return;
 #endif
-	int l_sleepMs = 10;
+	int l_sleepMs = 1;
 	bool l_diag = false;
 #if defined(__ANDROID__)
+	bool l_pinLittle = true;
+	bool l_pinBig = false;
 	{
 		char l_pv[PROP_VALUE_MAX] = { 0 };
 		if (__system_property_get("debug.andwellu.ppcrec_sleepms", l_pv) > 0)
@@ -555,10 +615,19 @@ void PPCRecompiler_thread(int workerIdx)
 		}
 		if (__system_property_get("debug.andwellu.ppcrec_big", l_pv) > 0 && atoi(l_pv) != 0)
 		{
+			l_pinBig = true;
+			l_pinLittle = false;
+		}
+		else if (__system_property_get("debug.andwellu.ppcrec_little", l_pv) > 0 && l_pv[0] == '0')
+		{
+			l_pinLittle = false;
+		}
+		if (l_pinBig)
+		{
 			WyHostAffinity::PinCurrentThreadToBigCores(-1);
 			cemuLog_log(LogType::Force, "AndWellU: PPCRecompiler[{}] pinned to big cores", workerIdx);
 		}
-		else if (__system_property_get("debug.andwellu.ppcrec_little", l_pv) > 0 && atoi(l_pv) != 0)
+		else if (l_pinLittle)
 		{
 			WyHostAffinity::PinCurrentThreadToLittleCores();
 			cemuLog_log(LogType::Force, "AndWellU: PPCRecompiler[{}] pinned to little cores", workerIdx);
@@ -623,8 +692,9 @@ void PPCRecompiler_thread(int workerIdx)
 					const auto l_now = std::chrono::steady_clock::now();
 					if (l_now - l_lastDiag >= std::chrono::seconds(1))
 					{
-						cemuLog_log(LogType::Force, "AndWellU: [PPCREC] compiled={} qNow={} qMax={} busyMs={:.1f} maxMs={:.2f}",
+						cemuLog_log(LogType::Force, "AndWellU: [PPCREC] compiled={} dedup={} qNow={} qMax={} busyMs={:.1f} maxMs={:.2f}",
 							s_diagCount.exchange(0, std::memory_order_relaxed),
+							s_ppcRecompilerState.diagDedupSkip.exchange(0, std::memory_order_relaxed),
 							l_qSize,
 							s_diagQueueMax.exchange(0, std::memory_order_relaxed),
 							s_diagTotalUs.exchange(0, std::memory_order_relaxed) / 1000.0,
@@ -1025,6 +1095,7 @@ void PPCRecompiler_init()
     s_ppcRecompilerState.workerThreadStopSignal = false;
 	int l_numWorkers = 1;
 #if defined(__ANDROID__)
+	l_numWorkers = 2; // §92: 2 LITTLE-core workers + inFlightRanges dedup + WyRwxSlabAllocator
 	{
 		char l_pv[PROP_VALUE_MAX] = { 0 };
 		if (__system_property_get("debug.andwellu.ppcrec_workers", l_pv) > 0)
@@ -1056,6 +1127,7 @@ void PPCRecompiler_Shutdown()
     while(!s_ppcRecompilerState.targetQueue.empty())
         s_ppcRecompilerState.targetQueue.pop();
     s_ppcRecompilerState.invalidationRanges.clear();
+    s_ppcRecompilerState.inFlightRanges.clear();
     // clean range store
     s_ppcRecompilerState.functionStorage.clear();
     // clean up memory
