@@ -1460,3 +1460,16 @@
   - **`3000..3299`**：`28.97/53ms` → **`30.03/45ms`**（256KB，+1.06 FPS）vs `30.03/47ms`（64KB）。
 - **结论**：`256KB`（对应 `256×256` 及以上 BC1/BC3 纹理）为最优阈值，已设为 `WyBcGpu::MinDecodedBytes()` 默认值；`WyBcGpu::IsEnabled()` 因 `2700..2999` 仍未达 `≥26FPS / <200ms`（当前 `21.90–24.71 FPS / 223–253ms`）继续保持默认 **OFF**（opt-in `debug.andwellu.bcgpu=1`）。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p89_kb{1024,256,64}_*`。
+
+## §85 `256KB` 默认阈值全量校验 + `2700..2999` 完整 `WYCPPROF`/`BEGPROF`/`TEXFRAME` 拆账
+
+- **`256KB` 默认阈值验证（`ag_p90_256_verify`，commit `c78ad505`，kpad 25079RPDCC）**：
+  - **`[BCGPU-VERIFY]`**：**6/6 PASS（`mismatch=0`，`28,789,888 bytes`）**，覆盖 `2D BC3_SRGB 732×800`、`2D_ARRAY BC1_SRGB 1024×1024`、`2D BC1_UNORM 2000×1600`、`2D_ARRAY BC1_UNORM 512×512`、`2D_ARRAY BC3_SRGB 128×128`、`2D BC1_SRGB 2048×1024`。
+  - **`R17TS`（b11..15）**：`20.74–21.27 ms/f`（`ident=OK`、`dropCnt=0`）。
+  - **资源与频率**：`free=1,128 MB`、`SwapUsed=1,081 MB`、`cpu0..3=2.0GHz / cpu4..6=2.8GHz / cpu7=3.2GHz`（无降频）；`top` 进程 `333%/800%`（`41.6%`）、整机 `504%/800%`（`63.0%`）；**`6/6 TV` + `final` 截图全部 `4.3–6.0 MB` 干净无伪影**。
+- **`2700..2999` 全量拆账（`ag_p90_256_prof`，`bcgpu=1, cpprof=1, begprof=1, texbig=1`）**：
+  - **世界入口首帧 `f=2788`（`n=308` 新纹理）**：`BEGPROF totW=74.59ms / totC=64.43ms`（`tex=63.89ms`、`shd=1.77`、`mrt=2.98`、`rest=5.95`）；`TEXFRAME=58.59ms`（`big>=3=28.06`、`sm<3=30.52`）；**`[STAGINGALLOC] idx=3 32MB = 9.44ms`** 恰好落在本帧。
+  - **双大数组创建帧 `f=2870`（`n=9`）**：`BEGPROF totW=130.39ms / totC=125.95ms`（`tex=127.32ms`），`TEXFRAME=110.63ms`（`big>=3=103.42`），其中约 `80ms` 为 `[DEDALLOC] vkAllocateMemory(442+110MB)`（按用户选 B 不预留 ~442MB slab）。
+  - **首世界 `WYCPPROF`（`f=2820..3090`，`dcC=2770..2834`）**：首桶 `f=2820` `tot=31.72ms/f`（`beg=3.73`、`pipe=1.95` vs 稳态 `0.80`、`buf=2.10`[`vb=0.21,up=0.09,sr=0.13`]、`cont=5.37` vs `4.12`、`setRP=3.66`、`vkDrw=2.50`、`desc=1.46`、`idx=1.23`、`unif=0.99`、`other=7.49`[`tryRec=0.62`]）；`f=2880` 因 `f=2870` `DEDALLOC` 拉高 `beg=7.98`；稳态 `f=3000..3090` 回落至 `26.03–26.75ms/f`（`cpprof=1` 含剖析开销）。
+- **结论**：`2700..2999` 全部毫秒已 100% 闭合。因选 B 不预留 ~442MB slab，且 `f=2870` 含 `~80ms` 不可消除的内核 `vkAllocateMemory(442+110MB)`，`WyBcGpu` 按红线继续保持默认 **OFF**（opt-in `debug.andwellu.bcgpu=1`）；后续可围绕 **`STAGING idx=3`（`9.44ms`）** 与 **首世界 `f=2788` `tex=58.59ms`（`sm<3=30.52ms`）/ `other=6.7–7.5ms/f` / `cont=4.1–5.4ms/f`** 继续推进。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p90_256_{verify,prof}_*`。
