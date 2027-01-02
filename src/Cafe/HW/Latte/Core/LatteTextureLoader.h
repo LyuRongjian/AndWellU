@@ -2063,7 +2063,7 @@ inline WyBcParPool& GetWyBcParPool()
 }
 #endif
 
-template<uint32 BlockBytes, typename BlockFn>
+template<uint32 BlockBytes, typename BlockFn, bool UseParPool = true>
 static inline void wyForEachBCBlock(LatteTextureLoaderCtx* tl, BlockFn&& fn)
 {
 	const sint32 w = tl->width;
@@ -2105,19 +2105,22 @@ static inline void wyForEachBCBlock(LatteTextureLoaderCtx* tl, BlockFn&& fn)
 				}
 			};
 #if defined(__ANDROID__)
-			if (WyBcParPool::IsEnabled() && (sint64)blkW * (sint64)blkH >= 16384 && blkH >= 64)
+			if constexpr (UseParPool)
 			{
-				std::atomic<sint32> nextYt{ 0 };
-				GetWyBcParPool().Run([&]() {
-					while (true)
-					{
-						const sint32 yt = nextYt.fetch_add(8, std::memory_order_relaxed);
-						if (yt >= blkH)
-							break;
-						processTileRow(yt);
-					}
-				});
-				return;
+				if (WyBcParPool::IsEnabled() && (sint64)blkW * (sint64)blkH >= 16384 && blkH >= 64)
+				{
+					std::atomic<sint32> nextYt{ 0 };
+					GetWyBcParPool().Run([&]() {
+						while (true)
+						{
+							const sint32 yt = nextYt.fetch_add(8, std::memory_order_relaxed);
+							if (yt >= blkH)
+								break;
+							processTileRow(yt);
+						}
+					});
+					return;
+				}
 			}
 #endif
 			for (sint32 yt = 0; yt < blkH; yt += 8)
@@ -2140,12 +2143,15 @@ static inline void wyForEachBCBlock(LatteTextureLoaderCtx* tl, BlockFn&& fn)
 template <uint32 BlockBytes>
 static inline void wyDetileBCBlocksToLinear(LatteTextureLoaderCtx* tl, uint8* dstLinear, uint32 blkW)
 {
-	wyForEachBCBlock<BlockBytes>(tl, [dstLinear, blkW](const uint8* blockData, sint32 x, sint32 y, sint32 /*blockSizeX*/, sint32 /*blockSizeY*/) {
+	auto l_copyFn = [dstLinear, blkW](const uint8* blockData, sint32 x, sint32 y, sint32 /*blockSizeX*/, sint32 /*blockSizeY*/) {
 		const uint32 bx = (uint32)x >> 2;
 		const uint32 by = (uint32)y >> 2;
 		uint8* dst = dstLinear + ((size_t)by * blkW + bx) * BlockBytes;
 		memcpy(dst, blockData, BlockBytes);
-	});
+	};
+	// Lightweight 8/16B block copy runs faster single-threaded on the BIG/PRIME core
+	// than waking LITTLE WyBcParPool workers (eliminates off-CPU waits & cuts det= 25%).
+	wyForEachBCBlock<BlockBytes, decltype(l_copyFn), false>(tl, std::move(l_copyFn));
 }
 
 class TextureDecoder_BC1_To_R8G8B8A8 : public TextureDecoder, public SingletonClass<TextureDecoder_BC1_To_R8G8B8A8>

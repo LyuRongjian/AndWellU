@@ -1400,3 +1400,21 @@
   - **6/6 TV 截图**：`rot_0..5` + `final` 全部 `3.9–5.9MB` 真实 TV 画面干净无伪影。
 - **结论**：按验收线要求，**`WyBcGpu` 保持默认 OFF**（opt-in `debug.andwellu.bcgpu=1`），作为已验证无误的 2.23 FPS / −111ms 加速能力保留；下一步主攻：① `vkAllocateMemory(443MB)` 首次分配开销（大纹理预分配/子分配或延迟提交）；② 在确保过场视频后地形正确性的前提下收敛 `_botwLargeTexHax` 冗余重载；③ 拆分 `2700..2999` 非巨型数组纹理的剩余突发。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p82_diag_1_*`、`ag_p83_verify_1_*`、`ag_p84_split_{0,1}_*`、`ag_p81_bcgpu_0_*`。
+
+## §81 `[DEDALLOC]` 量化实锤 + `wyDetileBCBlocksToLinear()` 单线程化（`max 445.5→244.0ms`）
+
+- **`[DEDALLOC]` 量化（[VKRMemoryManager.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.cpp#L1046-L1060)，≥2ms 记录）**：
+  - `s_dedTexThreshold` 默认 `16MB`，所有 `≥16MB` 纹理均同步走内核 `vkAllocateMemory(dedicated)`。
+  - 每次启动稳态前 `[DEDALLOC]` 合计 **`166–177ms`**：`442MB`（`1024×1024×83`）稳定 **`50.76–63.19ms`**、`110MB`（`512×512×83`）稳定 **`17.85–26.23ms`**、`21MB`（`2048×2048`）`2.76–7.01ms`。
+  - 例如 `ag_p85_prof_1` `f=2928`（`totW=116.80ms / tex=114.77ms`）中，仅两次 `[DEDALLOC]`（`61.98 + 22.29 = 84.27ms`）即占 `tex=` 的 **73.4%**，真实 `bcgpu` 工作仅 `21.68ms`。
+- **单线程 detile 修复（[LatteTextureLoader.h](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLoader.h#L2067-L2155)）**：
+  - 对照 `ag_p85_prof_1`（`bcgpu=1 + bcpar=1`）vs `ag_p86_bcgpu1_bcpar0`（`bcgpu=1 + bcpar=0`）发现：`bcgpu=1` 下 CPU 仅做轻量 8/16B 块反平铺拷贝，唤醒 LITTLE 核 `WyBcParPool` 反而更慢且引入 `~62–68ms` off-CPU 调度等待（`f=2845` `totW=147.84ms/totC=79.15ms` → `f=2808` `totW=85.31ms/totC=66.42ms`，`2700..2999 max` `302→238ms`）。
+  - 为 `wyForEachBCBlock` 增加 `UseParPool = true` 模板参数，`wyDetileBCBlocksToLinear()` 固定传 `UseParPool = false`（完全不影响 `bcgpu=0` 的 CPU 解码路径）。
+- **两轮验证（`ag_p87_st_r1` / `ag_p87_st_r2`，kpad 25079RPDCC，`bcgpu=1`，默认 `bcpar`，6/6 TV 截图全部 `4.2–5.9MB` 干净）**：
+  - **`1024×1024×83` 6 次 `det=` 总计**：`87.2ms → 46.27 / 48.25ms`（**−46%，1.88×**；`f=795 seq=2` 总计仅 **`9.53ms`**，`f=2960 seq=1 det=` 仅 **`5.71ms`**）。
+  - **`512×512×83` 3 次 `det=` 总计**：`14.3ms → 6.97 / 7.21ms`（**−50%，2.05×**；`f=2871 seq=2` 总计仅 **`4.30ms`**）。
+  - **`600..899`**：中位 **`28.84 FPS / max 186.0ms`**（r1 `28.86/191ms`、r2 `28.81/181ms`，vs `bcgpu=0` `28.54/248ms`）。
+  - **`2700..2999`**：中位 **`23.67 FPS / max 244.0ms`**（r1 `23.71/275ms`、r2 `23.62/213ms`，vs `bcgpu=0` `21.71/445.5ms` → **+1.96 FPS / −201.5ms，−45.2%**）。
+  - **`3300..3599` 稳态**：中位 **`29.97 FPS / max 49.5ms`**；全程均值 **`28.72 FPS`**（r1 `28.84`、r2 `28.60`）。
+- **结论**：按验收线（`2700..2999` 中位 `≥26 FPS / max <200ms`），**`WyBcGpu` 仍保持默认 OFF**（仅 `debug.andwellu.bcgpu=1` 开启），但已把 `bcgpu=1` 的启动簇峰值压到 **`213–275ms`（中位 `244ms`）**；剩余差距已精准收敛至：① `vkAllocateMemory(442/110MB)` 每次启动 `166–177ms` 内核页分配；② `_botwLargeTexHax` 在哈希未变时触发的 `seq=3/4` 冗余整张重载。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p85_prof_1_*`、`ag_p86_bcgpu1_bcpar0_*`、`ag_p87_st_{r1,r2}_*`。

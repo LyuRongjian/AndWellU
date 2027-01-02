@@ -1044,6 +1044,7 @@ bool VKRMemoryManager::imageMemoryAllocateDedicated(VkImage image, VkDeviceMemor
 		allocInfo.allocationSize = memRequirements.size;
 		allocInfo.memoryTypeIndex = l_candidates[l_i];
 		VkDeviceMemory mem = VK_NULL_HANDLE;
+		const auto l_daT0 = std::chrono::steady_clock::now();
 		if (vkAllocateMemory(m_vkr->GetLogicalDevice(), &allocInfo, nullptr, &mem) != VK_SUCCESS)
 			continue;
 		if (vkBindImageMemory(m_vkr->GetLogicalDevice(), image, mem, 0) != VK_SUCCESS)
@@ -1051,6 +1052,9 @@ bool VKRMemoryManager::imageMemoryAllocateDedicated(VkImage image, VkDeviceMemor
 			vkFreeMemory(m_vkr->GetLogicalDevice(), mem, nullptr);
 			continue;
 		}
+		const double l_daMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_daT0).count();
+		if (l_daMs >= 2.0)
+			cemuLog_log(LogType::Force, "[DEDALLOC] sizeMB={} type={} took={:.2f}ms", memRequirements.size / (1024ull * 1024ull), l_candidates[l_i], l_daMs);
 		outMemory = mem;
 		if (outAllocationSize)
 			*outAllocationSize = memRequirements.size;
