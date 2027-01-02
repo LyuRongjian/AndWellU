@@ -1314,3 +1314,13 @@
   - `R17TS` `b16..27`: `20.82–21.79 ms/f`（`ident=OK, dropCnt=0`）；`WySnap clear`：`16.92ms`（r1）/ `18.06ms`（r2）；`[STAGINGWAIT]` = `0`；`top_after` 进程 `300% / 266%`（整机 `52.8% / 46.8%`），`Swap=1068MB`；**14/14 截图干净**（HUD `29.28–30.11 FPS`，GPU `57.1%–64.5%`）。
 - **原因与决定**：`s_parScratch` 破坏零拷贝并引入额外内存带宽开销（反拖慢 `f=786..827`），且簇内大量单 slice `2D` 纹理未命中 `numSlices ≥ 4`。未达验收线，**已回退 M1 代码**，仅保留 §74 的 `WySnap clear` 纯计时诊断。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p73_r{1,2}_{meta,fpstrace,log,log_session,logcat_sel,top,top_after,freqs}.txt`、`ag_p73_r{1,2}_rot_0..5.png`、`ag_p73_r{1,2}_final.png`。
+
+## 76. `stagingsubmitmb=4` 高压 mid-CB 拆分 360° 画面验证与 `#if defined(__ANDROID__)` 修复（`ag_p74_ss4b`）
+
+- **发现与修复**：首轮 `ag_p74_ss4` 会话日志打印 `stagingsubmitmb=32` 而非 `4`，查明 [VulkanRenderer.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp) 中 `WyStagingEarlySubmitThresholdBytes()` 误写 `#if BOOST_OS_ANDROID` 导致 `__system_property_get` 未编译进 Android 包。已修正为 `#if defined(__ANDROID__)`。
+- **`ag_p74_ss4b` 实测（`stagingsubmitmb=4`，会话 `START_BYTES=4686164`，`rsfilter=0, renderscale=1.0`）**：
+  - **高压触发确认**：`[STAGINGSUB-MID]` 从启动加载一直触发至主动 360° 旋转运行期——`#1..#256` (`f=810..813`)、`#320..#896` (`f=2863..2942`)、`#960` (`f=4280`)、**`#1024` (`f=5158`, `mb=7, retired=1`)**，累计 **1,024+ 次** `4 MB` 级 mid-CB 拆分，全程 **`[STAGINGWAIT]` = `0`**。
+  - **画面正确性（PASS）**：`ag_p74_ss4b_rot_0..5.png` + `final.png` **7/7 全部干净正常**（含 `5–36 async` 异步编译时段，HUD `27.38–30.04 FPS`，GPU `60.4%–64.0%`），零色块、零缺贴图、零破面。
+  - **GPU / CPU / 内存**：`R17TS` `b10..16`: `20.63–21.36 ms/f`（`ident=OK, dropCnt=0`）；`top` 进程 `285%`（`media.module=85.1%`），`top_after` 进程 `292%`（`free=388M`, `Swap=1058M`）；频点 `cpu0..3=2.0GHz`、`cpu4..6=2.8GHz`、`cpu7=2.9GHz`。
+- **结论**：`texture_loadSlice()` 内 mid-CB 拆分在 **8× 高压（`4 MB`）** 下依然完全安全正确；已清空 `debug.andwellu.stagingsubmitmb` 恢复默认 `32 MB`。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p74_ss4b_{meta,fpstrace,log,log_session,logcat_sel,top,top_after,freqs}.txt`、`ag_p74_ss4b_rot_0..5.png`、`ag_p74_ss4b_final.png`。

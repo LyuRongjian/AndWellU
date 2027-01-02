@@ -3572,7 +3572,7 @@ static uint64 WyStagingEarlySubmitThresholdBytes()
 	if (s_mb < 0)
 	{
 		s_mb = 32; // default 32 MB non-blocking chunk submit for staging pipelining
-#if BOOST_OS_ANDROID
+#if defined(__ANDROID__)
 		char l_buf[PROP_VALUE_MAX] = {};
 		if (__system_property_get("debug.andwellu.stagingsubmitmb", l_buf) > 0 && l_buf[0] != '\0')
 		{
