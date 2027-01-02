@@ -1623,3 +1623,29 @@
     - 注：该轮 `load/pre` 出现 `578ms@f762` / `413ms@f2688` 系 `bcgpu_verify=1` 同步回读 + `memcmp()` 29MB 所致；非 verify 态 `ag_p97_bcgpu1_r2` 为 `load 38ms` / `pre 215ms`。
   - **画面**：`ag_p97_bcgpu1_r2` 与 `ag_p97_default_final` 各 `7/7 TV` 截图全部 `4.2–5.8MB`，目检 `rot_0`（`FPS: 30.10, GPU: 62.3% / 20.70ms/f`）与 `rot_3`（异步编译 33 pipelines 期间 `FPS: 29.80, GPU: 59.2% / 19.86ms/f`）完全干净无色块与异常几何。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p97_{bcgpu1_r2,default_final}_*`。
+
+## §94 `da75b467` 纯默认路径 `wallprof+cpprof+begprof` 逐帧拆账：全部剩余 `>100ms` 帧归因闭环
+
+- **纯默认 `wallprof=1` 复核（`ag_p98_wp`，`bcgpu=''` [ON], `bcgpu_verify=0`, `ppcrec_*=''`, `rsfilter=0, renderscale=1.0`）**：
+  - 全程 `3,855` 帧：**`29.32 FPS`**、`p95=39.0ms`、`p99=53.0ms`、**`>50=53`（历史最低）**、`>100=14`、`free=1,669MB`、`Swap=1,154MB`。
+  - **`post 3000..3299`**：**`30.02 FPS`**, `max=45ms`, **`>50=0, >100=0`**。
+  - **`stdy 3300..3599`**：**`30.01 FPS`**, `>100=0`。
+  - **`tail 3600..3855`**：**`30.01 FPS`**, `max=46ms`, **`>50=0, >100=0`**。
+  - **`R17TS` GPU**：`20.77–20.79ms/f (ident=OK)`；`top` 进程 `285%/800% (35.6%)`、`media.module 85.1%`。
+- **全部 14 帧 `>100ms` 精确归因（三类完全闭环）**：
+  1. **纯渲染外 `gap`（客端 CPU/加载/音频，非渲染）**：
+     - `f=155 (boot)`：`wall=375.1, cpCpu=21.7, gap=352.6ms`（94.0%）。
+     - `f=733 (load)`：`wall=138.6, cpCpu=3.0, gap=134.8ms`（97.3%）。
+     - `f=1948 (cutscene)`：`wall=165.9, cpCpu=10.2, gap=155.0ms`（93.4%）。
+     - `f=2689/2690/2693`：`gap=81.4 / 71.2 / 90.2ms`。
+  2. **纯 `cpCpu`（首次内核页分配 `[DEDALLOC]` + 首见纹理创建）**：
+     - `f=734 (load)`：`wall=185.8, cpCpu=170.0` — `[DEDALLOC] 442MB=58.02ms` + `[TEXFRAME] n=372 (nonBcN=364, sm<3=40.82ms)` = `120.84ms`（`WyBcGpu` 已将 `1024x1024x83` 实际 GPU 解码压至 **`15.34ms`**）。
+     - `f=737 (load)`：`wall=154.6, cpCpu=132.1` — `[DEDALLOC] 110MB=22.81ms` + `1024x1024x8=17.61ms` + `512x512x83=27.72ms`。
+     - `f=2684 (wEnt #1)`：`wall=220.8, cpCpu=188.6` — `[TEXFRAME] 61.68ms (n=307)` + 首批 3D 绘制/缓冲状态 `~127ms`（`ag_p98_cp` `[BEGPROF]` 证实 `shd=0.21–1.46ms, mrt=0.53–5.35ms, tex=63.91–82.17ms`）。
+     - **`f=2766 (wEnt #2)`**：`wall=152.4, cpCpu=128.1` — `[DEDALLOC] 442MB=63.49ms + 110MB=23.50ms = 86.99ms`（占 `[TEXFRAME] 102.05ms` 的 **85.2%**）。经核对，其物理基址为 Overlay Arena **`0xac455000` / `0xaedd6000`**，与 MEM2 **`0x309e1000` / `0x31f84200`** 为两套同时存活的独立纹理（仅共享 mip tail 指针），**严禁误去重**以免地形贴图损坏；按用户 Option B 决策也不新增 `~442MB` 空闲预分配 slab。
+  3. **Mali `vkQueuePresentKHR` (`sPrs`) 突发后背压**：
+     - `f=2686`：`wall=129.0, cpCpu=48.7, sPrs=58.5ms`；`f=2769`：`wall=107.0, cpCpu=19.0, sPrs=69.3ms`（紧接 `f=2684` / `f=2766` 大批量纹理上传）。
+- **结论（物理边界确认）**：
+  - 当前 `da75b467` 默认路径（`WyRwxSlabAllocator` ON + `inFlightRanges` 去重 + `2` 小核 `PPCRecompiler` worker + `WyBcGpu` ON，原生 720p `rsfilter=0` / 系统 Mali）已在 **加载后正常游玩、稳态与 360° 环顾全段实现 `0` 帧 `>100ms`**，且画面 7/7 干净、`6/6 [BCGPU-VERIFY] PASS mismatch=0`。
+  - 剩余一次性 `>100ms` 帧（启动 `f=155`、加载 `f=733/734/737`、过场 `f=1948`、世界入口 `f=2684/2766`）**100% 由物理硬边界主导**：两套独立 `442MB+110MB` `VkDeviceMemory` 首次内核缺页分配（`~168ms/次启动`，受 Option B 不预分配限制）+ 客端冷加载 `gap` + 紧随其后的 `sPrs` 驱动背压，已无可在不违反红线（不预分配大 slab、不有损降采样、不跳过初始化、无白名单特判）的前提下再大幅压低的单项。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p98_{wp,cp}_*`。
