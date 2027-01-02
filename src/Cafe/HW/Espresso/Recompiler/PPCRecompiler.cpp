@@ -558,6 +558,11 @@ void PPCRecompiler_thread(int workerIdx)
 			WyHostAffinity::PinCurrentThreadToBigCores(-1);
 			cemuLog_log(LogType::Force, "AndWellU: PPCRecompiler[{}] pinned to big cores", workerIdx);
 		}
+		else if (__system_property_get("debug.andwellu.ppcrec_little", l_pv) > 0 && atoi(l_pv) != 0)
+		{
+			WyHostAffinity::PinCurrentThreadToLittleCores();
+			cemuLog_log(LogType::Force, "AndWellU: PPCRecompiler[{}] pinned to little cores", workerIdx);
+		}
 	}
 #endif
 	static std::atomic<uint64_t> s_diagCount{0};

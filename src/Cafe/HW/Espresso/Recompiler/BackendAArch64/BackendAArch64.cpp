@@ -7,6 +7,15 @@
 #include <xbyak_aarch64_util.h>
 
 #include <cstddef>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/mman.h>
+#endif
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 #include "../PPCRecompiler.h"
 #include "../PPCRecompilerProfile.h"
@@ -69,6 +78,109 @@ static const util::Cpu s_cpu;
 // OE349g: emit-time diagnostics, active only while emitting crash function ppc=0x35bb364
 thread_local bool s_oe349gDiagActive = false;
 
+#if defined(__ANDROID__) || defined(__linux__)
+// Lazy 2MB RWX bump slab with exact-size free-list recycling to eliminate per-function
+// mmap() + mprotect(PROT_READ|PROT_EXEC) mmap_lock serialization and cross-core TLB shootdowns.
+// Starts at 0MB (no upfront idle reservation); falls back to MmapAllocator if RWX mmap is denied.
+class WyRwxSlabAllocator
+{
+  private:
+	static constexpr size_t kSlabSize = 2 * 1024 * 1024;
+	static constexpr size_t kAlign = 16;
+
+	struct Slab
+	{
+		uint8_t* base = nullptr;
+		size_t size = 0;
+		size_t used = 0;
+	};
+
+	std::mutex m_mutex;
+	std::vector<Slab> m_slabs;
+	std::unordered_map<uintptr_t, size_t> m_allocSizes;
+	std::unordered_map<size_t, std::vector<uint32_t*>> m_freeLists;
+	bool m_rwxSupported = true;
+	bool m_loggedInit = false;
+
+  public:
+	static bool IsEnabled()
+	{
+		static const bool s_enabled = []() {
+#if defined(__ANDROID__)
+			char pv[PROP_VALUE_MAX] = { 0 };
+			if (__system_property_get("debug.andwellu.ppcrec_slab", pv) > 0 && pv[0] == '0')
+				return false;
+#endif
+			return true;
+		}();
+		return s_enabled;
+	}
+
+	uint32_t* tryAlloc(size_t size)
+	{
+		const size_t aligned = (size + kAlign - 1) & ~(kAlign - 1);
+		if (aligned == 0 || aligned > kSlabSize / 2)
+			return nullptr; // oversize falls back to MmapAllocator
+
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if (!m_rwxSupported)
+			return nullptr;
+
+		auto flIt = m_freeLists.find(aligned);
+		if (flIt != m_freeLists.end() && !flIt->second.empty())
+		{
+			uint32_t* p = flIt->second.back();
+			flIt->second.pop_back();
+			return p;
+		}
+
+		for (auto& slab : m_slabs)
+		{
+			if (slab.used + aligned <= slab.size)
+			{
+				uint32_t* p = reinterpret_cast<uint32_t*>(slab.base + slab.used);
+				slab.used += aligned;
+				m_allocSizes.emplace(reinterpret_cast<uintptr_t>(p), aligned);
+				return p;
+			}
+		}
+
+		void* mem = mmap(nullptr, kSlabSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (mem == MAP_FAILED)
+		{
+			m_rwxSupported = false;
+			cemuLog_log(LogType::Force, "AndWellU: WyRwxSlabAllocator RWX mmap denied (errno={}); falling back to MmapAllocator", errno);
+			return nullptr;
+		}
+		if (!m_loggedInit)
+		{
+			m_loggedInit = true;
+			cemuLog_log(LogType::Force, "AndWellU: WyRwxSlabAllocator enabled (slabSize={}KB, lazy 0MB start)", kSlabSize / 1024);
+		}
+		Slab s;
+		s.base = static_cast<uint8_t*>(mem);
+		s.size = kSlabSize;
+		s.used = aligned;
+		m_slabs.push_back(s);
+		uint32_t* p = reinterpret_cast<uint32_t*>(s.base);
+		m_allocSizes.emplace(reinterpret_cast<uintptr_t>(p), aligned);
+		return p;
+	}
+
+	bool tryFree(uint32_t* p)
+	{
+		if (!p)
+			return false;
+		std::lock_guard<std::mutex> lock(m_mutex);
+		auto it = m_allocSizes.find(reinterpret_cast<uintptr_t>(p));
+		if (it == m_allocSizes.end())
+			return false;
+		m_freeLists[it->second].push_back(p);
+		return true;
+	}
+};
+#endif
+
 class AArch64Allocator : public Allocator
 {
   private:
@@ -78,8 +190,12 @@ class AArch64Allocator : public Allocator
 	inline static Allocator s_allocator;
 #endif
 	inline static std::mutex s_allocMutex;
+#if defined(__ANDROID__) || defined(__linux__)
+	inline static WyRwxSlabAllocator s_slabAllocator;
+#endif
 	Allocator* m_allocatorImpl;
 	bool m_freeDisabled = false;
+	bool m_usedSlab = false;
 
   public:
 	AArch64Allocator()
@@ -87,6 +203,17 @@ class AArch64Allocator : public Allocator
 
 	uint32* alloc(size_t size) override
 	{
+#if defined(__ANDROID__) || defined(__linux__)
+		if (WyRwxSlabAllocator::IsEnabled())
+		{
+			if (uint32* p = s_slabAllocator.tryAlloc(size))
+			{
+				m_usedSlab = true;
+				return p;
+			}
+		}
+#endif
+		m_usedSlab = false;
 		std::lock_guard<std::mutex> lock(s_allocMutex);
 		return m_allocatorImpl->alloc(size);
 	}
@@ -100,14 +227,29 @@ class AArch64Allocator : public Allocator
 	{
 		if (!m_freeDisabled)
 		{
+#if defined(__ANDROID__) || defined(__linux__)
+			if (s_slabAllocator.tryFree(p))
+				return;
+#endif
 			std::lock_guard<std::mutex> lock(s_allocMutex);
 			m_allocatorImpl->free(p);
 		}
 	}
 
+	bool tryFreeSlab(uint32* p)
+	{
+#if defined(__ANDROID__) || defined(__linux__)
+		return s_slabAllocator.tryFree(p);
+#else
+		return false;
+#endif
+	}
+
 	[[nodiscard]] bool useProtect() const override
 	{
-		return !m_freeDisabled && m_allocatorImpl->useProtect();
+		if (m_freeDisabled || m_usedSlab)
+			return false;
+		return m_allocatorImpl->useProtect();
 	}
 };
 
@@ -1940,6 +2082,8 @@ bool PPCRecompiler_generateAArch64Code(struct PPCRecFunction_t* PPCRecFunction, 
 void PPCRecompiler_cleanupAArch64Code(void* code, size_t size)
 {
 	AArch64Allocator allocator;
+	if (allocator.tryFreeSlab(static_cast<uint32*>(code)))
+		return;
 	if (allocator.useProtect())
 		CodeArray::protect(code, size, CodeArray::PROTECT_RW);
 	allocator.free(static_cast<uint32*>(code));

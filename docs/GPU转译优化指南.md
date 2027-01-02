@@ -1553,3 +1553,25 @@
   - 每个 PPC 函数编译都调用 **`mmap()` (`:69`) + `mprotect(PROT_READ|PROT_EXEC)` (`:266`)**——世界入口 10 秒内触发 **~8,304 次 `mmap_lock` 写锁与跨 8 核 IPI TLB shootdown**，导致多线程扩展完全被内核锁串行化并拖慢 `OSSched`/`LatteThread`。
 - **当前状态**：全部新增开关（`ppcprio`、`ppcrec_diag`、`ppcrec_workers=1`、`ppcrec_sleepms=10`、`ppcrec_prio`、`ppcrec_big`）默认 OFF / 1 worker，`WyBcGpu` 保持默认 **OFF**。下一步：用通用 slab/arena 分配器消除逐函数 `mmap()` + `mprotect()`（并在可能时结合小核并行编译）再重测 `2700..2999`。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p94_{p4_wp,cpuprof,ppcrecdiag,w3_r2,w1_big}_*`。
+
+## §91 `WyRwxSlabAllocator` 可执行 slab 分配器落地与 `workers=1/2/3`（大/小/未绑核）全矩阵实测
+
+- **验收口径更新**：不再硬性要求稳态恒 30 FPS 或 GPU/CPU `<90%`，改为**任何场景（启动、加载、世界入口、360° 环顾、正常游玩、过场）无肉眼明显长停顿/突然掉帧**；画面正确仍为第一优先（默认 `rsfilter=0, renderscale=1.0` 原生 720p）。
+- **实现（零常驻大预留，默认 ON，可 `debug.andwellu.ppcrec_slab=0` 回退）**：
+  - [BackendAArch64.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Espresso/Recompiler/BackendAArch64/BackendAArch64.cpp)：新增 `WyRwxSlabAllocator`（按需分配 **2MB** `PROT_READ|PROT_WRITE|PROT_EXEC` bump slab，初始 **0MB**；精确尺寸 free-list 复用 `AutoGrow` 扩容释放的中间块；若平台拒绝 RWX `mmap` 自动回退 `MmapAllocator`）。消除逐函数 `mmap()` + `mprotect(PROT_READ|PROT_EXEC)` + 跨核 TLB shootdown。
+  - [PPCRecompiler.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp)：新增 `debug.andwellu.ppcrec_little`（调用 `WyHostAffinity::PinCurrentThreadToLittleCores()`）。
+- **kpad 25079RPDCC 全矩阵对比（统一不随起点漂移的 `2600..3299` 700 帧窗口，`bcgpu=1`）**：
+  - `ag_p94_w3_r2`（Legacy, `w=3`, 未绑核）：`31,643ms` / `22.12 FPS` / `>50=195` / `>100=11` / `max=270ms`。
+  - `ag_p95_slab_w2U`（Slab, `w=2`, 未绑核）：`28,498ms` / `24.56 FPS` / `>50=131` / `>100=8` / `max=268ms` / `compiled=65,131` / `busy=53,265ms` / `maxFunc=210.6ms` / `free=1,205MB`。
+  - `ag_p95_slab_w3L`（Slab, `w=3`, 小核）：`27,513ms` / `25.44 FPS` / `>50=76` / `>100=8` / `max=249ms` / `compiled=74,151` / `busy=175,299ms` / `maxFunc=722.0ms` / `free=703MB`。
+  - `ag_p94_w1_big`（Legacy, `w=1`, 大核）：`26,933ms` / `25.99 FPS` / `>50=76` / `>100=8` / `max=314ms`。
+  - `ag_p94_ppcrecdiag`（Legacy, `w=1`, 未绑核）：`26,668ms` / `26.25 FPS` / `>50=70` / `>100=9` / `max=232ms` / `compiled=54,385` / `busy=26,228ms` / `maxFunc=169.4ms` / `free=1,545MB`。
+  - **`ag_p95_slab_w1`（Slab, `w=1`, 未绑核）**：`26,617ms` / `26.30 FPS` / `>50=71` / `>100=8` / **`max=226ms`** / **`compiled=54,752`** / **`busy=26,025ms`** / **`maxFunc=148.9ms`** / **`free=1,425MB`**；`post 3000..3299` `29.96 FPS` (`>50=0, max=47ms`)、`stdy 3300..3599` `30.04 FPS` (`>50=0, max=45ms`)；`R17TS` GPU `20.35–21.14ms/f` (`ident=OK`)；`top` 进程 `340%/800%`（`42.5%`）、`media.module 81.4%`。
+  - **`ag_p95_slab_w2L`（Slab, `w=2`, 小核）**：**`26,118ms` / `26.80 FPS` / `>50=55`（−21.4%）/ `>100=7`（−22.2%）** / `max=240ms` / `compiled=66,374`（**+21.2% 重复编译**）/ `busy=82,313ms`（3.16×）/ `maxFunc=348.5ms` / `free=1,168MB`。
+- **画面验证**：`ag_p95_slab_w1`、`ag_p95_slab_w3L` 各 `7/7 TV` 截图全部 `4.1–6.0 MB`，目检 `rot_0`/`rot_3` 干净无色块与几何异常。
+- **结论与默认值**：
+  - **`WyRwxSlabAllocator` 保持默认 ON**（Android 实测 `slabSize=2048KB, lazy 0MB start` 零崩溃零回退，消除 ~8,304 次 `mmap/mprotect` TLB shootdown，无常驻大预留）。
+  - **`workers` 保持默认 `1`**（多线程因无跨 worker 区间去重造成 +21%~+35% 重复编译与 `free` 下降；且小核单线程编译速度慢 ~3×，未消重前不默认开 `w=2/3`）。
+  - **`WyBcGpu` 保持默认 OFF**（opt-in `debug.andwellu.bcgpu=1`）。
+  - **距离新验收口径“任意场景无肉眼明显卡顿”仍未完全达标**：世界入口（`2600..3299`）仍存在 `7–8` 帧 `>100ms`（`max 226ms`）以及启动/加载 `170–246ms` 单帧峰值；后续若要真正消除肉眼可见卡顿，重点是 **① PPCRecompiler 跨 worker 区间去重后再启小核并行**，或 **② 减少世界入口冷启动阶段重复/同步的 JIT 函数发现与纹理/着色器首载尖峰**。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p95_slab_{w1,w2L,w2U,w3L}_*`。
