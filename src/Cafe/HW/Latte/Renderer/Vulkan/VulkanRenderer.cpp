@@ -9298,6 +9298,25 @@ bool VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 			vkTexture->wyD720MarkWrite(mipIndex, 1, sliceIndex, 1);
 			performanceMonitor.wyD720WrLoad++;
 		}
+		// Mid-texture non-blocking early submit: split single huge array textures
+		// (e.g. 63-117 MB) into ~32 MB pipelined chunks so GPU executes copies in
+		// parallel instead of blocking on a full-ring fence wait.
+		const uint64 l_earlyBytes = WyStagingEarlySubmitThresholdBytes();
+		if (l_earlyBytes > 0 && s_wyStagingBytesSinceSubmit >= l_earlyBytes && m_state.activeRenderpassFBO == nullptr)
+		{
+			wyFlushBatchUpload();
+			const uint64 l_mb = (s_wyStagingBytesSinceSubmit + (1024ull * 1024ull - 1)) / (1024ull * 1024ull);
+			const uint32 l_finBefore = m_countCommandBufferFinished;
+			s_wyStagingBytesSinceSubmit = 0;
+			SubmitCommandBuffer();
+			ProcessFinishedCommandBuffers();
+			m_wyBatchUploadPrepped = false;
+			static std::atomic<uint32> s_earlyMidLog{ 0 };
+			const uint32 l_en = s_earlyMidLog.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (l_en <= 24 || (l_en % 64) == 0)
+				cemuLog_log(LogType::Force, "[STAGINGSUB-MID] #{} f={} mb={} retired={} cnt={}",
+					l_en, LatteGPUState.frameCounter, l_mb, m_countCommandBufferFinished - l_finBefore, l_en);
+		}
 		return true;
 	}
 	if (l_batchActive && !m_wyBatchUploadRegions.empty())

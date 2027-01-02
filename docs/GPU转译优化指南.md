@@ -1274,3 +1274,17 @@
   - 画面：**7/7 截图全部干净**（`ag_p70_long_rot_0..5.png` + `final.png`，HUD **`29.22–30.09 FPS`**，GPU **`57.1%–64.9%`**）。
 - **下一步**：`[STAGINGSUB]` 日志显示仍有单张大数组纹理一次上传 `63–117 MB`（`#1 mb=63`、`#5 mb=78`、`#6 mb=111`、`#7 mb=71`、`#8 mb=117`、`#20 mb=87`），因只在 `texture_endBatchUpload()` 检查阈值而未能拆分。可在 `texture_loadSlice()` 刷新批上传后也按阈值触发非阻塞提交，进一步把剩余 `156.32 ms` `[STAGINGWAIT]` 压低。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p70_long_{fpstrace,log,log_1,logcat_sel,top,top_after}.txt`、`ag_p70_long_rot_0..5.png`、`ag_p70_long_final.png`。
+
+## 73. `texture_loadSlice()` 纹理内分段早期提交 — `[STAGINGWAIT]` 彻底归零（`ag_p71_r1` / `ag_p71_r2` 两轮中位数）
+
+- **改动**（默认路径，[VulkanRenderer.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp)）：
+  - 在 `texture_loadSlice()` 的批上传分支中，每次追加 `region` 并累计 `s_wyStagingBytesSinceSubmit ≥ 32MB`（且 `activeRenderpassFBO == nullptr`）时，立即调用 `wyFlushBatchUpload() + SubmitCommandBuffer() + ProcessFinishedCommandBuffers()` 并置 `m_wyBatchUploadPrepped = false`（让下一 slice 在新命令缓冲上重新 prep），记录 `[STAGINGSUB-MID]`。
+  - 将 §72 日志中未能拆分的单张 `63–117 MB` 大数组纹理彻底切分为 `~32 MB` 流水线块。
+- **两轮实测对照（`ag_p71_r1` `fr=0..8546` / `ag_p71_r2` `fr=0..8445`，纯默认路径）**：
+  - **`[STAGINGWAIT]`**：两轮合计 ~17,000 帧 **全部为 `0` 次 / `0.00 ms`**（`p67 286.24ms → p68 221.35ms → p70 156.32ms → p71 0.00ms`，**`-100%`**）。
+  - **`[STAGINGSUB-MID]`**：`f=792/822` 连续 `14` 个 `32 MB` 块在 `161 ms` 内异步完成（每次 `retired=1–3`），`f=795/825` 连续 `10` 个块在 `79 ms` 内完成，零 fence 阻塞。
+  - **早段加载尖峰大幅下降**：`600..899` 最长单帧 `472ms (p67) → 442ms (p68) → 317ms (p70) → 266 / 257ms (p71_r1/r2，中位数 261.5ms，-44.6% vs p67)`；最差突发 `472ms → 397 / 384ms (中位数 390.5ms)`。
+  - **全程与启动簇（诚实评估）**：两轮均值 `29.36 / 29.34 FPS`（中位数 `29.35 FPS`），`dt>35ms`: `205.2 / 210.3 / 千帧`；`2700..2999`: `22.58 / 21.85 FPS`（中位数 `22.22`，最差单帧 `388 / 414ms`）；`3000..3299`: `29.21 / 29.75 FPS`；稳态 `3600..3899`: **`30.07 / 30.01 FPS` (0/0 段)**、`5700..5999`: `30.05 / 30.01` (0/1 段)、`6000..6299`: `29.85 / 29.97` (3/0 段)；冷 1 圈 `4500..5099`: `29.37–29.96 FPS`；回收期 `6600..8445`: `29.46–29.97 FPS`。
+  - **GPU / CPU / 内存 / 画面**：`R17TS` `b16..27`: `21.05–21.91 ms/f`（`ident=OK, dropCnt=0`）；`top` 进程 `251% / 333%`（整机 `51.4% / 59.8%`），`top_after` 进程 **`240% / 240%`（整机 `44.0% / 44.0%`）**，`free=240M / 501M`（中位数 `370.5M`），`Swap=1069M / 1069M`；`texUsed`: `3063→2204MB` / `3058→2142MB`（`lowMem=0, over=0, trimDel=0`）；**14/14 截图全部干净**（`ag_p71_r1/r2_rot_0..5.png` + `final.png`，HUD `29.27–29.96 FPS`，GPU `56.9%–64.6%`）。
+- **结论**：**staging 阻塞等待章节已彻底关闭（`0.00 ms`）**。剩余 `2700..2999 = 22.22 FPS` 与 `4200..4499 = 28.76–29.55 FPS` 慢帧已 100% 证实为 **CPU 侧纹理批量解码/上传与高 draw 数（`dc=4000–5400`）的 per-draw CPU 热路径**，后续不再调整 staging 参数，转攻 CPU 热路径与冷纹理异步/分帧解码。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p71_r{1,2}_{fpstrace,log,logcat_sel,top,top_after}.txt`、`ag_p71_r{1,2}_rot_0..5.png`、`ag_p71_r{1,2}_final.png`（另含 `ag_p71_r2_log_1.txt`）。
