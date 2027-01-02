@@ -1418,3 +1418,17 @@
   - **`3300..3599` 稳态**：中位 **`29.97 FPS / max 49.5ms`**；全程均值 **`28.72 FPS`**（r1 `28.84`、r2 `28.60`）。
 - **结论**：按验收线（`2700..2999` 中位 `≥26 FPS / max <200ms`），**`WyBcGpu` 仍保持默认 OFF**（仅 `debug.andwellu.bcgpu=1` 开启），但已把 `bcgpu=1` 的启动簇峰值压到 **`213–275ms`（中位 `244ms`）**；剩余差距已精准收敛至：① `vkAllocateMemory(442/110MB)` 每次启动 `166–177ms` 内核页分配；② `_botwLargeTexHax` 在哈希未变时触发的 `seq=3/4` 冗余整张重载。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p85_prof_1_*`、`ag_p86_bcgpu1_bcpar0_*`、`ag_p87_st_{r1,r2}_*`。
+
+## §82 `dedtexmb=512` 负结果 + 内存余量与 `_botwLargeTexHax` 审计（保持默认 OFF）
+
+- **kpad 内存与驻留实测（`ag_p87_st_r1`）**：
+  - 系统余量：`MemTotal=15,521MB`、`MemAvailable=4,938MB`、`SwapUsed=1,082MB`（恒定）。
+  - `f=2700 texUsed=807MB (ded=575+heap=231)/3627MB` → `f=3000 texUsed=2,081MB (ded=1,172+heap=908)/3306MB`，证明 `0x309e1000` 与 `0xac455000` 两张 `442MB` 数组在 `f=3000` **同时驻留**（无 freed block 可零成本复用）。
+- **`debug.andwellu.dedtexmb=512` 负结果（`ag_p88_ded512`，`bcgpu=1`）**：
+  - 非独立 `vkAllocateMemory`（`[CHUNKALLOC]`）耗时与 `[DEDALLOC]` 完全一致：`442MB` `56.21 / 66.44ms`（vs `53.94–63.19ms`）、`110MB` `25.85 / 22.87ms`（vs `17.85–26.23ms`）——瓶颈是 Mali UMA 内核物理页分配/清零（~7–8GB/s），与 `VkMemoryDedicatedAllocateInfo` 无关。
+  - `600..899` `28.45 FPS / 191ms`，`2700..2999` `22.64 FPS / 230ms`（且 `fr=2803` `230ms` 内无任何 `442/110MB` 分配）。且抬高 `dedtexmb` 会劣化 LRU 回收归还 OS 能力，**保持默认 `dedtexmb=16`**。
+- **`_botwLargeTexHax` 审计（[LatteTextureCache.cpp:400-415](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp#L400-L415)）**：
+  - 上游注释放明因 `LatteTexture_CalculateTextureDataHash` 仅按 `2048B` 步长采样，可能漏检视频回放后的部分覆写，故哈希变化后下一帧强制补做一次整张重载。
+  - 在 `bcgpu=1` 单线程 detile 下该冗余重载仅 `9.37–18.58ms`，并非 `213–275ms` 最长帧主因；按要求不盲删、不硬凑，保持原语义。
+- **结论**：因 `2700..2999` 仍未达 `≥26FPS / <200ms`，**`WyBcGpu` 继续保持默认 OFF**（opt-in `debug.andwellu.bcgpu=1`）；后续若用户批准预留 ~442MB 异步预分配 slab（或在非巨型 2D 世界流式加载突发上继续攻坚），可再突破最后 `~2.3FPS / 44ms` 差距。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p88_ded512_*`。
