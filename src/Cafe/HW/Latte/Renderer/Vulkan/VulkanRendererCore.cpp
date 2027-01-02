@@ -4901,7 +4901,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 			}
 			const sint32 l_s1hPre = WyS1hEnabled() ? wyGpuProbeBegin(0xFE000030u) : -1;
 			vkCmdPipelineBarrier(cmdBuf,
-				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, l_preCnt, l_pre);
 			if (l_s1hPre >= 0) wyGpuProbeEnd(l_s1hPre);
 			uint64 l_groupBytes = 0;
@@ -4959,7 +4959,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 			}
 			const sint32 l_s1hPost = WyS1hEnabled() ? wyGpuProbeBegin(0xFE000031u) : -1;
 			vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
-				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 				0, 0, nullptr, 0, nullptr, l_postCnt, l_post);
 			if (l_s1hPost >= 0) wyGpuProbeEnd(l_s1hPost);
 			for (uint32 i = 0; i < l_dirtyCnt; ++i)
@@ -5056,7 +5056,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 		pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		const sint32 l_s1hPre = WyS1hEnabled() ? wyGpuProbeBegin(0xFE000030u) : -1;
 		vkCmdPipelineBarrier(cmdBuf,
-			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 			VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, pre);
 		if (l_s1hPre >= 0) wyGpuProbeEnd(l_s1hPre);
 		t->SetImageLayout(range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -5099,7 +5099,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDSMulti(VkDescriptorSe
 		post[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 		const sint32 l_s1hPost = WyS1hEnabled() ? wyGpuProbeBegin(0xFE000031u) : -1;
 		vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
-			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 			0, 0, nullptr, 0, nullptr, 2, post);
 		if (l_s1hPost >= 0) wyGpuProbeEnd(l_s1hPost);
 		snap->layout = l_snapRest;
@@ -5837,7 +5837,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			WyPerf_CopyShadowOnBarrier(0);
 		const sint32 l_s1hPre = WyS1hEnabled() ? wyGpuProbeBegin(0xFE000030u) : -1;
 		vkCmdPipelineBarrier(cmdBuf,
-			l_attStage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			l_attStage | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 			VK_PIPELINE_STAGE_TRANSFER_BIT,
 			0, 0, nullptr, 0, nullptr, (uint32)pre.size(), pre.data());
 		if (l_s1hPre >= 0) wyGpuProbeEnd(l_s1hPre);
@@ -5948,7 +5948,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 			const sint32 l_s1hPostA = WyS1hEnabled() ? wyGpuProbeBegin(0xFE000031u) : -1;
 			vkCmdPipelineBarrier(cmdBuf,
 				VK_PIPELINE_STAGE_TRANSFER_BIT,
-				l_attStage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+				l_attStage | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 				0, 0, nullptr, 0, nullptr, (uint32)post.size(), post.data());
 			if (l_s1hPostA >= 0) wyGpuProbeEnd(l_s1hPostA);
 			snap->layout = l_snapRestLayout;
@@ -5983,13 +5983,13 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 				const sint32 l_s1hPostSnap = wyGpuProbeBegin(0xFE000032u);
 				vkCmdPipelineBarrier(cmdBuf,
 					VK_PIPELINE_STAGE_TRANSFER_BIT,
-					l_attStage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					l_attStage | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 					0, 0, nullptr, 0, nullptr, 1, &post[0]);
 				if (l_s1hPostSnap >= 0) wyGpuProbeEnd(l_s1hPostSnap);
 				const sint32 l_s1hPostTgt = wyGpuProbeBegin(0xFE000033u);
 				vkCmdPipelineBarrier(cmdBuf,
 					VK_PIPELINE_STAGE_TRANSFER_BIT,
-					l_attStage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					l_attStage | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 					0, 0, nullptr, 0, nullptr, 1, &post[1]);
 				if (l_s1hPostTgt >= 0) wyGpuProbeEnd(l_s1hPostTgt);
 			}
@@ -5998,7 +5998,7 @@ VkDescriptorSet VulkanRenderer::wy_getSelfFeedbackSnapshotDS(VkDescriptorSetInfo
 				const sint32 l_s1hPostB = WyS1hEnabled() ? wyGpuProbeBegin(0xFE000031u) : -1;
 				vkCmdPipelineBarrier(cmdBuf,
 					VK_PIPELINE_STAGE_TRANSFER_BIT,
-					l_attStage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					l_attStage | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 					0, 0, nullptr, 0, nullptr, 2, post);
 				if (l_s1hPostB >= 0) wyGpuProbeEnd(l_s1hPostB);
 			}
@@ -6992,7 +6992,7 @@ void VulkanRenderer::wyPpMaterialize(LatteTextureVk* tex)
 	pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 
 	vkCmdPipelineBarrier(cmdBuf,
-		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 		VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, pre);
 
 	VkImageCopy region{};
@@ -7029,7 +7029,7 @@ void VulkanRenderer::wyPpMaterialize(LatteTextureVk* tex)
 
 	vkCmdPipelineBarrier(cmdBuf,
 		VK_PIPELINE_STAGE_TRANSFER_BIT,
-		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 		0, 0, nullptr, 0, nullptr, 2, post);
 	tex->SetImageLayout(range, l_def);
 	tex->WySetPpAltLayout(l_def);
@@ -7469,7 +7469,7 @@ VkDescriptorSet VulkanRenderer::wy_tryFsOvwPingPong(VkDescriptorSetInfo* pixelDS
 	warBar.srcAccessMask = 0;
 	warBar.dstAccessMask = 0;
 	vkCmdPipelineBarrier(m_state.currentCommandBuffer,
-		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 		0, 1, &warBar, 0, nullptr, 0, nullptr);
 

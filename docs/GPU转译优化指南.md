@@ -1649,3 +1649,20 @@
   - 当前 `da75b467` 默认路径（`WyRwxSlabAllocator` ON + `inFlightRanges` 去重 + `2` 小核 `PPCRecompiler` worker + `WyBcGpu` ON，原生 720p `rsfilter=0` / 系统 Mali）已在 **加载后正常游玩、稳态与 360° 环顾全段实现 `0` 帧 `>100ms`**，且画面 7/7 干净、`6/6 [BCGPU-VERIFY] PASS mismatch=0`。
   - 剩余一次性 `>100ms` 帧（启动 `f=155`、加载 `f=733/734/737`、过场 `f=1948`、世界入口 `f=2684/2766`）**100% 由物理硬边界主导**：两套独立 `442MB+110MB` `VkDeviceMemory` 首次内核缺页分配（`~168ms/次启动`，受 Option B 不预分配限制）+ 客端冷加载 `gap` + 紧随其后的 `sPrs` 驱动背压，已无可在不违反红线（不预分配大 slab、不有损降采样、不跳过初始化、无白名单特判）的前提下再大幅压低的单项。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p98_{wp,cp}_*`。
+
+## §95 360° 环顾渲染错误色块/爆炸三角形根因定位与修复（`m_bchost` 默认 OFF + `VERTEX_SHADER_BIT` 屏障）
+
+- **用户反馈与复现**：
+  - 静态截图（`swipe` 后 `sleep 2s`）未能捕捉仅在旋转瞬间持续 ~100ms 的异常；改用 **12s 连续 360° `screenrecord`** 当场捕获：
+    - `wy_rot.mp4` (`00:06.200`, 10fps)：悬崖后方直通天际的黄/绿/蓝竖向条纹柱。
+    - `wy_verify_360.mp4` (`00:05.000–00:05.300`, 10fps)：巨型棕/橄榄色三角幕布与蓝白竖向楔形，0.1s 后消失。
+- **两项修复与二分验证**：
+  1. [VulkanRendererCore.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRendererCore.cpp)：为 12 处自快照 / `ArraySelfCopy` `vkCmdPipelineBarrier`（行 `4904/4962/5059/5102/5840/5951/5986/5992/6001/6995/7032/7472`）补齐缺失的 **`VK_PIPELINE_STAGE_VERTEX_SHADER_BIT`**（防止 TBDR 顶点着色器在传输未完成时读取数组贴图）。单独验证 `wy_verify_360.mp4` 仍有爆炸三角形。
+  2. **根因实锤 — `debug.andwellu.bchost=1`（此前 Android 默认 ON）**：
+     - **`wy_bchost0.mp4`（`bchost=0`）**：完整 12s 360° 环顾 + `00:04.500–00:06.500` 连续 20/20 张 10fps 帧 **100% 干净零伪影**。
+     - **负结果 `bchostsafe`（`wy_bchostsafe2.mp4`）**：在同一 `HOST_COHERENT` `m_bufferCache` 上混合直接 CPU 写与 `vkCmdCopyBuffer`（缺 `HOST_WRITE -> TRANSFER` 屏障）导致撕裂严重恶化，已完整回退。
+     - **修复收敛**（[VulkanRenderer.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp#L11283-L11292)）：Android 将 **`m_bchost` 默认改为 `false`**（与桌面 Cemu 一致，opt-in `debug.andwellu.bchost=1`），消除未同步 host-visible `m_bufferCache` 覆写与在途 GPU 绘制的竞态。
+- **最终纯默认连续 360° 视频验收（`ag_p99_clean360b.mp4`，全 `debug.andwellu.*` 清空、`rsfilter=0, renderscale=1.0`）**：
+  - `00:00.000–00:11.500` 共 24 帧完整 360°（含异步编译期间）：**零色块、零竖向条纹、零爆炸三角形**。
+  - **代价如实记录**：`bchost=0` 使每次 `bufferCache_upload` 走 device-local + staging copy，360° 环顾期间 OSD GPU 占用由 `~62%` 升至 **`81.7%–98.8%`（`27.89–37.99 ms/f`）**、FPS 降至 **`22.60–30.02`**（稳态 `00:00.000` 为 `30.02 FPS / 81.7%`）。遵守第一优先“不得用画面错误换流畅”，先保证 100% 画面正确；后续如要恢复 `bchost=0` 下的 30FPS 余量，需做**真正无竞态的独立双缓冲/staging-safe bufferCache 上传机制**，不再使用无锁直写 `m_bchost`。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\{wy_rot,wy_verify_360,wy_bchost0,wy_bchostsafe2,ag_p99_clean360b}.mp4`。

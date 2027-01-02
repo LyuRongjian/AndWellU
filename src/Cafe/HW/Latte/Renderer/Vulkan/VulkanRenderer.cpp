@@ -11281,7 +11281,11 @@ void VulkanRenderer::bufferCache_init(const sint32 bufferSize)
 	// clean visuals (ag_t10). Caveat: no per-range in-flight lock across frames; monitor for
 	// flicker in future scenes and keep debug.andwellu.bchost=0 available as a fallback.
 #if defined(__ANDROID__)
-	m_bchost = !(__system_property_get("debug.andwellu.bchost", l_bcHost) > 0 && l_bcHost[0] == '0');
+	// §95: Default OFF on Android (opt-in via debug.andwellu.bchost=1).
+	// Unsynchronized host-visible bufferCache writes race with in-flight GPU draws on Mali-G925,
+	// causing exploding triangles / vertical curtain artifacts during 360-degree camera rotation
+	// (wy_rot.mp4, wy_verify_360.mp4 vs spotless wy_bchost0.mp4).
+	m_bchost = (__system_property_get("debug.andwellu.bchost", l_bcHost) > 0 && l_bcHost[0] == '1');
 #else
 	m_bchost = (__system_property_get("debug.andwellu.bchost", l_bcHost) > 0 && l_bcHost[0] == '1');
 #endif
