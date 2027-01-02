@@ -1343,3 +1343,20 @@
   - `[STAGINGWAIT]` = `0`；`R17TS` `b16..27`: `20.86–21.81 ms/f`（`ident=OK, dropCnt=0`）；`top_after` 进程 `251% / 259%`（整机 `43.5% / 48.1%`），`idle=452% / 415%`（零空转 CPU）；频点 `cpu0..3=2.0GHz`、`cpu4..6=2.8GHz`、`cpu7=3.2GHz`；**14/14 截图干净**（`r2_rot_5` 右侧为老人灯笼近距前景，正常几何）。
 - **结论与转轨**：方案 a（零拷贝并行解码）已达内存带宽瓶颈、未达 `2700..2999 <200ms / ≥26 FPS` 验收线；按既定路线**保留零拷贝自旋 `WyBcParPool`（无回退、零空转），下一阶段转入方案 b：稳态余量工程**（`draw_execute_continued()` / 描述符缓存等 per-draw CPU 热路径，目标 `renderCpuMs/f` 均值下降）。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p75_texbig_{meta,fpstrace,log,log_session,top,freqs}.txt`、`ag_p76_r{1,2}_{meta,fpstrace,log,log_session,logcat_sel,top,top_after,freqs}.txt`、`ag_p76_r{1,2}_rot_0..5.png`、`ag_p76_r{1,2}_final.png`。
+
+## 78. 方案 b 稳态 `WYCPPROF` 拆账与微优化回退 + 巨型 BC 纹理通用下一步设计（`ag_p77_cpprof` / `ag_p78_r1`）
+
+- **`ag_p77_cpprof` 基线拆账（HEAD `c9b3472d`，`fr=3960..4470`，`dc1≈1328, dcC=2856, 4184 draws/f`，`START_BYTES=7232541`）**：
+  - `tot=25.9 ms/f`（`cpprof=1` 自身约 `+8ms/f`；`cpprof=0` 下 `R17M5` 稳态 `b12..14` 均值 **`18.14 ms/f`**，回收 `b19..27` 中位 **`21.26 ms/f`**）。
+  - 分项：`other=5.93 ms/f`（含 `tryRec=0.78`）、`cont=4.24`、`setRP=3.25`、`beg=2.74`、`vkDrw=2.26`、`buf=1.92`、`desc=1.44`、`idx=1.18`、`unif=1.05`、`pipe=0.80`。
+  - 频点：`cpu0..3=2.0GHz`、`cpu4..6=2.8GHz`、`cpu7=3.2GHz`；`media.module=85.1%`。
+- **`ag_p78_r1` 实验（`wyPfFbo` O(1) 缓存 + `draw_setRenderPass` 诊断标志静态合并，已回退）**：
+  - 稳态 `b12..14`：`renderCpuMs/f` **`18.14 → 18.14 ms/f`**（`Δ=0.00`）；回收 `b19..27`：`21.26 → 21.41 ms/f`（噪声）。
+  - 全程均值 `29.34 FPS`（`p76` `29.31`），`R17TS b16..27 = 21.18–22.00 ms/f`（`ident=OK, dropCnt=0`），`top_after 266%`（`free=227M, Swap=1087M`），**7/7 截图干净**（HUD `28.71–30.04 FPS`）。
+  - 判定：分支/诊断调用合并仅省 ~0.1ms 级，远未达 `−3.0 ms/f` 立项线，**已回退 `VulkanRendererCore.cpp`**。
+- **巨型 BC 纹理通用下一步设计（针对 §77 `1024×1024×83 ≈443MB` / `512×512×83 ≈111MB` 带宽瓶颈）**：
+  1. **首选推荐：GPU Compute Shader 直解 BC1–BC5（bit-exact、零额外 RAM、零 LOD 闪烁）**：
+     - 通用机制（无游戏/psHash 白名单）：Android/Mali 无硬件 BCn（`textureCompressionBC=false`）时，不再在 CPU 端将 `55 MB` BC1 解码膨胀 **`8×`** 为 `443 MB` RGBA8 写 DDR；改为直接上传原始 `55 MB` 压缩块到 staging `VkBuffer`，通过通用 `VkComputePipeline` 在 **Mali-G925 MC12（12 核）** 上并行解码直写 `VK_IMAGE_USAGE_STORAGE_BIT` 目标纹理（SRGB 纹理使用 `RGBA8_UNORM` storage image + `RGBA8_SRGB` sampled view / `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`）。
+     - 预期收益：staging 写入带宽 **`−8×`（`443 MB → 55 MB`）**，CPU 解码耗时 **`176 ms → ~0 ms`**，GPU 计算解码约 `4–8 ms`（预计启动簇 `2700..2999` 最大单帧 **`390–455 ms → <60–80 ms`**，并同步消除 Cold Lap 1 流式纹理 CPU 尖峰）。
+  2. **备选：时间片/按 mip 懒解码**（`decodedBytes ≥ 64MB` 的新数组先上传 `mip ≥ 2` 尾链 `~27MB`，其余 slice 分 4–8 帧后台解码，仅作 GPU compute 不可用时的 fallback）。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p77_cpprof_{meta,fpstrace,log,log_session,top,freqs}.txt`、`ag_p78_r1_{meta,fpstrace,log,log_session,logcat_sel,top,top_after,freqs}.txt`、`ag_p78_r1_rot_0..5.png`、`ag_p78_r1_final.png`。
