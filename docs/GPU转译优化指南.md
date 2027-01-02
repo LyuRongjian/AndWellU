@@ -1503,3 +1503,21 @@
   - **资源与画面**：`free=1,630 MB`、`SwapUsed=1,126 MB`、`top` 进程 `340%/800%`（`42.5%`）、整机 `60.6%`；**`6/6 TV + final` 截图全部 `4.1–5.1 MB`**，目检 `rot_1/rot_3` 干净无伪影（左上角 OSD `FPS: 30.07, GPU: 61.8% / 20.55ms/f`）。
 - **结论**：因 `2700..2999` 仍未达 `≥26FPS / <200ms`，**`WyBcGpu` 继续保持默认 OFF**（opt-in `debug.andwellu.bcgpu=1`）；该改动零额外常驻内存、无回退且明显降低启动 `n=372` 突发帧耗时，保留并推送。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p92_r1_*`。
+
+## §88 `2700..2999` 超额时间预算完整拆账（重大发现：`renderCpu=17.89` vs `wall=42.11ms/f`）
+
+- **超额时间预算（`ag_p92_r1`，`2700..2999` 共 300 帧，`totMs=12,939ms`，`avg=43.13ms/f`，`23.19 FPS`）**：
+  - 达到 `26 FPS`（`11,538ms`）需累计省 **`1,401ms`**（`−4.67ms/f`）；达到 `30 FPS`（`10,000ms`）需省 **`2,939ms`**（超 `33.33ms` 累计 **`3,096ms`**）。
+  - 分桶占比：
+    - `>=100ms`：仅 `8` 帧，`totMs=1,087ms`，超额 **`820ms`（26.5%）**（如 `f=2808` `234ms`、`f=2897` `152ms`）。
+    - **`50..99ms`：`65` 帧，`totMs=3,669ms`，超额 `1,503ms`（48.5%，最大单一分桶！）**——大量帧 **无任何 `[TEXFRAME]` 纹理加载**（如 `f=2820` `85ms dc=4662`、`f=2861` `81ms dc=3900`、`f=2867` `71ms`、`f=2872` `68ms`）。
+    - `35..49ms`：`98` 帧，`totMs=4,021ms`，超额 **`755ms`（24.4%）**。
+    - `<35ms`：`129` 帧，`totMs=4,162ms`，超额 `19ms`（0.6%）。
+- **决定性交叉证据（`ag_p92_r1` 同窗 `R17M5 bucket=10` & `R17TS bucket=9`）**：
+  - **`R17M5 bucket=10`（`f=2701..3000`）**：`wallMs/f = 42.11ms`、**`renderCpuMs/f = 17.89ms`**、**`fenceWaitMs/f = 0.00ms`**；
+  - **`R17TS bucket=9`（`fr=3001`）**：**`totalGpuMs/f = 20.34ms`**（`ident=OK`、`dropCnt=0`）。
+  - **缺口 `42.11 − 17.89 = 24.22ms/f`（占总帧时长 57.5%，300 帧累计 `7,266ms`）完全位于 `renderCpuMs` 与 GPU `fenceWaitMs` 之外**——即主要发生在**模拟线程/客端 CPU（世界首载 `.sbfres` 解压/I/O/JIT 热点 + OS 调度/`media.module` 抢占 85.1% 核）向 `LatteThread` 供给命令的阶段**，而非 Vulkan 渲染或 GPU 瓶颈。
+- **结论与战略转向**：
+  - `WyBcGpu` 保持默认 **OFF**（opt-in `debug.andwellu.bcgpu=1`），当前渲染端已压至稳态与冷窗均 `renderCpuMs/f ≈ 17.9–18.2ms`、`totalGpuMs/f ≈ 20.3–21.4ms`（均远低于 `33.33ms/f`）。
+  - 继续在 Vulkan 渲染端做微小削减**无法填平 `24.22ms/f` 的渲染外缺口**；下一步应专项测量 `wallMs − renderCpuMs − fenceWaitMs`（即 `idle` / guest CPU command buffer 供给 / 客端 I/O 解压 / 线程唤醒延迟），从供给侧攻破 `2700..2999` 的 `1,401ms` 缺口。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p92_r1_{fpstrace,log}.txt`。
