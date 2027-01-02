@@ -1521,3 +1521,17 @@
   - `WyBcGpu` 保持默认 **OFF**（opt-in `debug.andwellu.bcgpu=1`），当前渲染端已压至稳态与冷窗均 `renderCpuMs/f ≈ 17.9–18.2ms`、`totalGpuMs/f ≈ 20.3–21.4ms`（均远低于 `33.33ms/f`）。
   - 继续在 Vulkan 渲染端做微小削减**无法填平 `24.22ms/f` 的渲染外缺口**；下一步应专项测量 `wallMs − renderCpuMs − fenceWaitMs`（即 `idle` / guest CPU command buffer 供给 / 客端 I/O 解压 / 线程唤醒延迟），从供给侧攻破 `2700..2999` 的 `1,401ms` 缺口。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p92_r1_{fpstrace,log}.txt`。
+
+## §89 `wallprof=1` 实锤渲染外缺口：限速/vsync/fence 全 0，100% 为客端命令供给等待
+
+- **验证（`ag_p93_wp`，`wallprof=1, bcgpu=1, 256KB`，kpad 25079RPDCC，世界入口簇落在 `3000..3299`）**：
+  - **加载期对照 `2700..2999`（`n=300`）**：`wall=33.27ms/f`、`cpCpu=12.78ms/f`、`swp=0.43ms/f`（`sAcq=0.00 / sFnc=0.00 / sWAv=0.00 / sPrs=0.36 / sPW=0.00`）、`wall−cpCpu−swp=20.06ms/f`。
+  - **世界入口簇 `3000..3299`（`n=300`）**：`wall=43.48ms/f`（`max=253.18ms`）、`cpCpu=20.02ms/f`（`tCpu=20.53`）、`swp=0.66ms/f`（`sAcq=0.00 / sFnc=0.00 / sWAv=0.00 / sPrs=0.60 / sPW=0.00`）、**`wall−cpCpu−swp=22.80ms/f`**。
+  - **最大超额分桶 `50..99ms`（`n=56` 帧）**：`avgWall=56.36ms/f`、`avgCpCpu=22.84ms/f`、`avgSwp=1.74ms/f`（`sPrs=1.69`，其余 `sAcq/sFnc/sWAv/sPW` 全 `0.00ms`）、**`avgGap(w−c−s)=31.78ms/f`（占 56.4%）**！
+    - 典型帧：`f=3038` `wall=71.2 / cpCpu=18.1 / gap=47.7ms`、`f=3049` `59.5 / 18.4 / gap=40.8ms`、`f=3057` `62.3 / 17.2 / gap=44.7ms`。
+    - 极端尖峰：`f=3035` `wall=114.8 / cpCpu=4.4 / gap=109.8ms`、`f=3041` `wall=125.1 / cpCpu=21.8 / gap=102.9ms`。
+- **结论**：
+  - **彻底排除**：`vsync` / 帧限速（`sPW=0.00`）、GPU fence（`sFnc=0.00`）、swapchain acquire（`sAcq=0.00`）、swapchain wait（`sWAv=0.00`）、以及 Vulkan 渲染端（`cpCpu=17–23ms/f`）。
+  - 世界入口簇最大超额分桶（`50..99ms`）的 **56.4%（`31.78ms/f`）** 以及 `f=3035/3041` 的 **`102.9–109.8ms`** 均是 **`LatteThread` 等待客端 Wii U CPU 命令 buffer 供给**（`.sbfres` I/O/解压 + 客端模拟 + 线程调度/抢占）。
+  - **`WyBcGpu` 保持默认 OFF**（opt-in `debug.andwellu.bcgpu=1`）；后续工作重心正式从 GPU 渲染端转入**供给侧**：对客端 `.sbfres` 解压/I/O、PPC 主线程/模拟线程调度与 `LatteThread` 命令供给唤醒路径做低开销定量拆解。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p93_wp_{fpstrace,log}.txt`。
