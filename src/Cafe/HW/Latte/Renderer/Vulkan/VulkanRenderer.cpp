@@ -9400,7 +9400,6 @@ bool VulkanRenderer::texture_loadSliceBcGpu(LatteTexture* hostTexture, sint32 wi
 		m_wyZeroCopyActive = false;
 		m_wyZeroCopyTex = nullptr;
 		vkTexture->GetImageObj()->flagForCurrentCommandBuffer();
-		vkMemAllocator.FlushReservation(uploadResv);
 	}
 	else
 	{
@@ -9418,12 +9417,13 @@ bool VulkanRenderer::texture_loadSliceBcGpu(LatteTexture* hostTexture, sint32 wi
 			return false;
 		vkTexture->GetImageObj()->flagForCurrentCommandBuffer();
 		memcpy(uploadResv.memPtr, pixelData, compressedBytes);
-		vkMemAllocator.FlushReservation(uploadResv);
 	}
 
 	WyBcGpuPendingSlice s{};
 	s.vkBuffer = uploadResv.vkBuffer;
+	s.vkMem = uploadResv.vkMem;
 	s.bufferOffset = uploadResv.bufferOffset;
+	s.size = uploadResv.size;
 	s.mipIndex = (uint32)mipIndex;
 	s.sliceIndex = (uint32)sliceIndex;
 	s.width = (uint32)width;
@@ -9479,6 +9479,37 @@ void VulkanRenderer::wyFlushBcGpuBatch()
 			if (a.mipIndex != b.mipIndex) return a.mipIndex < b.mipIndex;
 			return a.vkBuffer < b.vkBuffer;
 		});
+
+	// Coalesce non-coherent cache flushes per VkDeviceMemory range instead of flushing per slice
+	// (reduces ~913 vkFlushMappedMemoryRanges driver calls on 1024x1024x83 to 1-2 calls).
+	{
+		std::vector<std::pair<VkDeviceMemory, std::pair<uint32, uint32>>> flushRanges;
+		for (const auto& sl : m_wyBcGpuPending)
+		{
+			const uint32 slEnd = sl.bufferOffset + sl.size;
+			bool merged = false;
+			for (auto& fr : flushRanges)
+			{
+				if (fr.first == sl.vkMem)
+				{
+					fr.second.first = std::min(fr.second.first, sl.bufferOffset);
+					fr.second.second = std::max(fr.second.second, slEnd);
+					merged = true;
+					break;
+				}
+			}
+			if (!merged)
+				flushRanges.push_back({ sl.vkMem, { sl.bufferOffset, slEnd } });
+		}
+		for (const auto& fr : flushRanges)
+		{
+			VkMappedMemoryRange mr{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+			mr.memory = fr.first;
+			mr.offset = fr.second.first;
+			mr.size = fr.second.second - fr.second.first;
+			vkFlushMappedMemoryRanges(m_logicalDevice, 1, &mr);
+		}
+	}
 
 	vkCmdBindPipeline(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_wyBcGpuPipe);
 

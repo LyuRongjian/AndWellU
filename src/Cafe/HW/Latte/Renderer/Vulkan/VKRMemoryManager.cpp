@@ -136,6 +136,7 @@ VKRSynchronizedRingAllocator::AllocatorReservation_t VKRSynchronizedRingAllocato
 	// never grows past the ceiling. The safe-boundary coordinator in VulkanRenderer
 	// rotates the command buffer when a request no longer fits.
 	uint32 l_reclaimAttempts = 0;
+	bool l_didNonBlockPoll = false;
 	for (;;)
 	{
 		for (auto& itr : m_buffers)
@@ -187,6 +188,17 @@ VKRSynchronizedRingAllocator::AllocatorReservation_t VKRSynchronizedRingAllocato
 			return res;
 		}
 
+		if (m_bufferType == VKR_BUFFER_TYPE::STAGING && m_buffers.size() > 0 &&
+			!l_didNonBlockPoll && !m_inBudgetReclaim)
+		{
+			// Non-blocking fence poll before growing the STAGING ring: reuse any already-finished
+			// 32MB chunk in 0ms instead of synchronously calling vkAllocateMemory(32MB).
+			l_didNonBlockPoll = true;
+			m_inBudgetReclaim = true;
+			m_vkr->ProcessFinishedCommandBuffers();
+			m_inBudgetReclaim = false;
+			continue;
+		}
 		if (m_bufferType == VKR_BUFFER_TYPE::STAGING && m_buffers.size() > 1 &&
 			l_reclaimAttempts < 8 && !m_inBudgetReclaim)
 		{

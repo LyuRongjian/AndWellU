@@ -1473,3 +1473,18 @@
   - **首世界 `WYCPPROF`（`f=2820..3090`，`dcC=2770..2834`）**：首桶 `f=2820` `tot=31.72ms/f`（`beg=3.73`、`pipe=1.95` vs 稳态 `0.80`、`buf=2.10`[`vb=0.21,up=0.09,sr=0.13`]、`cont=5.37` vs `4.12`、`setRP=3.66`、`vkDrw=2.50`、`desc=1.46`、`idx=1.23`、`unif=0.99`、`other=7.49`[`tryRec=0.62`]）；`f=2880` 因 `f=2870` `DEDALLOC` 拉高 `beg=7.98`；稳态 `f=3000..3090` 回落至 `26.03–26.75ms/f`（`cpprof=1` 含剖析开销）。
 - **结论**：`2700..2999` 全部毫秒已 100% 闭合。因选 B 不预留 ~442MB slab，且 `f=2870` 含 `~80ms` 不可消除的内核 `vkAllocateMemory(442+110MB)`，`WyBcGpu` 按红线继续保持默认 **OFF**（opt-in `debug.andwellu.bcgpu=1`）；后续可围绕 **`STAGING idx=3`（`9.44ms`）** 与 **首世界 `f=2788` `tex=58.59ms`（`sm<3=30.52ms`）/ `other=6.7–7.5ms/f` / `cont=4.1–5.4ms/f`** 继续推进。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p90_256_{verify,prof}_*`。
+
+## §86 非阻塞 `STAGING` 扩容前回收 + `wyFlushBcGpuBatch` cache flush 合并
+
+- **两项零额外常驻内存通用优化**：
+  1. [VKRMemoryManager.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.cpp#L191-L202)：`STAGING` 环扩容（`allocateAdditionalUploadBuffer`）前先做一次非阻塞 `ProcessFinishedCommandBuffers()` 并重扫已有 chunk（受 `!m_inBudgetReclaim` 保护），优先零成本复用已完成的 32MB 块。
+  2. [VulkanRenderer.cpp](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp) + [VulkanRenderer.h](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h)：将 `wyFlushBcGpuBatch()` 中的 `vkFlushMappedMemoryRanges` 从每 slice 1 次（`1024×1024×83` 为 913 次驱动调用）合并为按 `VkDeviceMemory` 连续区间 **1–2 次**（offset/size 天然 128B 对齐，满足 Mali `nonCoherentAtomSize`）。
+- **两轮非 prof 验证（`ag_p91_r1` / `ag_p91_r2`，kpad 25079RPDCC，`bcgpu=1`, `256KB` 默认阈值，6/6 TV + final 截图全部 `4.1–5.9MB` 干净无伪影）**：
+  - **`[STAGINGALLOC] idx=3`（32MB）**：`9.44ms → 6.32 / 5.56ms`（中位 `5.94ms`，**−37%**；因 `f=2855` 当前 CB 未提交时 308 张纹理仍实际占满 96MB）。
+  - **`[TEXFRAME]` 世界入口（`n=308`）**：`58.07 / 59.94ms`（中位 **`59.01ms`**，vs `1024KB` `87.10ms` **−32.2%**）；`n=35` `2.41 / 1.76ms`。
+  - **`600..899`**：`28.81/212ms`、`28.85/178ms` → 中位 **`28.83 FPS / max 195.0ms`**。
+  - **`2700..2999`**：`23.33/215ms`、`22.68/252ms` → 中位 **`23.01 FPS / max 233.5ms`**（vs `bcgpu=0` `21.71/445.5ms` → **+1.30 FPS / −212.0ms，−47.6%**）。
+  - **`3300..3599` 稳态**：`30.01/47ms`、`29.85/54ms` → 中位 **`29.93 FPS / max 50.5ms`**；`R17TS b12..15` `20.68–21.41ms/f`（`ident=OK`、`dropCnt=0`）。
+  - **内存与 CPU**：`free=984 / 1,768 MB`、`SwapUsed=1,081 / 1,126 MB`、`top` 进程 `329% / 333%`（`41.1%–41.6%`）、整机 `58.4%–60.6%`；全程 `28.59 / 28.63 FPS`。
+- **结论**：因 `2700..2999` 仍未达 `≥26FPS / <200ms`，**`WyBcGpu` 保持默认 OFF**（opt-in `debug.andwellu.bcgpu=1`）；但两项通用机制均零额外常驻内存且无回退，保留并推送。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p91_{r1,r2}_*`。

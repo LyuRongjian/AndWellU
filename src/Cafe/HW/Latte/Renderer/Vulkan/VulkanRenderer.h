@@ -1814,7 +1814,9 @@ private:
 	struct WyBcGpuPendingSlice
 	{
 		VkBuffer vkBuffer{ VK_NULL_HANDLE };
+		VkDeviceMemory vkMem{ VK_NULL_HANDLE };
 		uint32 bufferOffset{};
+		uint32 size{};
 		uint32 mipIndex{};
 		uint32 sliceIndex{};
 		uint32 width{};
