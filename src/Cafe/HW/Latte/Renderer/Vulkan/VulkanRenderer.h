@@ -416,6 +416,7 @@ public:
 	void* texture_beginZeroCopyUpload(LatteTexture* hostTexture, uint32 uploadSize) override;
 	bool texture_supportsBcGpuDecode(LatteTexture* hostTexture, sint32 width, sint32 height) override;
 	bool texture_loadSliceBcGpu(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedBytes, bool isBc3) override;
+	void texture_verifyBcGpuSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 sliceIndex, sint32 mipIndex, const void* cpuGoldRgba8, uint32 byteSize) override;
 	bool texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize) override;
 
 	LatteTexture* texture_createTextureEx(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels, uint32 swizzle, Latte::E_HWTILEMODE tileMode, bool isDepth) override;

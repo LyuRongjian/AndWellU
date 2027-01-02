@@ -61,6 +61,9 @@ bool LatteTexture_ReloadData(LatteTexture* tex)
 #endif
 	}();
 	const auto l_tbT0 = s_texBig ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+	extern thread_local double g_wyTbDetMs, g_wyTbZcMs, g_wyTbGpuMs, g_wyTbAccMs, g_wyTbRstMs, g_wyTbBegMs, g_wyTbSupMs;
+	extern thread_local uint32 g_wyTbGpuCnt, g_wyTbCpuCnt;
+	if (s_texBig) { g_wyTbDetMs = g_wyTbZcMs = g_wyTbGpuMs = g_wyTbAccMs = g_wyTbRstMs = g_wyTbBegMs = g_wyTbSupMs = 0.0; g_wyTbGpuCnt = g_wyTbCpuCnt = 0; }
 	tex->wyLastReloadAllSlices = false;
 	const bool l_traceEligible = LatteTexture_WyDiagEnabled() && (tex->mipLevels >= 2 && std::max(tex->width, tex->height) <= 256);
 	const bool l_traceDetail = l_traceEligible && (tex->reloadCount <= 2 || tex->wyDiagRecreateOfId != 0 || (tex->reloadCount % 100) == 0);
@@ -138,8 +141,10 @@ bool LatteTexture_ReloadData(LatteTexture* tex)
 		case LatteTextureUploadResult::Error: l_countError++; allSlicesUploaded = false; break;
 		}
 	};
+	const auto l_tbBbuT0 = s_texBig ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 	if (g_renderer)
 		g_renderer->texture_beginBatchUpload(tex);
+	const double l_tbBbuMs = s_texBig ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_tbBbuT0).count() : 0.0;
 	for(sint32 mip=0; mip<tex->mipLevels; mip++)
 	{
 		if(tex->dim == Latte::E_DIM::DIM_2D_ARRAY ||
@@ -170,11 +175,14 @@ bool LatteTexture_ReloadData(LatteTexture* tex)
 			l_loadSlice(0, mip);
 		}
 	}
+	const auto l_tbEndT0 = s_texBig ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 	if (g_renderer)
 		g_renderer->texture_endBatchUpload(tex);
 	if (s_texBig)
 	{
-		const double l_tbMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_tbT0).count();
+		const auto l_tbEnd = std::chrono::steady_clock::now();
+		const double l_tbEndMs = std::chrono::duration<double, std::milli>(l_tbEnd - l_tbEndT0).count();
+		const double l_tbMs = std::chrono::duration<double, std::milli>(l_tbEnd - l_tbT0).count();
 		if (l_tbMs >= 3.0)
 		{
 			const bool l_isBc1 = (tex->format == Latte::E_GX2SURFFMT::BC1_UNORM || tex->format == Latte::E_GX2SURFFMT::BC1_SRGB);
@@ -183,12 +191,13 @@ bool LatteTexture_ReloadData(LatteTexture* tex)
 			const uint64 l_mipFactor = (tex->mipLevels > 1) ? 4ull : 3ull;
 			const uint64 l_decBytes = (l_basePx * 4ull * l_mipFactor) / 3ull;
 			const uint64 l_cmpBytes = l_isBc1 ? (l_decBytes / 8ull) : (l_isBc3 ? (l_decBytes / 4ull) : 0ull);
-			cemuLog_log(LogType::Force, "[TEXBIG] f={} tex={:p} phys=0x{:08x} mip=0x{:08x} seq={} reason={} dim={} {}x{}x{} mips={} fmt=0x{:x} tm={} rb={} def={} decMB={:.1f} cmpMB={:.1f} took={:.2f}ms",
+			cemuLog_log(LogType::Force, "[TEXBIG] f={} tex={:p} phys=0x{:08x} mip=0x{:08x} seq={} reason={} dim={} {}x{}x{} mips={} fmt=0x{:x} tm={} rb={} def={} decMB={:.1f} cmpMB={:.1f} took={:.2f}ms (bbu={:.2f} beg={:.2f} sup={:.2f} det={:.2f} zc={:.2f} gpuRec={:.2f} acc={:.2f} rst={:.2f} end={:.2f} gpuSl={} cpuSl={})",
 				LatteGPUState.frameCounter, (const void*)tex, tex->physAddress, tex->physMipAddress, tex->reloadCount,
 				(tex->reloadCount == 1) ? "new" : (l_wasDataDefined ? "reload" : "redef"),
 				(int)tex->dim, tex->width, tex->height, tex->depth, tex->mipLevels,
 				(int)tex->format, (int)tex->tileMode, tex->enableReadback ? 1 : 0, l_wasDataDefined ? 1 : 0,
-				(double)l_decBytes / (1024.0 * 1024.0), (double)l_cmpBytes / (1024.0 * 1024.0), l_tbMs);
+				(double)l_decBytes / (1024.0 * 1024.0), (double)l_cmpBytes / (1024.0 * 1024.0), l_tbMs,
+				l_tbBbuMs, g_wyTbBegMs, g_wyTbSupMs, g_wyTbDetMs, g_wyTbZcMs, g_wyTbGpuMs, g_wyTbAccMs, g_wyTbRstMs, l_tbEndMs, g_wyTbGpuCnt, g_wyTbCpuCnt);
 		}
 	}
 	if (!l_wasDataDefined && l_countSkipped > 0 && g_renderer)
@@ -606,6 +615,22 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
 				}
 			}
 			debug_printf("Reload reason: Data-change when bound as texture (new hash 0x%08x)\n", l_baseTexture->texDataHash2);
+			static const bool s_tbReload = []() {
+#if defined(__ANDROID__)
+				char p[PROP_VALUE_MAX] = { 0 };
+				return __system_property_get("debug.andwellu.texbig", p) > 0 && p[0] == '1';
+#else
+				return false;
+#endif
+			}();
+			if (s_tbReload && l_baseTexture->depth >= 16 && std::max(l_baseTexture->width, l_baseTexture->height) >= 512)
+			{
+				cemuLog_log(LogType::Force, "[TEXRELOAD-WHY] f={} tex={:p} phys=0x{:08x} mip=0x{:08x} {}x{}x{} mips={} fmt=0x{:x} seq={} chg={} guard={} swzChg={} oldSwz=0x{:x} newSwz=0x{:x} oldMip=0x{:08x} newMip=0x{:08x} hash=0x{:08x}",
+					LatteGPUState.frameCounter, (const void*)l_baseTexture, l_baseTexture->physAddress, l_baseTexture->physMipAddress,
+					l_baseTexture->width, l_baseTexture->height, l_baseTexture->depth, l_baseTexture->mipLevels, (int)l_baseTexture->format,
+					l_baseTexture->reloadCount, l_textureChanged ? 1 : 0, l_guardBlocks ? 1 : 0, swizzleChanged ? 1 : 0,
+					l_baseTexture->swizzle, swizzle, l_baseTexture->physMipAddress, physMipAddr, l_baseTexture->texDataHash2);
+			}
 			const uint64 bpR0 = s_b1Prof ? PPCTimer_getRawTsc() : 0;
 			LatteTexture_ReloadData(l_baseTexture);
 			if (s_b1Prof) { bpReload += PPCTimer_getRawTsc() - bpR0; bpReloadN++; }

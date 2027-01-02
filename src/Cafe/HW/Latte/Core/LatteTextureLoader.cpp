@@ -769,6 +769,38 @@ LatteTextureUploadResult LatteTextureLoader_loadTextureDataIntoSlice(LatteTextur
 	return ok ? LatteTextureUploadResult::Uploaded : LatteTextureUploadResult::Error;
 }
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+thread_local double g_wyTbDetMs = 0.0, g_wyTbZcMs = 0.0, g_wyTbGpuMs = 0.0, g_wyTbAccMs = 0.0, g_wyTbRstMs = 0.0, g_wyTbBegMs = 0.0, g_wyTbSupMs = 0.0;
+thread_local uint32 g_wyTbGpuCnt = 0, g_wyTbCpuCnt = 0;
+
+static inline bool WyBcGpu_VerifyRequested()
+{
+#if defined(__ANDROID__)
+	static const bool s_v = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.bcgpu_verify", p) > 0 && p[0] == '1';
+	}();
+	return s_v;
+#else
+	return false;
+#endif
+}
+
+static inline bool WyTbSubEnabled()
+{
+#if defined(__ANDROID__)
+	static const bool s_en = []() {
+		char p[PROP_VALUE_MAX] = { 0 };
+		return __system_property_get("debug.andwellu.texbig", p) > 0 && p[0] == '1';
+	}();
+	return s_en;
+#else
+	return false;
+#endif
+}
+
 static bool LatteTextureLoader_IsSourceInRam(uint32 offset, uint32 size, uint32& regionEnd)
 {
 	// Texture data may live in MEM2, MEM1, the GPU-visible bucket/aperture
@@ -808,7 +840,10 @@ LatteTextureUploadResult LatteTextureLoader_UpdateTextureSliceData(LatteTexture*
 	}
 
 	Latte::E_GX2SURFFMT format = tex->format;
+	const bool l_tbSubOuter = WyTbSubEnabled() && tex->depth >= 16 && std::max(width, height) >= 512;
+	const auto l_tbBegT0 = l_tbSubOuter ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 	LatteTextureLoader_begin(&textureLoader, sliceIndex, mipIndex, physImagePtr, physMipPtr, format, dim, width, height, depth, mipLevels, pitch, tileMode, swizzle);
+	if (l_tbSubOuter) g_wyTbBegMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_tbBegT0).count();
 	bool l_firstLayout = false;
 	if (wyEnabled && out && mipIndex == 0 && sliceIndex == 0)
 	{
@@ -898,9 +933,13 @@ LatteTextureUploadResult LatteTextureLoader_UpdateTextureSliceData(LatteTexture*
 	// Module text, low code caves and the MEM1/MEM2 hole can be MMU-mapped but
 	// are not texture storage; a stale pointer there must not reach the decoder.
 	uint32 sourceRegionEnd = 0;
+	const bool l_tbSub = WyTbSubEnabled() && tex->depth >= 16 && std::max(width, height) >= 512;
+	const auto l_tbAccT0 = l_tbSub ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 	bool inTextureRam = LatteTextureLoader_IsSourceInRam(sourceOffset, sourceSize, sourceRegionEnd);
 	bool sourceRangeOverflows = sourceOffset != 0 && sourceSize > sourceRegionEnd - std::min(sourceOffset, sourceRegionEnd);
-	if (!inTextureRam || sourceRangeOverflows || !memory_isAddressRangeAccessible(sourceOffset, sourceSize))
+	const bool l_memOk = !inTextureRam || sourceRangeOverflows || !memory_isAddressRangeAccessible(sourceOffset, sourceSize);
+	if (l_tbSub) g_wyTbAccMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_tbAccT0).count();
+	if (l_memOk)
 	{
 		static std::atomic<uint32> s_invalidTextureCount{0};
 		uint32 invalidIndex = s_invalidTextureCount.fetch_add(1);
@@ -973,40 +1012,81 @@ LatteTextureUploadResult LatteTextureLoader_UpdateTextureSliceData(LatteTexture*
 		textureLoader.wyDiagGenericReadBytes = (uint32)std::max<sint32>(0, l_srcReadBytes);
 	}
 
-	if (!tex->overwriteInfo.hasFormatOverwrite && !tex->overwriteInfo.hasResolutionOverwrite && !textureLoader.dump &&
+	const auto l_tbSupT0 = l_tbSub ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+	const bool l_tbSup = !tex->overwriteInfo.hasFormatOverwrite && !tex->overwriteInfo.hasResolutionOverwrite && !textureLoader.dump &&
 		(format == Latte::E_GX2SURFFMT::BC1_UNORM || format == Latte::E_GX2SURFFMT::BC1_SRGB ||
 		 format == Latte::E_GX2SURFFMT::BC3_UNORM || format == Latte::E_GX2SURFFMT::BC3_SRGB) &&
-		g_renderer->texture_supportsBcGpuDecode(tex, textureLoader.width, textureLoader.height))
+		g_renderer->texture_supportsBcGpuDecode(tex, textureLoader.width, textureLoader.height);
+	if (l_tbSub) g_wyTbSupMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_tbSupT0).count();
+	if (l_tbSup)
 	{
 		const bool l_isBc3 = (format == Latte::E_GX2SURFFMT::BC3_UNORM || format == Latte::E_GX2SURFFMT::BC3_SRGB);
 		const uint32 l_blkW = ((uint32)textureLoader.width + 3u) >> 2;
 		const uint32 l_blkH = ((uint32)textureLoader.height + 3u) >> 2;
 		const uint32 l_cmpBytes = l_blkW * l_blkH * (l_isBc3 ? 16u : 8u);
+		const auto l_tbZcT0 = l_tbSub ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 		uint8* l_dst = (uint8*)g_renderer->texture_beginZeroCopyUpload(tex, l_cmpBytes);
+		if (l_tbSub) g_wyTbZcMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_tbZcT0).count();
 		if (l_dst)
 		{
 			const uint64 l_d0 = l_b1pOuter ? PPCTimer_getRawTsc() : 0;
+			const auto l_tbDetT0 = l_tbSub ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 			if (l_isBc3)
 				wyDetileBCBlocksToLinear<16>(&textureLoader, l_dst, l_blkW);
 			else
 				wyDetileBCBlocksToLinear<8>(&textureLoader, l_dst, l_blkW);
+			if (l_tbSub) g_wyTbDetMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_tbDetT0).count();
 			const uint64 l_d1 = l_b1pOuter ? PPCTimer_getRawTsc() : 0;
 			if ((mipIndex == 0 && sliceIndex == 0) || (tex->texDataPtrLow == 0 && tex->texDataPtrHigh == 0))
 			{
+				const auto l_tbRstT0 = l_tbSub ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 				tex->texDataPtrLow = physImagePtr + textureLoader.minOffsetOutdated;
 				tex->texDataPtrHigh = physImagePtr + textureLoader.maxOffsetOutdated;
 				LatteTC_ResetTextureChangeTracker(tex, true);
+				if (l_tbSub) g_wyTbRstMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_tbRstT0).count();
 			}
+			const auto l_tbGpuT0 = l_tbSub ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 			const bool l_gpuOk = g_renderer->texture_loadSliceBcGpu(tex, textureLoader.width, textureLoader.height, depth, l_dst, sliceIndex, mipIndex, l_cmpBytes, l_isBc3);
+			if (l_tbSub) g_wyTbGpuMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l_tbGpuT0).count();
+			if (l_gpuOk && WyBcGpu_VerifyRequested())
+			{
+				static std::mutex s_verMtx;
+				static uint64 s_verMask = 0;
+				const uint32 l_dimBit = (dim == Latte::E_DIM::DIM_2D) ? 0u : ((dim == Latte::E_DIM::DIM_2D_ARRAY) ? 1u : 2u);
+				const uint32 l_fmtBit = (format == Latte::E_GX2SURFFMT::BC1_UNORM) ? 0u :
+					((format == Latte::E_GX2SURFFMT::BC1_SRGB) ? 1u :
+					((format == Latte::E_GX2SURFFMT::BC3_UNORM) ? 2u : 3u));
+				const uint64 l_key = 1ull << (l_dimBit * 4u + l_fmtBit);
+				bool l_doVerify = false;
+				if (mipIndex == 0 && sliceIndex == 0 && textureLoader.width >= 4 && textureLoader.height >= 4)
+				{
+					std::lock_guard<std::mutex> lk(s_verMtx);
+					if ((s_verMask & l_key) == 0)
+					{
+						s_verMask |= l_key;
+						l_doVerify = true;
+					}
+				}
+				if (l_doVerify)
+				{
+					std::vector<uint8> l_cpuGold(imageSize);
+					texDecoder->decode(&textureLoader, l_cpuGold.data());
+					g_renderer->texture_verifyBcGpuSlice(tex, textureLoader.width, textureLoader.height, sliceIndex, mipIndex, l_cpuGold.data(), imageSize);
+				}
+			}
 			if (l_b1pOuter)
 			{
 				extern void WyB1ProfAddDecodeUpload(uint64 decTsc, uint64 upTsc);
 				WyB1ProfAddDecodeUpload(l_d1 - l_d0, PPCTimer_getRawTsc() - l_d1);
 			}
 			if (l_gpuOk)
+			{
+				if (l_tbSub) g_wyTbGpuCnt++;
 				return LatteTextureUploadResult::Uploaded;
+			}
 		}
 	}
+	if (l_tbSub) g_wyTbCpuCnt++;
 
 	uint8* pixelData = nullptr;
 	uint64 l_b1ZcTsc = 0;

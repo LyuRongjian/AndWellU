@@ -15,7 +15,7 @@ namespace WyBcGpu
 #if defined(__ANDROID__)
 		static const bool s_enabled = []() {
 			char p[PROP_VALUE_MAX] = { 0 };
-			return __system_property_get("debug.andwellu.bcgpu", p) == 0 || p[0] != '0';
+			return __system_property_get("debug.andwellu.bcgpu", p) > 0 && p[0] == '1';
 		}();
 		return s_enabled;
 #else

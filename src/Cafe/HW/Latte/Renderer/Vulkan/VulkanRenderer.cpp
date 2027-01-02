@@ -9687,6 +9687,94 @@ void VulkanRenderer::wyFlushBcGpuBatch()
 			LatteGPUState.frameCounter, (const void*)vkTexture, vkTexture->width, vkTexture->height, vkTexture->depth, l_fbSlices, l_fbMs);
 }
 
+void VulkanRenderer::texture_verifyBcGpuSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 sliceIndex, sint32 mipIndex, const void* cpuGoldRgba8, uint32 byteSize)
+{
+	if (!hostTexture || !cpuGoldRgba8 || byteSize == 0 || !m_wyBcGpuReady)
+		return;
+	auto vkTexture = (LatteTextureVk*)hostTexture;
+	auto vkImageObj = vkTexture->GetImageObj();
+	// Flush pending compute dispatches for this slice so image has decoded pixels.
+	wyFlushBcGpuBatch();
+	VkBuffer rbBuf = VK_NULL_HANDLE;
+	VkDeviceMemory rbMem = VK_NULL_HANDLE;
+	if (!memoryManager->CreateBuffer(byteSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, rbBuf, rbMem))
+	{
+		cemuLog_log(LogType::Force, "[BCGPU-VERIFY] alloc failed dim={} fmt=0x{:x} {}x{} bytes={}", (int)hostTexture->dim, (int)hostTexture->format, width, height, byteSize);
+		return;
+	}
+	VkImageSubresourceRange one{ VK_IMAGE_ASPECT_COLOR_BIT, (uint32)mipIndex, 1, (uint32)sliceIndex, 1 };
+	VkImageLayout oldLay = vkTexture->GetImageLayout(one);
+	VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+	b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+	b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	b.oldLayout = oldLay;
+	b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = vkImageObj->m_image;
+	b.subresourceRange = one;
+	vkCmdPipelineBarrier(m_state.currentCommandBuffer,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+
+	VkBufferImageCopy region{};
+	region.bufferOffset = 0;
+	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.imageSubresource.mipLevel = (uint32)mipIndex;
+	region.imageSubresource.baseArrayLayer = (uint32)sliceIndex;
+	region.imageSubresource.layerCount = 1;
+	region.imageExtent = { (uint32)width, (uint32)height, 1 };
+	vkCmdCopyImageToBuffer(m_state.currentCommandBuffer, vkImageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &region);
+
+	b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+	b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	b.newLayout = oldLay;
+	vkCmdPipelineBarrier(m_state.currentCommandBuffer,
+		VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+
+	const uint64 waitId = GetCurrentCommandBufferId();
+	SubmitCommandBuffer();
+	WaitCommandBufferFinished(waitId);
+
+	void* mapped = nullptr;
+	if (vkMapMemory(m_logicalDevice, rbMem, 0, byteSize, 0, &mapped) == VK_SUCCESS && mapped)
+	{
+		const uint8* gold = (const uint8*)cpuGoldRgba8;
+		const uint8* got = (const uint8*)mapped;
+		uint32 mismatch = 0;
+		uint32 firstOff = 0xFFFFFFFFu;
+		for (uint32 i = 0; i < byteSize; ++i)
+		{
+			if (gold[i] != got[i])
+			{
+				if (firstOff == 0xFFFFFFFFu)
+					firstOff = i;
+				mismatch++;
+			}
+		}
+		if (mismatch == 0)
+			cemuLog_log(LogType::Force, "[BCGPU-VERIFY] PASS dim={} fmt=0x{:x} {}x{} mip={} sl={} bytes={} mismatch=0",
+				(int)hostTexture->dim, (int)hostTexture->format, width, height, mipIndex, sliceIndex, byteSize);
+		else
+		{
+			const uint32 pxOff = firstOff & ~3u;
+			uint32 cPx = 0, gPx = 0;
+			if (pxOff + 4 <= byteSize)
+			{
+				memcpy(&cPx, gold + pxOff, 4);
+				memcpy(&gPx, got + pxOff, 4);
+			}
+			cemuLog_log(LogType::Force, "[BCGPU-VERIFY] FAIL dim={} fmt=0x{:x} {}x{} mip={} sl={} bytes={} mismatch={} firstOff={} cpu=0x{:08x} gpu=0x{:08x}",
+				(int)hostTexture->dim, (int)hostTexture->format, width, height, mipIndex, sliceIndex, byteSize, mismatch, firstOff, cPx, gPx);
+		}
+		vkUnmapMemory(m_logicalDevice, rbMem);
+	}
+	memoryManager->DeleteBuffer(rbBuf, rbMem);
+}
+
 bool VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize)
 {
 	auto vkTexture = (LatteTextureVk*)hostTexture;
@@ -11314,6 +11402,7 @@ void VulkanRenderer::wyRingInit(sint32 bufferSize)
 	g_wyRingGenSerial = m_wyRingGen;
 	cemuLog_log(LogType::Force, "OE373: bufferCache ring active (%u owner units, %llu MB, %u MB cache, OE402A=%u cached=%u)", l_ownerCount, (unsigned long long)(kWyRingSize / (1024 * 1024)), (uint32)(bufferSize / (1024 * 1024)), m_wyRingCpuFill ? 1u : 0u, m_wyRingCached ? 1u : 0u);
 	wyRingScatterInit();
+	wyBcGpuEnsureInit();
 }
 
 void VulkanRenderer::wyRingScatterInit()

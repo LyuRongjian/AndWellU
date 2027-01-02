@@ -1384,3 +1384,19 @@
   2. 排查 `seq=2/3/4` 重复触发 `LatteTexture_ReloadData` 的原因（`LatteTC_HasTextureChanged` vs `swizzleChanged`）；
   3. 修正 `run_ag_p80_bcgpu.ps1` 拖拽坐标避开 TV/GamePad 切换按钮，补齐全角度 6/6 TV 截图与长跑/回收期验证。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p79_texbig_p0_*`、`ag_p80_bcgpu_1_*`、`ag_p81_bcgpu_{0,1}_*`。
+
+## §80 `WyBcGpu` 复核验收（默认改回 OFF）、`bcgpu_verify` 零误差、`seq=1` 与 `_botwLargeTexHax` 根因闭合
+
+- **默认策略回调**：按 §79 复核指令将 [WyBcGpu.h](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/WyBcGpu.h) 默认改回 **OFF**（仅 `debug.andwellu.bcgpu=1` 开启）；并在 `wyRingInit()` 中预热 `wyBcGpuEnsureInit()`。
+- **逐字节校验（`ag_p83_verify_1`，`debug.andwellu.bcgpu_verify=1`）**：新增 `VulkanRenderer::texture_verifyBcGpuSlice()` GPU→CPU 读回与 CPU 解码输出逐字节 `memcmp`，**6/6 全 PASS（`29,390,848 bytes`，`mismatch=0`）**：
+  - `2D BC3_SRGB 876×840` (`2,943,360B`)、`2D_ARRAY BC1_SRGB 1024×1024` (`4,194,304B`)、`2D BC1_UNORM 2000×1600` (`12,800,000B`)、`2D_ARRAY BC1_UNORM 512×512` (`1,048,576B`)、`2D_ARRAY BC3_SRGB 128×128` (`65,536B`)、`2D BC1_SRGB 2048×1024` (`8,388,608B`)。
+- **两大根因闭合**：
+  1. **`seq=1` 多出的 ~44–63ms（`ag_p84_split_1`）**：`[TEXBIG]` 补齐 `bbu/beg/sup/det/zc/gpuRec/acc/rst/end` 后，`seq=2/3/4` 各项之和与 `took=` 误差仅 **`0.30–0.40ms`**（`1024×1024×83` `8.26–21.16ms`，`512×512×83` `5.18ms`）；而 `seq=1`（`def=0`）未归因缺口（`1024×1024×83` `44.38–63.45ms`、`512×512×83` `20.66–20.96ms`）100% 来自 [LatteTextureLoader.cpp:885](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureLoader.cpp#L885) 的 `tex->AllocateOnHost() → vkAllocateMemory(443MB / 111MB)` 内核页分配（`bcgpu=0` 下同样存在 ~60ms 差值）。
+  2. **冗余 `seq=3/4` 重载（`[TEXRELOAD-WHY]`）**：上游 Cemu 的 `_botwLargeTexHax`（[LatteTextureCache.cpp:400-415](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp#L400-L415)）在 `f=2888` 内容哈希变更为 `0xae890214` 后，下一帧 `f=2889` **哈希完全未变（仍为 `0xae890214`）** 仍强制整张重载 442.7MB。
+- **完整 2×2 A/B（`bcgpu=0`: `ag_p81_bcgpu_0`/`ag_p84_split_0` vs `bcgpu=1`: `ag_p82_diag_1`/`ag_p84_split_1`，kpad 25079RPDCC，6/6 TV 视角拖拽已修正为 `input swipe 2502 1440 2760 1440 900`）**：
+  - **`600..899`**：中位 `28.54 FPS / max 248ms` → **`28.84 FPS / max 188ms`**（+0.30 FPS，−60ms，**PASS**）。
+  - **`2700..2999`**：中位 `21.71 FPS / max 445.5ms` → **`23.94 FPS / max 334.5ms`**（+2.23 FPS，−111ms，**仍未达 ≥26FPS / <200ms 验收线**）。
+  - **`3300..3599` 稳态**：中位 `29.93 / 49.5ms` → **`29.96 / 47.5ms`**；全程均值 `28.60 → 28.71 FPS`（**PASS，无回退**）。
+  - **6/6 TV 截图**：`rot_0..5` + `final` 全部 `3.9–5.9MB` 真实 TV 画面干净无伪影。
+- **结论**：按验收线要求，**`WyBcGpu` 保持默认 OFF**（opt-in `debug.andwellu.bcgpu=1`），作为已验证无误的 2.23 FPS / −111ms 加速能力保留；下一步主攻：① `vkAllocateMemory(443MB)` 首次分配开销（大纹理预分配/子分配或延迟提交）；② 在确保过场视频后地形正确性的前提下收敛 `_botwLargeTexHax` 冗余重载；③ 拆分 `2700..2999` 非巨型数组纹理的剩余突发。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p82_diag_1_*`、`ag_p83_verify_1_*`、`ag_p84_split_{0,1}_*`、`ag_p81_bcgpu_0_*`。
