@@ -1603,3 +1603,23 @@
   - **资源与画面**：`R17TS` GPU `20.54–21.53ms/f` (`ident=OK`)；`top` 进程 `292%/800%`（`36.5%`）、`media.module 81.4%`；`free=1,232MB`、`Swap=1,150MB`；`ag_p96_dedup_w2L` 与 `ag_p96_default` 各 `7/7 TV` 截图全部 `4.1–5.9MB`，目检 `rot_0`/`rot_3` 干净无色块与异常几何。
 - **验收状态**：**游玩稳态与 360° 环顾（`f=3300..4856`）已连续 `0` 帧 `>100ms`**、`load` `>50ms=0`、`2600..3299` `>50ms` 降 **−60.6%~−70.0%**；剩余肉眼可见峰值集中在 `boot f=150 (381ms)`、加载切换 `f=977 (263ms)` 及 `wEnt` 单帧 `253–348ms`（`bcgpu=0` 时更明显）。
 - **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p96_{dedup_w2L,dedup_w3L,dedup_w2U,default}_*`。
+
+## §93 三处剩余单帧峰值拆解与 `WyBcGpu` 收敛默认 ON（2×2 A/B + 6/6 bit-exact verify 通过）
+
+- **三处单帧峰值拆解（`ag_p96_default`，`bcgpu=0`）**：
+  1. **`boot f=150 (381ms)`**：一次性黑屏→标题界面初始化（`SurfaceCopy#41..#48` + 线程/音频启动，无 `[TEXBIG]` / `[DEDALLOC]`）。
+  2. **`load/pre f=977 (263ms)`**：`[DEDALLOC] 450MB (59.44ms)` + `[TEXBIG] 1024x1024x83 fmt=0x431 decMB=442.7` 纯 CPU BC 解码 **`155.43ms`** + `13× [STAGINGSUB-MID]`。
+  3. **`wEnt f=2966 (348ms) / f=2967 (210ms)`**：`[TEXFRAME]` 纯 CPU BC 解码 **`231.50ms`（`big>=3=148.40, sm<3=83.10`）+ `117.03ms`**（含 `1024x1024x83 seq=4` 重载 **`80.55ms`**）。
+- **`WyBcGpu` 削峰 A/B（`e22065ae`，默认 `w=2L + inFlightRanges dedup + WyRwxSlabAllocator`）**：
+  - `ag_p96_default`（`bcgpu=0`）：`pre max=263ms`, `wEnt max=348ms`, `post max=296ms`, `2600..3299=25,304ms (27.66 FPS, >50=21, >100=7)`.
+  - `ag_p96_dedup_w2L`（`bcgpu=1`）：`pre max=189ms`, `wEnt max=253ms`, `post max=137ms`, `2600..3299=24,953ms (28.05 FPS, >50=28, >100=6)`.
+  - `ag_p97_bcgpu1_r2`（`bcgpu=1`）：`pre max=215ms`, `wEnt max=231ms`, `post max=148ms`, `2600..3299=25,484ms (27.47 FPS, >50=40, >100=7)`；`load 600..899` `30.06 FPS (>50=0)`；`stdy 3300..3599` `29.86 FPS (>50=0, >100=0)`；`tail 3600..4873` `>100=0 (max=71ms)`.
+  - **中位削峰**：`pre max` **−61ms (−23.2%)**、`wEnt max` **−106ms (−30.5%)**、`post max` **−153.5ms (−51.9%)**。
+- **默认收敛与 bit-exact 复核**：
+  - [WyBcGpu.h](file:///c:/Users/lvron/Desktop/AndWellU/src/Cafe/HW/Latte/Renderer/Vulkan/WyBcGpu.h)：`WyBcGpu::IsEnabled()` 在 Android 默认改为 **ON**（可 `debug.andwellu.bcgpu=0` 关闭），通用 GPU Compute BC1/BC3→RGBA8 解码，无白名单、无有损降采样、零额外常驻大预留。
+  - `ag_p97_default_final`（全默认 `bcgpu=''` + `ppcrec_*=''` + `rsfilter=0` + `renderscale=1.0` + `bcgpu_verify=1`）：
+    - **`6/6 [BCGPU-VERIFY] PASS mismatch=0`**（累计 `29,074,048` 字节，覆盖 `BC1/BC3`、`2D/2DArray`、`128×128..2048×1024`）。
+    - `post 3000..3299`：`30.02 FPS`, `max=46ms`, **`>50=0, >100=0`**；`stdy 3300..3599`：`29.96 FPS`, `>100=0`；`tail 3600..4881`（1,282 帧 360° 环顾）：**`>100=0`**；`R17TS` GPU `20.84–21.27ms/f (ident=OK)`；`top` 进程 `300%/800% (37.5%)`、`media.module 81.4%`；`free=1,481MB`、`Swap=1,154MB`。
+    - 注：该轮 `load/pre` 出现 `578ms@f762` / `413ms@f2688` 系 `bcgpu_verify=1` 同步回读 + `memcmp()` 29MB 所致；非 verify 态 `ag_p97_bcgpu1_r2` 为 `load 38ms` / `pre 215ms`。
+  - **画面**：`ag_p97_bcgpu1_r2` 与 `ag_p97_default_final` 各 `7/7 TV` 截图全部 `4.2–5.8MB`，目检 `rot_0`（`FPS: 30.10, GPU: 62.3% / 20.70ms/f`）与 `rot_3`（异步编译 33 pipelines 期间 `FPS: 29.80, GPU: 59.2% / 19.86ms/f`）完全干净无色块与异常几何。
+- **证据**：`C:\Users\lvron\DoubaoWork\chats\2027-01-01\new-chat-9\ag_p97_{bcgpu1_r2,default_final}_*`。
